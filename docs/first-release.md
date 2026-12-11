@@ -24,11 +24,11 @@ how we know it is done. How it is built is decided in that slice's brainstorm.
 |---|---|---|---|
 | 1.1 | Project skeleton and configuration | The Rust project and one binary. A configuration file names sources, destinations, and the state directory. Model files load from a directory. Secrets come from the environment. | The binary starts from a configuration file and reports the pipeline it loaded. Each kind of configuration mistake gets a clear message. |
 | 1.2 | Live changes from Postgres to a file | The engine follows one Postgres table through logical replication and writes each insert, update, and delete as a JSON line. This sets the first form of the source contract, the Arrow change format, and the destination contract. The table, publication, and replication slot are named in configuration for now. The source's owner creates the publication and slot by following a setup guide. slip-stream checks them at startup and never creates or changes anything on the source. After a stop or crash, the file resumes from where it ends. | Every change to the table appears in the file once, in commit order, with its key, including across kills and restarts. |
-| 1.3 | Postgres destination | The engine creates the destination table and applies keyed upserts and deletes to a second Postgres. | Live changes to the source table show up in the destination table. Applying the same changes twice gives the same result. |
+| 1.3 | Postgres destination | The engine creates the destination table and applies keyed upserts and deletes to a second Postgres. The copy lives in a schema slip-stream owns there. Readers see whole source transactions, never part of one. Built-in types keep their declared type. | Live changes to the source table show up in the destination table. Applying the same changes twice gives the same result. |
 | 1.4 | Initial snapshot and handoff | Rows that already exist are copied first. Live changes then follow without a gap. The slot already exists before the snapshot, because slip-stream does not create slots, so changes are replayed from the slot's position over the snapshot. Some rows briefly show older values while the replay catches up. | Starting against a table that is being written to gives a destination with no missing rows and no duplicates. |
 | 1.5 | Comparison test harness | A repeatable test that runs random inserts, updates, and deletes against the source, then compares the destination with the source. | The harness passes for a whole-table copy. It fails when a change is deliberately dropped. |
 | 1.6 | SQL models on one table | Model files replace the configured table list. A model selects columns, computes expressions, and filters with `WHERE` over one table. DataFusion parses and checks the SQL. The output key comes from the table's key: its primary key, or its replica identity index. A pipeline can hold several models. | The harness passes for filtered and reshaped models, including rows that move into and out of a filter. Unsupported SQL is refused at startup with a message naming the model and the construct. |
-| 1.7 | Postgres type coverage | A defined mapping from Postgres types to Arrow and back. Common types are covered fully. All other types travel as text and are restored at a Postgres destination. | A table with a column of every listed type arrives with identical values, including NULLs and extreme values. |
+| 1.7 | Postgres type coverage | A defined mapping from Postgres types to Arrow and back. Common types are covered fully. All other types travel as text and are restored at a Postgres destination. Since slice 1.3, built-in types already keep their declared type at a Postgres destination. This slice widens the Arrow mapping and restores the remaining types: enums, domains, composite types, and extension types. | A table with a column of every listed type arrives with identical values, including NULLs and extreme values. |
 | 1.8 | Restart and crash recovery | A local state store (redb behind the storage interface) for engine state, saved together with the source position. Since slice 1.2, each destination already reports the position it durably holds, and progress is confirmed to the source only after that. This slice adds the state store that later slices need for mirrors. | The harness passes with the process killed at random points and restarted. |
 | 1.9 | Lag measurement | Lag per model, measured from source commit to destination commit, reported in the logs. | Reported lag matches the lag the harness measures independently. |
 
@@ -52,6 +52,25 @@ Known limits with no slice yet:
 Known limit until slice 4.6: after a failover or a restore of the source, a
 pipeline must start over with a new slot and a new file. slip-stream detects
 both cases and refuses to continue, rather than skip changes.
+
+Known limits from slice 1.3, the Postgres destination:
+
+- A source column change stops a pipeline with a `postgres` destination until
+  slice 4.7. The fix is to start over.
+- Enums, domains, composite types, and extension types arrive as `text` until
+  slice 1.7.
+- Generated columns the publication does not publish are missing from the
+  copy.
+- The slot check does not catch a slot replaced at a position older than 7
+  days of history.
+- The file's slot check (F6) can stop a pipeline after an ordinary source
+  crash, when the slot comes back more than a million markers behind the file
+  or behind `slot_start`. Slice 4.6 fixes it.
+- Readers must not write to the copy, add columns, unique indexes, foreign keys
+  pointing at it, triggers, or rules.
+- A very large source transaction is applied correctly but slowly, delays the
+  transactions around it, and is replayed whole after a crash (slice 4.4).
+- A lost destination connection stops the process. Slice 4.5 adds retrying.
 
 Connection strings: the plan to hand them to the client library's parser was
 dropped in slice 1.2. The replication client has no parser, and
@@ -90,7 +109,7 @@ own parser. See `docs/specs/2026-12-09-slice-1-2-live-changes-design.md`.
 | 4.3 | Bounded memory and backpressure | Every buffer has a limit. The engine slows its reading when the destination falls behind. | With the destination slowed deliberately, memory stays within budget and the engine catches up afterwards. |
 | 4.4 | Very large transactions | A source transaction that touches millions of rows is processed in pieces within the memory budget. | A single multi-million-row transaction is applied correctly within the memory budget. |
 | 4.5 | Destination outages | When the destination is unreachable or returns errors, the engine pauses, retries, and resumes without losing or duplicating results. | The harness passes with the destination stopped for several minutes under load. |
-| 4.6 | Source disconnects and replication slot trouble | The engine reconnects after a source restart. A lost or invalidated replication slot is detected and reported, with a defined way to rebuild. The amount of log the source is holding for the engine is reported. | The harness passes across a source restart. A dropped slot produces the defined behavior. |
+| 4.6 | Source disconnects and replication slot trouble | The engine reconnects after a source restart. A lost or invalidated replication slot is detected and reported, with a defined way to rebuild. The amount of log the source is holding for the engine is reported. The file destination's slot check (F6 from slice 1.2) moves to the Postgres destination's rule from slice 1.3, so an ordinary source crash no longer stops it. | The harness passes across a source restart. A dropped slot produces the defined behavior. |
 | 4.7 | Source schema changes | Defined behavior for added, dropped, renamed, and retyped columns and tables. The working assumption is that changes touching no model are ignored and the rest stop the affected models with a clear error. | Each kind of schema change produces its defined behavior. |
 | 4.8 | Metrics and health | A metrics endpoint with lag per model, change rates, state size, backfill progress, and replication slot lag. A health check. | The metrics agree with the benchmark's own measurements. |
 | 4.9 | Model check command | A command that validates the configuration and every model against the live source without running the pipeline. It reports the state each model will need. | Every model error that would stop startup is reported by the check first. |
