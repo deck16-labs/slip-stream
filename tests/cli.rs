@@ -7,9 +7,14 @@ use std::process::Command;
 use support::pg::free_port;
 use support::{cases::cases, *};
 
-/// What `run` says after the summary of `Fixture::valid()`, whose
-/// destination is postgres.
-const NOT_JSONL: &str = "error: [destination.search] is a postgres destination, which slip-stream cannot write to yet: use a jsonl destination\n";
+/// A destination that nothing can reach, whatever the machine: a Unix socket
+/// folder that does not exist. It keeps the tests off the network.
+const OFFLINE_DEST_URL: &str =
+    "postgres://search:pw-dst-91c2@%2Fno-such-place/search?sslmode=require";
+
+/// What `run` says, after the summary, when it cannot reach `OFFLINE_DEST_URL`.
+const OFFLINE_START: &str =
+    "error: cannot connect to the destination search@/no-such-place:5432/search: io error: ";
 
 /// The binary, with only the fixture's environment, run from its folder.
 fn command(f: &Fixture) -> Command {
@@ -20,7 +25,8 @@ fn command(f: &Fixture) -> Command {
 
 #[test]
 fn run_prints_the_pipeline_it_loaded() {
-    let f = Fixture::valid();
+    let mut f = Fixture::valid();
+    f.set_env("SEARCH_DATABASE_URL", OFFLINE_DEST_URL);
     let out = command(&f)
         .arg("run")
         .arg("--config")
@@ -33,19 +39,21 @@ fn run_prints_the_pipeline_it_loaded() {
         f.expand(concat!(
             "loaded {dir}/pipeline.toml\n",
             "  source       app     postgres  replicator@db.internal:5432/app    password from $APP_PG_PASSWORD  sslmode prefer\n",
-            "  destination  search  postgres  search@pg.example.com:5432/search  from $SEARCH_DATABASE_URL       sslmode require  schema search\n",
+            "  destination  search  postgres  search@/no-such-place:5432/search  from $SEARCH_DATABASE_URL       sslmode require  schema search\n",
             "  table        public.orders  publication slip_stream  slot slip_stream_app\n",
             "  state dir    {dir}/state\n",
             "  models       2 in {dir}/models: customers, orders\n",
         ))
     );
-    assert_eq!(String::from_utf8(out.stderr.clone()).unwrap(), NOT_JSONL);
+    let stderr = String::from_utf8(out.stderr.clone()).unwrap();
+    assert!(stderr.starts_with(OFFLINE_START), "{stderr}");
     assert_no_secrets(&out);
 }
 
 #[test]
 fn the_config_path_can_come_from_slip_stream_config() {
-    let f = Fixture::valid();
+    let mut f = Fixture::valid();
+    f.set_env("SEARCH_DATABASE_URL", OFFLINE_DEST_URL);
     let out = command(&f)
         .arg("run")
         .env("SLIP_STREAM_CONFIG", f.config_path())
@@ -58,7 +66,8 @@ fn the_config_path_can_come_from_slip_stream_config() {
             .unwrap()
             .starts_with(&f.expand("loaded {dir}/pipeline.toml\n"))
     );
-    assert_eq!(String::from_utf8(out.stderr).unwrap(), NOT_JSONL);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.starts_with(OFFLINE_START), "{stderr}");
 }
 
 #[test]
@@ -142,7 +151,8 @@ fn every_config_mistake_exits_with_1_and_names_the_problem() {
 
 #[test]
 fn relative_config_path_resolves_against_the_config_folder() {
-    let f = Fixture::valid();
+    let mut f = Fixture::valid();
+    f.set_env("SEARCH_DATABASE_URL", OFFLINE_DEST_URL);
     let out = command(&f)
         .current_dir(f.path("models"))
         .args(["run", "--config", "../pipeline.toml"])
@@ -150,7 +160,8 @@ fn relative_config_path_resolves_against_the_config_folder() {
         .unwrap();
     assert_no_secrets(&out);
     assert_eq!(out.status.code(), Some(1));
-    assert_eq!(String::from_utf8(out.stderr).unwrap(), NOT_JSONL);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.starts_with(OFFLINE_START), "{stderr}");
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(
         stdout.starts_with(&f.expand("loaded {dir}/pipeline.toml\n")),

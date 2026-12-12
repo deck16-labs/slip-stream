@@ -96,6 +96,8 @@ impl PgServer {
 
         let mut admin = server.wait_until_ready();
         admin.batch_execute("create database slip").unwrap();
+        // its own statement: CREATE DATABASE cannot share a batch
+        admin.batch_execute("create database slip_dest").unwrap();
         let version: String = admin
             .query_one("show server_version_num", &[])
             .unwrap()

@@ -3,16 +3,12 @@
 
 use std::time::Duration;
 
-use pgwire_replication::config::SslMode as WireMode;
-use pgwire_replication::{Lsn, PgWireError, ReplicationConfig, TlsConfig};
+use pgwire_replication::{Lsn, PgWireError, ReplicationConfig};
 
 use super::checks::CheckError;
-use crate::config::{PostgresSourceConfig, RootCert, SslMode, Tls};
+use crate::config::PostgresSourceConfig;
+use crate::pg::{APPLICATION_NAME, OPTIONS, tls_config};
 
-/// Session settings pinned so the text form of values never depends on the
-/// server's defaults.
-const OPTIONS: &str = "-c DateStyle=ISO -c IntervalStyle=postgres -c TimeZone=UTC -c extra_float_digits=3 -c bytea_output=hex -c lc_monetary=C";
-const APPLICATION_NAME: &str = "slip-stream";
 const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 
 pub use crate::pg::Endpoint;
@@ -60,25 +56,6 @@ pub fn replication_config(source: &PostgresSourceConfig) -> ReplicationConfig {
     cfg.status_interval = STATUS_INTERVAL;
     cfg.start_lsn = Lsn::ZERO;
     cfg
-}
-
-/// libpq's `sslmode` and `sslrootcert`, as the client takes them. A root
-/// certificate file turns `require` into `verify-ca`, as in libpq.
-fn tls_config(tls: &Tls) -> TlsConfig {
-    let file = match &tls.root_cert {
-        Some(RootCert::File(path)) => Some(path.clone()),
-        Some(RootCert::System) | None => None,
-    };
-    match tls.mode {
-        SslMode::Disable => TlsConfig::disabled(),
-        SslMode::Prefer => TlsConfig {
-            mode: WireMode::Prefer,
-            ..Default::default()
-        },
-        SslMode::Require if tls.root_cert.is_none() => TlsConfig::require(),
-        SslMode::Require | SslMode::VerifyCa => TlsConfig::verify_ca(file),
-        SslMode::VerifyFull => TlsConfig::verify_full(file),
-    }
 }
 
 /// The SQLSTATE code of a server error: the `xxxxx` of the trailing
@@ -140,8 +117,11 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
+    use pgwire_replication::TlsConfig;
+    use pgwire_replication::config::SslMode as WireMode;
+
     use super::*;
-    use crate::config::{PostgresConn, Secret, SecretFrom, TableName};
+    use crate::config::{PostgresConn, RootCert, Secret, SecretFrom, SslMode, TableName, Tls};
 
     fn source(host: &str, tls: Tls) -> PostgresSourceConfig {
         PostgresSourceConfig {

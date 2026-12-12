@@ -971,34 +971,3 @@ fn another_timeline_is_f7() {
     );
     assert_eq!(fs::read_to_string(f.changes_path()).unwrap(), written);
 }
-
-#[test]
-fn a_postgres_destination_is_refused_after_the_summary() {
-    // Nothing exists on the server: the destination is refused first.
-    let mut f = StreamFixture::new(PgServer::shared(), "e2e_pgdest", "e2e_pgdest", "e2e_pgdest");
-    let jsonl = format!(
-        "kind = \"jsonl\"\npath = \"{}\"\n",
-        f.changes_path().display()
-    );
-    f.replace(
-        &jsonl,
-        "kind = \"postgres\"\nurl_env = \"SLIP_TEST_DEST_URL\"\nschema = \"e2e_pgdest\"\n",
-    );
-    f.set_env("SLIP_TEST_DEST_URL", DEST_URL);
-    let out = f.run_binary(TIMEOUT);
-    let stderr = failed(&out);
-    assert_eq!(
-        stderr,
-        "error: [destination.out] is a postgres destination, which slip-stream cannot write to yet: use a jsonl destination\n"
-    );
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(
-        stdout.starts_with(&format!("loaded {}\n", f.config_path().display())),
-        "{stdout}"
-    );
-    assert!(
-        stdout.contains("\n  destination  out  postgres  "),
-        "{stdout}"
-    );
-    assert!(!f.changes_path().exists());
-}

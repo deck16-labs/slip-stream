@@ -17,7 +17,7 @@ serde_json = "1"
 bytes = "1"
 pgwire-replication = "0.5"
 tokio-postgres = "0.7"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal", "sync", "net"] }
 
 [dev-dependencies]
 postgres = "0.19"

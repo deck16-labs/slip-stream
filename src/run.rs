@@ -6,6 +6,8 @@ use std::future::Future;
 use crate::config::{DestinationKind, Pipeline, SourceKind};
 use crate::dest::Destination;
 use crate::dest::jsonl::JsonlFile;
+use crate::dest::postgres::PostgresDest;
+use crate::dest::postgres::checks::compare_servers;
 use crate::engine::{self, EngineError, Timings};
 use crate::source::Source;
 use crate::source::postgres::PostgresSource;
@@ -36,31 +38,74 @@ impl fmt::Display for RunError {
 
 impl std::error::Error for RunError {}
 
-/// Runs `pipeline` until `stop` resolves: refuses a destination slip-stream
-/// cannot write to yet, locks the change file, connects to the source and
-/// checks it, then streams. A stop while connecting ends the run at once.
+/// Runs `pipeline` until `stop` resolves. A jsonl destination: locks the
+/// change file, connects to the source and checks it, then streams. A
+/// postgres destination: connects to it and checks it first, then the source,
+/// then compares the two; it cannot be written to yet, so the run ends there.
+/// A stop while connecting ends the run at once.
 pub async fn run_pipeline(
     pipeline: &Pipeline,
     timings: Timings,
     stop: impl Future<Output = ()>,
 ) -> Result<(), RunError> {
-    let path = match &pipeline.destination.kind {
-        DestinationKind::Jsonl { path } => path,
-        DestinationKind::Postgres(_) => {
-            return Err(RunError::DestinationNotSupported {
-                name: pipeline.destination.name.clone(),
-            });
-        }
-    };
-    let dest = JsonlFile::lock(path).map_err(|error| RunError::Destination(Box::new(error)))?;
     tokio::pin!(stop);
-    // The one place outside the source's own module that names a source
-    // kind; a new kind adds an arm.
+    match &pipeline.destination.kind {
+        DestinationKind::Jsonl { path } => {
+            let dest =
+                JsonlFile::lock(path).map_err(|error| RunError::Destination(Box::new(error)))?;
+            let Some(source) = connect_source(pipeline, &mut stop).await? else {
+                return Ok(());
+            };
+            run_with(source, dest, timings, stop).await
+        }
+        DestinationKind::Postgres(config) => {
+            // the copy is named for the source table, without its schema
+            let copy = match &pipeline.source.kind {
+                SourceKind::Postgres(source) => source.table.name.as_str(),
+            };
+            let dest = tokio::select! {
+                biased;
+                () = &mut stop => return stopped_before_streaming(),
+                connected = PostgresDest::connect(config, copy) => {
+                    connected.map_err(|error| RunError::Destination(Box::new(error)))?
+                }
+            };
+            eprintln!(
+                "info: connected to the destination {} (Postgres {})",
+                dest.endpoint(),
+                dest.server_version()
+            );
+            eprintln!(
+                "info: destination checks passed for schema {}",
+                dest.schema()
+            );
+            let Some(source) = connect_source(pipeline, &mut stop).await? else {
+                return Ok(());
+            };
+            compare_servers(source.instance(), dest.instance(), dest.endpoint())
+                .map_err(|error| RunError::Destination(Box::new(error)))?;
+            Err(RunError::DestinationNotSupported {
+                name: pipeline.destination.name.clone(),
+            })
+        }
+    }
+}
+
+/// Connects to the source, checks it, and says so. `None` means `stop` came
+/// first. The one place outside the source's own module that names a source
+/// kind; a new kind adds an arm.
+async fn connect_source(
+    pipeline: &Pipeline,
+    stop: &mut (impl Future<Output = ()> + Unpin),
+) -> Result<Option<PostgresSource>, RunError> {
     match &pipeline.source.kind {
         SourceKind::Postgres(config) => {
             let source = tokio::select! {
                 biased;
-                () = &mut stop => return stopped_before_streaming(),
+                () = stop => {
+                    stopped_before_streaming()?;
+                    return Ok(None);
+                }
                 connected = PostgresSource::connect(config) => {
                     connected.map_err(|error| RunError::Source(Box::new(error)))?
                 }
@@ -74,7 +119,7 @@ pub async fn run_pipeline(
                 "info: source checks passed for {}, publication {}, slot {}",
                 config.table, config.publication, config.slot
             );
-            run_with(source, dest, timings, stop).await
+            Ok(Some(source))
         }
     }
 }

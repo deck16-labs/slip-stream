@@ -19,6 +19,15 @@ use slip_stream::position::Position;
 use super::Fixture;
 use super::pg::{PG_PASSWORD, PgServer};
 
+/// A destination URL for `user` (with the test password) in `database` on
+/// `server`, over TCP without TLS.
+pub fn dest_url(server: &PgServer, user: &str, database: &str) -> String {
+    format!(
+        "postgres://{user}:{PG_PASSWORD}@127.0.0.1:{}/{database}?sslmode=disable",
+        server.port
+    )
+}
+
 /// How long a process gets to exit after SIGTERM before it is killed.
 const TERM_GRACE: Duration = Duration::from_secs(10);
 
@@ -68,6 +77,36 @@ path = "{changes}"
         fixture.set_config(&config);
         fixture.write("models/changes.sql", "select * from changes");
         StreamFixture { fixture }
+    }
+
+    /// Like `new`, but the destination is a Postgres schema `schema` in
+    /// database `slip_dest` on `server`, reached as the superuser through
+    /// `SLIP_TEST_DEST_URL`.
+    pub fn postgres(
+        server: &PgServer,
+        table: &str,
+        publication: &str,
+        slot: &str,
+        schema: &str,
+    ) -> StreamFixture {
+        let mut f = StreamFixture::new(server, table, publication, slot);
+        let jsonl = format!(
+            "kind = \"jsonl\"\npath = \"{}\"\n",
+            f.changes_path().display()
+        );
+        f.replace(
+            &jsonl,
+            &format!(
+                "kind = \"postgres\"\nurl_env = \"SLIP_TEST_DEST_URL\"\nschema = \"{schema}\"\n"
+            ),
+        );
+        f.with_dest_url(&dest_url(server, "postgres", "slip_dest"))
+    }
+
+    /// Points `SLIP_TEST_DEST_URL` at `url`.
+    pub fn with_dest_url(mut self, url: &str) -> StreamFixture {
+        self.fixture.set_env("SLIP_TEST_DEST_URL", url);
+        self
     }
 
     pub fn config_path(&self) -> PathBuf {

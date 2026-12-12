@@ -10,12 +10,16 @@ use std::time::{Duration, Instant};
 
 use pgwire_replication::{Lsn, PgWireError, ReplicationClient};
 
-use checks::{CheckError, TableInfo, check_publication, check_slot, check_table, check_version};
+use checks::{
+    CheckError, TableInfo, check_publication, check_slot, check_table, check_version,
+    server_instance,
+};
 use connect::{Endpoint, classify_connect, replication_config, sqlstate};
 use mapper::{ChangeMapper, StreamError};
 
 use super::{Source, SourceEvent, StreamIdentity, TableShape};
 use crate::config::PostgresSourceConfig;
+use crate::pg::{ServerInstance, no_answer};
 use crate::position::Position;
 
 /// How long `shutdown` waits for the last confirmation to reach the server,
@@ -35,6 +39,7 @@ pub struct PostgresSource {
     table: TableInfo,
     endpoint: Endpoint,
     server_version: String,
+    instance: ServerInstance,
     slot: String,
     publication: String,
     mapper: ChangeMapper,
@@ -75,6 +80,7 @@ impl PostgresSource {
             reason: format!("server_version_num is {version_num:?}, not a number"),
         })?;
         check_version(version_num, &at, &server_version)?;
+        let instance = server_instance(&mut client, &system.system_id).await?;
 
         let wal_level = show(&mut client, "wal_level", "wal_level").await?;
         if wal_level != "logical" {
@@ -115,6 +121,7 @@ impl PostgresSource {
             table,
             endpoint: at,
             server_version,
+            instance,
             slot: config.slot.clone(),
             publication: config.publication.clone(),
             queue: VecDeque::new(),
@@ -143,6 +150,12 @@ impl PostgresSource {
         &self.server_version
     }
 
+    /// The server, database, and encoding, for comparing with the
+    /// destination's.
+    pub fn instance(&self) -> &ServerInstance {
+        &self.instance
+    }
+
     fn stream_error(&self, error: PgWireError) -> StreamError {
         stream_error(error, &self.endpoint, &self.slot, &self.publication)
     }
@@ -161,15 +174,6 @@ async fn connect_within(
             at: Endpoint::from(&config.conn),
             reason: no_answer(limit),
         }),
-    }
-}
-
-/// Why connecting gave up after `limit`.
-fn no_answer(limit: Duration) -> String {
-    if limit.subsec_nanos() == 0 {
-        format!("no answer within {} s", limit.as_secs())
-    } else {
-        format!("no answer within {} ms", limit.as_millis())
     }
 }
 

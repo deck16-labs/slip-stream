@@ -11,6 +11,7 @@ use crate::change::{ColumnSpec, SourceType};
 use crate::config::TableName;
 use crate::config::names::quote_ident;
 use crate::config::problem::suggest;
+use crate::pg::ServerInstance;
 use crate::position::Position;
 use crate::source::TableShape;
 
@@ -21,6 +22,7 @@ const MIN_VERSION_NUM: u32 = 140000;
 const TABLE: &str = "the table";
 const PUBLICATION: &str = "the publication";
 const SLOT: &str = "the replication slot";
+const SERVER: &str = "the server";
 
 /// A column of the table, as the catalog has it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -778,6 +780,33 @@ pub async fn check_slot(
             ),
         }),
     }
+}
+
+/// Which server, database, and encoding this is, for comparing with the
+/// destination's. `system_id` is the one `IDENTIFY_SYSTEM` gave.
+pub async fn server_instance(
+    client: &mut ReplicationClient,
+    system_id: &str,
+) -> Result<ServerInstance, CheckError> {
+    let rows = select(
+        client,
+        SERVER,
+        "select pg_postmaster_start_time()::text, current_database(), current_setting('server_encoding')",
+    )
+    .await?;
+    let Some(row) = rows.first() else {
+        return Err(CheckError::Query {
+            purpose: SERVER,
+            reason: "the server's answer has no row".to_string(),
+        });
+    };
+    let row = Row::new(row, SERVER);
+    Ok(ServerInstance {
+        system_id: system_id.to_string(),
+        started_at: row.text(0)?.to_string(),
+        database: row.text(1)?.to_string(),
+        encoding: row.text(2)?.to_string(),
+    })
 }
 
 /// The rows of `sql`, a catalog query for `purpose`.
