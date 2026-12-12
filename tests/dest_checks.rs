@@ -289,33 +289,3 @@ fn a_latin1_destination_is_d10() {
         )
     );
 }
-
-/// Task 9 deletes this test: the copy is written from then on.
-#[test]
-fn a_destination_that_passes_its_checks_is_still_refused() {
-    let server = PgServer::shared();
-    let (f, _slot) = with_source(server, "refused_ok", "refused_ok");
-    let version = show(server, "slip", "server_version");
-    let stderr = failed(&f.run_binary(TIMEOUT));
-    assert_eq!(
-        stderr,
-        format!(
-            "info: connected to the destination {dest} (Postgres {version})\n\
-             info: destination checks passed for schema refused_ok\n\
-             info: connected to {source} (Postgres {version})\n\
-             info: source checks passed for public.refused_ok, publication refused_ok, slot refused_ok\n\
-             error: [destination.out] is a postgres destination, which slip-stream cannot write to yet: use a jsonl destination\n",
-            dest = at(server, "postgres", "slip_dest"),
-            source = at(server, "postgres", "slip"),
-        )
-    );
-    let schemas: i64 = server
-        .admin_db("slip_dest")
-        .query_one(
-            "select count(*) from pg_namespace where nspname = 'refused_ok'",
-            &[],
-        )
-        .unwrap()
-        .get(0);
-    assert_eq!(schemas, 0, "the check created the schema");
-}

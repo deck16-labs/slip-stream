@@ -14,9 +14,6 @@ use crate::source::postgres::PostgresSource;
 
 #[derive(Debug)]
 pub enum RunError {
-    DestinationNotSupported {
-        name: String,
-    },
     /// Any source's error: its startup checks, or the stream failing.
     Source(Box<dyn std::error::Error + Send + Sync>),
     /// Any destination's error: opening it, or the stream failing.
@@ -26,10 +23,6 @@ pub enum RunError {
 impl fmt::Display for RunError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            RunError::DestinationNotSupported { name } => write!(
-                f,
-                "[destination.{name}] is a postgres destination, which slip-stream cannot write to yet: use a jsonl destination"
-            ),
             RunError::Source(error) => error.fmt(f),
             RunError::Destination(error) => error.fmt(f),
         }
@@ -41,7 +34,7 @@ impl std::error::Error for RunError {}
 /// Runs `pipeline` until `stop` resolves. A jsonl destination: locks the
 /// change file, connects to the source and checks it, then streams. A
 /// postgres destination: connects to it and checks it first, then the source,
-/// then compares the two; it cannot be written to yet, so the run ends there.
+/// then compares the two, then streams.
 /// A stop while connecting ends the run at once.
 pub async fn run_pipeline(
     pipeline: &Pipeline,
@@ -84,9 +77,7 @@ pub async fn run_pipeline(
             };
             compare_servers(source.instance(), dest.instance(), dest.endpoint())
                 .map_err(|error| RunError::Destination(Box::new(error)))?;
-            Err(RunError::DestinationNotSupported {
-                name: pipeline.destination.name.clone(),
-            })
+            run_with(source, dest, timings, stop).await
         }
     }
 }
