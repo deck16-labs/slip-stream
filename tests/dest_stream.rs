@@ -449,6 +449,7 @@ fn database_timeouts_never_cut_an_apply_short() {
         server,
         "insert into timeouts select g, 'row ' || g from generate_series(1, 20000) g",
     );
+    wait_for_lock_wait(server, "dt");
     thread::sleep(Duration::from_millis(300));
     locker.batch_execute("rollback").unwrap();
     let expected = source_rows(server, "public.timeouts", "id, note");
