@@ -8,9 +8,12 @@ use std::process::Output;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use slip_stream::position::Position;
 use support::copy::{copy_rows, progress, source_rows, wait_rows};
 use support::pg::{PG_PASSWORD, PgServer, free_port};
-use support::stream::{Slot, StreamFixture, confirmed_flush_lsn, dest_url, wait_slot_inactive};
+use support::stream::{
+    Slot, StreamFixture, confirmed_flush_lsn, dest_url, wait_confirmed, wait_slot_inactive,
+};
 use support::*;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -408,7 +411,7 @@ fn a_source_behind_the_copy_is_d13() {
         .strip_prefix("error: the source's WAL ends at ")
         .and_then(|rest| rest.split_once(", ").map(|(head, _)| head))
         .unwrap_or_else(|| panic!("{stderr}"));
-    head.parse::<slip_stream::position::Position>().unwrap();
+    head.parse::<Position>().unwrap();
     assert_eq!(
         stderr,
         format!(
@@ -466,7 +469,7 @@ fn a_replaced_slot_is_d15() {
         ),
     );
     let confirmed = confirmed_flush_lsn(server, "d15");
-    let fake: slip_stream::position::Position = fake.parse().unwrap();
+    let fake: Position = fake.parse().unwrap();
     let stderr = error_of(&failed(&f.run_binary(TIMEOUT)));
     assert_eq!(
         stderr,
@@ -538,6 +541,30 @@ fn a_column_added_while_running_is_d18() {
     assert!(!rows.contains_key("2"), "{rows:?}");
 }
 
+/// Inserts `rows` into `public.r`.
+fn insert_r(server: &PgServer, rows: &str) {
+    server
+        .admin()
+        .batch_execute(&format!("insert into public.r values {rows}"))
+        .unwrap();
+}
+
+/// Waits until the copy `r.r` equals `public.r` and slot `r` has confirmed
+/// the copy's position; returns that position.
+fn copied_and_confirmed(server: &PgServer) -> Position {
+    wait_copy(server, "r", "r");
+    let position = progress(server, "r").unwrap().position.unwrap();
+    assert_eq!(wait_confirmed(server, "r", position), position);
+    position
+}
+
+/// A crash puts a slot back at the position Postgres last saved for it.
+/// Postgres saves a logical slot when a confirmation moves its catalog_xmin
+/// or restart_lsn, which only a RUNNING_XACTS record the slot has decoded
+/// allows. Here that is the checkpoint's: the confirmation after it saves
+/// the slot, and the later ones save nothing, since a new server's bgwriter
+/// writes its first RUNNING_XACTS 15 s after it starts. The crash then puts
+/// the slot behind the copy, at a position slip-stream confirmed.
 #[test]
 fn a_source_restarted_in_immediate_mode_resumes_without_a_false_d15() {
     let mut server = PgServer::start(&[], &[]);
@@ -549,15 +576,22 @@ fn a_source_restarted_in_immediate_mode_resumes_without_a_false_d15() {
              create publication r for table public.r;",
         )
         .unwrap();
-    let _slot = Slot::logical(&server, "r");
-    let f = StreamFixture::postgres(&server, "public.r", "r", "r", "r");
-    server.admin().batch_execute("checkpoint").unwrap();
+    // no Slot guard: the crash would end its session, and the server goes
+    // with the test anyway
     server
         .admin()
-        .batch_execute("insert into public.r values (1, 'a'), (2, 'b'), (3, 'c')")
+        .batch_execute("select pg_create_logical_replication_slot('r', 'pgoutput')")
         .unwrap();
+    let slot_start = confirmed_flush_lsn(&server, "r");
+    let f = StreamFixture::postgres(&server, "public.r", "r", "r", "r");
     let run = f.spawn();
-    wait_copy(&server, "r", "r");
+    insert_r(&server, "(1, 'a'), (2, 'b')");
+    copied_and_confirmed(&server);
+    server.admin().batch_execute("checkpoint").unwrap();
+    insert_r(&server, "(3, 'c')");
+    copied_and_confirmed(&server);
+    insert_r(&server, "(4, 'd')");
+    let copy = copied_and_confirmed(&server);
     let out = run.stop();
     assert_eq!(out.status.code(), Some(0), "{:?}", out.stderr);
     wait_slot_inactive(&server, "r");
@@ -566,14 +600,16 @@ fn a_source_restarted_in_immediate_mode_resumes_without_a_false_d15() {
     server.restart_immediately();
     let after = confirmed_flush_lsn(&server, "r");
     eprintln!("slot after the crash: {after}");
-    // the crash must have put the slot behind the copy, or D15 never had a chance to fire
-    let copy = progress(&server, "r").unwrap().position.unwrap();
+    // the crash must have put the slot behind the copy, or D15 never had a
+    // chance to fire, and past slot_start, so only the recorded position
+    // keeps it quiet
     assert!(after < before, "slot {after} not behind {before}");
     assert!(after < copy, "slot {after} not behind the copy {copy}");
-    server
-        .admin()
-        .batch_execute("insert into public.r values (4, 'd'), (5, 'e'), (6, 'f')")
-        .unwrap();
+    assert!(
+        after > slot_start,
+        "slot {after} not past slot_start {slot_start}"
+    );
+    insert_r(&server, "(5, 'e'), (6, 'f')");
     let run = f.spawn();
     wait_copy(&server, "r", "r");
     let out = run.stop();
