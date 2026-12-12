@@ -16,7 +16,7 @@ use slip_stream::position::Position;
 use slip_stream::source::{StreamIdentity, TableShape};
 use support::copy::{Progress, Rows, copy_rows, progress};
 use support::pg::PgServer;
-use support::stream::StreamFixture;
+use support::stream::{StreamFixture, dest_url};
 use support::*;
 
 const COLUMNS: &str = "id, note, amount";
@@ -111,7 +111,12 @@ fn fixture(server: &PgServer, schema: &str) -> StreamFixture {
 }
 
 async fn connect(server: &PgServer, schema: &str) -> PostgresDest {
-    let pipeline = fixture(server, schema).load().unwrap();
+    connect_with(fixture(server, schema)).await
+}
+
+/// `PostgresDest::connect` with the destination `fixture` names.
+async fn connect_with(fixture: StreamFixture) -> PostgresDest {
+    let pipeline = fixture.load().unwrap();
     let DestinationKind::Postgres(config) = pipeline.destination.kind else {
         panic!("not a postgres destination");
     };
@@ -238,6 +243,35 @@ async fn a_new_copy_and_its_bookkeeping_are_created_together() {
             .get(0);
         assert_eq!(count, 0);
     });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_off_synchronous_commit_is_turned_back_on_and_any_other_is_kept() {
+    let server = shared();
+    blocking(|| {
+        let mut admin = server.admin();
+        for (database, value) in [("sync_off", "off"), ("sync_local", "local")] {
+            admin
+                .batch_execute(&format!("create database {database}"))
+                .unwrap();
+            admin
+                .batch_execute(&format!(
+                    "alter database {database} set synchronous_commit = {value}"
+                ))
+                .unwrap();
+        }
+    });
+    for (database, want) in [("sync_off", "on"), ("sync_local", "local")] {
+        let f = fixture(server, "sync").with_dest_url(&dest_url(server, "postgres", database));
+        let dest = connect_with(f).await;
+        let got: String = dest
+            .client()
+            .query_one("show synchronous_commit", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(got, want, "in database {database}");
+    }
 }
 
 /// 2027-01-15T08:00:00.123456Z
