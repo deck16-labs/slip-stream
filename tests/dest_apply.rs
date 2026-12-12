@@ -152,7 +152,9 @@ fn ids(server: &PgServer, schema: &str) -> Vec<String> {
     rows(server, schema).into_keys().collect()
 }
 
-fn recorded(server: &PgServer, schema: &str) -> Vec<String> {
+/// The positions in `_slip_stream_confirmed`, in order. Postgres 19 prints
+/// an LSN's low half zero-padded, so positions are compared as positions.
+fn recorded(server: &PgServer, schema: &str) -> Vec<Position> {
     blocking(|| {
         server
             .admin_db("slip_dest")
@@ -164,7 +166,7 @@ fn recorded(server: &PgServer, schema: &str) -> Vec<String> {
             )
             .unwrap()
             .iter()
-            .map(|r| r.get(0))
+            .map(|r| pos(r.get(0)))
             .collect()
     })
 }
@@ -227,7 +229,7 @@ async fn a_new_copy_and_its_bookkeeping_are_created_together() {
         assert_eq!(row.get::<_, i32>(0), 1);
         assert_eq!(row.get::<_, String>(1), "public.t");
         assert_eq!(row.get::<_, i64>(2), 1);
-        assert_eq!(row.get::<_, String>(3), "0/1000");
+        assert_eq!(pos(row.get(3)), pos("0/1000"));
         assert_eq!(row.get::<_, Option<String>>(4), None);
         assert_eq!(row.get::<_, Option<String>>(5), None);
         let count: i64 = client
@@ -295,7 +297,7 @@ async fn only_confirming_flushes_record_their_position() {
 
     transaction(&mut dest, &[up(2, "b")], "0/2100").await;
     assert_eq!(dest.flush(true).await.unwrap(), Some(pos("0/2100")));
-    assert_eq!(recorded(server, schema), ["0/2100"]);
+    assert_eq!(recorded(server, schema), [pos("0/2100")]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -309,7 +311,7 @@ async fn reopening_resumes_at_the_copys_position_and_records_it() {
 
     let (_dest, held) = open(server, schema).await;
     assert_eq!(held, Some(pos("0/2000")));
-    assert_eq!(recorded(server, schema), ["0/2000"]);
+    assert_eq!(recorded(server, schema), [pos("0/2000")]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -347,8 +349,8 @@ async fn old_confirmed_positions_are_pruned_at_open() {
 
     let (_dest, _) = open(server, schema).await;
     let kept = recorded(server, schema);
-    assert!(!kept.contains(&"0/10".to_string()), "{kept:?}");
-    assert!(kept.contains(&"0/20".to_string()), "{kept:?}");
+    assert!(!kept.contains(&pos("0/10")), "{kept:?}");
+    assert!(kept.contains(&pos("0/20")), "{kept:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -499,7 +501,7 @@ async fn reopening_after_a_week_keeps_the_copys_position_recorded() {
 
     let (_dest, held) = open(server, schema).await;
     assert_eq!(held, Some(pos("0/2000")));
-    assert_eq!(recorded(server, schema), ["0/2000"]);
+    assert_eq!(recorded(server, schema), [pos("0/2000")]);
     assert!(fresh(server, schema, "0/2000"));
 }
 
@@ -515,6 +517,6 @@ async fn an_old_recorded_slot_position_behind_the_copy_survives_open() {
 
     let (_dest, held) = open_with(server, schema, "0/2000", &shape()).await;
     assert_eq!(held, Some(pos("0/3000")));
-    assert_eq!(recorded(server, schema), ["0/2000", "0/3000"]);
+    assert_eq!(recorded(server, schema), [pos("0/2000"), pos("0/3000")]);
     assert!(fresh(server, schema, "0/2000"));
 }
