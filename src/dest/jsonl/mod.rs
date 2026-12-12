@@ -14,7 +14,7 @@ use crate::change::ChangeBatch;
 use crate::config::TableName;
 use crate::dest::Destination;
 use crate::position::Position;
-use crate::source::StreamIdentity;
+use crate::source::{StreamIdentity, TableShape};
 use lines::{
     Header, parse_header, write_change, write_commit, write_header, write_progress, write_truncate,
 };
@@ -244,7 +244,11 @@ fn other_name(
 impl Destination for JsonlFile {
     type Error = FileError;
 
-    fn open(&mut self, identity: &StreamIdentity) -> Result<Option<Position>, FileError> {
+    async fn open(
+        &mut self,
+        identity: &StreamIdentity,
+        _table: &TableShape,
+    ) -> Result<Option<Position>, FileError> {
         let (header, header_end) = match &self.found {
             Found::New => return self.create(identity),
             Found::Existing { header, header_end } => (header, *header_end),
@@ -302,7 +306,7 @@ impl Destination for JsonlFile {
         Ok(recovery.position)
     }
 
-    fn changes(&mut self, batch: &ChangeBatch) -> Result<(), FileError> {
+    async fn changes(&mut self, batch: &ChangeBatch) -> Result<(), FileError> {
         self.line.clear();
         for row in 0..batch.num_rows() {
             write_change(batch, row, &mut self.line);
@@ -310,13 +314,13 @@ impl Destination for JsonlFile {
         self.append()
     }
 
-    fn truncate(&mut self, table: &TableName) -> Result<(), FileError> {
+    async fn truncate(&mut self, table: &TableName) -> Result<(), FileError> {
         self.line.clear();
         write_truncate(table, &mut self.line);
         self.append()
     }
 
-    fn commit(&mut self, end: Position, committed_at: SystemTime) -> Result<(), FileError> {
+    async fn commit(&mut self, end: Position, committed_at: SystemTime) -> Result<(), FileError> {
         self.line.clear();
         write_commit(end, committed_at, &mut self.line);
         self.append()?;
@@ -324,7 +328,7 @@ impl Destination for JsonlFile {
         Ok(())
     }
 
-    fn progress(&mut self, position: Position) -> Result<(), FileError> {
+    async fn progress(&mut self, position: Position) -> Result<(), FileError> {
         self.line.clear();
         write_progress(position, &mut self.line);
         self.append()?;
@@ -332,13 +336,18 @@ impl Destination for JsonlFile {
         Ok(())
     }
 
-    fn flush(&mut self) -> Result<Option<Position>, FileError> {
+    async fn flush(&mut self, _confirm: bool) -> Result<Option<Position>, FileError> {
         self.out.flush().map_err(io_error(&self.path, "flush"))?;
         self.out
             .get_ref()
             .sync_data()
             .map_err(io_error(&self.path, "flush"))?;
         Ok(self.last)
+    }
+
+    /// Nothing to do: the next `open` cuts a transaction left unfinished.
+    async fn discard(&mut self) -> Result<(), FileError> {
+        Ok(())
     }
 }
 
@@ -361,6 +370,18 @@ mod tests {
             timeline,
             confirmed: Position(confirmed),
             head: Position(confirmed),
+        }
+    }
+
+    fn shape() -> TableShape {
+        TableShape {
+            table: orders(),
+            columns: vec![ColumnSpec {
+                name: "id".to_string(),
+                kind: ValueKind::Int64,
+                source_type: None,
+            }],
+            key: vec![0],
         }
     }
 
@@ -416,26 +437,26 @@ mod tests {
         tempfile::tempdir().unwrap()
     }
 
-    #[test]
-    fn a_new_file_gets_a_durable_header() {
+    #[tokio::test]
+    async fn a_new_file_gets_a_durable_header() {
         let dir = dir();
         let path = dir.path().join("changes.jsonl");
         let id = identity("public.orders", 1, 0x16B0000);
         let mut file = JsonlFile::lock(&path).unwrap();
-        assert_eq!(file.open(&id).unwrap(), None);
+        assert_eq!(file.open(&id, &shape()).await.unwrap(), None);
         assert_eq!(fs::read(&path).unwrap(), header(&id));
-        assert_eq!(file.flush().unwrap(), None);
+        assert_eq!(file.flush(true).await.unwrap(), None);
     }
 
-    #[test]
-    fn the_folder_synced_for_a_bare_file_name_is_the_current_one() {
+    #[tokio::test]
+    async fn the_folder_synced_for_a_bare_file_name_is_the_current_one() {
         assert_eq!(folder(Path::new("changes.jsonl")), Path::new("."));
         assert_eq!(folder(Path::new("out/changes.jsonl")), Path::new("out"));
         assert_eq!(folder(Path::new("/var/changes.jsonl")), Path::new("/var"));
     }
 
-    #[test]
-    fn a_file_that_is_not_ours_is_f1_and_untouched() {
+    #[tokio::test]
+    async fn a_file_that_is_not_ours_is_f1_and_untouched() {
         let dir = dir();
         let path = dir.path().join("notes.txt");
         for bytes in [
@@ -459,19 +480,19 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_cut_short_header_counts_as_new() {
+    #[tokio::test]
+    async fn a_cut_short_header_counts_as_new() {
         let dir = dir();
         let path = dir.path().join("changes.jsonl");
         fs::write(&path, b"{\"slip_stream\":\"cha").unwrap();
         let id = identity("public.orders", 1, 0x5);
         let mut file = JsonlFile::lock(&path).unwrap();
-        assert_eq!(file.open(&id).unwrap(), None);
+        assert_eq!(file.open(&id, &shape()).await.unwrap(), None);
         assert_eq!(fs::read(&path).unwrap(), header(&id));
     }
 
-    #[test]
-    fn a_second_lock_is_f3() {
+    #[tokio::test]
+    async fn a_second_lock_is_f3() {
         let dir = dir();
         let path = dir.path().join("changes.jsonl");
         let first = JsonlFile::lock(&path).unwrap();
@@ -488,8 +509,8 @@ mod tests {
         JsonlFile::lock(&path).unwrap();
     }
 
-    #[test]
-    fn a_file_that_cannot_be_opened_is_f5() {
+    #[tokio::test]
+    async fn a_file_that_cannot_be_opened_is_f5() {
         let dir = dir();
         let path = dir.path().join("missing").join("changes.jsonl");
         let error = JsonlFile::lock(&path).err().unwrap();
@@ -505,8 +526,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn another_table_or_slot_is_f2() {
+    #[tokio::test]
+    async fn another_table_or_slot_is_f2() {
         let dir = dir();
         let path = dir.path().join("changes.jsonl");
         let mut written = header(&identity("public.a", 1, 0x5));
@@ -515,7 +536,8 @@ mod tests {
 
         let error = JsonlFile::lock(&path)
             .unwrap()
-            .open(&identity("public.b", 1, 0x10))
+            .open(&identity("public.b", 1, 0x10), &shape())
+            .await
             .err()
             .unwrap();
         assert!(matches!(error, FileError::OtherStream { .. }), "{error:?}");
@@ -532,7 +554,8 @@ mod tests {
         other_slot.names[3].1 = "other_slot".to_string();
         let error = JsonlFile::lock(&path)
             .unwrap()
-            .open(&other_slot)
+            .open(&other_slot, &shape())
+            .await
             .err()
             .unwrap();
         assert_eq!(
@@ -545,8 +568,8 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), written);
     }
 
-    #[test]
-    fn another_timeline_is_f7() {
+    #[tokio::test]
+    async fn another_timeline_is_f7() {
         let dir = dir();
         let path = dir.path().join("changes.jsonl");
         let mut written = header(&identity("public.orders", 1, 0x5));
@@ -555,7 +578,8 @@ mod tests {
 
         let error = JsonlFile::lock(&path)
             .unwrap()
-            .open(&identity("public.orders", 2, 0x10))
+            .open(&identity("public.orders", 2, 0x10), &shape())
+            .await
             .err()
             .unwrap();
         assert!(
@@ -579,21 +603,21 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), written);
     }
 
-    #[test]
-    fn writes_are_appended_and_flush_returns_the_last_marker() {
+    #[tokio::test]
+    async fn writes_are_appended_and_flush_returns_the_last_marker() {
         let dir = dir();
         let path = dir.path().join("changes.jsonl");
         let id = identity("public.orders", 1, 0x5);
         let mut file = JsonlFile::lock(&path).unwrap();
-        assert_eq!(file.open(&id).unwrap(), None);
-        file.changes(&batch()).unwrap();
-        assert_eq!(file.flush().unwrap(), None);
-        file.truncate(&orders()).unwrap();
-        file.commit(Position(0x10), at()).unwrap();
-        file.progress(Position(0x20)).unwrap();
-        assert_eq!(file.flush().unwrap(), Some(Position(0x20)));
+        assert_eq!(file.open(&id, &shape()).await.unwrap(), None);
+        file.changes(&batch()).await.unwrap();
+        assert_eq!(file.flush(true).await.unwrap(), None);
+        file.truncate(&orders()).await.unwrap();
+        file.commit(Position(0x10), at()).await.unwrap();
+        file.progress(Position(0x20)).await.unwrap();
+        assert_eq!(file.flush(true).await.unwrap(), Some(Position(0x20)));
         // Nothing new since: still the last marker.
-        assert_eq!(file.flush().unwrap(), Some(Position(0x20)));
+        assert_eq!(file.flush(true).await.unwrap(), Some(Position(0x20)));
 
         let mut expected = header(&id);
         expected.extend(changes());
@@ -606,18 +630,20 @@ mod tests {
         // The slot confirmed 0/10 before the stop: the file is ahead of it.
         let mut file = JsonlFile::lock(&path).unwrap();
         assert_eq!(
-            file.open(&identity("public.orders", 1, 0x10)).unwrap(),
+            file.open(&identity("public.orders", 1, 0x10), &shape())
+                .await
+                .unwrap(),
             Some(Position(0x20))
         );
-        assert_eq!(file.flush().unwrap(), Some(Position(0x20)));
-        file.commit(Position(0x30), at()).unwrap();
-        assert_eq!(file.flush().unwrap(), Some(Position(0x30)));
+        assert_eq!(file.flush(true).await.unwrap(), Some(Position(0x20)));
+        file.commit(Position(0x30), at()).await.unwrap();
+        assert_eq!(file.flush(true).await.unwrap(), Some(Position(0x30)));
         expected.extend(commit(0x30));
         assert_eq!(fs::read(&path).unwrap(), expected);
     }
 
-    #[test]
-    fn the_unfinished_tail_is_cut_before_appending() {
+    #[tokio::test]
+    async fn the_unfinished_tail_is_cut_before_appending() {
         let dir = dir();
         let path = dir.path().join("changes.jsonl");
         let id = identity("public.orders", 1, 0x5);
@@ -631,20 +657,22 @@ mod tests {
 
         let mut file = JsonlFile::lock(&path).unwrap();
         assert_eq!(
-            file.open(&identity("public.orders", 1, 0x10)).unwrap(),
+            file.open(&identity("public.orders", 1, 0x10), &shape())
+                .await
+                .unwrap(),
             Some(Position(0x10))
         );
         assert_eq!(fs::read(&path).unwrap(), kept);
-        file.changes(&batch()).unwrap();
-        file.commit(Position(0x20), at()).unwrap();
-        assert_eq!(file.flush().unwrap(), Some(Position(0x20)));
+        file.changes(&batch()).await.unwrap();
+        file.commit(Position(0x20), at()).await.unwrap();
+        assert_eq!(file.flush(true).await.unwrap(), Some(Position(0x20)));
         kept.extend(changes());
         kept.extend(commit(0x20));
         assert_eq!(fs::read(&path).unwrap(), kept);
     }
 
-    #[test]
-    fn faults_leave_the_file_unchanged() {
+    #[tokio::test]
+    async fn faults_leave_the_file_unchanged() {
         let dir = dir();
         let path = dir.path().join("changes.jsonl");
         let mut written = header(&identity("public.orders", 1, 0x5));
@@ -654,15 +682,16 @@ mod tests {
         written.extend(changes());
         written.extend(b"{\"tab");
         fs::write(&path, &written).unwrap();
-        let open = |confirmed| {
+        let open = async |confirmed| {
             JsonlFile::lock(&path)
                 .unwrap()
-                .open(&identity("public.orders", 1, confirmed))
+                .open(&identity("public.orders", 1, confirmed), &shape())
+                .await
                 .err()
                 .unwrap()
         };
 
-        let error = open(0x40);
+        let error = open(0x40).await;
         assert!(
             matches!(
                 error,
@@ -684,7 +713,7 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), written);
 
         for confirmed in [0x20, 0x1] {
-            let error = open(confirmed);
+            let error = open(confirmed).await;
             assert!(matches!(error, FileError::SlotReplaced { .. }), "{error:?}");
             assert_eq!(
                 error.to_string(),
@@ -698,8 +727,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn io_errors_name_the_action_and_the_path() {
+    #[tokio::test]
+    async fn io_errors_name_the_action_and_the_path() {
         let error = FileError::Io {
             path: PathBuf::from("changes.jsonl"),
             action: "flush",

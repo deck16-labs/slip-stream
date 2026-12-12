@@ -1,5 +1,5 @@
 //! The engine: moves a source's events into a destination, and confirms
-//! positions back to the source only after the destination has flushed them.
+//! positions back to the source only after the destination has made them durable.
 
 use std::future::Future;
 use std::time::Duration;
@@ -10,14 +10,17 @@ use crate::dest::Destination;
 use crate::position::Position;
 use crate::source::{Source, SourceEvent};
 
-/// When the engine flushes, and when it records a quiet stream's progress.
+/// When the engine flushes, confirms, and records a quiet stream's progress.
 #[derive(Debug, Clone, Copy)]
 pub struct Timings {
-    /// The longest a marker waits for the flush that makes it durable.
+    /// The longest a marker waits for the flush that makes it durable. A flush
+    /// that comes due inside a source transaction waits for its commit.
     pub flush_delay: Duration,
     /// How long after the last marker a position the source reported between
     /// transactions is written as a progress marker.
     pub quiet: Duration,
+    /// The least time between two confirmations to the source.
+    pub confirm_every: Duration,
 }
 
 impl Default for Timings {
@@ -25,6 +28,7 @@ impl Default for Timings {
         Timings {
             flush_delay: Duration::from_millis(100),
             quiet: Duration::from_secs(10),
+            confirm_every: Duration::from_secs(1),
         }
     }
 }
@@ -36,11 +40,69 @@ pub enum EngineError<S, D> {
     Destination(D),
 }
 
+/// What the destination holds durably, and what the source was told.
+struct Durability {
+    /// The last position the destination reported durable.
+    durable: Position,
+    /// The last position confirmed to the source.
+    confirmed: Position,
+    last_confirm_at: Option<Instant>,
+    confirm_every: Duration,
+}
+
+impl Durability {
+    /// Flushes the destination, and confirms what it reports durable when
+    /// `confirm` is set; never anything the destination has not reported.
+    async fn flush<S: Source, D: Destination>(
+        &mut self,
+        source: &mut S,
+        dest: &mut D,
+        confirm: bool,
+    ) -> Result<(), EngineError<S::Error, D::Error>> {
+        if let Some(position) = dest
+            .flush(confirm)
+            .await
+            .map_err(EngineError::Destination)?
+        {
+            self.durable = position;
+            if confirm {
+                source.confirm(position);
+                self.confirmed = position;
+                self.last_confirm_at = Some(Instant::now());
+            }
+        }
+        Ok(())
+    }
+
+    /// A flush that is due confirms unless it confirmed within `confirm_every`.
+    async fn flush_due<S: Source, D: Destination>(
+        &mut self,
+        source: &mut S,
+        dest: &mut D,
+    ) -> Result<(), EngineError<S::Error, D::Error>> {
+        let confirm = self
+            .last_confirm_at
+            .is_none_or(|at| at.elapsed() >= self.confirm_every);
+        self.flush(source, dest, confirm).await
+    }
+
+    /// When a durable position still waits to be confirmed, the time it may be.
+    fn confirm_at(&self) -> Option<Instant> {
+        if self.durable > self.confirmed {
+            self.last_confirm_at.map(|at| at + self.confirm_every)
+        } else {
+            None
+        }
+    }
+}
+
 /// Streams `source` into `dest` until `stop` resolves or the source ends.
 /// Transactions whose `Begin.commit` is below `resume`, the destination's
-/// position, are skipped. A position is confirmed to the source only after
-/// `dest.flush()` has reported it durable. On a clean stop, returns the last
-/// marker, or `resume` when nothing was written.
+/// position, are skipped. Flushes happen only between source transactions, and a
+/// position is confirmed to the source, at most once per `confirm_every`, only
+/// after `dest.flush` has reported it durable. A stop or the source's end inside
+/// a transaction discards it and confirms nothing. A clean stop returns the last
+/// position the destination reported durable, or `resume`.
 pub async fn stream<S: Source, D: Destination>(
     source: &mut S,
     dest: &mut D,
@@ -49,6 +111,12 @@ pub async fn stream<S: Source, D: Destination>(
     stop: impl Future<Output = ()>,
 ) -> Result<Position, EngineError<S::Error, D::Error>> {
     tokio::pin!(stop);
+    let mut state = Durability {
+        durable: resume,
+        confirmed: resume,
+        last_confirm_at: None,
+        confirm_every: timings.confirm_every,
+    };
     let mut last_marker = resume;
     let mut in_txn = false;
     let mut skipping = false;
@@ -62,27 +130,35 @@ pub async fn stream<S: Source, D: Destination>(
         let quiet_at = last_marker_at + timings.quiet;
         // Never inside a transaction: recovery could cut the file there.
         let progress_due = !in_txn && pending_progress.is_some();
+        let confirm_at = if in_txn || flush_at.is_some() {
+            None
+        } else {
+            state.confirm_at()
+        };
         tokio::select! {
             biased;
             () = &mut stop => {
-                flush_and_confirm(source, dest, &mut first_unflushed)?;
-                return Ok(last_marker);
+                return finish(source, dest, state, in_txn && !skipping).await;
             }
-            () = sleep_until(flush_at.unwrap_or(quiet_at)), if flush_at.is_some() => {
-                flush_and_confirm(source, dest, &mut first_unflushed)?;
+            () = sleep_until(flush_at.unwrap_or(quiet_at)), if flush_at.is_some() && !in_txn => {
+                state.flush_due(source, dest).await?;
+                first_unflushed = None;
             }
             () = sleep_until(quiet_at), if progress_due => {
                 if let Some(position) = pending_progress.take() {
-                    dest.progress(position).map_err(EngineError::Destination)?;
+                    dest.progress(position).await.map_err(EngineError::Destination)?;
                     last_marker = position;
                     last_marker_at = Instant::now();
-                    flush_and_confirm(source, dest, &mut first_unflushed)?;
+                    state.flush_due(source, dest).await?;
+                    first_unflushed = None;
                 }
+            }
+            () = sleep_until(confirm_at.unwrap_or(quiet_at)), if confirm_at.is_some() => {
+                state.flush(source, dest, true).await?;
             }
             event = source.next() => {
                 let Some(event) = event.map_err(EngineError::Source)? else {
-                    flush_and_confirm(source, dest, &mut first_unflushed)?;
-                    return Ok(last_marker);
+                    return finish(source, dest, state, in_txn && !skipping).await;
                 };
                 match event {
                     SourceEvent::Begin { commit, .. } => {
@@ -95,17 +171,18 @@ pub async fn stream<S: Source, D: Destination>(
                     }
                     SourceEvent::Changes(batch) => {
                         if !skipping {
-                            dest.changes(&batch).map_err(EngineError::Destination)?;
+                            dest.changes(&batch).await.map_err(EngineError::Destination)?;
                         }
                     }
                     SourceEvent::Truncate { table } => {
                         if !skipping {
-                            dest.truncate(&table).map_err(EngineError::Destination)?;
+                            dest.truncate(&table).await.map_err(EngineError::Destination)?;
                         }
                     }
                     SourceEvent::Commit { end, committed_at } => {
                         if !skipping {
                             dest.commit(end, committed_at)
+                                .await
                                 .map_err(EngineError::Destination)?;
                             let now = Instant::now();
                             last_marker = end;
@@ -129,18 +206,21 @@ pub async fn stream<S: Source, D: Destination>(
     }
 }
 
-/// Makes everything written durable, then confirms what the destination
-/// reports durable; never anything later.
-fn flush_and_confirm<S: Source, D: Destination>(
+/// The end of the stream. Between transactions: flush and confirm. Inside one:
+/// discard it, and confirm nothing; what committed since the last flush is
+/// replayed.
+async fn finish<S: Source, D: Destination>(
     source: &mut S,
     dest: &mut D,
-    first_unflushed: &mut Option<Instant>,
-) -> Result<(), EngineError<S::Error, D::Error>> {
-    if let Some(position) = dest.flush().map_err(EngineError::Destination)? {
-        source.confirm(position);
+    mut state: Durability,
+    in_txn: bool,
+) -> Result<Position, EngineError<S::Error, D::Error>> {
+    if in_txn {
+        dest.discard().await.map_err(EngineError::Destination)?;
+    } else {
+        state.flush(source, dest, true).await?;
     }
-    *first_unflushed = None;
-    Ok(())
+    Ok(state.durable)
 }
 
 #[cfg(test)]
@@ -165,8 +245,10 @@ mod tests {
         Truncate,
         Commit(u64),
         Progress(u64),
-        /// A flush, and the position it reported durable.
-        Flush(Option<u64>),
+        /// A flush, whether it was to be confirmed, and the position it reported durable.
+        Flush(bool, Option<u64>),
+        /// A stop inside a transaction.
+        Discard,
         /// The source was told this position is durable.
         Confirm(u64),
     }
@@ -276,11 +358,15 @@ mod tests {
     impl Destination for FakeDest {
         type Error = FakeError;
 
-        fn open(&mut self, _identity: &StreamIdentity) -> Result<Option<Position>, FakeError> {
+        async fn open(
+            &mut self,
+            _identity: &StreamIdentity,
+            _table: &TableShape,
+        ) -> Result<Option<Position>, FakeError> {
             Ok(self.last)
         }
 
-        fn changes(&mut self, batch: &ChangeBatch) -> Result<(), FakeError> {
+        async fn changes(&mut self, batch: &ChangeBatch) -> Result<(), FakeError> {
             let ValueRef::Int(id) = batch.value(0, 0) else {
                 panic!("the fake batches hold one id");
             };
@@ -288,12 +374,16 @@ mod tests {
             Ok(())
         }
 
-        fn truncate(&mut self, _table: &TableName) -> Result<(), FakeError> {
+        async fn truncate(&mut self, _table: &TableName) -> Result<(), FakeError> {
             self.recorder.record(Call::Truncate);
             Ok(())
         }
 
-        fn commit(&mut self, end: Position, _committed_at: SystemTime) -> Result<(), FakeError> {
+        async fn commit(
+            &mut self,
+            end: Position,
+            _committed_at: SystemTime,
+        ) -> Result<(), FakeError> {
             if self.fail == Some(Fail::Commit) {
                 return Err(FakeError);
             }
@@ -302,18 +392,24 @@ mod tests {
             Ok(())
         }
 
-        fn progress(&mut self, position: Position) -> Result<(), FakeError> {
+        async fn progress(&mut self, position: Position) -> Result<(), FakeError> {
             self.recorder.record(Call::Progress(position.0));
             self.last = Some(position);
             Ok(())
         }
 
-        fn flush(&mut self) -> Result<Option<Position>, FakeError> {
+        async fn flush(&mut self, confirm: bool) -> Result<Option<Position>, FakeError> {
             if self.fail == Some(Fail::Flush) {
                 return Err(FakeError);
             }
-            self.recorder.record(Call::Flush(self.last.map(|p| p.0)));
+            self.recorder
+                .record(Call::Flush(confirm, self.last.map(|p| p.0)));
             Ok(self.last)
+        }
+
+        async fn discard(&mut self) -> Result<(), FakeError> {
+            self.recorder.record(Call::Discard);
+            Ok(())
         }
     }
 
@@ -443,9 +539,9 @@ mod tests {
                 (0, Commit(0x280)),
                 (0, Changes(4)),
                 (0, Commit(0x380)),
-                (100, Flush(Some(0x380))),
+                (100, Flush(true, Some(0x380))),
                 (100, Confirm(0x380)),
-                (1000, Flush(Some(0x380))),
+                (1000, Flush(true, Some(0x380))),
                 (1000, Confirm(0x380)),
             ]
         );
@@ -468,20 +564,19 @@ mod tests {
                 (0, Commit(0x110)),
                 (50, Changes(2)),
                 (50, Commit(0x120)),
-                (100, Flush(Some(0x120))),
+                (100, Flush(true, Some(0x120))),
                 (100, Confirm(0x120)),
                 (250, Changes(3)),
                 (250, Commit(0x130)),
-                (350, Flush(Some(0x130))),
-                (350, Confirm(0x130)),
-                (1000, Flush(Some(0x130))),
+                (350, Flush(false, Some(0x130))),
+                (1000, Flush(true, Some(0x130))),
                 (1000, Confirm(0x130)),
             ]
         );
         // every confirmation is the position the flush just before it reported
         for (i, (_, call)) in calls.iter().enumerate() {
             if let Confirm(position) = call {
-                assert_eq!(calls[i - 1].1, Flush(Some(*position)), "{calls:?}");
+                assert_eq!(calls[i - 1].1, Flush(true, Some(*position)), "{calls:?}");
             }
         }
     }
@@ -497,13 +592,13 @@ mod tests {
             [
                 (0, Changes(1)),
                 (0, Commit(0x110)),
-                (100, Flush(Some(0x110))),
+                (100, Flush(true, Some(0x110))),
                 (100, Confirm(0x110)),
                 // 10 s after the commit marker, the latest progress
                 (10_000, Progress(0x300)),
-                (10_000, Flush(Some(0x300))),
+                (10_000, Flush(true, Some(0x300))),
                 (10_000, Confirm(0x300)),
-                (30_000, Flush(Some(0x300))),
+                (30_000, Flush(true, Some(0x300))),
                 (30_000, Confirm(0x300)),
             ]
         );
@@ -521,9 +616,9 @@ mod tests {
             [
                 (0, Changes(1)),
                 (0, Commit(0x110)),
-                (100, Flush(Some(0x110))),
+                (100, Flush(true, Some(0x110))),
                 (100, Confirm(0x110)),
-                (9_999, Flush(Some(0x110))),
+                (9_999, Flush(true, Some(0x110))),
                 (9_999, Confirm(0x110)),
             ]
         );
@@ -539,13 +634,13 @@ mod tests {
             [
                 (0, Changes(1)),
                 (0, Commit(0x110)),
-                (100, Flush(Some(0x110))),
+                (100, Flush(true, Some(0x110))),
                 (100, Confirm(0x110)),
                 (5_000, Changes(2)),
                 (5_000, Commit(0x220)),
-                (5_100, Flush(Some(0x220))),
+                (5_100, Flush(true, Some(0x220))),
                 (5_100, Confirm(0x220)),
-                (30_000, Flush(Some(0x220))),
+                (30_000, Flush(true, Some(0x220))),
                 (30_000, Confirm(0x220)),
             ]
         );
@@ -578,9 +673,9 @@ mod tests {
             [
                 (0, Changes(1)),
                 (20_000, Commit(0x200)),
-                (20_100, Flush(Some(0x200))),
+                (20_100, Flush(true, Some(0x200))),
                 (20_100, Confirm(0x200)),
-                (40_000, Flush(Some(0x200))),
+                (40_000, Flush(true, Some(0x200))),
                 (40_000, Confirm(0x200)),
             ]
         );
@@ -596,7 +691,7 @@ mod tests {
             [
                 (0, Changes(1)),
                 (0, Commit(0x110)),
-                (50, Flush(Some(0x110))),
+                (50, Flush(true, Some(0x110))),
                 (50, Confirm(0x110)),
             ]
         );
@@ -604,7 +699,7 @@ mod tests {
         // Nothing written: the resume position.
         let (result, calls) = run(txn(0x5, 1, 0x8).into(), 0x10, 50, None).await;
         assert_eq!(position(result), 0x10);
-        assert_eq!(calls, [(50, Flush(Some(0x10))), (50, Confirm(0x10))]);
+        assert_eq!(calls, [(50, Flush(true, Some(0x10))), (50, Confirm(0x10))]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -625,5 +720,75 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(calls, [(0, Changes(1))]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flush_waits_for_the_source_transaction_to_end() {
+        let mut script: Vec<Step> = txn(0x100, 1, 0x110).into();
+        script.extend([wait(50), begin(0x110), row(2), wait(500), commit(0x200)]);
+        let (result, calls) = run(script, 0x10, 1000, None).await;
+        assert_eq!(position(result), 0x200);
+        assert_eq!(
+            calls,
+            [
+                (0, Changes(1)),
+                (0, Commit(0x110)),
+                (50, Changes(2)),
+                (550, Commit(0x200)),
+                (550, Flush(true, Some(0x200))),
+                (550, Confirm(0x200)),
+                (1000, Flush(true, Some(0x200))),
+                (1000, Confirm(0x200)),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_inside_a_transaction_discards_it() {
+        let mut script: Vec<Step> = txn(0x100, 1, 0x110).into();
+        script.extend([wait(200), begin(0x110), row(2)]);
+        let (result, calls) = run(script, 0x10, 300, None).await;
+        assert_eq!(position(result), 0x110);
+        assert_eq!(
+            calls,
+            [
+                (0, Changes(1)),
+                (0, Commit(0x110)),
+                (100, Flush(true, Some(0x110))),
+                (100, Confirm(0x110)),
+                (200, Changes(2)),
+                (300, Discard),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn confirmations_come_at_most_once_a_second() {
+        let mut script: Vec<Step> = txn(0x100, 1, 0x110).into();
+        script.push(wait(300));
+        script.extend(txn(0x200, 2, 0x210));
+        script.push(wait(300));
+        script.extend(txn(0x300, 3, 0x310));
+        let (result, calls) = run(script, 0x10, 3000, None).await;
+        assert_eq!(position(result), 0x310);
+        assert_eq!(
+            calls,
+            [
+                (0, Changes(1)),
+                (0, Commit(0x110)),
+                (100, Flush(true, Some(0x110))),
+                (100, Confirm(0x110)),
+                (300, Changes(2)),
+                (300, Commit(0x210)),
+                (400, Flush(false, Some(0x210))),
+                (600, Changes(3)),
+                (600, Commit(0x310)),
+                (700, Flush(false, Some(0x310))),
+                (1100, Flush(true, Some(0x310))),
+                (1100, Confirm(0x310)),
+                (3000, Flush(true, Some(0x310))),
+                (3000, Confirm(0x310)),
+            ]
+        );
     }
 }

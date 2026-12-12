@@ -5,7 +5,7 @@ use std::future::Future;
 
 use crate::config::{DestinationKind, Pipeline, SourceKind};
 use crate::dest::Destination;
-use crate::dest::jsonl::{FileError, JsonlFile};
+use crate::dest::jsonl::JsonlFile;
 use crate::engine::{self, EngineError, Timings};
 use crate::source::Source;
 use crate::source::postgres::PostgresSource;
@@ -17,7 +17,8 @@ pub enum RunError {
     },
     /// Any source's error: its startup checks, or the stream failing.
     Source(Box<dyn std::error::Error + Send + Sync>),
-    File(FileError),
+    /// Any destination's error: opening it, or the stream failing.
+    Destination(Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl fmt::Display for RunError {
@@ -28,7 +29,7 @@ impl fmt::Display for RunError {
                 "[destination.{name}] is a postgres destination, which slip-stream cannot write to yet: use a jsonl destination"
             ),
             RunError::Source(error) => error.fmt(f),
-            RunError::File(error) => error.fmt(f),
+            RunError::Destination(error) => error.fmt(f),
         }
     }
 }
@@ -51,7 +52,7 @@ pub async fn run_pipeline(
             });
         }
     };
-    let dest = JsonlFile::lock(path).map_err(RunError::File)?;
+    let dest = JsonlFile::lock(path).map_err(|error| RunError::Destination(Box::new(error)))?;
     tokio::pin!(stop);
     // The one place outside the source's own module that names a source
     // kind; a new kind adds an arm.
@@ -78,18 +79,21 @@ pub async fn run_pipeline(
     }
 }
 
-/// The run itself, for any source: checks the file against the source's
-/// stream and recovers it, starts the source after the file's position, and
-/// streams until `stop` resolves. A stop while the source starts ends the run
-/// at once.
-pub async fn run_with<S: Source>(
+/// The run itself, for any source and destination: checks the destination
+/// against the source's stream and recovers it, starts the source after the
+/// destination's position, and streams until `stop` resolves. A stop while the
+/// source starts ends the run at once.
+pub async fn run_with<S: Source, D: Destination>(
     mut source: S,
-    mut dest: JsonlFile,
+    mut dest: D,
     timings: Timings,
     stop: impl Future<Output = ()>,
 ) -> Result<(), RunError> {
     let confirmed = source.identity().confirmed;
-    let file_position = dest.open(source.identity()).map_err(RunError::File)?;
+    let file_position = dest
+        .open(source.identity(), source.shape())
+        .await
+        .map_err(|error| RunError::Destination(Box::new(error)))?;
     match file_position {
         Some(position) => eprintln!("info: resuming after {position}"),
         None => eprintln!("info: starting at the source's confirmed position {confirmed}"),
@@ -111,7 +115,7 @@ pub async fn run_with<S: Source>(
         .await
         .map_err(|error| match error {
             EngineError::Source(error) => RunError::Source(Box::new(error)),
-            EngineError::Destination(error) => RunError::File(error),
+            EngineError::Destination(error) => RunError::Destination(Box::new(error)),
         })?;
     eprintln!("info: stopped cleanly at {stopped}");
     // Only after a clean stop. After an error the source is dropped with any
