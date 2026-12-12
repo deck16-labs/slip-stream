@@ -5,17 +5,26 @@ pub mod checks;
 pub mod connect;
 pub mod sql;
 
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
-use tokio_postgres::Client;
 use tokio_postgres::types::ToSql;
+use tokio_postgres::{Client, Statement};
 
-use checks::{DestError, check_version, lock_key, reason};
+use apply::reduce;
+use checks::{
+    DestError, SlotCheck, SlotFault, StartOver, check_slot, check_version, first_difference,
+    lock_key, reason,
+};
 use connect::open_client;
 
-use crate::config::PostgresDestConfig;
+use crate::change::ChangeBatch;
+use crate::config::names::quote_ident;
+use crate::config::{PostgresDestConfig, TableName};
+use crate::dest::Destination;
 use crate::pg::{Endpoint, ServerInstance, no_answer};
-use sql::{CONFIRMED, PROGRESS};
+use crate::position::Position;
+use crate::source::{StreamIdentity, TableShape};
+use sql::{CONFIRMED, CopyColumn, PROGRESS, copy_columns, create_sql, delete_sql, upsert_sql};
 
 /// How long connecting and the startup checks may take together.
 const CONNECT_LIMIT: Duration = Duration::from_secs(30);
@@ -50,9 +59,41 @@ pub struct PostgresDest {
     server_version: String,
     instance: ServerInstance,
     schema: String,
+    copy: String,
     state: SchemaState,
     tables: Tables,
+    write: Option<Write>,
 }
+
+/// What opening learned and the writes keep: the copy's columns and key, the
+/// prepared statements, and where the copy stands.
+struct Write {
+    table: String,
+    start_over: StartOver,
+    columns: Vec<CopyColumn>,
+    key: Vec<String>,
+    upsert: Statement,
+    delete: Statement,
+    /// A destination transaction is open on the session.
+    in_txn: bool,
+    /// What the last COMMIT made durable in `_slip_stream_progress`.
+    durable: Marker,
+    /// What `commit` and `progress` have received since.
+    pending: Marker,
+    /// The last position in `_slip_stream_confirmed`.
+    recorded: Option<Position>,
+    /// When `_slip_stream_confirmed` was last pruned.
+    pruned: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Marker {
+    position: Option<Position>,
+    committed_at: Option<SystemTime>,
+}
+
+/// How often `_slip_stream_confirmed` is pruned while running.
+const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 
 impl PostgresDest {
     /// Connects and runs the destination's checks (D1 to D8) over one
@@ -166,8 +207,10 @@ impl PostgresDest {
                 server_version,
                 instance,
                 schema: schema.to_string(),
+                copy: copy.to_string(),
                 state: SchemaState::Missing,
                 tables: Tables::default(),
+                write: None,
             });
         }
 
@@ -238,12 +281,14 @@ impl PostgresDest {
             server_version,
             instance,
             schema: schema.to_string(),
+            copy: copy.to_string(),
             state: if ours {
                 SchemaState::Ours
             } else {
                 SchemaState::Empty
             },
             tables,
+            write: None,
         })
     }
 
@@ -417,6 +462,554 @@ async fn server_instance(client: &Client, at: &Endpoint) -> Result<ServerInstanc
         database: row.get(2),
         encoding: row.get(3),
     })
+}
+
+/// One `text[]` parameter per column.
+fn text_params(columns: &[Vec<Option<String>>]) -> Vec<&(dyn ToSql + Sync)> {
+    columns.iter().map(|c| c as &(dyn ToSql + Sync)).collect()
+}
+
+/// The one row of `_slip_stream_progress`.
+struct ProgressRow {
+    source: Vec<(String, String)>,
+    timeline: u32,
+    slot_start: Position,
+    position: Option<Position>,
+    committed_at: Option<SystemTime>,
+}
+
+/// The name `other_name` found missing, as the messages word it.
+const NO_VALUE: &str = "(none)";
+
+/// The first name the copy and the source disagree on: the name, the copy's
+/// value, and the source's.
+fn other_name(
+    stored: &[(String, String)],
+    source: &[(&'static str, String)],
+) -> Option<(String, String, String)> {
+    let in_stored = |name: &str| stored.iter().find(|(n, _)| n == name).map(|(_, v)| v);
+    let in_source = |name: &str| source.iter().find(|(n, _)| *n == name).map(|(_, v)| v);
+    let mut names = source
+        .iter()
+        .map(|(n, _)| *n)
+        .chain(stored.iter().map(|(n, _)| n.as_str()));
+    names.find_map(|name| {
+        let (copy_value, source_value) = (in_stored(name), in_source(name));
+        (copy_value != source_value).then(|| {
+            let value = |v: Option<&String>| v.map_or(NO_VALUE, String::as_str).to_string();
+            (name.to_string(), value(copy_value), value(source_value))
+        })
+    })
+}
+
+impl PostgresDest {
+    fn failed(&self, during: &'static str, error: &tokio_postgres::Error) -> DestError {
+        DestError::Failed {
+            at: Box::new(self.endpoint.clone()),
+            during,
+            reason: reason(error),
+        }
+    }
+
+    fn qualified(&self, table: &str) -> String {
+        format!("{}.{}", quote_ident(&self.schema), quote_ident(table))
+    }
+
+    /// Reads the one progress row.
+    async fn read_progress(&self, start_over: &StartOver) -> Result<ProgressRow, DestError> {
+        const DURING: &str = "while reading the copy's progress";
+        let unreadable = |detail: String| DestError::ProgressUnreadable {
+            detail,
+            start_over: Box::new(start_over.clone()),
+        };
+        let rows = self
+            .client
+            .query(
+                &format!(
+                    "select version, source::text, source_timeline, slot_start::text, \
+                     position::text, last_commit_at from {}",
+                    self.qualified(PROGRESS)
+                ),
+                &[],
+            )
+            .await
+            .map_err(|error| self.failed(DURING, &error))?;
+        let row = match rows.as_slice() {
+            [] => return Err(unreadable("the table is empty".to_string())),
+            [row] => row,
+            many => return Err(unreadable(format!("it holds {} rows", many.len()))),
+        };
+        let version: i32 = row.get(0);
+        if version != 1 {
+            return Err(unreadable(format!("its version is {version}, not 1")));
+        }
+        let position = |text: &str, what: &str| {
+            text.parse::<Position>()
+                .map_err(|_| unreadable(format!("its {what} {text:?} is not a position")))
+        };
+        let source: serde_json::Value = serde_json::from_str(row.get::<_, &str>(1))
+            .map_err(|_| unreadable("its source is not JSON".to_string()))?;
+        let source = source
+            .as_object()
+            .ok_or_else(|| unreadable("its source is not a JSON object".to_string()))?
+            .iter()
+            .map(|(name, value)| {
+                let value = value.as_str().map(str::to_string).unwrap_or_default();
+                (name.clone(), value)
+            })
+            .collect();
+        let timeline: i64 = row.get(2);
+        Ok(ProgressRow {
+            source,
+            timeline: u32::try_from(timeline)
+                .map_err(|_| unreadable(format!("its timeline {timeline} is out of range")))?,
+            slot_start: position(row.get(3), "slot_start")?,
+            position: row
+                .get::<_, Option<&str>>(4)
+                .map(|text| position(text, "position"))
+                .transpose()?,
+            committed_at: row.get(5),
+        })
+    }
+
+    /// The copy's columns and primary key as the destination's catalog has them.
+    async fn read_copy(&self) -> Result<(Vec<CopyColumn>, Vec<String>), DestError> {
+        const DURING: &str = "while checking it";
+        let name = self.qualified(&self.copy);
+        let columns = self
+            .client
+            .query(
+                "select a.attname::text, format_type(a.atttypid, a.atttypmod) \
+                 from pg_catalog.pg_attribute a \
+                 where a.attrelid = $1::text::regclass and a.attnum > 0 and not a.attisdropped \
+                 order by a.attnum",
+                &[&name],
+            )
+            .await
+            .map_err(|error| self.failed(DURING, &error))?
+            .iter()
+            .map(|row| CopyColumn {
+                name: row.get(0),
+                sql_type: row.get(1),
+            })
+            .collect();
+        let key = self
+            .client
+            .query(
+                "select a.attname::text \
+                 from pg_catalog.pg_index i \
+                 cross join lateral unnest(i.indkey::int2[]) with ordinality as k(attnum, ord) \
+                 join pg_catalog.pg_attribute a on a.attrelid = i.indrelid and a.attnum = k.attnum \
+                 where i.indrelid = $1::text::regclass and i.indisprimary \
+                 order by k.ord",
+                &[&name],
+            )
+            .await
+            .map_err(|error| self.failed(DURING, &error))?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        Ok((columns, key))
+    }
+
+    /// D13 to D15, with what `_slip_stream_confirmed` holds.
+    async fn check_slot(
+        &self,
+        identity: &StreamIdentity,
+        row: &ProgressRow,
+        position: Position,
+        start_over: &StartOver,
+    ) -> Result<(), DestError> {
+        const DURING: &str = "while checking it";
+        let confirmed = self.qualified(CONFIRMED);
+        let text = identity.confirmed.to_string();
+        let recorded: bool = self
+            .client
+            .query_one(
+                &format!(
+                    "select exists (select 1 from {confirmed} where position = $1::text::pg_lsn)"
+                ),
+                &[&text],
+            )
+            .await
+            .map_err(|error| self.failed(DURING, &error))?
+            .get(0);
+        let least: Option<String> = self
+            .client
+            .query_opt(
+                &format!("select position::text from {confirmed} order by position limit 1"),
+                &[],
+            )
+            .await
+            .map_err(|error| self.failed(DURING, &error))?
+            .map(|row| row.get(0));
+        let least = least.and_then(|text| text.parse::<Position>().ok());
+        let check = SlotCheck {
+            position,
+            slot_start: row.slot_start,
+            confirmed: identity.confirmed,
+            head: identity.head,
+            recorded,
+            oldest: least.map_or(row.slot_start, |p| p.min(row.slot_start)),
+        };
+        let start_over = || Box::new(start_over.clone());
+        check_slot(&check).map_err(|fault| match fault {
+            SlotFault::SourceBehind => DestError::SourceBehind {
+                head: identity.head,
+                position,
+                start_over: start_over(),
+            },
+            SlotFault::SlotPast => DestError::SlotPastCopy {
+                confirmed: identity.confirmed,
+                position,
+                start_over: start_over(),
+            },
+            SlotFault::SlotReplaced => DestError::SlotReplaced {
+                confirmed: identity.confirmed,
+                position,
+                start_over: start_over(),
+            },
+        })
+    }
+
+    /// Creates the copy and its bookkeeping tables in one transaction.
+    async fn create(
+        &self,
+        identity: &StreamIdentity,
+        shape: &TableShape,
+        columns: &[CopyColumn],
+    ) -> Result<(), DestError> {
+        const DURING: &str = "while creating the copy";
+        let create_schema = self.state == SchemaState::Missing;
+        let script = format!(
+            "BEGIN; {}",
+            create_sql(&self.schema, &self.copy, columns, &shape.key, create_schema)
+        );
+        let source: serde_json::Map<String, serde_json::Value> = identity
+            .names
+            .iter()
+            .map(|(name, value)| (name.to_string(), serde_json::Value::from(value.as_str())))
+            .collect();
+        let source = serde_json::Value::Object(source).to_string();
+        let timeline = i64::from(identity.timeline);
+        let slot_start = identity.confirmed.to_string();
+        let result = async {
+            self.client.batch_execute(&script).await?;
+            self.client
+                .execute(
+                    &format!(
+                        "INSERT INTO {} (version, source, source_timeline, slot_start) \
+                         VALUES (1, $1::text::jsonb, $2, $3::text::pg_lsn)",
+                        self.qualified(PROGRESS)
+                    ),
+                    &[&source, &timeline, &slot_start],
+                )
+                .await?;
+            self.client.batch_execute("COMMIT").await
+        }
+        .await;
+        if let Err(error) = result {
+            let _ = self.client.batch_execute("ROLLBACK").await;
+            return Err(self.failed(DURING, &error));
+        }
+        Ok(())
+    }
+
+    /// Records `position` as confirmed and prunes what is a week old.
+    async fn record_and_prune(&self, position: Position) -> Result<(), DestError> {
+        const DURING: &str = "while reading the copy's progress";
+        let confirmed = self.qualified(CONFIRMED);
+        let result = async {
+            self.client.batch_execute("BEGIN").await?;
+            self.client
+                .execute(
+                    &format!(
+                        "INSERT INTO {confirmed} (position, recorded_at) \
+                         VALUES ($1::text::pg_lsn, now()) ON CONFLICT (position) DO NOTHING"
+                    ),
+                    &[&position.to_string()],
+                )
+                .await?;
+            self.client
+                .execute(
+                    &format!(
+                        "DELETE FROM {confirmed} WHERE recorded_at < now() - interval '7 days'"
+                    ),
+                    &[],
+                )
+                .await?;
+            self.client.batch_execute("COMMIT").await
+        }
+        .await;
+        if let Err(error) = result {
+            let _ = self.client.batch_execute("ROLLBACK").await;
+            return Err(self.failed(DURING, &error));
+        }
+        Ok(())
+    }
+
+    fn write_mut(&mut self) -> &mut Write {
+        self.write.as_mut().expect("changes arrive after open")
+    }
+
+    /// `BEGIN` unless a transaction is open.
+    async fn begin(&mut self, during: &'static str) -> Result<(), DestError> {
+        if self.write_mut().in_txn {
+            return Ok(());
+        }
+        self.client
+            .batch_execute("BEGIN")
+            .await
+            .map_err(|error| self.failed(during, &error))?;
+        self.write_mut().in_txn = true;
+        Ok(())
+    }
+}
+
+impl Destination for PostgresDest {
+    type Error = DestError;
+
+    async fn open(
+        &mut self,
+        identity: &StreamIdentity,
+        shape: &TableShape,
+    ) -> Result<Option<Position>, DestError> {
+        let slot = identity
+            .names
+            .iter()
+            .find(|(name, _)| *name == "slot")
+            .map(|(_, value)| value.clone());
+        let start_over = StartOver {
+            schema: self.schema.clone(),
+            copy: self.copy.clone(),
+            slot,
+        };
+        let columns = copy_columns(&shape.columns);
+        let key: Vec<String> = shape
+            .key
+            .iter()
+            .map(|&i| shape.columns[i].name.clone())
+            .collect();
+
+        let mut held = Marker {
+            position: None,
+            committed_at: None,
+        };
+        let mut recorded = None;
+        let result = if self.state == SchemaState::Ours {
+            let row = self.read_progress(&start_over).await?;
+            if let Some((field, copy_value, source_value)) =
+                other_name(&row.source, &identity.names)
+            {
+                return Err(DestError::OtherStream {
+                    schema: self.schema.clone(),
+                    field,
+                    copy_value,
+                    source_value,
+                });
+            }
+            if row.timeline != identity.timeline {
+                return Err(DestError::Timeline {
+                    recorded: row.timeline,
+                    source: identity.timeline,
+                    start_over: Box::new(start_over),
+                });
+            }
+            let missing = |name: &str| DestError::CopyMissing {
+                missing: format!("{}.{name}", self.schema),
+                start_over: Box::new(start_over.clone()),
+            };
+            if !self.tables.copy {
+                return Err(missing(&self.copy));
+            }
+            if !self.tables.confirmed {
+                return Err(missing(CONFIRMED));
+            }
+            let (copy_columns, copy_key) = self.read_copy().await?;
+            if let Some(difference) = first_difference(&copy_columns, &copy_key, &columns, &key) {
+                return Err(DestError::CopyDiffers {
+                    table: shape.table.to_string(),
+                    difference,
+                    start_over: Box::new(start_over),
+                });
+            }
+            let position = row.position.unwrap_or(row.slot_start);
+            self.check_slot(identity, &row, position, &start_over)
+                .await?;
+            self.record_and_prune(position).await?;
+            eprintln!("info: found the copy {}.{}", self.schema, self.copy);
+            held = Marker {
+                position: row.position,
+                committed_at: row.committed_at,
+            };
+            recorded = Some(position);
+            Some(position)
+        } else {
+            self.create(identity, shape, &columns).await?;
+            eprintln!("info: created the copy {}.{}", self.schema, self.copy);
+            None
+        };
+
+        const DURING: &str = "while checking it";
+        let upsert = self
+            .client
+            .prepare(&upsert_sql(&self.schema, &self.copy, &columns, &shape.key))
+            .await
+            .map_err(|error| self.failed(DURING, &error))?;
+        let delete = self
+            .client
+            .prepare(&delete_sql(&self.schema, &self.copy, &columns, &shape.key))
+            .await
+            .map_err(|error| self.failed(DURING, &error))?;
+        self.write = Some(Write {
+            table: shape.table.to_string(),
+            start_over,
+            columns,
+            key,
+            upsert,
+            delete,
+            in_txn: false,
+            durable: held,
+            pending: held,
+            recorded,
+            pruned: Instant::now(),
+        });
+        Ok(result)
+    }
+
+    async fn changes(&mut self, batch: &ChangeBatch) -> Result<(), DestError> {
+        const DURING: &str = "while applying changes";
+        let write = self.write_mut();
+        // the copy's key on both sides: the source stops key changes itself
+        let batch_columns = copy_columns(&batch.column_specs());
+        if let Some(difference) =
+            first_difference(&write.columns, &write.key, &batch_columns, &write.key)
+        {
+            return Err(DestError::ColumnsChanged {
+                table: write.table.clone(),
+                difference,
+                start_over: Box::new(write.start_over.clone()),
+            });
+        }
+        self.begin(DURING).await?;
+        let reduced = reduce(batch);
+        let write = self.write_mut();
+        let (upsert, delete) = (write.upsert.clone(), write.delete.clone());
+        if reduced.deletes.first().is_some_and(|c| !c.is_empty()) {
+            self.client
+                .execute(&delete, &text_params(&reduced.deletes))
+                .await
+                .map_err(|error| self.failed(DURING, &error))?;
+        }
+        if reduced.upserts.first().is_some_and(|c| !c.is_empty()) {
+            self.client
+                .execute(&upsert, &text_params(&reduced.upserts))
+                .await
+                .map_err(|error| self.failed(DURING, &error))?;
+        }
+        Ok(())
+    }
+
+    async fn truncate(&mut self, _table: &TableName) -> Result<(), DestError> {
+        const DURING: &str = "while applying changes";
+        self.begin(DURING).await?;
+        self.client
+            .batch_execute(&format!("TRUNCATE {}", self.qualified(&self.copy)))
+            .await
+            .map_err(|error| self.failed(DURING, &error))
+    }
+
+    async fn commit(&mut self, end: Position, committed_at: SystemTime) -> Result<(), DestError> {
+        self.write_mut().pending = Marker {
+            position: Some(end),
+            committed_at: Some(committed_at),
+        };
+        Ok(())
+    }
+
+    async fn progress(&mut self, position: Position) -> Result<(), DestError> {
+        self.write_mut().pending.position = Some(position);
+        Ok(())
+    }
+
+    async fn flush(&mut self, confirm: bool) -> Result<Option<Position>, DestError> {
+        const DURING: &str = "while committing";
+        let write = self.write_mut();
+        let (durable, pending) = (write.durable, write.pending);
+        let moved = pending.position != durable.position;
+        let record = confirm && pending.position.is_some() && pending.position != write.recorded;
+        if !write.in_txn && !moved && !record {
+            return Ok(durable.position);
+        }
+        let prune = confirm && write.pruned.elapsed() >= PRUNE_EVERY;
+        self.begin(DURING).await?;
+        if moved {
+            let position = pending.position.map(|p| p.to_string());
+            self.client
+                .execute(
+                    &format!(
+                        "UPDATE {} SET position = $1::text::pg_lsn, last_commit_at = $2",
+                        self.qualified(PROGRESS)
+                    ),
+                    &[&position, &pending.committed_at],
+                )
+                .await
+                .map_err(|error| self.failed(DURING, &error))?;
+        }
+        if record && let Some(position) = pending.position {
+            self.client
+                .execute(
+                    &format!(
+                        "INSERT INTO {} (position, recorded_at) \
+                         VALUES ($1::text::pg_lsn, now()) ON CONFLICT (position) DO NOTHING",
+                        self.qualified(CONFIRMED)
+                    ),
+                    &[&position.to_string()],
+                )
+                .await
+                .map_err(|error| self.failed(DURING, &error))?;
+        }
+        if prune {
+            self.client
+                .execute(
+                    &format!(
+                        "DELETE FROM {} WHERE recorded_at < now() - interval '7 days'",
+                        self.qualified(CONFIRMED)
+                    ),
+                    &[],
+                )
+                .await
+                .map_err(|error| self.failed(DURING, &error))?;
+        }
+        self.client
+            .batch_execute("COMMIT")
+            .await
+            .map_err(|error| self.failed(DURING, &error))?;
+        let write = self.write_mut();
+        write.in_txn = false;
+        write.durable = pending;
+        if record {
+            write.recorded = pending.position;
+        }
+        if prune {
+            write.pruned = Instant::now();
+        }
+        Ok(pending.position)
+    }
+
+    async fn discard(&mut self) -> Result<(), DestError> {
+        const DURING: &str = "while applying changes";
+        if self.write_mut().in_txn {
+            self.client
+                .batch_execute("ROLLBACK")
+                .await
+                .map_err(|error| self.failed(DURING, &error))?;
+            self.write_mut().in_txn = false;
+        }
+        let write = self.write_mut();
+        write.pending = write.durable;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

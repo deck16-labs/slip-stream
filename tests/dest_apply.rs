@@ -1,0 +1,459 @@
+//! The Postgres destination's copy and its writes, driving `PostgresDest`
+//! directly against the throwaway server: database `slip_dest`, one schema
+//! per test.
+
+mod support;
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use slip_stream::change::{
+    ChangeBatch, ChangeBatchBuilder, ColumnSpec, Op, SourceType, ValueKind, ValueRef,
+};
+use slip_stream::dest::Destination;
+use slip_stream::dest::postgres::PostgresDest;
+use slip_stream::dest::postgres::checks::DestError;
+use slip_stream::position::Position;
+use slip_stream::source::{StreamIdentity, TableShape};
+use support::copy::{Progress, Rows, copy_rows, progress};
+use support::pg::PgServer;
+use support::stream::StreamFixture;
+use support::*;
+
+const COLUMNS: &str = "id, note, amount";
+
+/// Runs `f`, which blocks, from a test's async code.
+fn blocking<T>(f: impl FnOnce() -> T) -> T {
+    tokio::task::block_in_place(f)
+}
+
+/// The shared server, started on first use.
+fn shared() -> &'static PgServer {
+    blocking(PgServer::shared)
+}
+
+fn pos(text: &str) -> Position {
+    text.parse().unwrap()
+}
+
+fn table() -> TableName {
+    TableName::parse("public.t").unwrap()
+}
+
+fn hinted(name: &str, kind: ValueKind, type_name: &str) -> ColumnSpec {
+    ColumnSpec {
+        name: name.into(),
+        kind,
+        source_type: Some(SourceType {
+            system: "postgres".into(),
+            name: type_name.into(),
+            builtin: true,
+        }),
+    }
+}
+
+fn columns() -> Vec<ColumnSpec> {
+    vec![
+        hinted("id", ValueKind::Int64, "bigint"),
+        hinted("note", ValueKind::Text, "text"),
+        hinted("amount", ValueKind::Text, "numeric(10,2)"),
+    ]
+}
+
+fn shape_of(columns: Vec<ColumnSpec>, key: Vec<usize>) -> TableShape {
+    TableShape {
+        table: table(),
+        columns,
+        key,
+    }
+}
+
+fn shape() -> TableShape {
+    shape_of(columns(), vec![0])
+}
+
+fn identity(confirmed: &str) -> StreamIdentity {
+    StreamIdentity {
+        names: vec![
+            ("system_id", "1".to_string()),
+            ("database", "slip".to_string()),
+            ("table", "public.t".to_string()),
+            ("slot", "s".to_string()),
+        ],
+        timeline: 1,
+        confirmed: pos(confirmed),
+        head: pos("FFFF/0"),
+    }
+}
+
+/// One row: its operation, id, note, and amount.
+type Row = (Op, i64, Option<&'static str>, Option<&'static str>);
+
+fn up(id: i64, note: &'static str) -> Row {
+    (Op::Upsert, id, Some(note), Some("1.50"))
+}
+
+fn del(id: i64) -> Row {
+    (Op::Delete, id, None, None)
+}
+
+fn batch(rows: &[Row]) -> ChangeBatch {
+    let mut b = ChangeBatchBuilder::new(&columns(), &[0]);
+    for &(op, id, note, amount) in rows {
+        let text = |v: Option<&'static str>| v.map_or(ValueRef::Null, ValueRef::Text);
+        b.push(op, &[ValueRef::Int(id), text(note), text(amount)]);
+    }
+    b.finish(&table())
+}
+
+/// A pipeline folder whose destination is `schema`.
+fn fixture(server: &PgServer, schema: &str) -> StreamFixture {
+    StreamFixture::postgres(server, "public.t", "t_pub", "s", schema)
+}
+
+async fn connect(server: &PgServer, schema: &str) -> PostgresDest {
+    let pipeline = fixture(server, schema).load().unwrap();
+    let DestinationKind::Postgres(config) = pipeline.destination.kind else {
+        panic!("not a postgres destination");
+    };
+    // a dropped session's advisory lock is released a moment after the drop
+    let mut tries = 0;
+    loop {
+        match PostgresDest::connect(&config, "t").await {
+            Ok(dest) => return dest,
+            Err(DestError::Locked { .. }) if tries < 200 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
+async fn open_with(
+    server: &PgServer,
+    schema: &str,
+    confirmed: &str,
+    shape: &TableShape,
+) -> (PostgresDest, Option<Position>) {
+    let mut dest = connect(server, schema).await;
+    let held = dest.open(&identity(confirmed), shape).await.unwrap();
+    (dest, held)
+}
+
+async fn open(server: &PgServer, schema: &str) -> (PostgresDest, Option<Position>) {
+    open_with(server, schema, "0/1000", &shape()).await
+}
+
+fn rows(server: &PgServer, schema: &str) -> Rows {
+    blocking(|| copy_rows(server, "slip_dest", &format!("{schema}.t"), COLUMNS))
+}
+
+fn ids(server: &PgServer, schema: &str) -> Vec<String> {
+    rows(server, schema).into_keys().collect()
+}
+
+fn recorded(server: &PgServer, schema: &str) -> Vec<String> {
+    blocking(|| {
+        server
+            .admin_db("slip_dest")
+            .query(
+                &format!(
+                    "select position::text from {schema}._slip_stream_confirmed order by position"
+                ),
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect()
+    })
+}
+
+fn progress_of(server: &PgServer, schema: &str) -> Progress {
+    blocking(|| progress(server, schema)).unwrap()
+}
+
+/// A transaction of `rows` ending at `end`.
+async fn transaction(dest: &mut PostgresDest, rows: &[Row], end: &str) {
+    dest.changes(&batch(rows)).await.unwrap();
+    dest.commit(pos(end), SystemTime::now()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_copy_and_its_bookkeeping_are_created_together() {
+    let server = shared();
+    let (_dest, held) = open(server, "apply_new").await;
+    assert_eq!(held, None);
+
+    blocking(|| {
+        let mut client = server.admin_db("slip_dest");
+        let columns: Vec<(String, String)> = client
+            .query(
+                "select a.attname::text, format_type(a.atttypid, a.atttypmod) \
+                 from pg_attribute a where a.attrelid = 'apply_new.t'::regclass \
+                 and a.attnum > 0 and not a.attisdropped order by a.attnum",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        let want = [
+            ("id", "bigint"),
+            ("note", "text"),
+            ("amount", "numeric(10,2)"),
+        ];
+        assert_eq!(
+            columns,
+            want.map(|(n, t)| (n.to_string(), t.to_string())).to_vec()
+        );
+        let key: String = client
+            .query_one(
+                "select pg_get_constraintdef(oid) from pg_constraint \
+                 where conrelid = 'apply_new.t'::regclass and contype = 'p'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(key, "PRIMARY KEY (id)");
+
+        let row = client
+            .query_one(
+                "select version, source->>'table', source_timeline, slot_start::text, \
+                 position::text, last_commit_at::text from apply_new._slip_stream_progress",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(row.get::<_, i32>(0), 1);
+        assert_eq!(row.get::<_, String>(1), "public.t");
+        assert_eq!(row.get::<_, i64>(2), 1);
+        assert_eq!(row.get::<_, String>(3), "0/1000");
+        assert_eq!(row.get::<_, Option<String>>(4), None);
+        assert_eq!(row.get::<_, Option<String>>(5), None);
+        let count: i64 = client
+            .query_one("select count(*) from apply_new._slip_stream_confirmed", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(count, 0);
+    });
+}
+
+/// 2027-01-15T08:00:00.123456Z
+fn commit_time() -> SystemTime {
+    UNIX_EPOCH + Duration::from_micros(1_800_000_000_123_456)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_become_visible_only_at_the_flush() {
+    let server = shared();
+    let (mut dest, _) = open(server, "apply_visible").await;
+    dest.changes(&batch(&[up(1, "a"), up(2, "b"), del(2), up(3, "c")]))
+        .await
+        .unwrap();
+    dest.commit(pos("0/2000"), commit_time()).await.unwrap();
+    assert!(ids(server, "apply_visible").is_empty());
+    assert_eq!(progress_of(server, "apply_visible").position, None);
+
+    assert_eq!(dest.flush(false).await.unwrap(), Some(pos("0/2000")));
+    assert_eq!(ids(server, "apply_visible"), ["1", "3"]);
+    assert_eq!(
+        progress_of(server, "apply_visible"),
+        Progress {
+            position: Some(pos("0/2000")),
+            last_commit_at: Some("2027-01-15T08:00:00.123456".into()),
+        }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn applying_the_same_changes_twice_leaves_the_same_copy() {
+    let server = shared();
+    let (mut dest, _) = open(server, "apply_twice").await;
+    let all = [up(1, "a"), up(2, "b"), del(2), up(3, "c")];
+    transaction(&mut dest, &all, "0/2000").await;
+    dest.flush(false).await.unwrap();
+    let first = rows(server, "apply_twice");
+    assert_eq!(first.len(), 2);
+
+    transaction(&mut dest, &all, "0/3000").await;
+    dest.flush(false).await.unwrap();
+    assert_eq!(rows(server, "apply_twice"), first);
+    assert_eq!(
+        progress_of(server, "apply_twice").position,
+        Some(pos("0/3000"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_confirming_flushes_record_their_position() {
+    let server = shared();
+    let schema = "apply_confirm";
+    let (mut dest, _) = open(server, schema).await;
+    transaction(&mut dest, &[up(1, "a")], "0/2000").await;
+    assert_eq!(dest.flush(false).await.unwrap(), Some(pos("0/2000")));
+    assert!(recorded(server, schema).is_empty());
+
+    transaction(&mut dest, &[up(2, "b")], "0/2100").await;
+    assert_eq!(dest.flush(true).await.unwrap(), Some(pos("0/2100")));
+    assert_eq!(recorded(server, schema), ["0/2100"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reopening_resumes_at_the_copys_position_and_records_it() {
+    let server = shared();
+    let schema = "apply_reopen";
+    let (mut dest, _) = open(server, schema).await;
+    transaction(&mut dest, &[up(1, "a")], "0/2000").await;
+    dest.flush(false).await.unwrap();
+    drop(dest);
+
+    let (_dest, held) = open(server, schema).await;
+    assert_eq!(held, Some(pos("0/2000")));
+    assert_eq!(recorded(server, schema), ["0/2000"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_with_no_position_yet_resumes_at_slot_start() {
+    let server = shared();
+    let schema = "apply_slot_start";
+    let (dest, held) = open(server, schema).await;
+    assert_eq!(held, None);
+    drop(dest);
+
+    let (dest, held) = open(server, schema).await;
+    assert_eq!(held, Some(pos("0/1000")));
+    drop(dest);
+
+    // a slot confirmed behind slot_start is not a fault, and still resumes there
+    let (_dest, held) = open_with(server, schema, "0/800", &shape()).await;
+    assert_eq!(held, Some(pos("0/1000")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn old_confirmed_positions_are_pruned_at_open() {
+    let server = shared();
+    let schema = "apply_prune";
+    let (dest, _) = open(server, schema).await;
+    drop(dest);
+    blocking(|| {
+        server
+            .admin_db("slip_dest")
+            .batch_execute(&format!(
+                "insert into {schema}._slip_stream_confirmed values \
+                 ('0/10', now() - interval '8 days'), ('0/20', now() - interval '6 days')"
+            ))
+            .unwrap();
+    });
+
+    let (_dest, _) = open(server, schema).await;
+    let kept = recorded(server, schema);
+    assert!(!kept.contains(&"0/10".to_string()), "{kept:?}");
+    assert!(kept.contains(&"0/20".to_string()), "{kept:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discard_rolls_back_everything_since_the_last_flush() {
+    let server = shared();
+    let schema = "apply_discard";
+    let (mut dest, _) = open(server, schema).await;
+    transaction(&mut dest, &[up(1, "a")], "0/2000").await;
+    dest.flush(false).await.unwrap();
+
+    transaction(&mut dest, &[up(2, "b")], "0/3000").await;
+    dest.changes(&batch(&[up(3, "c")])).await.unwrap();
+    dest.discard().await.unwrap();
+
+    assert_eq!(ids(server, schema), ["1"]);
+    assert_eq!(progress_of(server, schema).position, Some(pos("0/2000")));
+    // the in-memory position went back too, and the session still works
+    assert_eq!(dest.flush(false).await.unwrap(), Some(pos("0/2000")));
+    transaction(&mut dest, &[up(4, "d")], "0/4000").await;
+    dest.flush(false).await.unwrap();
+    assert_eq!(ids(server, schema), ["1", "4"]);
+    assert_eq!(progress_of(server, schema).position, Some(pos("0/4000")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_truncate_empties_the_copy_in_the_same_transaction() {
+    let server = shared();
+    let schema = "apply_truncate";
+    let (mut dest, _) = open(server, schema).await;
+    transaction(&mut dest, &[up(1, "a"), up(2, "b")], "0/2000").await;
+    dest.flush(false).await.unwrap();
+
+    dest.truncate(&table()).await.unwrap();
+    transaction(&mut dest, &[up(5, "e")], "0/3000").await;
+    // TRUNCATE holds an exclusive lock until the flush, so a reader would
+    // wait here instead of seeing the old rows
+    dest.flush(false).await.unwrap();
+    assert_eq!(ids(server, schema), ["5"]);
+    assert_eq!(progress_of(server, schema).position, Some(pos("0/3000")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_whose_columns_differ_is_d18_and_is_not_applied() {
+    let server = shared();
+    let schema = "apply_d18";
+    let (mut dest, _) = open(server, schema).await;
+    transaction(&mut dest, &[up(1, "a")], "0/2000").await;
+    dest.flush(false).await.unwrap();
+
+    let mut wider = columns();
+    wider.push(hinted("extra", ValueKind::Int32, "integer"));
+    let mut b = ChangeBatchBuilder::new(&wider, &[0]);
+    b.push(
+        Op::Upsert,
+        &[
+            ValueRef::Int(2),
+            ValueRef::Text("b"),
+            ValueRef::Text("1.00"),
+            ValueRef::Int(7),
+        ],
+    );
+    let error = dest.changes(&b.finish(&table())).await.unwrap_err();
+    let text = error.to_string();
+    assert!(
+        text.contains("the source has column extra, which the copy does not"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("SELECT pg_create_logical_replication_slot('s', 'pgoutput');"),
+        "{text}"
+    );
+    assert_eq!(ids(server, schema), ["1"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_of_only_key_columns_takes_upserts_and_deletes() {
+    let server = shared();
+    let schema = "apply_keys_only";
+    let cols = vec![
+        hinted("a", ValueKind::Int32, "integer"),
+        hinted("b", ValueKind::Text, "text"),
+    ];
+    let shape = shape_of(cols.clone(), vec![0, 1]);
+    let (mut dest, _) = open_with(server, schema, "0/1000", &shape).await;
+
+    let keys = |rows: &[(Op, i64, &str)]| {
+        let mut b = ChangeBatchBuilder::new(&cols, &[0, 1]);
+        for &(op, a, text) in rows {
+            b.push(op, &[ValueRef::Int(a), ValueRef::Text(text)]);
+        }
+        b.finish(&table())
+    };
+    dest.changes(&keys(&[(Op::Upsert, 1, "x"), (Op::Upsert, 2, "y")]))
+        .await
+        .unwrap();
+    dest.commit(pos("0/2000"), SystemTime::now()).await.unwrap();
+    dest.flush(false).await.unwrap();
+    // the same key again does nothing; a delete removes only its row
+    dest.changes(&keys(&[(Op::Upsert, 1, "x"), (Op::Delete, 2, "y")]))
+        .await
+        .unwrap();
+    dest.commit(pos("0/3000"), SystemTime::now()).await.unwrap();
+    dest.flush(false).await.unwrap();
+
+    let got = blocking(|| copy_rows(server, "slip_dest", &format!("{schema}.t"), "a, b"));
+    let want: Rows = [("1".to_string(), vec![Some("1".into()), Some("x".into())])].into();
+    assert_eq!(got, want);
+}
