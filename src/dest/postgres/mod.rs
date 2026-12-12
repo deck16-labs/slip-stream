@@ -447,7 +447,7 @@ async fn other_objects(
 async fn server_instance(client: &Client, at: &Endpoint) -> Result<ServerInstance, DestError> {
     let row = client
         .query_one(
-            "select system_identifier::text, pg_postmaster_start_time()::text, \
+            "select system_identifier, pg_postmaster_start_time()::text, \
                     current_database()::text, current_setting('server_encoding') \
              from pg_catalog.pg_control_system()",
             &[],
@@ -459,11 +459,17 @@ async fn server_instance(client: &Client, at: &Endpoint) -> Result<ServerInstanc
             reason: reason(&error),
         })?;
     Ok(ServerInstance {
-        system_id: row.get(0),
+        system_id: system_id_text(row.get(0)),
         started_at: row.get(1),
         database: row.get(2),
         encoding: row.get(3),
     })
+}
+
+/// The system identifier as `IDENTIFY_SYSTEM` prints it, unsigned, from the
+/// signed bigint `pg_control_system()` gives, so D9 compares the same number.
+fn system_id_text(bigint: i64) -> String {
+    (bigint as u64).to_string()
 }
 
 /// One `text[]` parameter per column.
@@ -1044,6 +1050,21 @@ mod tests {
 
     use super::*;
     use crate::config::{PostgresConn, Secret, SecretFrom, Tls};
+
+    /// `pg_control_system()` gives the system identifier as a signed bigint,
+    /// and `IDENTIFY_SYSTEM` prints it unsigned. A cluster made in 2039 has
+    /// the top bit set: its initdb time is in the identifier's high half.
+    #[test]
+    fn the_system_identifier_reads_as_identify_system_prints_it() {
+        assert_eq!(
+            system_id_text(7_381_234_567_890_123_456),
+            "7381234567890123456"
+        );
+        assert_eq!(
+            system_id_text(-9_094_655_509_125_918_156),
+            "9352088564583633460"
+        );
+    }
 
     /// A host that takes the connection and never answers, like a stuck
     /// pooler, is D1 once the limit passes, and the run can exit.
