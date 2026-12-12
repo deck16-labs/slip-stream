@@ -188,6 +188,25 @@ fn a_schema_with_other_objects_is_d7() {
 }
 
 #[test]
+fn a_schema_with_only_an_array_domain_is_d7() {
+    let server = PgServer::shared();
+    // a domain over an array takes the array's type category
+    setup_dest(
+        server,
+        "create schema d7_domain; create domain d7_domain.ints as integer[]",
+    );
+    let f = dest_only(server, "d7_domain", "d7_domain");
+    let stderr = failed(&f.run_binary(TIMEOUT));
+    assert_eq!(
+        stderr,
+        format!(
+            "error: schema d7_domain in the destination {} holds objects slip-stream did not create: ints. slip-stream writes only to a schema that is new, empty, or its own: name another one in `schema`\n",
+            at(server, "postgres", "slip_dest")
+        )
+    );
+}
+
+#[test]
 fn missing_privileges_are_d8() {
     let server = PgServer::shared();
     create_role(server, "d8_user");

@@ -361,7 +361,7 @@ async fn tables(
 
 /// Up to five names of what the schema holds besides indexes and TOAST
 /// tables (relations, functions, and types that are not a table's row type
-/// or an array), in name order, and whether there are more.
+/// or an implicit array type), in name order, and whether there are more.
 async fn other_objects(
     client: &Client,
     schema: &str,
@@ -383,7 +383,8 @@ async fn other_objects(
                  from pg_catalog.pg_type t \
                  join pg_catalog.pg_namespace n on n.oid = t.typnamespace \
                 where n.nspname = $1 \
-                  and t.typtype in ('b', 'd', 'e', 'r') and t.typcategory <> 'A' \
+                  and t.typtype in ('b', 'd', 'e', 'r') \
+                  and not exists (select 1 from pg_catalog.pg_type e where e.typarray = t.oid) \
              ) objects order by name collate \"C\" limit 6",
             &[&schema],
         )
