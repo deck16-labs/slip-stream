@@ -1,6 +1,7 @@
 //! Destinations: where a stream's changes are written.
 
 pub mod jsonl;
+pub mod postgres;
 
 use std::future::Future;
 use std::time::SystemTime;
