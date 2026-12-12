@@ -28,6 +28,11 @@ pub struct PgServer {
     /// The wrapper's stdin; dropping it stops the server.
     stdin: Option<ChildStdin>,
     wrapper: Child,
+    /// The `postgres` arguments after `-D`, reused by `restart_immediately`.
+    args: Vec<String>,
+    /// The server started by `restart_immediately`, stopped before the
+    /// wrapper deletes the folder.
+    restarted: Option<Child>,
 }
 
 impl PgServer {
@@ -62,22 +67,29 @@ impl PgServer {
         }
 
         let port = free_port();
+        let mut args: Vec<String> = ["-p", &port.to_string(), "-k"]
+            .into_iter()
+            .map(String::from)
+            .chain([dir.display().to_string()])
+            .collect();
+        for setting in [
+            "listen_addresses=127.0.0.1",
+            "wal_level=logical",
+            "max_replication_slots=64",
+            "max_wal_senders=64",
+            "wal_sender_timeout=6s",
+        ] {
+            args.extend(["-c".to_string(), setting.to_string()]);
+        }
+        for (key, value) in settings {
+            args.extend(["-c".to_string(), format!("{key}={value}")]);
+        }
         let mut command = Command::new("sh");
         command
             .args(["-c", WRAPPER])
             .arg(&bin)
             .arg(&dir)
-            .args(["-p", &port.to_string()])
-            .arg("-k")
-            .arg(&dir)
-            .args(["-c", "listen_addresses=127.0.0.1"])
-            .args(["-c", "wal_level=logical"])
-            .args(["-c", "max_replication_slots=64"])
-            .args(["-c", "max_wal_senders=64"])
-            .args(["-c", "wal_sender_timeout=6s"]);
-        for (key, value) in settings {
-            command.args(["-c", &format!("{key}={value}")]);
-        }
+            .args(&args);
         let mut wrapper = command
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -92,6 +104,8 @@ impl PgServer {
             bin,
             stdin,
             wrapper,
+            args,
+            restarted: None,
         };
 
         let mut admin = server.wait_until_ready();
@@ -104,6 +118,45 @@ impl PgServer {
             .get(0);
         server.version_num = version.parse().unwrap();
         server
+    }
+
+    /// Stops the server in immediate mode (SIGQUIT, as in a crash), then
+    /// starts it again on the same port with the same arguments, as this
+    /// test's own child, and waits until it accepts connections.
+    pub fn restart_immediately(&mut self) {
+        let pid_file = self.dir.join("data/postmaster.pid");
+        let pid = fs::read_to_string(&pid_file)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .trim()
+            .to_string();
+        let status = Command::new("kill").args(["-QUIT", &pid]).status().unwrap();
+        assert!(status.success(), "kill -QUIT {pid} failed");
+        let deadline = Instant::now() + READY_TIMEOUT;
+        while pid_file.exists() {
+            assert!(Instant::now() < deadline, "Postgres did not stop");
+            thread::sleep(Duration::from_millis(20));
+        }
+        if let Some(mut old) = self.restarted.take() {
+            let _ = old.wait();
+        }
+        let log = fs::OpenOptions::new()
+            .append(true)
+            .open(self.dir.join("log"))
+            .unwrap();
+        let child = Command::new(self.bin.join("postgres"))
+            .arg("-D")
+            .arg(self.dir.join("data"))
+            .args(&self.args)
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        self.restarted = Some(child);
+        self.wait_until_ready();
     }
 
     /// Superuser `postgres` over the Unix socket, database `slip`.
@@ -162,6 +215,12 @@ impl PgServer {
 
 impl Drop for PgServer {
     fn drop(&mut self) {
+        if let Some(mut child) = self.restarted.take() {
+            let _ = Command::new("kill")
+                .args(["-INT", &child.id().to_string()])
+                .status();
+            let _ = child.wait();
+        }
         drop(self.stdin.take());
         let _ = self.wrapper.wait();
     }

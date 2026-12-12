@@ -5,10 +5,12 @@
 mod support;
 
 use std::process::Output;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
+use support::copy::{copy_rows, progress, source_rows, wait_rows};
 use support::pg::{PG_PASSWORD, PgServer, free_port};
-use support::stream::{Slot, StreamFixture, dest_url};
+use support::stream::{Slot, StreamFixture, confirmed_flush_lsn, dest_url, wait_slot_inactive};
 use support::*;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -288,4 +290,296 @@ fn a_latin1_destination_is_d10() {
             at(server, "postgres", "d10")
         )
     );
+}
+
+// ---- the checks against an existing copy (D11 to D18) ----
+
+/// The usual source of an existing-copy test: table, publication, and slot
+/// `name`, schema `name` in the destination.
+fn simple(server: &PgServer, name: &str) -> (StreamFixture, Slot) {
+    with_source(server, name, name)
+}
+
+/// Inserts one row, runs until the copy holds it, and stops cleanly.
+fn copy_made(f: &StreamFixture, server: &PgServer, table: &str) {
+    server
+        .admin()
+        .batch_execute(&format!("insert into public.{table} values (1, 'one')"))
+        .unwrap();
+    let run = f.spawn();
+    wait_copy(server, table, table);
+    let out = run.stop();
+    assert_no_secrets(&out);
+    assert_eq!(out.status.code(), Some(0), "{:?}", out.stderr);
+    wait_slot_inactive(server, table);
+}
+
+/// Waits until the copy `schema.copy` equals the source table `public.{table}`.
+fn wait_copy(server: &PgServer, schema: &str, table: &str) {
+    let deadline = Instant::now() + TIMEOUT;
+    while progress(server, schema).is_none() {
+        assert!(Instant::now() < deadline, "no copy in {schema}");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let expected = source_rows(server, &format!("public.{table}"), "id, note");
+    wait_rows(
+        || {
+            copy_rows(
+                server,
+                "slip_dest",
+                &format!("{schema}.{table}"),
+                "id, note",
+            )
+        },
+        &expected,
+        TIMEOUT,
+    );
+}
+
+/// The start-over text for copy `name` in schema `name` with slot `slot`.
+/// The error line and what follows it: stderr starts with progress lines.
+fn error_of(stderr: &str) -> String {
+    let at = if stderr.starts_with("error: ") {
+        0
+    } else {
+        stderr
+            .find("\nerror: ")
+            .map(|i| i + 1)
+            .unwrap_or_else(|| panic!("{stderr}"))
+    };
+    stderr[at..].to_string()
+}
+
+fn start_over(name: &str, slot: &str) -> String {
+    format!(
+        "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS {name}.{name}, {name}._slip_stream_progress, {name}._slip_stream_confirmed;\n  and on the source:\n    SELECT pg_drop_replication_slot('{slot}');\n    SELECT pg_create_logical_replication_slot('{slot}', 'pgoutput');\n"
+    )
+}
+
+#[test]
+fn a_copy_of_another_stream_is_d11() {
+    let server = PgServer::shared();
+    let (f, _slot_a) = simple(server, "d11");
+    // the copy is made with slot d11_a, then the fixture names slot d11_b
+    let _a = Slot::logical(server, "d11_a");
+    let _b = Slot::logical(server, "d11_b");
+    let mut f = f;
+    f.replace("slot = \"d11\"", "slot = \"d11_a\"");
+    copy_made(&f, server, "d11");
+    wait_slot_inactive(server, "d11_a");
+    f.replace("slot = \"d11_a\"", "slot = \"d11_b\"");
+    let stderr = error_of(&failed(&f.run_binary(TIMEOUT)));
+    assert_eq!(
+        stderr,
+        "error: d11._slip_stream_progress was written for slot d11_a, but the source has slot d11_b\n"
+    );
+}
+
+#[test]
+fn another_timeline_is_d12() {
+    let server = PgServer::shared();
+    let (f, _slot) = simple(server, "d12");
+    copy_made(&f, server, "d12");
+    setup_dest(
+        server,
+        "update d12._slip_stream_progress set source_timeline = 2",
+    );
+    let stderr = error_of(&failed(&f.run_binary(TIMEOUT)));
+    assert_eq!(
+        stderr,
+        format!(
+            "error: the source is on timeline 1, but the copy in schema d12 was written on timeline 2: the source failed over or was restored, and the copy may hold changes the source no longer has.{}",
+            start_over("d12", "d12")
+        )
+    );
+}
+
+#[test]
+fn a_source_behind_the_copy_is_d13() {
+    let server = PgServer::shared();
+    let (f, _slot) = simple(server, "d13");
+    copy_made(&f, server, "d13");
+    setup_dest(
+        server,
+        "update d13._slip_stream_progress set position = 'FFFF/0'",
+    );
+    let stderr = error_of(&failed(&f.run_binary(TIMEOUT)));
+    let head = stderr
+        .strip_prefix("error: the source's WAL ends at ")
+        .and_then(|rest| rest.split_once(", ").map(|(head, _)| head))
+        .unwrap_or_else(|| panic!("{stderr}"));
+    head.parse::<slip_stream::position::Position>().unwrap();
+    assert_eq!(
+        stderr,
+        format!(
+            "error: the source's WAL ends at {head}, before the copy's position FFFF/0 in schema d13: the source has lost changes the copy holds, for example in a restore.{}",
+            start_over("d13", "d13")
+        )
+    );
+}
+
+#[test]
+fn a_slot_past_the_copy_is_d14() {
+    let server = PgServer::shared();
+    let (f, _slot) = simple(server, "d14");
+    copy_made(&f, server, "d14");
+    let position = progress(server, "d14").unwrap().position.unwrap();
+    server
+        .admin()
+        .batch_execute("insert into public.d14 values (2, 'two')")
+        .unwrap();
+    server
+        .admin()
+        .batch_execute("select pg_replication_slot_advance('d14', pg_current_wal_flush_lsn())")
+        .unwrap();
+    let confirmed = confirmed_flush_lsn(server, "d14");
+    let stderr = error_of(&failed(&f.run_binary(TIMEOUT)));
+    assert_eq!(
+        stderr,
+        format!(
+            "error: the source's slot has confirmed position {confirmed}, past the copy's position {position} in schema d14: the changes in between are missing from the copy.{}",
+            start_over("d14", "d14")
+        )
+    );
+}
+
+#[test]
+fn a_replaced_slot_is_d15() {
+    let server = PgServer::shared();
+    let (f, _slot) = simple(server, "d15");
+    copy_made(&f, server, "d15");
+    let mut admin = server.admin();
+    admin
+        .batch_execute(
+            "create table public.d15_other (x int); insert into public.d15_other values (1)",
+        )
+        .unwrap();
+    let fake: String = admin
+        .query_one("select pg_current_wal_flush_lsn()::text", &[])
+        .unwrap()
+        .get(0);
+    setup_dest(
+        server,
+        &format!(
+            "delete from d15._slip_stream_confirmed;
+             update d15._slip_stream_progress set slot_start = '0/1', position = '{fake}'"
+        ),
+    );
+    let confirmed = confirmed_flush_lsn(server, "d15");
+    let fake: slip_stream::position::Position = fake.parse().unwrap();
+    let stderr = error_of(&failed(&f.run_binary(TIMEOUT)));
+    assert_eq!(
+        stderr,
+        format!(
+            "error: the source's slot has confirmed position {confirmed}, behind the copy's position {fake} in schema d15, at a position slip-stream never confirmed: the slot was most likely replaced, and continuing could skip changes.{}",
+            start_over("d15", "d15")
+        )
+    );
+}
+
+#[test]
+fn a_dropped_copy_is_d16() {
+    let server = PgServer::shared();
+    let (f, _slot) = simple(server, "d16");
+    copy_made(&f, server, "d16");
+    setup_dest(server, "drop table d16.d16");
+    let stderr = error_of(&failed(&f.run_binary(TIMEOUT)));
+    assert_eq!(
+        stderr,
+        format!(
+            "error: schema d16 has _slip_stream_progress, but the copy d16.d16 is gone: someone dropped it.{}",
+            start_over("d16", "d16")
+        )
+    );
+}
+
+#[test]
+fn a_changed_copy_is_d17() {
+    let server = PgServer::shared();
+    let (f, _slot) = simple(server, "d17");
+    copy_made(&f, server, "d17");
+    setup_dest(server, "alter table d17.d17 alter column id type integer");
+    let stderr = error_of(&failed(&f.run_binary(TIMEOUT)));
+    assert_eq!(
+        stderr,
+        format!(
+            "error: the copy d17.d17 does not match the source table public.d17: column id is integer in the copy but bigint in the source.{}",
+            start_over("d17", "d17")
+        )
+    );
+}
+
+#[test]
+fn a_column_added_while_running_is_d18() {
+    let server = PgServer::shared();
+    let (f, _slot) = simple(server, "d18");
+    server
+        .admin()
+        .batch_execute("insert into public.d18 values (1, 'one')")
+        .unwrap();
+    let run = f.spawn();
+    wait_copy(server, "d18", "d18");
+    server
+        .admin()
+        .batch_execute(
+            "alter table public.d18 add column extra int; insert into public.d18 values (2, 'two', 5)",
+        )
+        .unwrap();
+    let out = run.wait(TIMEOUT);
+    let stderr = error_of(&failed(&out));
+    assert_eq!(
+        stderr,
+        format!(
+            "error: the source table public.d18 changed while slip-stream was running: the source has column extra, which the copy does not. slip-stream follows column changes from slice 4.7.{}",
+            start_over("d18", "d18")
+        )
+    );
+    let rows = copy_rows(server, "slip_dest", "d18.d18", "id");
+    assert!(!rows.contains_key("2"), "{rows:?}");
+}
+
+#[test]
+fn a_source_restarted_in_immediate_mode_resumes_without_a_false_d15() {
+    let mut server = PgServer::start(&[], &[]);
+    server
+        .admin()
+        .batch_execute(
+            "create table public.r (id bigint primary key, note text);
+             alter table public.r replica identity full;
+             create publication r for table public.r;",
+        )
+        .unwrap();
+    let _slot = Slot::logical(&server, "r");
+    let f = StreamFixture::postgres(&server, "public.r", "r", "r", "r");
+    server.admin().batch_execute("checkpoint").unwrap();
+    server
+        .admin()
+        .batch_execute("insert into public.r values (1, 'a'), (2, 'b'), (3, 'c')")
+        .unwrap();
+    let run = f.spawn();
+    wait_copy(&server, "r", "r");
+    let out = run.stop();
+    assert_eq!(out.status.code(), Some(0), "{:?}", out.stderr);
+    wait_slot_inactive(&server, "r");
+    eprintln!(
+        "slot before the crash: {}",
+        confirmed_flush_lsn(&server, "r")
+    );
+    server.restart_immediately();
+    eprintln!(
+        "slot after the crash: {}",
+        confirmed_flush_lsn(&server, "r")
+    );
+    server
+        .admin()
+        .batch_execute("insert into public.r values (4, 'd'), (5, 'e'), (6, 'f')")
+        .unwrap();
+    let run = f.spawn();
+    wait_copy(&server, "r", "r");
+    let out = run.stop();
+    assert_no_secrets(&out);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("error:"), "{stderr}");
+    assert_eq!(copy_rows(&server, "slip_dest", "r.r", "id").len(), 6);
 }
