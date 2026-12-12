@@ -379,6 +379,31 @@ async fn a_copy_with_no_position_yet_resumes_at_slot_start() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_failure_to_record_the_position_at_open_says_so() {
+    let server = shared();
+    let schema = "apply_record_fails";
+    let (dest, _) = open(server, schema).await;
+    drop(dest);
+    blocking(|| {
+        server
+            .admin_db("slip_dest")
+            .batch_execute(&format!(
+                "alter table {schema}._slip_stream_confirmed \
+                 add constraint refuse check (false) not valid"
+            ))
+            .unwrap();
+    });
+
+    let mut dest = connect(server, schema).await;
+    let error = dest.open(&identity("0/1000"), &shape()).await.unwrap_err();
+    let text = error.to_string();
+    assert!(
+        text.contains(" failed while recording the copy's position: server error: "),
+        "{text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn old_confirmed_positions_are_pruned_at_open() {
     let server = shared();
     let schema = "apply_prune";

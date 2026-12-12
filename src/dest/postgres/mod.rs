@@ -731,7 +731,7 @@ impl PostgresDest {
         position: Position,
         slot: Option<Position>,
     ) -> Result<(), DestError> {
-        const DURING: &str = "while reading the copy's progress";
+        const DURING: &str = "while recording the copy's position";
         let confirmed = self.qualified(CONFIRMED);
         let result = async {
             self.client.batch_execute("BEGIN").await?;
