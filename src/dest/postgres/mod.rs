@@ -715,8 +715,14 @@ impl PostgresDest {
         Ok(())
     }
 
-    /// Records `position` as confirmed and prunes what is a week old.
-    async fn record_and_prune(&self, position: Position) -> Result<(), DestError> {
+    /// Records `position` as confirmed, and refreshes the slot's own
+    /// confirmed position when it is in the table, then prunes what is a
+    /// week old: a position the slot may hold must outlive the prune.
+    async fn record_and_prune(
+        &self,
+        position: Position,
+        slot: Option<Position>,
+    ) -> Result<(), DestError> {
         const DURING: &str = "while reading the copy's progress";
         let confirmed = self.qualified(CONFIRMED);
         let result = async {
@@ -725,11 +731,23 @@ impl PostgresDest {
                 .execute(
                     &format!(
                         "INSERT INTO {confirmed} (position, recorded_at) \
-                         VALUES ($1::text::pg_lsn, now()) ON CONFLICT (position) DO NOTHING"
+                         VALUES ($1::text::pg_lsn, now()) \
+                         ON CONFLICT (position) DO UPDATE SET recorded_at = excluded.recorded_at"
                     ),
                     &[&position.to_string()],
                 )
                 .await?;
+            if let Some(slot) = slot {
+                self.client
+                    .execute(
+                        &format!(
+                            "UPDATE {confirmed} SET recorded_at = now() \
+                             WHERE position = $1::text::pg_lsn"
+                        ),
+                        &[&slot.to_string()],
+                    )
+                    .await?;
+            }
             self.client
                 .execute(
                     &format!(
@@ -815,15 +833,15 @@ impl Destination for PostgresDest {
                     start_over: Box::new(start_over),
                 });
             }
-            let missing = |name: &str| DestError::CopyMissing {
-                missing: format!("{}.{name}", self.schema),
+            let missing = |what: String| DestError::CopyMissing {
+                missing: what,
                 start_over: Box::new(start_over.clone()),
             };
             if !self.tables.copy {
-                return Err(missing(&self.copy));
+                return Err(missing(format!("the copy {}.{}", self.schema, self.copy)));
             }
             if !self.tables.confirmed {
-                return Err(missing(CONFIRMED));
+                return Err(missing(format!("{}.{CONFIRMED}", self.schema)));
             }
             let (copy_columns, copy_key) = self.read_copy().await?;
             if let Some(difference) = first_difference(&copy_columns, &copy_key, &columns, &key) {
@@ -836,7 +854,8 @@ impl Destination for PostgresDest {
             let position = row.position.unwrap_or(row.slot_start);
             self.check_slot(identity, &row, position, &start_over)
                 .await?;
-            self.record_and_prune(position).await?;
+            let slot = (identity.confirmed != position).then_some(identity.confirmed);
+            self.record_and_prune(position, slot).await?;
             eprintln!("info: found the copy {}.{}", self.schema, self.copy);
             held = Marker {
                 position: row.position,
@@ -961,7 +980,8 @@ impl Destination for PostgresDest {
                 .execute(
                     &format!(
                         "INSERT INTO {} (position, recorded_at) \
-                         VALUES ($1::text::pg_lsn, now()) ON CONFLICT (position) DO NOTHING",
+                         VALUES ($1::text::pg_lsn, now()) \
+                         ON CONFLICT (position) DO UPDATE SET recorded_at = excluded.recorded_at",
                         self.qualified(CONFIRMED)
                     ),
                     &[&position.to_string()],

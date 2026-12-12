@@ -457,3 +457,64 @@ async fn a_table_of_only_key_columns_takes_upserts_and_deletes() {
     let want: Rows = [("1".to_string(), vec![Some("1".into()), Some("x".into())])].into();
     assert_eq!(got, want);
 }
+
+/// Seeds `_slip_stream_confirmed` with `position` recorded eight days ago.
+fn record_old(server: &PgServer, schema: &str, position: &str) {
+    blocking(|| {
+        server
+            .admin_db("slip_dest")
+            .batch_execute(&format!(
+                "insert into {schema}._slip_stream_confirmed values \
+                 ('{position}', now() - interval '8 days')"
+            ))
+            .unwrap();
+    });
+}
+
+fn fresh(server: &PgServer, schema: &str, position: &str) -> bool {
+    blocking(|| {
+        server
+            .admin_db("slip_dest")
+            .query_one(
+                &format!(
+                    "select recorded_at > now() - interval '1 day' \
+                     from {schema}._slip_stream_confirmed where position = $1::text::pg_lsn"
+                ),
+                &[&position],
+            )
+            .unwrap()
+            .get(0)
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reopening_after_a_week_keeps_the_copys_position_recorded() {
+    let server = shared();
+    let schema = "apply_week";
+    let (mut dest, _) = open(server, schema).await;
+    transaction(&mut dest, &[up(1, "a")], "0/2000").await;
+    dest.flush(false).await.unwrap();
+    drop(dest);
+    record_old(server, schema, "0/2000");
+
+    let (_dest, held) = open(server, schema).await;
+    assert_eq!(held, Some(pos("0/2000")));
+    assert_eq!(recorded(server, schema), ["0/2000"]);
+    assert!(fresh(server, schema, "0/2000"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_recorded_slot_position_behind_the_copy_survives_open() {
+    let server = shared();
+    let schema = "apply_week_slot";
+    let (mut dest, _) = open(server, schema).await;
+    transaction(&mut dest, &[up(1, "a")], "0/3000").await;
+    dest.flush(false).await.unwrap();
+    drop(dest);
+    record_old(server, schema, "0/2000");
+
+    let (_dest, held) = open_with(server, schema, "0/2000", &shape()).await;
+    assert_eq!(held, Some(pos("0/3000")));
+    assert_eq!(recorded(server, schema), ["0/2000", "0/3000"]);
+    assert!(fresh(server, schema, "0/2000"));
+}
