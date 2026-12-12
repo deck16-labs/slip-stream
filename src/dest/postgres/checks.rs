@@ -39,47 +39,47 @@ impl fmt::Display for StartOver {
 #[derive(Debug)]
 pub enum DestError {
     CannotConnect {
-        at: Endpoint,
+        at: Box<Endpoint>,
         reason: String,
     },
     LoginRejected {
-        at: Endpoint,
+        at: Box<Endpoint>,
         reason: String,
     },
     ServerTooOld {
-        at: Endpoint,
+        at: Box<Endpoint>,
         version: String,
     },
     ReadOnly {
-        at: Endpoint,
+        at: Box<Endpoint>,
         standby: bool,
     },
     Locked {
-        at: Endpoint,
+        at: Box<Endpoint>,
         schema: String,
     },
     CannotCreateSchema {
-        at: Endpoint,
+        at: Box<Endpoint>,
         schema: String,
     },
     SchemaNotOurs {
-        at: Endpoint,
+        at: Box<Endpoint>,
         schema: String,
         objects: Vec<String>,
         more: bool,
     },
     MissingPrivileges {
-        at: Endpoint,
+        at: Box<Endpoint>,
         schema: String,
         missing: Vec<String>,
         schema_grant: bool,
         table_grant: bool,
     },
     SameDatabase {
-        at: Endpoint,
+        at: Box<Endpoint>,
     },
     Encoding {
-        at: Endpoint,
+        at: Box<Endpoint>,
         source: String,
         destination: String,
     },
@@ -92,43 +92,43 @@ pub enum DestError {
     Timeline {
         recorded: u32,
         source: u32,
-        start_over: StartOver,
+        start_over: Box<StartOver>,
     },
     SourceBehind {
         head: Position,
         position: Position,
-        start_over: StartOver,
+        start_over: Box<StartOver>,
     },
     SlotPastCopy {
         confirmed: Position,
         position: Position,
-        start_over: StartOver,
+        start_over: Box<StartOver>,
     },
     SlotReplaced {
         confirmed: Position,
         position: Position,
-        start_over: StartOver,
+        start_over: Box<StartOver>,
     },
     CopyMissing {
         missing: String,
-        start_over: StartOver,
+        start_over: Box<StartOver>,
     },
     CopyDiffers {
         table: String,
         difference: String,
-        start_over: StartOver,
+        start_over: Box<StartOver>,
     },
     ColumnsChanged {
         table: String,
         difference: String,
-        start_over: StartOver,
+        start_over: Box<StartOver>,
     },
     ProgressUnreadable {
         detail: String,
-        start_over: StartOver,
+        start_over: Box<StartOver>,
     },
     Failed {
-        at: Endpoint,
+        at: Box<Endpoint>,
         during: &'static str,
         reason: String,
     },
@@ -303,12 +303,10 @@ impl fmt::Display for DestError {
 impl std::error::Error for DestError {}
 
 /// D3: the destination must run Postgres 14 or later.
-// the error is large but returned once, at startup
-#[allow(clippy::result_large_err)]
 pub fn check_version(version_num: u32, at: &Endpoint, version: &str) -> Result<(), DestError> {
     if version_num < 140000 {
         return Err(DestError::ServerTooOld {
-            at: at.clone(),
+            at: Box::new(at.clone()),
             version: version.to_string(),
         });
     }
@@ -318,7 +316,6 @@ pub fn check_version(version_num: u32, at: &Endpoint, version: &str) -> Result<(
 /// D9: the destination is not the source's own database (a clone has the same
 /// system identifier but another start time). D10: its encoding can hold
 /// whatever the source's can.
-#[allow(clippy::result_large_err)]
 pub fn compare_servers(
     source: &ServerInstance,
     dest: &ServerInstance,
@@ -328,11 +325,13 @@ pub fn compare_servers(
         && source.started_at == dest.started_at
         && source.database == dest.database
     {
-        return Err(DestError::SameDatabase { at: at.clone() });
+        return Err(DestError::SameDatabase {
+            at: Box::new(at.clone()),
+        });
     }
     if dest.encoding != "UTF8" && dest.encoding != source.encoding {
         return Err(DestError::Encoding {
-            at: at.clone(),
+            at: Box::new(at.clone()),
             source: source.encoding.clone(),
             destination: dest.encoding.clone(),
         });
@@ -481,7 +480,7 @@ mod tests {
         let s = |t: &str| t.to_string();
         assert_eq!(
             DestError::CannotConnect {
-                at: at(),
+                at: at().into(),
                 reason: s("timed out")
             }
             .to_string(),
@@ -489,7 +488,7 @@ mod tests {
         );
         assert_eq!(
             DestError::LoginRejected {
-                at: at(),
+                at: at().into(),
                 reason: s("bad password")
             }
             .to_string(),
@@ -497,7 +496,7 @@ mod tests {
         );
         assert_eq!(
             DestError::ServerTooOld {
-                at: at(),
+                at: at().into(),
                 version: s("13.12")
             }
             .to_string(),
@@ -505,7 +504,7 @@ mod tests {
         );
         assert_eq!(
             DestError::ReadOnly {
-                at: at(),
+                at: at().into(),
                 standby: true
             }
             .to_string(),
@@ -513,7 +512,7 @@ mod tests {
         );
         assert_eq!(
             DestError::ReadOnly {
-                at: at(),
+                at: at().into(),
                 standby: false
             }
             .to_string(),
@@ -521,7 +520,7 @@ mod tests {
         );
         assert_eq!(
             DestError::Locked {
-                at: at(),
+                at: at().into(),
                 schema: s("search")
             }
             .to_string(),
@@ -529,7 +528,7 @@ mod tests {
         );
         assert_eq!(
             DestError::CannotCreateSchema {
-                at: at(),
+                at: at().into(),
                 schema: s("search")
             }
             .to_string(),
@@ -537,7 +536,7 @@ mod tests {
         );
         assert_eq!(
             DestError::SchemaNotOurs {
-                at: at(),
+                at: at().into(),
                 schema: s("search"),
                 objects: vec![s("a"), s("b")],
                 more: false
@@ -547,7 +546,7 @@ mod tests {
         );
         assert_eq!(
             DestError::SchemaNotOurs {
-                at: at(),
+                at: at().into(),
                 schema: s("search"),
                 objects: vec![s("a")],
                 more: true
@@ -561,7 +560,7 @@ mod tests {
         let table_grant = "\n  GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA search TO postgres;";
         let d8 = |schema_grant, table_grant| {
             DestError::MissingPrivileges {
-                at: at(),
+                at: at().into(),
                 schema: s("search"),
                 missing: missing.clone(),
                 schema_grant,
@@ -574,12 +573,12 @@ mod tests {
         assert_eq!(d8(false, true), format!("{head}{table_grant}"));
         assert_eq!(d8(true, true), format!("{head}{schema_grant}{table_grant}"));
         assert_eq!(
-            DestError::SameDatabase { at: at() }.to_string(),
+            DestError::SameDatabase { at: at().into() }.to_string(),
             "the destination postgres@db:5432/search is the source database: slip-stream never writes to the source. Use another database for the destination; one on the same server is fine"
         );
         assert_eq!(
             DestError::Encoding {
-                at: at(),
+                at: at().into(),
                 source: s("UTF8"),
                 destination: s("LATIN1")
             }
@@ -600,7 +599,7 @@ mod tests {
             DestError::Timeline {
                 recorded: 1,
                 source: 2,
-                start_over: start_over()
+                start_over: start_over().into()
             }
             .to_string(),
             format!(
@@ -611,7 +610,7 @@ mod tests {
             DestError::SourceBehind {
                 head: Position(0x10),
                 position: Position(0x20),
-                start_over: start_over()
+                start_over: start_over().into()
             }
             .to_string(),
             format!(
@@ -622,7 +621,7 @@ mod tests {
             DestError::SlotPastCopy {
                 confirmed: Position(0x30),
                 position: Position(0x20),
-                start_over: start_over()
+                start_over: start_over().into()
             }
             .to_string(),
             format!(
@@ -633,7 +632,7 @@ mod tests {
             DestError::SlotReplaced {
                 confirmed: Position(0x10),
                 position: Position(0x20),
-                start_over: start_over()
+                start_over: start_over().into()
             }
             .to_string(),
             "the source's slot has confirmed position 0/10, behind the copy's position 0/20 in schema search, at a position slip-stream never confirmed: the slot was most likely replaced, and continuing could skip changes.\n  To start over, in the destination:\n    DROP TABLE IF EXISTS search.orders, search._slip_stream_progress, search._slip_stream_confirmed;\n  and on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');"
@@ -641,7 +640,7 @@ mod tests {
         assert_eq!(
             DestError::CopyMissing {
                 missing: s("the copy search.orders"),
-                start_over: start_over()
+                start_over: start_over().into()
             }
             .to_string(),
             format!(
@@ -651,7 +650,7 @@ mod tests {
         assert_eq!(
             DestError::CopyMissing {
                 missing: s("search._slip_stream_confirmed"),
-                start_over: start_over()
+                start_over: start_over().into()
             }
             .to_string(),
             format!(
@@ -662,7 +661,7 @@ mod tests {
             DestError::CopyDiffers {
                 table: s("public.orders"),
                 difference: s("column 2 is a in the copy but b in the source"),
-                start_over: start_over()
+                start_over: start_over().into()
             }
             .to_string(),
             format!(
@@ -673,7 +672,7 @@ mod tests {
             DestError::ColumnsChanged {
                 table: s("public.orders"),
                 difference: s("the source has column x, which the copy does not"),
-                start_over: start_over()
+                start_over: start_over().into()
             }
             .to_string(),
             format!(
@@ -683,7 +682,7 @@ mod tests {
         assert_eq!(
             DestError::ProgressUnreadable {
                 detail: s("it has 2 rows"),
-                start_over: start_over()
+                start_over: start_over().into()
             }
             .to_string(),
             format!(
@@ -692,7 +691,7 @@ mod tests {
         );
         assert_eq!(
             DestError::Failed {
-                at: at(),
+                at: at().into(),
                 during: "the copy",
                 reason: s("boom")
             }
