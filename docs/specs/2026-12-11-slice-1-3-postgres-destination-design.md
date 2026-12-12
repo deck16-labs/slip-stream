@@ -245,9 +245,11 @@ are covered by the existing 1.1 kinds.
   `IntervalStyle=postgres`, `TimeZone=UTC`, `extra_float_digits=3`,
   `bytea_output=hex`, and `lc_monetary=C`. A value's text form then reads back
   as the same value.
-- The session turns off `statement_timeout` and
-  `idle_in_transaction_session_timeout` for itself, so a long apply is never
-  cut short. Managed providers often set both.
+- The session turns off `statement_timeout`, `lock_timeout`,
+  `idle_in_transaction_session_timeout`, and (on Postgres 17 and later)
+  `transaction_timeout` for itself, so a long apply is never cut short.
+  Managed providers often set them. It also turns off `idle_session_timeout`,
+  so a quiet source never ends the session.
 - A commit must be durable before its position is confirmed. If the
   destination's `synchronous_commit` is `off`, the session turns it back on.
   Any other value is kept.

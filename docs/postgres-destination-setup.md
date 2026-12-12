@@ -159,6 +159,8 @@ other sessions.
 slip-stream also turns off `statement_timeout`, `lock_timeout`,
 `idle_in_transaction_session_timeout`, and (on Postgres 17 and later)
 `transaction_timeout` for its session, so a long apply is never cut short.
+It turns off `idle_session_timeout` too, so a quiet source table never ends
+its session.
 
 ## The config
 

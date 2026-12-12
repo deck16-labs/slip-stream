@@ -412,7 +412,8 @@ fn dt_session(server: &PgServer) -> ::postgres::Client {
     let mut client = server.admin_db("dt");
     client
         .batch_execute(
-            "set statement_timeout = 0; set lock_timeout = 0; set idle_in_transaction_session_timeout = 0",
+            "set statement_timeout = 0; set lock_timeout = 0; set idle_in_transaction_session_timeout = 0; \
+             set idle_session_timeout = 0",
         )
         .unwrap();
     client
@@ -427,6 +428,7 @@ fn database_timeouts_never_cut_an_apply_short() {
         "alter database dt set statement_timeout = '50ms';
          alter database dt set lock_timeout = '50ms';
          alter database dt set idle_in_transaction_session_timeout = '50ms';
+         alter database dt set idle_session_timeout = '100ms';
          alter database dt set synchronous_commit = off",
     );
     let (_slot, f) = simple(server, "timeouts");
@@ -442,6 +444,8 @@ fn database_timeouts_never_cut_an_apply_short() {
         assert!(Instant::now() < deadline, "the copy did not appear");
         thread::sleep(Duration::from_millis(20));
     }
+    // slip-stream's session sits idle, past idle_session_timeout
+    thread::sleep(Duration::from_millis(400));
     locker
         .batch_execute("begin; lock table timeouts.timeouts in share mode")
         .unwrap();

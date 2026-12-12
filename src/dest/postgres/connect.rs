@@ -16,9 +16,9 @@ use crate::config::PostgresConn;
 use crate::pg::{APPLICATION_NAME, Endpoint, OPTIONS, tls_config};
 
 /// What the destination's session adds to the settings both sides pin: a long
-/// apply is never cut short.
-const DEST_OPTIONS: &str =
-    "-c statement_timeout=0 -c lock_timeout=0 -c idle_in_transaction_session_timeout=0";
+/// apply is never cut short, and a quiet source never ends the session.
+const DEST_OPTIONS: &str = "-c statement_timeout=0 -c lock_timeout=0 \
+     -c idle_in_transaction_session_timeout=0 -c idle_session_timeout=0";
 
 /// Opens a session on the destination `conn` names. A host that starts with
 /// `/` is a socket folder, which never uses TLS, as in libpq. The session's
