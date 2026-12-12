@@ -561,15 +561,15 @@ fn a_source_restarted_in_immediate_mode_resumes_without_a_false_d15() {
     let out = run.stop();
     assert_eq!(out.status.code(), Some(0), "{:?}", out.stderr);
     wait_slot_inactive(&server, "r");
-    eprintln!(
-        "slot before the crash: {}",
-        confirmed_flush_lsn(&server, "r")
-    );
+    let before = confirmed_flush_lsn(&server, "r");
+    eprintln!("slot before the crash: {before}");
     server.restart_immediately();
-    eprintln!(
-        "slot after the crash: {}",
-        confirmed_flush_lsn(&server, "r")
-    );
+    let after = confirmed_flush_lsn(&server, "r");
+    eprintln!("slot after the crash: {after}");
+    // the crash must have put the slot behind the copy, or D15 never had a chance to fire
+    let copy = progress(&server, "r").unwrap().position.unwrap();
+    assert!(after < before, "slot {after} not behind {before}");
+    assert!(after < copy, "slot {after} not behind the copy {copy}");
     server
         .admin()
         .batch_execute("insert into public.r values (4, 'd'), (5, 'e'), (6, 'f')")
