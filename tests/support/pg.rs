@@ -43,7 +43,9 @@ impl PgServer {
     }
 
     /// A dedicated server, stopped when dropped. `initdb_args` go to
-    /// `initdb`; `settings` are `-c key=value` server settings.
+    /// `initdb`; `settings` are `-c key=value` server settings. The cluster
+    /// is UTF8 with the C locale unless `initdb_args` choose an encoding or
+    /// a locale.
     pub fn start(initdb_args: &[&str], settings: &[(&str, &str)]) -> PgServer {
         let bin = bindir();
         let dir = tempfile::tempdir().unwrap().keep();
@@ -54,6 +56,7 @@ impl PgServer {
             .args(["-U", "postgres", "--auth-local=trust"])
             .arg("--auth-host=scram-sha-256")
             .arg(format!("--pwfile={}", dir.join("pw").display()))
+            .args(default_encoding(initdb_args))
             .args(initdb_args)
             .output()
             .unwrap();
@@ -223,6 +226,22 @@ impl Drop for PgServer {
         }
         drop(self.stdin.take());
         let _ = self.wrapper.wait();
+    }
+}
+
+/// `initdb`'s encoding and locale, unless `initdb_args` choose either. Without
+/// them, initdb takes both from the environment, and a machine with no UTF-8
+/// locale (such as the test containers) gets a SQL_ASCII cluster, which
+/// cannot store most non-ASCII text.
+fn default_encoding(initdb_args: &[&str]) -> &'static [&'static str] {
+    const CHOOSERS: &[&str] = &["-E", "--encoding", "--locale", "--no-locale", "--lc-"];
+    let chosen = initdb_args
+        .iter()
+        .any(|arg| CHOOSERS.iter().any(|prefix| arg.starts_with(prefix)));
+    if chosen {
+        &[]
+    } else {
+        &["--encoding=UTF8", "--no-locale"]
     }
 }
 
