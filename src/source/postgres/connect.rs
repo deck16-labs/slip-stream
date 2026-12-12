@@ -1,14 +1,13 @@
 //! The replication connection: the client's settings, built from ours, and
 //! what a failure to connect means.
 
-use std::fmt;
 use std::time::Duration;
 
 use pgwire_replication::config::SslMode as WireMode;
 use pgwire_replication::{Lsn, PgWireError, ReplicationConfig, TlsConfig};
 
 use super::checks::CheckError;
-use crate::config::{PostgresConn, PostgresSourceConfig, RootCert, SslMode, Tls};
+use crate::config::{PostgresSourceConfig, RootCert, SslMode, Tls};
 
 /// Session settings pinned so the text form of values never depends on the
 /// server's defaults.
@@ -16,35 +15,7 @@ const OPTIONS: &str = "-c DateStyle=ISO -c IntervalStyle=postgres -c TimeZone=UT
 const APPLICATION_NAME: &str = "slip-stream";
 const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Who and where a connection goes, as messages show it. Holds no secret.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Endpoint {
-    pub user: String,
-    pub host: String,
-    pub port: u16,
-    pub database: String,
-}
-
-impl From<&PostgresConn> for Endpoint {
-    fn from(conn: &PostgresConn) -> Endpoint {
-        Endpoint {
-            user: conn.user.clone(),
-            host: conn.host.clone(),
-            port: conn.port,
-            database: conn.database.clone(),
-        }
-    }
-}
-
-impl fmt::Display for Endpoint {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}@{}:{}/{}",
-            self.user, self.host, self.port, self.database
-        )
-    }
-}
+pub use crate::pg::Endpoint;
 
 /// The client's settings for `source`. The result holds the password and
 /// derives `Debug`: never format it.
@@ -170,7 +141,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::config::{Secret, SecretFrom, TableName};
+    use crate::config::{PostgresConn, Secret, SecretFrom, TableName};
 
     fn source(host: &str, tls: Tls) -> PostgresSourceConfig {
         PostgresSourceConfig {
