@@ -33,7 +33,7 @@ fn run_prints_the_pipeline_it_loaded() {
         f.expand(concat!(
             "loaded {dir}/pipeline.toml\n",
             "  source       app     postgres  replicator@db.internal:5432/app    password from $APP_PG_PASSWORD  sslmode prefer\n",
-            "  destination  search  postgres  search@pg.example.com:5432/search  from $SEARCH_DATABASE_URL       sslmode require\n",
+            "  destination  search  postgres  search@pg.example.com:5432/search  from $SEARCH_DATABASE_URL       sslmode require  schema search\n",
             "  table        public.orders  publication slip_stream  slot slip_stream_app\n",
             "  state dir    {dir}/state\n",
             "  models       2 in {dir}/models: customers, orders\n",

@@ -14,7 +14,11 @@ pub fn render(pipeline: &Pipeline) -> String {
         SourceKind::Postgres(source) => postgres_row(&pipeline.source.name, &source.conn),
     };
     let destination = match &pipeline.destination.kind {
-        DestinationKind::Postgres(conn) => postgres_row(&pipeline.destination.name, conn),
+        DestinationKind::Postgres(dest) => {
+            let mut row = postgres_row(&pipeline.destination.name, &dest.conn);
+            row[4] = format!("{}  schema {}", row[4], dest.schema);
+            row
+        }
         DestinationKind::Jsonl { path } => [
             pipeline.destination.name.clone(),
             "jsonl".into(),
@@ -91,7 +95,8 @@ fn postgres_row(name: &str, conn: &PostgresConn) -> Row {
 mod tests {
     use super::*;
     use crate::config::{
-        Destination, Model, PostgresSourceConfig, Source, SslMode, TableName, Tls,
+        Destination, Model, PostgresDestConfig, PostgresSourceConfig, Source, SslMode, TableName,
+        Tls,
     };
 
     fn sample(destination: Destination, source_secret: SecretFrom) -> Pipeline {
@@ -134,18 +139,21 @@ mod tests {
     fn renders_the_spec_example() {
         let search = Destination {
             name: "search".into(),
-            kind: DestinationKind::Postgres(PostgresConn {
-                user: "search".into(),
-                host: "pg.example.com".into(),
-                port: 5432,
-                database: "search".into(),
-                password: None,
-                tls: Tls {
-                    mode: SslMode::Require,
-                    root_cert: None,
+            kind: DestinationKind::Postgres(PostgresDestConfig {
+                conn: PostgresConn {
+                    user: "search".into(),
+                    host: "pg.example.com".into(),
+                    port: 5432,
+                    database: "search".into(),
+                    password: None,
+                    tls: Tls {
+                        mode: SslMode::Require,
+                        root_cert: None,
+                    },
+                    application_name: None,
+                    secret_from: SecretFrom::UrlEnv("SEARCH_DATABASE_URL".into()),
                 },
-                application_name: None,
-                secret_from: SecretFrom::UrlEnv("SEARCH_DATABASE_URL".into()),
+                schema: "search".into(),
             }),
         };
         assert_eq!(
@@ -156,7 +164,7 @@ mod tests {
             concat!(
                 "loaded /srv/slip/pipeline.toml\n",
                 "  source       app     postgres  replicator@db.internal:5432/app    password from $APP_PG_PASSWORD  sslmode prefer\n",
-                "  destination  search  postgres  search@pg.example.com:5432/search  from $SEARCH_DATABASE_URL       sslmode require\n",
+                "  destination  search  postgres  search@pg.example.com:5432/search  from $SEARCH_DATABASE_URL       sslmode require  schema search\n",
                 "  table        public.orders  publication slip_stream  slot slip_stream_app\n",
                 "  state dir    /srv/slip/state\n",
                 "  models       3 in /srv/slip/models: customers, order_lines, orders\n",

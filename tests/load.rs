@@ -46,18 +46,21 @@ fn the_valid_fixture_loads() {
         p.destination,
         Destination {
             name: "search".into(),
-            kind: DestinationKind::Postgres(PostgresConn {
-                user: "search".into(),
-                host: "pg.example.com".into(),
-                port: 5432,
-                database: "search".into(),
-                password: Some(Secret::new("pw-dst-91c2".into())),
-                tls: Tls {
-                    mode: SslMode::Require,
-                    root_cert: None,
+            kind: DestinationKind::Postgres(PostgresDestConfig {
+                conn: PostgresConn {
+                    user: "search".into(),
+                    host: "pg.example.com".into(),
+                    port: 5432,
+                    database: "search".into(),
+                    password: Some(Secret::new("pw-dst-91c2".into())),
+                    tls: Tls {
+                        mode: SslMode::Require,
+                        root_cert: None,
+                    },
+                    application_name: None,
+                    secret_from: SecretFrom::UrlEnv("SEARCH_DATABASE_URL".into()),
                 },
-                application_name: None,
-                secret_from: SecretFrom::UrlEnv("SEARCH_DATABASE_URL".into()),
+                schema: "search".into(),
             })
         }
     );
@@ -65,6 +68,17 @@ fn the_valid_fixture_loads() {
         p.models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
         ["customers", "orders"]
     );
+}
+
+#[test]
+fn a_slip_stream_table_name_is_fine_with_a_jsonl_destination() {
+    let mut f = Fixture::valid();
+    f.replace("\"public.orders\"", "\"public._slip_stream_orders\"");
+    f.replace(
+        "kind    = \"postgres\"\nurl_env = \"SEARCH_DATABASE_URL\"\nschema  = \"search\"\n",
+        "kind    = \"jsonl\"\npath    = \"out.jsonl\"\n",
+    );
+    assert!(f.load().is_ok());
 }
 
 #[test]
@@ -137,7 +151,7 @@ fn inline_and_dotted_sections_load_like_headers() {
     f.set_config(concat!(
         "state_dir = \"./state\"\nmodels_dir = \"./models\"\n",
         "source = { app = { kind = \"postgres\", host = \"db.internal\", port = 5432, database = \"app\", user = \"replicator\", password_env = \"APP_PG_PASSWORD\", table = \"public.orders\", publication = \"slip_stream\", slot = \"slip_stream_app\" } }\n",
-        "destination.search.kind = \"postgres\"\ndestination.search.url_env = \"SEARCH_DATABASE_URL\"\n",
+        "destination.search.kind = \"postgres\"\ndestination.search.url_env = \"SEARCH_DATABASE_URL\"\ndestination.search.schema = \"search\"\n",
     ));
     let expected = Fixture::valid().load().unwrap();
     let p = f.load().unwrap();

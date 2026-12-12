@@ -981,7 +981,7 @@ fn a_postgres_destination_is_refused_after_the_summary() {
     );
     f.replace(
         &jsonl,
-        "kind = \"postgres\"\nurl_env = \"SLIP_TEST_DEST_URL\"\n",
+        "kind = \"postgres\"\nurl_env = \"SLIP_TEST_DEST_URL\"\nschema = \"e2e_pgdest\"\n",
     );
     f.set_env("SLIP_TEST_DEST_URL", DEST_URL);
     let out = f.run_binary(TIMEOUT);

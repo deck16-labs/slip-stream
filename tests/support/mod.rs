@@ -37,6 +37,7 @@ slot         = "slip_stream_app"
 [destination.search]
 kind    = "postgres"
 url_env = "SEARCH_DATABASE_URL"
+schema  = "search"
 "#;
 
 /// Lines 4 to 14 of `VALID_CONFIG`.
@@ -53,10 +54,11 @@ slot         = "slip_stream_app"
 
 "#;
 
-/// Lines 15 to 17 of `VALID_CONFIG`.
+/// Lines 15 to 18 of `VALID_CONFIG`.
 pub const DESTINATION_BLOCK: &str = r#"[destination.search]
 kind    = "postgres"
 url_env = "SEARCH_DATABASE_URL"
+schema  = "search"
 "#;
 
 /// A pipeline folder in a tempdir, with the environment it loads with.

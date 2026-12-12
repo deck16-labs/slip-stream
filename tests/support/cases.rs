@@ -15,6 +15,36 @@ pub struct Case {
 pub fn cases() -> Vec<Case> {
     vec![
         Case {
+            name: "invalid schema",
+            setup: |f| f.replace("schema  = \"search\"", "schema  = \"Search\""),
+            expect: "line 18: `schema` in [destination.search] is not a valid schema name: use a lowercase letter, then lowercase letters, digits, or underscores, at most 63 characters, not starting with `pg_`",
+        },
+        Case {
+            name: "pg_ schema",
+            setup: |f| f.replace("schema  = \"search\"", "schema  = \"pg_search\""),
+            expect: "line 18: `schema` in [destination.search] is not a valid schema name: use a lowercase letter, then lowercase letters, digits, or underscores, at most 63 characters, not starting with `pg_`",
+        },
+        Case {
+            name: "missing schema",
+            setup: |f| f.replace("schema  = \"search\"\n", ""),
+            expect: "line 15: [destination.search] is missing required key `schema`",
+        },
+        Case {
+            name: "schema on a jsonl destination",
+            setup: |f| {
+                f.replace(
+                    "kind    = \"postgres\"\nurl_env = \"SEARCH_DATABASE_URL\"\n",
+                    "kind    = \"jsonl\"\npath    = \"out.jsonl\"\n",
+                )
+            },
+            expect: "line 18: unknown key `schema` in [destination.search]",
+        },
+        Case {
+            name: "source table named like slip-stream's own",
+            setup: |f| f.replace("\"public.orders\"", "\"public._slip_stream_orders\""),
+            expect: "line 11: `table` in [source.app] is a table named _slip_stream_orders; names starting with `_slip_stream` are kept for slip-stream's own tables in a postgres destination",
+        },
+        Case {
             name: "syntax error",
             setup: |f| f.replace("[source.app]", "[source.app"),
             expect: "line 4: TOML syntax error at column 12: unclosed table, expected `]`",
@@ -102,7 +132,7 @@ pub fn cases() -> Vec<Case> {
                     &format!("{DESTINATION_BLOCK}\n[source.billing]\nkind = \"postgres\"\n"),
                 )
             },
-            expect: "line 19: only one source is allowed; found 2: [source.app], [source.billing]",
+            expect: "line 20: only one source is allowed; found 2: [source.app], [source.billing]",
         },
         Case {
             name: "entry is not a table",

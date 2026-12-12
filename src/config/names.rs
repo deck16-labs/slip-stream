@@ -13,6 +13,14 @@ pub fn is_valid_name(name: &str) -> bool {
             .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
+/// The prefix of the tables slip-stream keeps in a postgres destination.
+pub const OWN_PREFIX: &str = "_slip_stream";
+
+/// A destination schema: a valid name that does not start with `pg_`.
+pub fn is_valid_schema_name(name: &str) -> bool {
+    is_valid_name(name) && !name.starts_with("pg_")
+}
+
 /// A table in the source database.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TableName {
@@ -246,6 +254,14 @@ pub fn is_valid_slot_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_names_follow_the_name_rule_and_avoid_pg_() {
+        assert!(is_valid_schema_name("search") && is_valid_schema_name("pgx"));
+        for bad in ["Search", "pg_search", "1s", "", &"s".repeat(64)] {
+            assert!(!is_valid_schema_name(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn table_names_parse_with_public_as_the_default_schema() {
