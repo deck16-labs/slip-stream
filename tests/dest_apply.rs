@@ -427,6 +427,19 @@ async fn a_truncate_empties_the_copy_in_the_same_transaction() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_discarded_truncate_leaves_the_rows_in_place() {
+    let server = shared();
+    let schema = "apply_truncate_discard";
+    let (mut dest, _) = open(server, schema).await;
+    transaction(&mut dest, &[up(1, "a"), up(2, "b")], "0/2000").await;
+    dest.flush(false).await.unwrap();
+
+    dest.truncate(&table()).await.unwrap();
+    dest.discard().await.unwrap();
+    assert_eq!(ids(server, schema), ["1", "2"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_batch_whose_columns_differ_is_d18_and_is_not_applied() {
     let server = shared();
     let schema = "apply_d18";
