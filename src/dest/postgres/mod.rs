@@ -149,14 +149,15 @@ impl PostgresDest {
             });
         }
 
-        // the session's settings: a long apply is never cut short, and a
-        // commit is durable before it is confirmed
-        if version_num >= 170000 {
-            client
-                .batch_execute("set transaction_timeout = 0")
-                .await
-                .map_err(failed)?;
-        }
+        // the session's settings: a long apply is never cut short, a quiet
+        // source never ends the session, and a commit is durable before it
+        // is confirmed
+        let timeouts = if version_num >= 170000 {
+            "set idle_session_timeout = 0; set transaction_timeout = 0"
+        } else {
+            "set idle_session_timeout = 0"
+        };
+        client.batch_execute(timeouts).await.map_err(failed)?;
         if show(&client, "synchronous_commit", &at).await? == "off" {
             client
                 .batch_execute("set synchronous_commit = on")
