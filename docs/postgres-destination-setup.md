@@ -85,11 +85,19 @@ make a role a member of it:
 GRANT slip_stream TO indexer;
 ```
 
-A member must inherit the role's privileges, which is the default. A role that
-is not a member gets `must be owner of table orders`.
+Membership gives every right `slip_stream` has, not only indexing: a member
+can also write to the copy and drop it. Grant it only to people you trust to
+keep to step 6.
+
+A member uses the role's rights directly, unless the member role was created
+`NOINHERIT`. Such a role runs `SET ROLE slip_stream` first. A role that is not
+a member gets `must be owner of table orders`.
+
+Build indexes with `CONCURRENTLY`. A plain `CREATE INDEX` blocks slip-stream's
+writes to the copy until the build ends.
 
 ```sql
-CREATE INDEX orders_ref_idx ON search.orders (ref);
+CREATE INDEX CONCURRENTLY orders_ref_idx ON search.orders (ref);
 ```
 
 slip-stream ignores indexes when it compares the copy with the source. Starting
@@ -194,7 +202,8 @@ restored, the slot was replaced, the copy was dropped, or the copy's columns
 no longer match the source. The startup message says so. To start over:
 
 1. Stop slip-stream, and drop your views on the copy (step 5).
-2. In the destination, drop the copy and slip-stream's two tables:
+2. In the destination, as `slip_stream` (the tables' owner) or a member of
+   it, drop the copy and slip-stream's two tables:
 
    ```sql
    DROP TABLE IF EXISTS search.orders, search._slip_stream_progress, search._slip_stream_confirmed;

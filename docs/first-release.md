@@ -60,9 +60,28 @@ Known limits from slice 1.3, the Postgres destination:
 - Enums, domains, composite types, and extension types arrive as `text` until
   slice 1.7.
 - Generated columns the publication does not publish are missing from the
-  copy.
-- The slot check does not catch a slot replaced at a position older than 7
-  days of history.
+  copy. Postgres 14 to 17 never publish them, and 18 publishes stored ones
+  only when the publication sets `publish_generated_columns`. A stored
+  generated column in the table's key is then missing from the copy's key
+  too: rows that differ only in it collide in the copy, and a key made only of
+  such columns makes creating the copy fail.
+- A change the replication stream does not show is not caught: a rewrite that
+  keeps a column's type (`ALTER COLUMN note TYPE text USING upper(note)`), or
+  dropping the table's last column and adding it back with the same name and
+  type. The copy keeps the old values of rows the source has not changed
+  since.
+- The slot check (D15) lets a replaced slot through when its position is
+  older than both the copy's `slot_start` and every position in
+  `_slip_stream_confirmed`. It can also stop a pipeline that is fine: after a
+  source crash, the slot can come back at a position slip-stream confirmed
+  more than 7 days before and no longer has on record. Postgres saves a slot's
+  position only now and then, and an open source transaction holds that
+  back, so this takes a source transaction left open for over 7 days.
+- A stop request waits while a destination statement waits for a lock, for
+  example a `TRUNCATE` behind a long reader query. After a forced kill, the
+  old destination session can hold the schema's lock for a moment, so a
+  restart straight away may stop with "another slip-stream process is writing
+  to schema" (D5); the next try works.
 - The file's slot check (F6) can stop a pipeline after an ordinary source
   crash, when the slot comes back more than a million markers behind the file
   or behind `slot_start`. Slice 4.6 fixes it.
