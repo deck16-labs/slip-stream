@@ -19,9 +19,10 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use slip_stream::position::Position;
 use support::assert_no_secrets;
+use support::copy::{copy_rows, source_rows, wait_rows};
 use support::pg::PgServer;
 use support::stream::{
-    Rng, Slot, StreamFixture, complete_lines, replay, wait_for, wait_slot_inactive,
+    Rng, Running, Slot, StreamFixture, complete_lines, replay, wait_for, wait_slot_inactive,
 };
 
 /// Transactions the writer runs before its last one.
@@ -68,11 +69,11 @@ fn expected(kills: &[Kill]) -> Duration {
 }
 
 /// The slot's confirmed position.
-fn slot_position(admin: &mut postgres::Client) -> Position {
+fn slot_position(admin: &mut postgres::Client, slot: &str) -> Position {
     let text: String = admin
         .query_one(
-            "select confirmed_flush_lsn::text from pg_replication_slots where slot_name = 'kill_t'",
-            &[],
+            "select confirmed_flush_lsn::text from pg_replication_slots where slot_name = $1",
+            &[&slot],
         )
         .unwrap()
         .get(0);
@@ -82,15 +83,100 @@ fn slot_position(admin: &mut postgres::Client) -> Position {
 /// Polls until the slot's confirmed position is past `before`; panics,
 /// naming the seed, after `MOVE_TIMEOUT`. Polls often: a confirmed marker
 /// leaves the process's buffer within milliseconds under load.
-fn wait_slot_past(admin: &mut postgres::Client, before: Position, seed: u64) {
+fn wait_slot_past(admin: &mut postgres::Client, slot: &str, before: Position, seed: u64) {
     let deadline = Instant::now() + MOVE_TIMEOUT;
-    while slot_position(admin) <= before {
+    while slot_position(admin, slot) <= before {
         assert!(
             Instant::now() < deadline,
             "seed {seed}: slip-stream did not move the slot past {before} within {MOVE_TIMEOUT:?} of starting"
         );
         thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// `KILLS` kills: those in `AFTER_MOVE` come when the slot moves, the others
+/// 50-500 ms after the start.
+fn random_kills(rng: &mut Rng) -> Vec<Kill> {
+    (0..KILLS)
+        .map(|i| {
+            if AFTER_MOVE.contains(&i) {
+                Kill::AfterMove
+            } else {
+                Kill::After(Duration::from_millis(rng.range(50, 500) as u64))
+            }
+        })
+        .collect()
+}
+
+/// Runs the writer's `sql` against the source while `f` is started and
+/// killed as `kills` say, with `slot` as its slot; then starts the last run,
+/// waits for the writer to finish, and returns that run, still going, with
+/// how many kills came after the slot moved with the writer still writing.
+fn kill_and_restart(
+    f: &StreamFixture,
+    server: &PgServer,
+    slot: &str,
+    sql: Vec<String>,
+    kills: &[Kill],
+    seed: u64,
+) -> (Running, usize) {
+    // When the writer is to be done, in milliseconds after `start`: the end
+    // of the kills, as far as the killer can tell. The writer spreads its
+    // transactions up to it, so that every kill comes while changes stream
+    // in; it is always past the next kill.
+    let start = Instant::now();
+    let finish_by = Arc::new(AtomicU64::new(0));
+    let finish_after = |rest: Duration| {
+        let at = start.elapsed() + rest;
+        finish_by.store(at.as_millis() as u64, Ordering::Relaxed);
+    };
+    finish_after(expected(kills));
+    let transactions = sql.len();
+    let mut client = server.admin();
+    let (done, finished) = mpsc::channel();
+    let writer = {
+        let finish_by = finish_by.clone();
+        thread::spawn(move || {
+            for (i, sql) in sql.iter().enumerate() {
+                let end = Duration::from_millis(finish_by.load(Ordering::Relaxed));
+                let due = start + end * i as u32 / transactions as u32;
+                if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                    thread::sleep(wait);
+                }
+                if let Err(error) = client.batch_execute(sql) {
+                    panic!("the writer's transaction {i} failed: {error}");
+                }
+            }
+            let _ = done.send(());
+        })
+    };
+
+    let mut admin = server.admin();
+    let mut in_flight = 0;
+    for (i, kill) in kills.iter().enumerate() {
+        finish_after(expected(&kills[i..]));
+        let before = slot_position(&mut admin, slot);
+        let running = f.spawn();
+        match kill {
+            Kill::AfterMove => {
+                wait_slot_past(&mut admin, slot, before, seed);
+                if !writer.is_finished() {
+                    in_flight += 1;
+                }
+            }
+            Kill::After(delay) => thread::sleep(*delay),
+        }
+        running.kill();
+        wait_slot_inactive(server, slot);
+    }
+
+    let running = f.spawn();
+    if let Err(RecvTimeoutError::Timeout) = finished.recv_timeout(TIMEOUT) {
+        panic!("seed {seed}: the writer did not finish within {TIMEOUT:?}");
+    }
+    // on a panic, the channel closes and the writer's message is above
+    assert!(writer.join().is_ok(), "seed {seed}: the writer failed");
+    (running, in_flight)
 }
 
 /// Rows by key text, each value as `::text` gives it.
@@ -114,72 +200,10 @@ fn kills_at_random_points_lose_and_repeat_nothing() {
     let _slot = Slot::logical(server, "kill_t");
     let f = StreamFixture::new(server, "kill_t", "kill_t", "kill_t");
 
-    let mut workload = Workload::generate(&mut rng);
-    let kills: Vec<Kill> = (0..KILLS)
-        .map(|i| {
-            if AFTER_MOVE.contains(&i) {
-                Kill::AfterMove
-            } else {
-                Kill::After(Duration::from_millis(rng.range(50, 500) as u64))
-            }
-        })
-        .collect();
-    // When the writer is to be done, in milliseconds after `start`: the end
-    // of the kills, as far as the killer can tell. The writer spreads its
-    // transactions up to it, so that every kill comes while changes stream
-    // in; it is always past the next kill.
-    let start = Instant::now();
-    let finish_by = Arc::new(AtomicU64::new(0));
-    let finish_after = |rest: Duration| {
-        let at = start.elapsed() + rest;
-        finish_by.store(at.as_millis() as u64, Ordering::Relaxed);
-    };
-    finish_after(expected(&kills));
+    let mut workload = Workload::generate(&mut rng, "kill_t");
+    let kills = random_kills(&mut rng);
     let sql = std::mem::take(&mut workload.sql);
-    let mut client = server.admin();
-    let (done, finished) = mpsc::channel();
-    let writer = {
-        let finish_by = finish_by.clone();
-        thread::spawn(move || {
-            for (i, sql) in sql.iter().enumerate() {
-                let end = Duration::from_millis(finish_by.load(Ordering::Relaxed));
-                let due = start + end * i as u32 / TRANSACTIONS as u32;
-                if let Some(wait) = due.checked_duration_since(Instant::now()) {
-                    thread::sleep(wait);
-                }
-                if let Err(error) = client.batch_execute(sql) {
-                    panic!("the writer's transaction {i} failed: {error}");
-                }
-            }
-            let _ = done.send(());
-        })
-    };
-
-    let mut admin = server.admin();
-    let mut in_flight = 0;
-    for (i, kill) in kills.iter().enumerate() {
-        finish_after(expected(&kills[i..]));
-        let before = slot_position(&mut admin);
-        let running = f.spawn();
-        match kill {
-            Kill::AfterMove => {
-                wait_slot_past(&mut admin, before, seed);
-                if !writer.is_finished() {
-                    in_flight += 1;
-                }
-            }
-            Kill::After(delay) => thread::sleep(*delay),
-        }
-        running.kill();
-        wait_slot_inactive(server, "kill_t");
-    }
-
-    let running = f.spawn();
-    if let Err(RecvTimeoutError::Timeout) = finished.recv_timeout(TIMEOUT) {
-        panic!("seed {seed}: the writer did not finish within {TIMEOUT:?}");
-    }
-    // on a panic, the channel closes and the writer's message is above
-    assert!(writer.join().is_ok(), "seed {seed}: the writer failed");
+    let (running, in_flight) = kill_and_restart(&f, server, "kill_t", sql, &kills, seed);
     wait_for(&f, has_last_transaction, TIMEOUT);
     let out = running.stop();
     assert_no_secrets(&out);
@@ -236,6 +260,56 @@ fn kills_at_random_points_lose_and_repeat_nothing() {
 }
 
 #[test]
+fn kills_at_random_points_keep_a_postgres_copy_equal_to_the_table() {
+    let started = Instant::now();
+    let (mut rng, seed) = Rng::from_env();
+    let _show_seed = ShowSeed(seed);
+    let server = PgServer::shared();
+    server
+        .admin()
+        .batch_execute(
+            "create table kill_p (id bigint primary key, n int, s text, amount numeric, flag bool);
+             alter table kill_p replica identity full;
+             alter table kill_p alter column s set storage external;
+             create publication kill_p for table kill_p;",
+        )
+        .unwrap();
+    let _slot = Slot::logical(server, "kill_p");
+    let f = StreamFixture::postgres(server, "kill_p", "kill_p", "kill_p", "kill_p");
+
+    let mut workload = Workload::generate(&mut rng, "kill_p");
+    let kills = random_kills(&mut rng);
+    let sql = std::mem::take(&mut workload.sql);
+    let (running, in_flight) = kill_and_restart(&f, server, "kill_p", sql, &kills, seed);
+
+    let columns = "id, n, s, amount, flag";
+    let expected = source_rows(server, "kill_p", columns);
+    let read = || copy_rows(server, "slip_dest", "kill_p.kill_p", columns);
+    // the writer is done, so the table is final and includes id -1, the last
+    // transaction; the copy catches up to it
+    let copy = wait_rows(read, &expected, TIMEOUT);
+    let out = running.stop();
+    assert_no_secrets(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "seed {seed}: the last run did not stop cleanly; stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        copy == expected,
+        "seed {seed}: the copy does not equal the table: {}",
+        differences(&copy, &expected)
+    );
+    eprintln!(
+        "seed {seed}: {KILLS} kills, {in_flight} of {} after the slot moved with the writer still writing; {} rows, in {:.2?}",
+        AFTER_MOVE.len(),
+        copy.len(),
+        started.elapsed()
+    );
+}
+
+#[test]
 fn replay_keeps_only_complete_transactions() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("changes.jsonl");
@@ -283,25 +357,28 @@ struct Workload {
     /// The last id handed out above `IDS`.
     fresh: i64,
     chars: Vec<char>,
+    /// The table the transactions change.
+    table: String,
 }
 
 impl Workload {
     /// `TRANSACTIONS` transactions of 1 to 20 statements, then one that
     /// inserts id -1, which the last run waits for.
-    fn generate(rng: &mut Rng) -> Workload {
+    fn generate(rng: &mut Rng, table: &str) -> Workload {
         let mut workload = Workload {
             sql: Vec::new(),
             expected: Vec::new(),
             ids: BTreeSet::new(),
             fresh: IDS,
             chars: CHARS.chars().collect(),
+            table: table.to_string(),
         };
         for _ in 0..TRANSACTIONS {
             workload.transaction(rng);
         }
-        workload
-            .sql
-            .push("insert into kill_t values (-1, 0, 'last', 0.00, true)".to_string());
+        workload.sql.push(format!(
+            "insert into {table} values (-1, 0, 'last', 0.00, true)"
+        ));
         workload.ids.insert(-1);
         workload.expected.push(vec!["upsert -1".to_string()]);
         workload
@@ -318,7 +395,7 @@ impl Workload {
         let mut changes = Vec::new();
         for i in 1..=statements {
             if Some(i) == truncate_at {
-                sql.push_str("truncate kill_t;\n");
+                writeln!(sql, "truncate {};", self.table).unwrap();
                 self.ids.clear();
                 changes.push("truncate".to_string());
             } else {
@@ -348,7 +425,8 @@ impl Workload {
                 let (n, s, amount, flag) = (int(rng), self.text(rng), amount(rng), flag(rng));
                 writeln!(
                     sql,
-                    "insert into kill_t values ({id}, {n}, {s}, {amount}, {flag}) on conflict (id) do update set n = excluded.n, s = excluded.s, amount = excluded.amount, flag = excluded.flag;"
+                    "insert into {} values ({id}, {n}, {s}, {amount}, {flag}) on conflict (id) do update set n = excluded.n, s = excluded.s, amount = excluded.amount, flag = excluded.flag;",
+                    self.table
                 )
                 .unwrap();
                 self.ids.insert(id);
@@ -375,7 +453,8 @@ impl Workload {
                 }
                 writeln!(
                     sql,
-                    "update kill_t set {} where id = {id};",
+                    "update {} set {} where id = {id};",
+                    self.table,
                     sets.join(", ")
                 )
                 .unwrap();
@@ -392,7 +471,7 @@ impl Workload {
                 }
             }
             _ => {
-                writeln!(sql, "delete from kill_t where id = {id};").unwrap();
+                writeln!(sql, "delete from {} where id = {id};", self.table).unwrap();
                 if self.ids.remove(&id) {
                     changes.push(format!("delete {id}"));
                 }
