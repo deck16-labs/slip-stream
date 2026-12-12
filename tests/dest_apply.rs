@@ -335,6 +335,19 @@ async fn only_confirming_flushes_record_their_position() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_confirming_flush_with_nothing_new_records_the_last_position() {
+    let server = shared();
+    let schema = "apply_confirm_later";
+    let (mut dest, _) = open(server, schema).await;
+    transaction(&mut dest, &[up(1, "a")], "0/2000").await;
+    assert_eq!(dest.flush(false).await.unwrap(), Some(pos("0/2000")));
+    assert!(recorded(server, schema).is_empty());
+
+    assert_eq!(dest.flush(true).await.unwrap(), Some(pos("0/2000")));
+    assert_eq!(recorded(server, schema), [pos("0/2000")]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn reopening_resumes_at_the_copys_position_and_records_it() {
     let server = shared();
     let schema = "apply_reopen";
