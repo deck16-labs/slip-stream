@@ -716,6 +716,44 @@ mod tests {
     }
 
     #[test]
+    fn a_column_retyped_or_renamed_loses_its_declared_type() {
+        let hints = |relation: ReplicationEvent| {
+            let table = table_with(&[("id", 20), ("note", 25)], &["id"]);
+            let events = map(
+                table,
+                vec![
+                    begin(0x10),
+                    relation,
+                    insert(&[Some("1"), Some("a")]),
+                    commit(0x10, 0x20),
+                ],
+            )
+            .unwrap();
+            batch(&events[1])
+                .column_specs()
+                .into_iter()
+                .map(|spec| (spec.name, spec.source_type.map(|t| t.name)))
+                .collect::<Vec<_>>()
+        };
+        let known = |name: &str, hint: &str| (name.to_string(), Some(hint.to_string()));
+        let none = |name: &str| (name.to_string(), None);
+
+        assert_eq!(
+            hints(relation_for(OID, &[("id", 20), ("note", 25)])),
+            [known("id", "bigint"), known("note", "text")]
+        );
+        // varchar: another type with the same modifier
+        assert_eq!(
+            hints(relation_for(OID, &[("id", 20), ("note", 1043)])),
+            [known("id", "bigint"), none("note")]
+        );
+        assert_eq!(
+            hints(relation_for(OID, &[("id", 20), ("memo", 25)])),
+            [known("id", "bigint"), none("memo")]
+        );
+    }
+
+    #[test]
     fn an_insert_becomes_begin_changes_commit() {
         let events = map(
             table(),

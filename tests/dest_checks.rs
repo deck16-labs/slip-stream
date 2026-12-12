@@ -541,6 +541,42 @@ fn a_column_added_while_running_is_d18() {
     assert!(!rows.contains_key("2"), "{rows:?}");
 }
 
+#[test]
+fn a_column_retyped_while_running_is_d18_and_none_of_its_transaction_lands() {
+    let server = PgServer::shared();
+    let (f, _slot) = simple(server, "d18_type");
+    server
+        .admin()
+        .batch_execute("insert into public.d18_type values (1, 'one')")
+        .unwrap();
+    let run = f.spawn();
+    wait_copy(server, "d18_type", "d18_type");
+    let held = progress(server, "d18_type");
+    // the copy would hold note as text either way; the update goes out in a
+    // batch of its own, before the retype
+    server
+        .admin()
+        .batch_execute(
+            "update public.d18_type set note = 'uno' where id = 1;
+             alter table public.d18_type alter column note type varchar(10);
+             insert into public.d18_type values (2, 'two')",
+        )
+        .unwrap();
+    let out = run.wait(TIMEOUT);
+    let stderr = error_of(&failed(&out));
+    assert_eq!(
+        stderr,
+        format!(
+            "error: the source table public.d18_type changed while slip-stream was running: column note is text in the copy but no longer text in the source. slip-stream follows column changes from slice 4.7.{}",
+            start_over("d18_type", "d18_type")
+        )
+    );
+    let rows = copy_rows(server, "slip_dest", "d18_type.d18_type", "id, note");
+    let before = [("1".to_string(), vec![Some("1".into()), Some("one".into())])];
+    assert_eq!(rows, before.into());
+    assert_eq!(progress(server, "d18_type"), held);
+}
+
 /// Inserts `rows` into `public.r`.
 fn insert_r(server: &PgServer, rows: &str) {
     server

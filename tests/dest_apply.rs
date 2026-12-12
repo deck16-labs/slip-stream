@@ -422,6 +422,27 @@ async fn a_batch_whose_columns_differ_is_d18_and_is_not_applied() {
         text.ends_with("SELECT pg_create_logical_replication_slot('s', 'pgoutput');"),
         "{text}"
     );
+
+    // the same columns, but note lost the type it had at startup
+    let mut retyped = columns();
+    retyped[1].source_type = None;
+    let mut b = ChangeBatchBuilder::new(&retyped, &[0]);
+    b.push(
+        Op::Upsert,
+        &[
+            ValueRef::Int(3),
+            ValueRef::Text("c"),
+            ValueRef::Text("1.00"),
+        ],
+    );
+    let error = dest.changes(&b.finish(&table())).await.unwrap_err();
+    let text = error.to_string();
+    assert!(
+        text.contains("column note is text in the copy but no longer text in the source"),
+        "{text}"
+    );
+    // a flush would commit either batch had any of it been applied
+    assert_eq!(dest.flush(false).await.unwrap(), Some(pos("0/2000")));
     assert_eq!(ids(server, schema), ["1"]);
 }
 

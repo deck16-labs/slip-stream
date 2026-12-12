@@ -12,12 +12,12 @@ use tokio_postgres::{Client, Statement};
 
 use apply::reduce;
 use checks::{
-    DestError, SlotCheck, SlotFault, StartOver, check_slot, check_version, first_difference,
-    lock_key, reason,
+    DestError, SlotCheck, SlotFault, StartOver, batch_difference, check_slot, check_version,
+    first_difference, lock_key, reason, startup_hints,
 };
 use connect::open_client;
 
-use crate::change::ChangeBatch;
+use crate::change::{ChangeBatch, SourceType};
 use crate::config::names::quote_ident;
 use crate::config::{PostgresDestConfig, TableName};
 use crate::dest::Destination;
@@ -71,6 +71,8 @@ struct Write {
     table: String,
     start_over: StartOver,
     columns: Vec<CopyColumn>,
+    /// Each column's Postgres source type, as the startup columns gave it.
+    hints: Vec<Option<SourceType>>,
     key: Vec<String>,
     upsert: Statement,
     delete: Statement,
@@ -884,6 +886,7 @@ impl Destination for PostgresDest {
             table: shape.table.to_string(),
             start_over,
             columns,
+            hints: startup_hints(&shape.columns),
             key,
             upsert,
             delete,
@@ -900,10 +903,12 @@ impl Destination for PostgresDest {
         const DURING: &str = "while applying changes";
         let write = self.write_mut();
         // the copy's key on both sides: the source stops key changes itself
-        let batch_columns = copy_columns(&batch.column_specs());
-        if let Some(difference) =
-            first_difference(&write.columns, &write.key, &batch_columns, &write.key)
-        {
+        if let Some(difference) = batch_difference(
+            &write.columns,
+            &write.hints,
+            &write.key,
+            &batch.column_specs(),
+        ) {
             return Err(DestError::ColumnsChanged {
                 table: write.table.clone(),
                 difference,

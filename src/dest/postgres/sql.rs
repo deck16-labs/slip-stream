@@ -1,7 +1,7 @@
 //! The SQL text for the Postgres destination's copy and its bookkeeping
 //! tables. Pure functions: nothing here talks to a server.
 
-use crate::change::{ColumnSpec, ValueKind};
+use crate::change::{ColumnSpec, SourceType, ValueKind};
 use crate::config::names::quote_ident;
 
 pub const PROGRESS: &str = "_slip_stream_progress";
@@ -44,13 +44,19 @@ fn is_unloadable(name: &str) -> bool {
     UNLOADABLE.contains(&base)
 }
 
+/// The column's source type, when a Postgres source gave one.
+pub fn postgres_hint(column: &ColumnSpec) -> Option<&SourceType> {
+    column
+        .source_type
+        .as_ref()
+        .filter(|hint| hint.system == "postgres")
+}
+
 /// The copy's type for a column: the source's declared type when it is a
 /// loadable built-in Postgres type, `text` for other Postgres types, and the
 /// column's kind otherwise.
 pub fn copy_type(column: &ColumnSpec) -> String {
-    if let Some(hint) = &column.source_type
-        && hint.system == "postgres"
-    {
+    if let Some(hint) = postgres_hint(column) {
         return if hint.builtin && !is_unloadable(&hint.name) {
             hint.name.clone()
         } else {
