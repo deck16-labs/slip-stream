@@ -18,6 +18,11 @@ use crate::config::TableName;
 
 pub const OP_COLUMN: &str = "_slip_stream_op";
 pub const KEY_METADATA: &str = "slip_stream.key";
+/// A column's declared type in its source, as field metadata. Only a
+/// destination that understands the `system` reads it.
+pub const SOURCE_SYSTEM_METADATA: &str = "slip_stream.source_system";
+pub const SOURCE_TYPE_METADATA: &str = "slip_stream.source_type";
+pub const SOURCE_BUILTIN_METADATA: &str = "slip_stream.source_builtin";
 /// Most rows a batch holds.
 pub const BATCH_ROWS: usize = 1024;
 
@@ -37,10 +42,21 @@ pub enum ValueKind {
     Text,
 }
 
+/// The type a column has in its source. `system` names the kind of source,
+/// `name` is the type as that source writes it, and `builtin` says whether the
+/// type is one the source system ships with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceType {
+    pub system: String,
+    pub name: String,
+    pub builtin: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnSpec {
     pub name: String,
     pub kind: ValueKind,
+    pub source_type: Option<SourceType>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -118,13 +134,19 @@ impl ChangeBatchBuilder {
                 ValueKind::Boolean => DataType::Boolean,
                 ValueKind::Text => DataType::Utf8,
             };
-            let mut field = Field::new(&column.name, data_type, true);
+            let mut metadata = HashMap::new();
             if let Some(place) = key.iter().position(|&k| k == index) {
-                field = field.with_metadata(HashMap::from([(
-                    KEY_METADATA.to_string(),
-                    place.to_string(),
-                )]));
+                metadata.insert(KEY_METADATA.to_string(), place.to_string());
             }
+            if let Some(source) = &column.source_type {
+                metadata.insert(SOURCE_SYSTEM_METADATA.to_string(), source.system.clone());
+                metadata.insert(SOURCE_TYPE_METADATA.to_string(), source.name.clone());
+                metadata.insert(
+                    SOURCE_BUILTIN_METADATA.to_string(),
+                    source.builtin.to_string(),
+                );
+            }
+            let field = Field::new(&column.name, data_type, true).with_metadata(metadata);
             fields.push(field);
         }
         ChangeBatchBuilder {
@@ -212,6 +234,45 @@ impl ChangeBatch {
         keyed.into_iter().map(|(_, index)| index).collect()
     }
 
+    /// The table's columns, rebuilt from the schema. A source type comes back
+    /// only when all three of its metadata keys are present and valid.
+    pub fn column_specs(&self) -> Vec<ColumnSpec> {
+        self.batch
+            .schema_ref()
+            .fields()
+            .iter()
+            .skip(1)
+            .map(|f| {
+                let kind = match f.data_type() {
+                    DataType::Int16 => ValueKind::Int16,
+                    DataType::Int32 => ValueKind::Int32,
+                    DataType::Int64 => ValueKind::Int64,
+                    DataType::Boolean => ValueKind::Boolean,
+                    DataType::Utf8 => ValueKind::Text,
+                    other => panic!("unsupported column type {other}"),
+                };
+                let meta = f.metadata();
+                let source_type = (|| {
+                    let builtin = match meta.get(SOURCE_BUILTIN_METADATA)?.as_str() {
+                        "true" => true,
+                        "false" => false,
+                        _ => return None,
+                    };
+                    Some(SourceType {
+                        system: meta.get(SOURCE_SYSTEM_METADATA)?.clone(),
+                        name: meta.get(SOURCE_TYPE_METADATA)?.clone(),
+                        builtin,
+                    })
+                })();
+                ColumnSpec {
+                    name: f.name().clone(),
+                    kind,
+                    source_type,
+                }
+            })
+            .collect()
+    }
+
     /// `column` indexes the table's columns.
     pub fn value(&self, column: usize, row: usize) -> ValueRef<'_> {
         let array = self.batch.column(column + 1);
@@ -238,6 +299,7 @@ mod tests {
         ColumnSpec {
             name: name.to_string(),
             kind,
+            source_type: None,
         }
     }
 
@@ -320,5 +382,52 @@ mod tests {
         );
         assert_eq!(batch.value(0, 0), ValueRef::Int(1));
         assert_eq!(batch.value(2, 0), ValueRef::Int(3));
+    }
+
+    #[test]
+    fn a_source_type_travels_as_field_metadata() {
+        let numeric = SourceType {
+            system: "postgres".into(),
+            name: "numeric(10,2)".into(),
+            builtin: true,
+        };
+        let cols = [
+            ColumnSpec {
+                name: "id".into(),
+                kind: ValueKind::Int64,
+                source_type: None,
+            },
+            ColumnSpec {
+                name: "amount".into(),
+                kind: ValueKind::Text,
+                source_type: Some(numeric.clone()),
+            },
+        ];
+        let batch =
+            ChangeBatchBuilder::new(&cols, &[0]).finish(&TableName::parse("public.t").unwrap());
+        let field = batch.batch.schema().field(2).clone();
+        assert_eq!(
+            field
+                .metadata()
+                .get(SOURCE_SYSTEM_METADATA)
+                .map(String::as_str),
+            Some("postgres")
+        );
+        assert_eq!(
+            field
+                .metadata()
+                .get(SOURCE_TYPE_METADATA)
+                .map(String::as_str),
+            Some("numeric(10,2)")
+        );
+        assert_eq!(
+            field
+                .metadata()
+                .get(SOURCE_BUILTIN_METADATA)
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(batch.column_specs(), cols);
+        assert_eq!(batch.key(), [0]);
     }
 }

@@ -327,6 +327,7 @@ mod tests {
         let columns = [ColumnSpec {
             name: "id".to_string(),
             kind: ValueKind::Int64,
+            source_type: None,
         }];
         let mut builder = ChangeBatchBuilder::new(&columns, &[0]);
         builder.push(Op::Upsert, &[ValueRef::Int(id)]);

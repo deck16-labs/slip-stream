@@ -231,6 +231,7 @@ mod tests {
         ColumnSpec {
             name: name.to_string(),
             kind,
+            source_type: None,
         }
     }
 

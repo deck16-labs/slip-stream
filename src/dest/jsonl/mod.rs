@@ -372,10 +372,12 @@ mod tests {
             ColumnSpec {
                 name: "id".to_string(),
                 kind: ValueKind::Int64,
+                source_type: None,
             },
             ColumnSpec {
                 name: "total".to_string(),
                 kind: ValueKind::Text,
+                source_type: None,
             },
         ];
         let mut b = ChangeBatchBuilder::new(&cols, &[0]);

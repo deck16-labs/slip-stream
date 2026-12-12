@@ -271,6 +271,7 @@ impl ChangeMapper {
             .map(|column| ColumnSpec {
                 kind: kind(column.type_oid),
                 name: column.name,
+                source_type: None,
             })
             .collect();
         let builder = ChangeBatchBuilder::new(&columns, &key);
