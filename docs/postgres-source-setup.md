@@ -254,6 +254,9 @@ export APP_PG_PASSWORD='...'
 slip-stream run --config pipeline.toml
 ```
 
+To write to a Postgres destination instead of a file, see
+`docs/postgres-destination-setup.md`.
+
 `table` is `schema.table`, or `table` for the `public` schema. Names are
 matched exactly, with no case folding or quoting. Publication and slot names
 are lowercase letters, digits, and underscores.

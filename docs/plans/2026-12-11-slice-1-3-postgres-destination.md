@@ -674,7 +674,7 @@ git add -A && git commit -m "Word the destination's problems and the checks that
     3. `select pg_is_in_recovery(), current_setting('default_transaction_read_only') = 'on'` (D4, standby first).
     4. The session settings from Global Constraints.
     5. `select pg_try_advisory_lock($1, $2)` with `lock_key(schema)` (D5).
-    6. The schema's state. If the schema is missing, `has_database_privilege(current_database(), 'CREATE')` (D6). If it exists without `_slip_stream_progress`, it must hold none of: relations other than indexes and TOAST tables (`relkind not in ('i', 'I', 't')`), functions, or types with `typtype in ('b', 'd', 'e', 'r') and typcategory <> 'A'` (D7, listing up to five names in name order).
+    6. The schema's state. If the schema is missing, `has_database_privilege(current_database(), 'CREATE')` (D6). If it exists without `_slip_stream_progress`, it must hold none of: relations other than indexes and TOAST tables (`relkind not in ('i', 'I', 't')`), functions, or types with `typtype in ('b', 'd', 'e', 'r')` that are not implicit array types (`not exists (select 1 from pg_catalog.pg_type e where e.typarray = t.oid)`) (D7, listing up to five names in name order).
     7. D8, when the schema exists: `has_schema_privilege` `USAGE` and `CREATE`, and for each of the copy, `_slip_stream_progress`, and `_slip_stream_confirmed` that exists, `has_table_privilege` for `SELECT`, `INSERT`, `UPDATE`, `DELETE`, and `TRUNCATE`, each checked on its own. A missing table privilege reads `{PRIVILEGE} on {table}`.
     8. `select system_identifier::text, pg_postmaster_start_time()::text, current_database(), current_setting('server_encoding') from pg_control_system()` for the `ServerInstance`.
 

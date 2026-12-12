@@ -173,8 +173,8 @@ fn relative_config_path_resolves_against_the_config_folder() {
     );
 }
 
-/// A copy of the example loads, then is refused by a local port that nothing
-/// listens on. The copy keeps the test off the network: the example's own
+/// A copy of the example loads, then the destination is refused by a local port
+/// that nothing listens on. The copy keeps the test off the network: the example's own
 /// host is made up.
 #[test]
 fn the_example_pipeline_loads() {
@@ -183,11 +183,16 @@ fn the_example_pipeline_loads() {
     let dir = fs::canonicalize(tmp.path()).unwrap();
     let port = free_port();
     let config = fs::read_to_string(example.join("pipeline.toml")).unwrap();
-    for line in ["host         = \"db.internal\"\n", "port         = 5432\n"] {
+    for line in [
+        "host         = \"db.internal\"\n",
+        "host         = \"search.internal\"\n",
+        "port         = 5432\n",
+    ] {
         assert!(config.contains(line), "the example no longer has {line:?}");
     }
     let config = config
         .replace("\"db.internal\"", "\"127.0.0.1\"")
+        .replace("\"search.internal\"", "\"127.0.0.1\"")
         .replace("= 5432\n", &format!("= {port}\n"));
     fs::write(dir.join("pipeline.toml"), config).unwrap();
     fs::create_dir(dir.join("models")).unwrap();
@@ -199,6 +204,7 @@ fn the_example_pipeline_loads() {
     let out = Command::new(env!("CARGO_BIN_EXE_slip-stream"))
         .env_clear()
         .env("APP_PG_PASSWORD", SOURCE_PASSWORD)
+        .env("SEARCH_PG_PASSWORD", "pw-dst-91c2")
         .current_dir(&dir)
         .args(["run", "--config", "pipeline.toml"])
         .output()
@@ -208,7 +214,7 @@ fn the_example_pipeline_loads() {
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     assert!(
         stderr.starts_with(&format!(
-            "error: cannot connect to replicator@127.0.0.1:{port}/app: "
+            "error: cannot connect to the destination slip_stream@127.0.0.1:{port}/search: "
         )),
         "{stderr}"
     );
@@ -218,6 +224,4 @@ fn the_example_pipeline_loads() {
         "{stdout}"
     );
     assert!(stdout.contains("  models       2 in "), "{stdout}");
-    // locked before connecting; nothing written, since the source never answered
-    assert_eq!(fs::read(dir.join("changes.jsonl")).unwrap(), b"");
 }

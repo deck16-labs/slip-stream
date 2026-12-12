@@ -3,6 +3,7 @@
 # Secrets never go in this file. Set them in the environment, then load it:
 #
 #   export APP_PG_PASSWORD='...'
+#   export SEARCH_PG_PASSWORD='...'
 #   cargo run -- run --config example/pipeline.toml
 #
 # Paths are relative to the folder holding this file.
@@ -21,6 +22,11 @@ table        = "public.orders"
 publication  = "slip_stream"
 slot         = "slip_stream_app"
 
-[destination.out]
-kind = "jsonl"
-path = "./changes.jsonl"
+[destination.search]
+kind         = "postgres"
+host         = "search.internal"
+port         = 5432
+database     = "search"
+user         = "slip_stream"
+password_env = "SEARCH_PG_PASSWORD"
+schema       = "search"
