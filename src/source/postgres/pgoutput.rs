@@ -24,6 +24,8 @@ pub enum OldTuple {
 pub struct RelColumn {
     pub name: String,
     pub type_oid: u32,
+    /// The column's type modifier; `-1` means none.
+    pub type_mod: i32,
     pub is_key: bool,
 }
 
@@ -158,10 +160,11 @@ pub fn decode(data: &Bytes) -> Result<Message, String> {
                 let flags = c.u8("column flags")?;
                 let name = c.cstring("column name")?;
                 let type_oid = c.u32("column type oid")?;
-                c.u32("column type modifier")?;
+                let type_mod = c.u32("column type modifier")? as i32;
                 columns.push(RelColumn {
                     name,
                     type_oid,
+                    type_mod,
                     is_key: flags & 1 != 0,
                 });
             }
@@ -268,7 +271,7 @@ pub(crate) mod test_encode {
             out.extend_from_slice(c.name.as_bytes());
             out.push(0);
             out.extend_from_slice(&c.type_oid.to_be_bytes());
-            out.extend_from_slice(&(-1i32).to_be_bytes());
+            out.extend_from_slice(&c.type_mod.to_be_bytes());
         }
         Bytes::from(out)
     }
@@ -326,6 +329,7 @@ mod tests {
         RelColumn {
             name: name.to_string(),
             type_oid,
+            type_mod: -1,
             is_key,
         }
     }
@@ -336,7 +340,10 @@ mod tests {
 
     #[test]
     fn decodes_a_relation_with_key_flags() {
-        let cols = [col("id", 23, true), col("name", 25, false)];
+        let mut amount = col("amount", 1700, false);
+        // numeric(14,2): (14 << 16 | 2) + 4
+        amount.type_mod = 917510;
+        let cols = [col("id", 23, true), col("name", 25, false), amount];
         let msg = decode(&enc::relation(16385, "public", "people", b'f', &cols)).unwrap();
         assert_eq!(
             msg,

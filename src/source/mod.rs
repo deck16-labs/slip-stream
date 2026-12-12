@@ -4,7 +4,7 @@ pub mod postgres;
 
 use std::time::SystemTime;
 
-use crate::change::ChangeBatch;
+use crate::change::{ChangeBatch, ColumnSpec};
 use crate::config::TableName;
 use crate::position::Position;
 
@@ -19,6 +19,19 @@ pub struct StreamIdentity {
     pub timeline: u32,
     /// For Postgres, the slot's `confirmed_flush_lsn`.
     pub confirmed: Position,
+    /// Where the source's stream ended when it connected. For Postgres, the WAL
+    /// flush position `IDENTIFY_SYSTEM` reported. A destination ahead of it holds
+    /// changes the source no longer has.
+    pub head: Position,
+}
+
+/// The columns a source's changes will carry, in table order, as the source's
+/// catalog has them at startup. `key` holds column indices, in key order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableShape {
+    pub table: TableName,
+    pub columns: Vec<ColumnSpec>,
+    pub key: Vec<usize>,
 }
 
 /// One step of a source's stream. Transactions arrive whole and in commit order:
@@ -55,6 +68,8 @@ pub trait Source {
     type Error: std::error::Error + Send + Sync + 'static;
     /// What this stream is. The destination compares it with what it holds.
     fn identity(&self) -> &StreamIdentity;
+    /// The columns this source's changes will carry.
+    fn shape(&self) -> &TableShape;
     /// Starts the stream after `after`, the destination's position, or from the
     /// source's confirmed position (`identity().confirmed`) when it is `None`. The source
     /// may still yield transactions at or before `after`; the engine skips them.

@@ -133,12 +133,15 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::change::{ColumnSpec, ValueKind};
+    use crate::config::TableName;
     use crate::position::Position;
-    use crate::source::{SourceEvent, StreamIdentity};
+    use crate::source::{SourceEvent, StreamIdentity, TableShape};
 
     /// A source whose `start` never finishes.
     struct NeverStarts {
         identity: StreamIdentity,
+        shape: TableShape,
     }
 
     impl Source for NeverStarts {
@@ -146,6 +149,10 @@ mod tests {
 
         fn identity(&self) -> &StreamIdentity {
             &self.identity
+        }
+
+        fn shape(&self) -> &TableShape {
+            &self.shape
         }
 
         async fn start(&mut self, _after: Option<Position>) -> Result<(), io::Error> {
@@ -172,6 +179,16 @@ mod tests {
                 names: vec![("table", "public.orders".to_string())],
                 timeline: 1,
                 confirmed: Position(0x10),
+                head: Position(0x10),
+            },
+            shape: TableShape {
+                table: TableName::parse("public.orders").unwrap(),
+                columns: vec![ColumnSpec {
+                    name: "id".to_string(),
+                    kind: ValueKind::Int64,
+                    source_type: None,
+                }],
+                key: vec![0],
             },
         };
         let run = run_with(source, dest, Timings::default(), async {});

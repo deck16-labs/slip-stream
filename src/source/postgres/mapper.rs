@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pgwire_replication::ReplicationEvent;
 
-use super::checks::TableInfo;
+use super::checks::{CatalogColumn, TableInfo};
 use super::pgoutput::{self, Datum, Message, OldTuple, Relation};
 use crate::change::{BATCH_ROWS, ChangeBatchBuilder, ColumnSpec, Op, ValueKind, ValueRef};
 use crate::config::TableName;
@@ -268,10 +268,23 @@ impl ChangeMapper {
         let columns: Vec<ColumnSpec> = relation
             .columns
             .into_iter()
-            .map(|column| ColumnSpec {
-                kind: kind(column.type_oid),
-                name: column.name,
-                source_type: None,
+            .map(|column| {
+                // the hint holds only while the column is what the catalog had
+                let source_type = self
+                    .table
+                    .columns
+                    .iter()
+                    .find(|known| {
+                        known.name == column.name
+                            && known.type_oid == column.type_oid
+                            && known.type_mod == column.type_mod
+                    })
+                    .map(CatalogColumn::source_type);
+                ColumnSpec {
+                    kind: kind(column.type_oid),
+                    name: column.name,
+                    source_type,
+                }
             })
             .collect();
         let builder = ChangeBatchBuilder::new(&columns, &key);
@@ -450,7 +463,7 @@ fn value(datum: &Datum, kind: ValueKind) -> Result<ValueRef<'_>, Bad> {
 
 /// The kind of a column's values, by its type oid: `int2`, `int4`, `int8`,
 /// and `bool` have their own, and every other type travels as text.
-fn kind(type_oid: u32) -> ValueKind {
+pub(super) fn kind(type_oid: u32) -> ValueKind {
     match type_oid {
         16 => ValueKind::Boolean,
         20 => ValueKind::Int64,
@@ -481,7 +494,7 @@ mod tests {
 
     use super::*;
     use crate::change::{Op, ValueRef};
-    use crate::source::postgres::checks::CatalogColumn;
+    use crate::source::postgres::checks::Generated;
     use crate::source::postgres::pgoutput::RelColumn;
     use crate::source::postgres::pgoutput::test_encode::{self as enc, UNCHANGED};
 
@@ -499,6 +512,15 @@ mod tests {
     }
 
     /// Table `public.t`, as the startup checks would find it.
+    fn declared(type_oid: u32) -> &'static str {
+        match type_oid {
+            20 => "bigint",
+            23 => "integer",
+            25 => "text",
+            _ => "unknown",
+        }
+    }
+
     fn table_with(columns: &[(&str, u32)], key: &[&str]) -> TableInfo {
         TableInfo {
             table: TableName::parse("public.t").unwrap(),
@@ -508,6 +530,10 @@ mod tests {
                 .map(|(name, type_oid)| CatalogColumn {
                     name: name.to_string(),
                     type_oid: *type_oid,
+                    type_mod: -1,
+                    declared: declared(*type_oid).to_string(),
+                    builtin: true,
+                    generated: Generated::No,
                 })
                 .collect(),
             key: key.iter().map(|name| name.to_string()).collect(),
@@ -531,6 +557,7 @@ mod tests {
             .map(|(name, type_oid)| RelColumn {
                 name: name.to_string(),
                 type_oid: *type_oid,
+                type_mod: -1,
                 is_key: *name == "id",
             })
             .collect();
@@ -624,6 +651,68 @@ mod tests {
                 show(std::slice::from_ref(other))
             ),
         }
+    }
+
+    #[test]
+    fn a_column_carries_its_declared_type_only_while_it_matches_the_catalog() {
+        let mut table = table_with(&[("id", 20), ("amount", 1700)], &["id"]);
+        table.columns[1].type_mod = 655366; // numeric(10,2)
+        table.columns[1].declared = "numeric(10,2)".to_string();
+        let relation = |columns: &[(&str, u32, i32)]| {
+            let columns: Vec<RelColumn> = columns
+                .iter()
+                .map(|(name, type_oid, type_mod)| RelColumn {
+                    name: name.to_string(),
+                    type_oid: *type_oid,
+                    type_mod: *type_mod,
+                    is_key: *name == "id",
+                })
+                .collect();
+            xlog(enc::relation(OID, "public", "t", b'f', &columns))
+        };
+        let hints = |relation: ReplicationEvent, values: &[Option<&str>]| {
+            let events = map(
+                table.clone(),
+                vec![begin(0x10), relation, insert(values), commit(0x10, 0x20)],
+            )
+            .unwrap();
+            batch(&events[1])
+                .column_specs()
+                .into_iter()
+                .map(|spec| {
+                    let hint = spec.source_type.map(|t| (t.name, t.builtin));
+                    (spec.name, hint)
+                })
+                .collect::<Vec<_>>()
+        };
+        let known = |name: &str, hint: &str| (name.to_string(), Some((hint.to_string(), true)));
+        let none = |name: &str| (name.to_string(), None);
+
+        assert_eq!(
+            hints(
+                relation(&[("id", 20, -1), ("amount", 1700, 655366)]),
+                &[Some("1"), Some("1.50")]
+            ),
+            [known("id", "bigint"), known("amount", "numeric(10,2)")]
+        );
+        assert_eq!(
+            hints(
+                relation(&[("id", 20, -1), ("amount", 1700, 917510)]),
+                &[Some("1"), Some("1.50")]
+            ),
+            [known("id", "bigint"), none("amount")]
+        );
+        assert_eq!(
+            hints(
+                relation(&[("id", 20, -1), ("amount", 1700, 655366), ("extra", 23, -1)]),
+                &[Some("1"), Some("1.50"), Some("7")]
+            ),
+            [
+                known("id", "bigint"),
+                known("amount", "numeric(10,2)"),
+                none("extra")
+            ]
+        );
     }
 
     #[test]

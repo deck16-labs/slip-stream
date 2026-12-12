@@ -155,7 +155,7 @@ mod tests {
     use super::*;
     use crate::change::{ChangeBatch, ChangeBatchBuilder, ColumnSpec, Op, ValueKind, ValueRef};
     use crate::config::TableName;
-    use crate::source::{SourceEvent, StreamIdentity};
+    use crate::source::{SourceEvent, StreamIdentity, TableShape};
 
     /// What the fake source and destination were asked to do.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,6 +216,7 @@ mod tests {
     /// Plays a script of events, then waits forever.
     struct FakeSource {
         identity: StreamIdentity,
+        shape: TableShape,
         script: VecDeque<Step>,
         /// Kept across cancelled `next` calls, so a wait is never restarted.
         until: Option<Instant>,
@@ -227,6 +228,10 @@ mod tests {
 
         fn identity(&self) -> &StreamIdentity {
             &self.identity
+        }
+
+        fn shape(&self) -> &TableShape {
+            &self.shape
         }
 
         async fn start(&mut self, _after: Option<Position>) -> Result<(), FakeError> {
@@ -374,6 +379,16 @@ mod tests {
                 names: vec![("table", "public.orders".to_string())],
                 timeline: 1,
                 confirmed: Position(resume),
+                head: Position(resume),
+            },
+            shape: TableShape {
+                table: TableName::parse("public.orders").unwrap(),
+                columns: vec![ColumnSpec {
+                    name: "id".to_string(),
+                    kind: ValueKind::Int64,
+                    source_type: None,
+                }],
+                key: vec![0],
             },
             script: script.into(),
             until: None,

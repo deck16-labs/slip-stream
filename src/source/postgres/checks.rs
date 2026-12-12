@@ -6,10 +6,13 @@ use std::str::FromStr;
 use pgwire_replication::{QueryRow, ReplicationClient};
 
 use super::connect::Endpoint;
+use super::mapper::kind;
+use crate::change::{ColumnSpec, SourceType};
 use crate::config::TableName;
 use crate::config::names::quote_ident;
 use crate::config::problem::suggest;
 use crate::position::Position;
+use crate::source::TableShape;
 
 /// The oldest server slip-stream reads: Postgres 14.
 const MIN_VERSION_NUM: u32 = 140000;
@@ -24,6 +27,33 @@ const SLOT: &str = "the replication slot";
 pub struct CatalogColumn {
     pub name: String,
     pub type_oid: u32,
+    /// The type modifier (`atttypmod`); `-1` means none.
+    pub type_mod: i32,
+    /// The declared type, as `format_type` writes it.
+    pub declared: String,
+    /// Whether the type ships with Postgres: a base, range, or multirange type
+    /// in `pg_catalog`, or an array of one.
+    pub builtin: bool,
+    pub generated: Generated,
+}
+
+/// Whether a column is generated, from `attgenerated`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Generated {
+    No,
+    Stored,
+    Virtual,
+}
+
+impl CatalogColumn {
+    /// The hint a change batch carries for a column of this type.
+    pub fn source_type(&self) -> SourceType {
+        SourceType {
+            system: "postgres".to_string(),
+            name: self.declared.clone(),
+            builtin: self.builtin,
+        }
+    }
 }
 
 /// A table that passed the checks.
@@ -37,6 +67,40 @@ pub struct TableInfo {
     pub key: Vec<String>,
     /// Whether the table is `REPLICA IDENTITY FULL`.
     pub full: bool,
+}
+
+impl TableInfo {
+    /// The columns the table's changes carry, given whether the publication
+    /// publishes stored generated columns. A generated column the publication
+    /// does not publish is left out; a virtual one never is published.
+    pub fn shape(&self, stored_generated: bool) -> TableShape {
+        let columns: Vec<&CatalogColumn> = self
+            .columns
+            .iter()
+            .filter(|column| match column.generated {
+                Generated::No => true,
+                Generated::Stored => stored_generated,
+                Generated::Virtual => false,
+            })
+            .collect();
+        let key = self
+            .key
+            .iter()
+            .filter_map(|name| columns.iter().position(|column| column.name == *name))
+            .collect();
+        TableShape {
+            table: self.table.clone(),
+            columns: columns
+                .into_iter()
+                .map(|column| ColumnSpec {
+                    name: column.name.clone(),
+                    kind: kind(column.type_oid),
+                    source_type: Some(column.source_type()),
+                })
+                .collect(),
+            key,
+        }
+    }
 }
 
 /// A problem the startup checks found. Each message names what to fix and
@@ -350,10 +414,15 @@ pub async fn check_table(
         client,
         TABLE,
         &format!(
-            "select attnum, attname, atttypid, attlen = -1 and attstorage <> 'p' \
-             from pg_catalog.pg_attribute \
-             where attrelid = {oid} and attnum > 0 and not attisdropped \
-             order by attnum"
+            "select a.attnum, a.attname, a.atttypid, a.attlen = -1 and a.attstorage <> 'p', \
+                    a.atttypmod, pg_catalog.format_type(a.atttypid, a.atttypmod), a.attgenerated, \
+                    t.typnamespace = 'pg_catalog'::pg_catalog.regnamespace \
+                      and coalesce(e.typtype, t.typtype) in ('b', 'r', 'm') \
+             from pg_catalog.pg_attribute a \
+             join pg_catalog.pg_type t on t.oid = a.atttypid \
+             left join pg_catalog.pg_type e on e.oid = t.typelem and t.typcategory = 'A' \
+             where a.attrelid = {oid} and a.attnum > 0 and not a.attisdropped \
+             order by a.attnum"
         ),
     )
     .await?;
@@ -363,6 +432,20 @@ pub async fn check_table(
         let column = CatalogColumn {
             name: row.text(1)?.to_string(),
             type_oid: row.parse(2)?,
+            type_mod: row.parse(4)?,
+            declared: row.text(5)?.to_string(),
+            builtin: row.flag(7)?,
+            generated: match row.text(6)? {
+                "" => Generated::No,
+                "s" => Generated::Stored,
+                "v" => Generated::Virtual,
+                other => {
+                    return Err(CheckError::Query {
+                        purpose: TABLE,
+                        reason: format!("attgenerated is {other:?}, not '', 's', or 'v'"),
+                    });
+                }
+            },
         };
         columns.push((row.parse::<i16>(0)?, column, row.flag(3)?));
     }
@@ -486,20 +569,27 @@ async fn near_table(
 
 /// S10 to S13: the publication exists, publishes every kind of change, and
 /// includes the whole table. Row and column filters exist from Postgres 15.
+/// Returns whether the publication publishes stored generated columns, which
+/// it can from Postgres 18.
 pub async fn check_publication(
     client: &mut ReplicationClient,
     publication: &str,
     table: &TableInfo,
     slot: &str,
     version_num: u32,
-) -> Result<(), CheckError> {
+) -> Result<bool, CheckError> {
     let name = sql_literal(publication);
     let rows = select(
         client,
         PUBLICATION,
         &format!(
-            "select pubinsert, pubupdate, pubdelete, pubtruncate \
-             from pg_catalog.pg_publication where pubname = {name}"
+            "select pubinsert, pubupdate, pubdelete, pubtruncate, {} \
+             from pg_catalog.pg_publication where pubname = {name}",
+            if version_num >= 180000 {
+                "pubgencols = 's'"
+            } else {
+                "false"
+            }
         ),
     )
     .await?;
@@ -526,6 +616,7 @@ pub async fn check_publication(
             missing,
         });
     }
+    let stored_generated = row.flag(4)?;
 
     let rows = select(
         client,
@@ -575,7 +666,7 @@ pub async fn check_publication(
             }
         }
     }
-    Ok(())
+    Ok(stored_generated)
 }
 
 /// S12's query: one row whose one column says whether publication `name`

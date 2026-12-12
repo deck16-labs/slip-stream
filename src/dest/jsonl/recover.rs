@@ -259,6 +259,7 @@ mod tests {
             ],
             timeline: 1,
             confirmed: Position(slot_start),
+            head: Position(slot_start),
         };
         let mut bytes = Vec::new();
         write_header(&identity, &mut bytes);

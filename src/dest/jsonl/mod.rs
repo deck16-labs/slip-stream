@@ -360,6 +360,7 @@ mod tests {
             ],
             timeline,
             confirmed: Position(confirmed),
+            head: Position(confirmed),
         }
     }
 

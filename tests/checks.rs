@@ -7,7 +7,9 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use slip_stream::change::ValueKind;
 use slip_stream::position::Position;
+use slip_stream::source::Source;
 use slip_stream::source::postgres::PostgresSource;
 use support::pg::{PG_PASSWORD, PgServer, free_port};
 use support::stream::{StreamFixture, wait_for};
@@ -657,6 +659,65 @@ fn passing_checks_give_the_key_and_the_stream_identity() {
     );
     assert_eq!(identity.timeline, 1);
     assert_eq!(identity.confirmed, confirmed_flush_lsn(server, "s_ident"));
+    assert!(identity.head >= identity.confirmed);
+
+    let shape = source.shape();
+    let specs: Vec<(&str, ValueKind, &str, bool)> = shape
+        .columns
+        .iter()
+        .map(|c| {
+            let t = c.source_type.as_ref().unwrap();
+            (c.name.as_str(), c.kind, t.name.as_str(), t.builtin)
+        })
+        .collect();
+    assert_eq!(
+        specs,
+        [
+            ("b", ValueKind::Int32, "integer", true),
+            ("a", ValueKind::Int64, "bigint", true),
+            ("n", ValueKind::Boolean, "boolean", true)
+        ]
+    );
+    assert_eq!(shape.key, [0, 1]);
+}
+
+/// Generated columns are in the shape only when the publication publishes
+/// them (Postgres 18 and later), and a type outside `pg_catalog` is not built in.
+#[test]
+fn generated_columns_are_left_out_unless_published_and_other_types_are_not_builtin() {
+    let server = PgServer::shared();
+    setup(
+        server,
+        "create type s_gen_mood as enum ('a');
+         create table s_gen (id bigint primary key, m s_gen_mood,
+           twice bigint generated always as (id * 2) stored);
+         create publication s_gen for table s_gen;",
+    );
+    let _slot = Slot::logical(server, "s_gen");
+    let source = connect(&StreamFixture::new(server, "s_gen", "s_gen", "s_gen"));
+    let shape = source.shape();
+    let names: Vec<&str> = shape.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id", "m"]);
+    let mood = &shape.columns[1];
+    assert_eq!(mood.kind, ValueKind::Text);
+    let hint = mood.source_type.as_ref().unwrap();
+    assert_eq!((hint.name.as_str(), hint.builtin), ("s_gen_mood", false));
+
+    if server.version_num >= 180000 {
+        setup(
+            server,
+            "create publication s_gen18 for table s_gen with (publish_generated_columns = stored);",
+        );
+        let _slot = Slot::logical(server, "s_gen18");
+        let source = connect(&StreamFixture::new(server, "s_gen", "s_gen18", "s_gen18"));
+        let names: Vec<&str> = source
+            .shape()
+            .columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names, ["id", "m", "twice"]);
+    }
 }
 
 /// Under `standard_conforming_strings = off`, `'back\slash'` would mean

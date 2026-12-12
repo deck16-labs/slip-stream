@@ -303,6 +303,7 @@ mod tests {
             ],
             timeline: 1,
             confirmed: Position(0x16B0000),
+            head: Position(0x16B0000),
         };
         let line = text(|o| write_header(&identity, o));
         assert_eq!(
@@ -339,6 +340,7 @@ mod tests {
             names: vec![("system_id", "1".to_string()), ("table", name.to_string())],
             timeline: 1,
             confirmed: Position(0),
+            head: Position(0),
         };
         let header = text(|o| write_header(&identity, o));
         assert_eq!(header.matches('\n').count(), 1);

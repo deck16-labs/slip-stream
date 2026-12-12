@@ -14,7 +14,7 @@ use checks::{CheckError, TableInfo, check_publication, check_slot, check_table, 
 use connect::{Endpoint, classify_connect, replication_config, sqlstate};
 use mapper::{ChangeMapper, StreamError};
 
-use super::{Source, SourceEvent, StreamIdentity};
+use super::{Source, SourceEvent, StreamIdentity, TableShape};
 use crate::config::PostgresSourceConfig;
 use crate::position::Position;
 
@@ -31,6 +31,7 @@ const CONNECT_LIMIT: Duration = Duration::from_secs(30);
 pub struct PostgresSource {
     client: ReplicationClient,
     identity: StreamIdentity,
+    shape: TableShape,
     table: TableInfo,
     endpoint: Endpoint,
     server_version: String,
@@ -85,7 +86,7 @@ impl PostgresSource {
 
         let database = &config.conn.database;
         let table = check_table(&mut client, &config.table, database, &config.slot).await?;
-        check_publication(
+        let stored_generated = check_publication(
             &mut client,
             &config.publication,
             &table,
@@ -104,10 +105,12 @@ impl PostgresSource {
             ],
             timeline: system.timeline,
             confirmed,
+            head: Position(system.xlogpos.0),
         };
         Ok(PostgresSource {
             client,
             identity,
+            shape: table.shape(stored_generated),
             mapper: ChangeMapper::new(table.clone()),
             table,
             endpoint: at,
@@ -194,6 +197,10 @@ impl Source for PostgresSource {
 
     fn identity(&self) -> &StreamIdentity {
         &self.identity
+    }
+
+    fn shape(&self) -> &TableShape {
+        &self.shape
     }
 
     async fn start(&mut self, after: Option<Position>) -> Result<(), StreamError> {
