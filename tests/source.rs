@@ -1,4 +1,4 @@
-//! A Postgres source, streamed in this process from a throwaway server.
+//! A Postgres source, streamed and read in this process from a throwaway server.
 
 mod support;
 
@@ -6,10 +6,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use slip_stream::change::{ChangeBatch, Op, ValueRef};
+use slip_stream::fill::{KeyValue, RowKey};
 use slip_stream::position::Position;
 use slip_stream::source::postgres::PostgresSource;
 use slip_stream::source::{Source, SourceEvent};
-use support::pg::PgServer;
+use support::pg::{PG_PASSWORD, PgServer};
 use support::stream::StreamFixture;
 use support::*;
 
@@ -122,8 +123,25 @@ struct Transaction {
     end: Position,
 }
 
-/// Reads the next transaction, skipping progress between transactions.
+/// Reads the next transaction of `public.src_rows`, skipping progress
+/// between transactions.
 async fn transaction(source: &mut PostgresSource) -> Transaction {
+    let (commit, batches, end) = transaction_batches(source).await;
+    let mut rows = Vec::new();
+    for batch in &batches {
+        assert_eq!(batch.table.to_string(), "public.src_rows");
+        assert_eq!(batch.columns(), ["id", "note", "n", "flag"]);
+        assert_eq!(batch.key(), [0]);
+        rows.extend(show_rows(batch));
+    }
+    Transaction { commit, rows, end }
+}
+
+/// The next transaction's `Begin.commit`, its batches, and `Commit.end`,
+/// skipping progress between transactions.
+async fn transaction_batches(
+    source: &mut PostgresSource,
+) -> (Position, Vec<ChangeBatch>, Position) {
     let commit = loop {
         match next(source).await {
             SourceEvent::Progress { .. } => continue,
@@ -131,19 +149,43 @@ async fn transaction(source: &mut PostgresSource) -> Transaction {
             other => panic!("expected a transaction to begin, got {other:?}"),
         }
     };
-    let mut rows = Vec::new();
+    let mut batches = Vec::new();
     loop {
         match next(source).await {
-            SourceEvent::Changes(batch) => {
-                assert_eq!(batch.table.to_string(), "public.src_rows");
-                assert_eq!(batch.columns(), ["id", "note", "n", "flag"]);
-                assert_eq!(batch.key(), [0]);
-                rows.extend(show_rows(&batch));
-            }
-            SourceEvent::Commit { end, .. } => return Transaction { commit, rows, end },
+            SourceEvent::Changes(batch) => batches.push(batch),
+            SourceEvent::Commit { end, .. } => return (commit, batches, end),
             other => panic!("expected changes or a commit, got {other:?}"),
         }
     }
+}
+
+/// Reads the whole table in batches of at most `limit` rows, each after the
+/// last key the one before it read, until a read gives no rows.
+async fn read_all(source: &mut PostgresSource, limit: usize) -> Vec<ChangeBatch> {
+    let mut batches = Vec::new();
+    let mut after = None;
+    for _ in 0..20 {
+        let read = source.read_rows_up_to(after.as_ref(), limit).await;
+        let Some(batch) = read.unwrap() else {
+            return batches;
+        };
+        assert!(batch.num_rows() <= limit, "{} rows", batch.num_rows());
+        after = RowKey::last_of(&batch);
+        batches.push(batch);
+    }
+    panic!("the reads never ran out of rows");
+}
+
+/// The source's WAL insert position now.
+fn wal_insert_lsn(server: &PgServer) -> Position {
+    let text: String = blocking(|| {
+        server
+            .admin()
+            .query_one("select pg_current_wal_insert_lsn()::text", &[])
+            .unwrap()
+            .get(0)
+    });
+    text.parse().unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -223,6 +265,276 @@ async fn a_source_that_never_started_shuts_down() {
     );
     let _slot = Slot::logical(server, "src_idle");
     let source = connect(server, "src_idle").await;
+    tokio::time::timeout(TIMEOUT, source.shutdown())
+        .await
+        .expect("shutdown returned");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rows_are_read_in_key_order_in_short_batches() {
+    let server = blocking(PgServer::shared);
+    sql(
+        server,
+        "create table src_keyset (id bigint primary key, note text, n int, flag boolean);
+         alter table src_keyset replica identity full;
+         insert into src_keyset values (3, 'c', 30, true);
+         insert into src_keyset values (1, 'a', 10, true);
+         insert into src_keyset values (5, 'e', 50, false);
+         insert into src_keyset values (2, 'b', 20, false);
+         insert into src_keyset values (4, null, null, null);
+         analyze src_keyset;
+         create publication src_keyset for table src_keyset;",
+    );
+    let _slot = Slot::logical(server, "src_keyset");
+    let mut source = connect(server, "src_keyset").await;
+    assert_eq!(source.estimated_rows(), Some(5));
+
+    let batches = read_all(&mut source, 2).await;
+    for batch in &batches {
+        assert_eq!(batch.table.to_string(), "public.src_keyset");
+        assert_eq!(batch.columns(), ["id", "note", "n", "flag"]);
+        assert_eq!(batch.key(), [0]);
+    }
+    let rows: Vec<Vec<String>> = batches.iter().map(show_rows).collect();
+    assert_eq!(
+        rows,
+        [
+            vec![r#"upsert 1 "a" 10 true"#, r#"upsert 2 "b" 20 false"#],
+            vec![r#"upsert 3 "c" 30 true"#, "upsert 4 null null null"],
+            vec![r#"upsert 5 "e" 50 false"#],
+        ]
+    );
+}
+
+/// The key's literal compares as a number, not as text, where "10" sorts
+/// before "9.5".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_numeric_key_is_read_in_numeric_order() {
+    let server = blocking(PgServer::shared);
+    sql(
+        server,
+        "create table src_numeric (id numeric primary key);
+         alter table src_numeric replica identity full;
+         insert into src_numeric values (2), (100), (9.5), (10);
+         create publication src_numeric for table src_numeric;",
+    );
+    let _slot = Slot::logical(server, "src_numeric");
+    let mut source = connect(server, "src_numeric").await;
+
+    let rows: Vec<Vec<String>> = read_all(&mut source, 2)
+        .await
+        .iter()
+        .map(show_rows)
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            [r#"upsert "2""#, r#"upsert "9.5""#],
+            [r#"upsert "10""#, r#"upsert "100""#],
+        ]
+    );
+}
+
+/// Each read resumes exactly after the last row, whatever its text holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn text_keys_that_need_escaping_are_read_after_exactly() {
+    let server = blocking(PgServer::shared);
+    sql(
+        server,
+        r"create table src_text_keys (region text, name text, primary key (region, name));
+          alter table src_text_keys replica identity full;
+          insert into src_text_keys values
+            ('eu', 'plain'), ('us', 'a'), ('eu', 'c\d'), ('eu', 'é'), ('eu', 'a''b');
+          create publication src_text_keys for table src_text_keys;",
+    );
+    let _slot = Slot::logical(server, "src_text_keys");
+    let mut source = connect(server, "src_text_keys").await;
+
+    let batches = read_all(&mut source, 1).await;
+    let rows: Vec<Vec<String>> = batches.iter().map(show_rows).collect();
+    assert_eq!(
+        rows,
+        [
+            [r#"upsert "eu" "a'b""#],
+            [r#"upsert "eu" "c\\d""#],
+            [r#"upsert "eu" "plain""#],
+            [r#"upsert "eu" "é""#],
+            [r#"upsert "us" "a""#],
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reading_after_a_key_that_no_longer_exists_continues_after_it() {
+    let server = blocking(PgServer::shared);
+    sql(
+        server,
+        "create table src_gone (id bigint primary key, n int);
+         insert into src_gone select g, g * 10 from generate_series(1, 5) g;
+         create publication src_gone for table src_gone;",
+    );
+    let _slot = Slot::logical(server, "src_gone");
+    let mut source = connect(server, "src_gone").await;
+
+    let first = source.read_rows_up_to(None, 2).await.unwrap().unwrap();
+    assert_eq!(show_rows(&first), ["upsert 1 10", "upsert 2 20"]);
+    let after = RowKey::last_of(&first).unwrap();
+    assert_eq!(after, RowKey(vec![KeyValue::Int(2)]));
+
+    sql(server, "delete from src_gone where id in (2, 3)");
+    let next = source
+        .read_rows_up_to(Some(&after), 2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(show_rows(&next), ["upsert 4 40", "upsert 5 50"]);
+}
+
+/// A publication of a table includes the tables that inherit from it; the
+/// fill follows only the configured table.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_of_inheriting_tables_are_left_out() {
+    let server = blocking(PgServer::shared);
+    sql(
+        server,
+        "create table src_parent (id bigint primary key, n int);
+         create table src_parent_child () inherits (src_parent);
+         insert into src_parent values (1, 10), (3, 30);
+         insert into src_parent_child values (2, 20), (4, 40);
+         create publication src_parent for table src_parent;",
+    );
+    let count: i64 = blocking(|| {
+        server
+            .admin()
+            .query_one("select count(*) from src_parent", &[])
+            .unwrap()
+            .get(0)
+    });
+    assert_eq!(count, 4, "a plain select reads the child's rows too");
+    let _slot = Slot::logical(server, "src_parent");
+    let mut source = connect(server, "src_parent").await;
+
+    let rows: Vec<String> = read_all(&mut source, 1024)
+        .await
+        .iter()
+        .flat_map(show_rows)
+        .collect();
+    assert_eq!(rows, ["upsert 1 10", "upsert 3 30"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_generated_column_the_publication_leaves_out_is_not_read() {
+    let server = blocking(PgServer::shared);
+    sql(
+        server,
+        "create table src_generated (id bigint primary key, n int,
+           total int generated always as (n * 2) stored);
+         insert into src_generated (id, n) values (1, 5);
+         create publication src_generated for table src_generated;",
+    );
+    let _slot = Slot::logical(server, "src_generated");
+    let mut source = connect(server, "src_generated").await;
+
+    let batch = source.read_rows(None).await.unwrap().unwrap();
+    assert_eq!(batch.column_specs(), source.shape().columns);
+    assert_eq!(batch.columns(), ["id", "n"]);
+    assert_eq!(show_rows(&batch), ["upsert 1 5"]);
+}
+
+/// A row read from the table and the same row from the stream give the same
+/// batch: the same kinds, text forms, and type hints.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_read_carry_the_same_text_as_the_stream() {
+    let server = blocking(PgServer::shared);
+    sql(
+        server,
+        "create type src_same_mood as enum ('happy', 'sad');
+         create table src_same (id bigint primary key, s smallint, i int, b boolean,
+           n numeric, n2 numeric(10,2), ts timestamptz, t3 timestamp(3), d date, iv interval,
+           j jsonb, by bytea, t text, v varchar(5), ia int[], ta text[], u uuid, m src_same_mood);
+         alter table src_same replica identity full;
+         create publication src_same for table src_same;",
+    );
+    let _slot = Slot::logical(server, "src_same");
+    sql(
+        server,
+        r#"insert into src_same values
+        (1, -32768, -2147483648, true, -123456789012345678901234567890.123456789, -99999999.99,
+         '1970-01-01 00:00:00.123456+00', '2000-02-29 23:59:59.999', '2000-02-29',
+         '-1 year 2 mons 3 days 04:05:06.789', '{"a": [1, 2, {"b": null}], "c": "d"}',
+         '\x00ff10', E'it''s "quoted" \\ back\nslash \U0001F600 emoji', 'abcde',
+         '{1,NULL,3}', '{"a b","c\"d",NULL,"NULL"}', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'sad')"#,
+    );
+    let mut source = connect(server, "src_same").await;
+
+    let read = source.read_rows(None).await.unwrap().unwrap();
+    source.start(None).await.unwrap();
+    let (_, streamed, _) = transaction_batches(&mut source).await;
+    let [streamed] = &streamed[..] else {
+        panic!("the insert came as {} batches", streamed.len());
+    };
+    assert_eq!(show_rows(&read), show_rows(streamed));
+    assert_eq!(read.column_specs(), streamed.column_specs());
+    tokio::time::timeout(TIMEOUT, source.shutdown())
+        .await
+        .expect("shutdown returned");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_fill_end_is_at_or_past_every_commit_a_read_saw() {
+    let server = blocking(PgServer::shared);
+    sql(
+        server,
+        "create table src_fill_end (id bigint primary key);
+         create publication src_fill_end for table src_fill_end;",
+    );
+    let _slot = Slot::logical(server, "src_fill_end");
+    let mut source = connect(server, "src_fill_end").await;
+
+    sql(server, "insert into src_fill_end values (1)");
+    let before = wal_insert_lsn(server);
+    let read = source.read_rows(None).await.unwrap().unwrap();
+    assert_eq!(show_rows(&read), ["upsert 1"]);
+    let end = source.fill_end().await.unwrap();
+    let after = wal_insert_lsn(server);
+    assert!(
+        before <= end && end <= after,
+        "the fill end {end} is not between {before} and {after}"
+    );
+}
+
+/// Both sessions sit idle for long stretches during a fill: the replication
+/// session until the stream starts, and the reader between reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_with_a_short_idle_session_timeout_keeps_both_sessions() {
+    let server = blocking(PgServer::shared);
+    sql(
+        server,
+        &format!(
+            "create table src_idle_timeout (id bigint primary key);
+             insert into src_idle_timeout values (1);
+             create publication src_idle_timeout for table src_idle_timeout;
+             create role fill_idle login replication password '{PG_PASSWORD}';
+             grant select on src_idle_timeout to fill_idle;
+             alter role fill_idle set idle_session_timeout = '300ms';"
+        ),
+    );
+    let _slot = Slot::logical(server, "src_idle_timeout");
+    let mut f = StreamFixture::new(
+        server,
+        "src_idle_timeout",
+        "src_idle_timeout",
+        "src_idle_timeout",
+    );
+    f.replace("user = \"postgres\"", "user = \"fill_idle\"");
+    let pipeline = f.load().unwrap();
+    let SourceKind::Postgres(config) = &pipeline.source.kind;
+    let mut source = PostgresSource::connect(config).await.unwrap();
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let read = source.read_rows(None).await.unwrap().unwrap();
+    assert_eq!(show_rows(&read), ["upsert 1"]);
+    source.start(None).await.unwrap();
     tokio::time::timeout(TIMEOUT, source.shutdown())
         .await
         .expect("shutdown returned");

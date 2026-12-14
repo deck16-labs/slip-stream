@@ -22,7 +22,7 @@ const MIN_VERSION_NUM: u32 = 140000;
 const TABLE: &str = "the table";
 const PUBLICATION: &str = "the publication";
 const SLOT: &str = "the replication slot";
-const SERVER: &str = "the server";
+pub(super) const SERVER: &str = "the server";
 
 /// A column of the table, as the catalog has it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +69,9 @@ pub struct TableInfo {
     pub key: Vec<String>,
     /// Whether the table is `REPLICA IDENTITY FULL`.
     pub full: bool,
+    /// The planner's estimate of the table's rows (`reltuples`), rounded;
+    /// `None` until the table is first vacuumed or analyzed.
+    pub estimated_rows: Option<u64>,
 }
 
 impl TableInfo {
@@ -376,7 +379,7 @@ pub async fn check_table(
         client,
         TABLE,
         &format!(
-            "select c.oid, c.relkind, c.relispartition, c.relreplident \
+            "select c.oid, c.relkind, c.relispartition, c.relreplident, c.reltuples \
              from pg_catalog.pg_class c \
              join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
              where n.nspname = {schema} and c.relname = {}",
@@ -394,6 +397,9 @@ pub async fn check_table(
     let row = Row::new(row, TABLE);
     let oid: u32 = row.parse(0)?;
     let identity = row.text(3)?;
+    // -1 means never vacuumed or analyzed
+    let reltuples: f64 = row.parse(4)?;
+    let estimated_rows = (reltuples >= 0.0).then(|| reltuples.round() as u64);
 
     let kind = match (row.text(1)?, row.flag(2)?) {
         ("r", false) => None,
@@ -542,6 +548,7 @@ pub async fn check_table(
         columns: columns.into_iter().map(|(_, column, _)| column).collect(),
         key,
         full,
+        estimated_rows,
     })
 }
 

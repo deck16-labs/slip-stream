@@ -384,8 +384,7 @@ enum Bad {
     Invalid(&'static str),
 }
 
-/// A datum in its column's kind. Integers come as decimal text and booleans
-/// as `t` or `f`.
+/// A datum in its column's kind.
 fn value(datum: &Datum, kind: ValueKind) -> Result<ValueRef<'_>, Bad> {
     let bytes = match datum {
         Datum::Null => return Ok(ValueRef::Null),
@@ -393,7 +392,14 @@ fn value(datum: &Datum, kind: ValueKind) -> Result<ValueRef<'_>, Bad> {
         Datum::Text(bytes) => bytes,
     };
     let text = std::str::from_utf8(bytes).map_err(|_| Bad::Invalid("UTF-8 text"))?;
-    let int = |parsed: Option<i64>, what| parsed.map(ValueRef::Int).ok_or(Bad::Invalid(what));
+    typed(text, kind).map_err(Bad::Invalid)
+}
+
+/// A value's text form in its column's kind. Integers come as decimal text
+/// and booleans as `t` or `f`. The error says what the text should have
+/// been, and never holds the text.
+pub(super) fn typed(text: &str, kind: ValueKind) -> Result<ValueRef<'_>, &'static str> {
+    let int = |parsed: Option<i64>, what| parsed.map(ValueRef::Int).ok_or(what);
     match kind {
         ValueKind::Int16 => int(text.parse::<i16>().ok().map(i64::from), "a 16-bit integer"),
         ValueKind::Int32 => int(text.parse::<i32>().ok().map(i64::from), "a 32-bit integer"),
@@ -401,7 +407,7 @@ fn value(datum: &Datum, kind: ValueKind) -> Result<ValueRef<'_>, Bad> {
         ValueKind::Boolean => match text {
             "t" => Ok(ValueRef::Bool(true)),
             "f" => Ok(ValueRef::Bool(false)),
-            _ => Err(Bad::Invalid("a boolean (t or f)")),
+            _ => Err("a boolean (t or f)"),
         },
         ValueKind::Text => Ok(ValueRef::Text(text)),
     }
@@ -484,6 +490,7 @@ mod tests {
                 .collect(),
             key: key.iter().map(|name| name.to_string()).collect(),
             full: true,
+            estimated_rows: None,
         }
     }
 

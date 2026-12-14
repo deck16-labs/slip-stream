@@ -1,0 +1,282 @@
+//! The reader: the source's second session, which reads the table in key
+//! order for the fill and says where the fill ends. Error text never holds a
+//! value read from the table, a key's included, because values are customer
+//! data.
+
+use tokio_postgres::{Client, SimpleQueryMessage};
+
+use super::checks::{CheckError, sql_literal};
+use super::error::StreamError;
+use super::mapper::typed;
+use crate::change::{ChangeBatch, ChangeBatchBuilder, ColumnSpec, Op, ValueRef};
+use crate::config::names::quote_ident;
+use crate::config::{PostgresConn, TableName};
+use crate::fill::{KeyValue, RowKey};
+use crate::pg::{Endpoint, OPTIONS, SessionError, open_session, reason};
+use crate::position::Position;
+use crate::source::TableShape;
+
+/// What the reader's session adds to the settings both sides pin. With row
+/// security off, a policy that would hide rows makes a read fail instead,
+/// so a fill is never quietly short. The reader sits idle between reads.
+pub const READER_OPTIONS: &str = "-c row_security=off -c idle_session_timeout=0";
+
+/// Where the fill ends: the replay position on a standby, else the end of
+/// the WAL written so far.
+const FILL_END_SQL: &str = "select (case when pg_catalog.pg_is_in_recovery() \
+     then pg_catalog.pg_last_wal_replay_lsn() \
+     else pg_catalog.pg_current_wal_insert_lsn() end)::text";
+
+/// The next read of `table`: at most `limit` rows after `after` in key
+/// order, or from the start. `columns` are in table order and `key` holds
+/// column indices in key order. `ONLY` leaves out the rows of tables that
+/// inherit from it, which a publication of the table would include.
+pub fn keyset_sql(
+    table: &TableName,
+    columns: &[ColumnSpec],
+    key: &[usize],
+    after: Option<&RowKey>,
+    limit: usize,
+) -> String {
+    let names: Vec<String> = columns
+        .iter()
+        .map(|column| quote_ident(&column.name))
+        .collect();
+    let keys: Vec<&str> = key.iter().map(|&i| names[i].as_str()).collect();
+    let mut sql = format!("SELECT {} FROM ONLY {}", names.join(", "), table.sql());
+    if let Some(after) = after {
+        let values: Vec<String> = after.0.iter().map(literal).collect();
+        let condition = match (&keys[..], &values[..]) {
+            ([key], [value]) => format!(" WHERE {key} > {value}"),
+            _ => format!(" WHERE ({}) > ({})", keys.join(", "), values.join(", ")),
+        };
+        sql.push_str(&condition);
+    }
+    sql.push_str(&format!(" ORDER BY {} LIMIT {limit}", keys.join(", ")));
+    sql
+}
+
+/// A key value as a quoted literal, which Postgres resolves to the type of
+/// the column it is compared with: a number compares as a number, never as
+/// text.
+fn literal(value: &KeyValue) -> String {
+    match value {
+        KeyValue::Int(n) => format!("'{n}'"),
+        KeyValue::Bool(b) => format!("'{b}'"),
+        KeyValue::Text(text) => sql_literal(text),
+    }
+}
+
+/// One value per column of `shape`, each in its column's kind, from the
+/// row's text forms (`None` for NULL). The error is the reason for
+/// `StreamError::Read`, and names the column without its value.
+fn row_values<'a>(
+    shape: &TableShape,
+    texts: &[Option<&'a str>],
+) -> Result<Vec<ValueRef<'a>>, String> {
+    shape
+        .columns
+        .iter()
+        .zip(texts)
+        .map(|(column, text)| match text {
+            None => Ok(ValueRef::Null),
+            Some(text) => typed(text, column.kind).map_err(|what| {
+                format!(
+                    "the value of column {} of {} is not {what}",
+                    column.name, shape.table
+                )
+            }),
+        })
+        .collect()
+}
+
+/// The source's second session, which reads the table while the
+/// replication session holds the slot.
+pub struct Reader {
+    client: Client,
+    at: Endpoint,
+    shape: TableShape,
+}
+
+impl Reader {
+    /// Opens the session with the source's TLS and `application_name`, and
+    /// the settings both sides pin plus `READER_OPTIONS`. Failing to connect
+    /// is S1 and a rejected login S2.
+    pub async fn open(conn: &PostgresConn, shape: &TableShape) -> Result<Reader, CheckError> {
+        let at = Endpoint::from(conn);
+        let client = open_session(conn, &format!("{OPTIONS} {READER_OPTIONS}"))
+            .await
+            .map_err(|error| match error {
+                SessionError::CannotConnect(reason) => CheckError::CannotConnect {
+                    at: at.clone(),
+                    reason,
+                },
+                SessionError::LoginRejected(reason) => CheckError::LoginRejected {
+                    at: at.clone(),
+                    reason,
+                },
+            })?;
+        Ok(Reader {
+            client,
+            at,
+            shape: shape.clone(),
+        })
+    }
+
+    /// The next rows in key order after `after`, or from the start, at most
+    /// `limit` of them, as one batch of upserts in the shape's columns.
+    /// `None` when there are no more.
+    pub async fn read(
+        &self,
+        after: Option<&RowKey>,
+        limit: usize,
+    ) -> Result<Option<ChangeBatch>, StreamError> {
+        let shape = &self.shape;
+        let sql = keyset_sql(&shape.table, &shape.columns, &shape.key, after, limit);
+        let messages = self
+            .client
+            .simple_query(&sql)
+            .await
+            .map_err(|error| self.failed(reason(&error)))?;
+        let mut builder = ChangeBatchBuilder::new(&shape.columns, &shape.key);
+        let mut texts = Vec::with_capacity(shape.columns.len());
+        for message in &messages {
+            let SimpleQueryMessage::Row(row) = message else {
+                continue;
+            };
+            texts.clear();
+            for index in 0..shape.columns.len() {
+                texts.push(
+                    row.try_get(index)
+                        .map_err(|error| self.failed(reason(&error)))?,
+                );
+            }
+            let values = row_values(shape, &texts).map_err(|reason| self.failed(reason))?;
+            builder.push(Op::Upsert, &values);
+        }
+        Ok((!builder.is_empty()).then(|| builder.finish(&shape.table)))
+    }
+
+    /// Where the fill ends: at or past the commit of every row a read before
+    /// it saw.
+    pub async fn fill_end(&self) -> Result<Position, StreamError> {
+        let messages = self
+            .client
+            .simple_query(FILL_END_SQL)
+            .await
+            .map_err(|error| self.failed(reason(&error)))?;
+        let row = messages.iter().find_map(|message| match message {
+            SimpleQueryMessage::Row(row) => Some(row),
+            _ => None,
+        });
+        let text = match row.map(|row| row.try_get(0)).transpose() {
+            Ok(text) => text.flatten(),
+            Err(error) => return Err(self.failed(reason(&error))),
+        };
+        let text = text.ok_or_else(|| self.failed("the server gave no WAL position".into()))?;
+        text.parse().map_err(|_| {
+            self.failed(format!(
+                "the server gave {text:?} as its WAL position, which is not one"
+            ))
+        })
+    }
+
+    fn failed(&self, reason: String) -> StreamError {
+        StreamError::Read {
+            at: self.at.to_string(),
+            reason,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::change::ValueKind;
+
+    fn cols(names: &[&str]) -> Vec<ColumnSpec> {
+        names
+            .iter()
+            .map(|name| ColumnSpec {
+                name: name.to_string(),
+                kind: ValueKind::Text,
+                source_type: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn keyset_reads_are_built_as_specified() {
+        let orders = TableName::parse("public.orders").unwrap();
+        assert_eq!(
+            keyset_sql(&orders, &cols(&["id", "note"]), &[0], None, 1024),
+            "SELECT id, note FROM ONLY public.orders ORDER BY id LIMIT 1024"
+        );
+
+        // one key column compares as itself; each value is a quoted literal
+        // that Postgres resolves to the column's type
+        let after = RowKey(vec![KeyValue::Int(42)]);
+        assert_eq!(
+            keyset_sql(&orders, &cols(&["id", "note"]), &[0], Some(&after), 1024),
+            "SELECT id, note FROM ONLY public.orders WHERE id > '42' ORDER BY id LIMIT 1024"
+        );
+        let after = RowKey(vec![KeyValue::Bool(true)]);
+        assert_eq!(
+            keyset_sql(&orders, &cols(&["id", "flag"]), &[1], Some(&after), 5),
+            "SELECT id, flag FROM ONLY public.orders WHERE flag > 'true' ORDER BY flag LIMIT 5"
+        );
+
+        let lines = TableName {
+            schema: "app".into(),
+            name: "Order Lines".into(),
+        };
+        let after = RowKey(vec![KeyValue::Int(7), KeyValue::Text("O'Brien\\x".into())]);
+        assert_eq!(
+            keyset_sql(
+                &lines,
+                &cols(&["Region", "select", "note"]),
+                &[1, 0],
+                Some(&after),
+                2
+            ),
+            "SELECT \"Region\", \"select\", note FROM ONLY app.\"Order Lines\" WHERE (\"select\", \"Region\") > ('7', E'O''Brien\\\\x') ORDER BY \"select\", \"Region\" LIMIT 2"
+        );
+    }
+
+    #[test]
+    fn values_take_their_column_kinds_and_a_bad_one_is_never_quoted() {
+        let shape = TableShape {
+            table: TableName::parse("public.orders").unwrap(),
+            columns: vec![
+                ColumnSpec {
+                    name: "id".into(),
+                    kind: ValueKind::Int64,
+                    source_type: None,
+                },
+                ColumnSpec {
+                    name: "flag".into(),
+                    kind: ValueKind::Boolean,
+                    source_type: None,
+                },
+                ColumnSpec {
+                    name: "note".into(),
+                    kind: ValueKind::Text,
+                    source_type: None,
+                },
+            ],
+            key: vec![0],
+        };
+        assert_eq!(
+            row_values(&shape, &[Some("7"), Some("t"), None]).unwrap(),
+            [ValueRef::Int(7), ValueRef::Bool(true), ValueRef::Null]
+        );
+        assert_eq!(
+            row_values(&shape, &[Some("12secret"), None, Some("x")]).unwrap_err(),
+            "the value of column id of public.orders is not a 64-bit integer"
+        );
+        assert_eq!(
+            row_values(&shape, &[Some("1"), Some("secret"), None]).unwrap_err(),
+            "the value of column flag of public.orders is not a boolean (t or f)"
+        );
+    }
+}

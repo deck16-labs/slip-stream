@@ -3,6 +3,7 @@
 pub mod checks;
 pub mod connect;
 pub mod error;
+pub mod fill;
 pub mod mapper;
 pub mod pgoutput;
 
@@ -12,15 +13,18 @@ use std::time::{Duration, Instant};
 use pgwire_replication::{Lsn, PgWireError, ReplicationClient};
 
 use checks::{
-    CheckError, TableInfo, check_publication, check_slot, check_table, check_version,
+    CheckError, SERVER, TableInfo, check_publication, check_slot, check_table, check_version,
     server_instance,
 };
 use connect::{Endpoint, classify_connect, replication_config, sqlstate};
 use error::StreamError;
+use fill::Reader;
 use mapper::ChangeMapper;
 
 use super::{Source, SourceEvent, StreamIdentity, TableShape};
+use crate::change::{BATCH_ROWS, ChangeBatch};
 use crate::config::PostgresSourceConfig;
+use crate::fill::RowKey;
 use crate::pg::{ServerInstance, no_answer};
 use crate::position::Position;
 
@@ -32,10 +36,12 @@ const CONFIRM_POLL: Duration = Duration::from_millis(50);
 /// How long connecting and the startup checks may take together.
 const CONNECT_LIMIT: Duration = Duration::from_secs(30);
 
-/// A checked replication session on a Postgres source. It holds the client,
-/// whose settings hold the password, so it has no `Debug`.
+/// A checked replication session on a Postgres source, and a second session
+/// that reads the table. It holds the client, whose settings hold the
+/// password, so it has no `Debug`.
 pub struct PostgresSource {
     client: ReplicationClient,
+    reader: Reader,
     identity: StreamIdentity,
     shape: TableShape,
     table: TableInfo,
@@ -54,10 +60,11 @@ pub struct PostgresSource {
 }
 
 impl PostgresSource {
-    /// Connects and runs the startup checks over the one replication
-    /// session, in the order server, table, publication, slot. It runs only
-    /// `IDENTIFY_SYSTEM`, `SHOW`, and `SELECT`s on the catalog. Gives up
-    /// with S1 if all of it takes longer than 30 s.
+    /// Connects and runs the startup checks over the replication session,
+    /// in the order server, table, publication, slot, then opens the reader.
+    /// The replication session runs only `IDENTIFY_SYSTEM`, `SHOW`, `SET
+    /// idle_session_timeout`, and `SELECT`s on the catalog. Gives up with S1
+    /// if all of it takes longer than 30 s.
     pub async fn connect(config: &PostgresSourceConfig) -> Result<PostgresSource, CheckError> {
         connect_within(config, CONNECT_LIMIT).await
     }
@@ -82,6 +89,16 @@ impl PostgresSource {
             reason: format!("server_version_num is {version_num:?}, not a number"),
         })?;
         check_version(version_num, &at, &server_version)?;
+        // The session sits idle until the stream starts, after the fill. The
+        // setting exists from Postgres 14, so it is set here rather than at
+        // login, where an older server would refuse it before S4 could say why.
+        client
+            .simple_query("SET idle_session_timeout = 0")
+            .await
+            .map_err(|error| CheckError::Query {
+                purpose: SERVER,
+                reason: error.to_string(),
+            })?;
         let instance = server_instance(&mut client, &system.system_id).await?;
 
         let wal_level = show(&mut client, "wal_level", "wal_level").await?;
@@ -103,6 +120,8 @@ impl PostgresSource {
         )
         .await?;
         let confirmed = check_slot(&mut client, &config.slot, database, version_num).await?;
+        let shape = table.shape(stored_generated);
+        let reader = Reader::open(&config.conn, &shape).await?;
 
         let identity = StreamIdentity {
             names: vec![
@@ -117,8 +136,9 @@ impl PostgresSource {
         };
         Ok(PostgresSource {
             client,
+            reader,
             identity,
-            shape: table.shape(stored_generated),
+            shape,
             mapper: ChangeMapper::new(table.clone()),
             table,
             endpoint: at,
@@ -145,6 +165,35 @@ impl PostgresSource {
 
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint
+    }
+
+    /// The planner's estimate of the table's rows; `None` until the table is
+    /// first vacuumed or analyzed.
+    pub fn estimated_rows(&self) -> Option<u64> {
+        self.table.estimated_rows
+    }
+
+    /// The next rows of the table in key order after `after`, or from the
+    /// start, as one batch of upserts; `None` when there are no more.
+    pub async fn read_rows(
+        &mut self,
+        after: Option<&RowKey>,
+    ) -> Result<Option<ChangeBatch>, StreamError> {
+        self.read_rows_up_to(after, BATCH_ROWS).await
+    }
+
+    /// `read_rows`, with at most `limit` rows in the batch.
+    pub async fn read_rows_up_to(
+        &mut self,
+        after: Option<&RowKey>,
+        limit: usize,
+    ) -> Result<Option<ChangeBatch>, StreamError> {
+        self.reader.read(after, limit).await
+    }
+
+    /// Where the fill ends: at or past the commit of every row read so far.
+    pub async fn fill_end(&mut self) -> Result<Position, StreamError> {
+        self.reader.fill_end().await
     }
 
     /// The server's version, as `SHOW server_version` gives it.

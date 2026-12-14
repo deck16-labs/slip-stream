@@ -4,11 +4,12 @@
 
 use std::fmt;
 
+use super::checks::CheckError;
 use crate::config::TableName;
 use crate::position::Position;
 
-/// A problem with the stream. Messages never hold a value read from the
-/// table.
+/// A problem with the stream or with a read of the table. Messages never
+/// hold a value read from the table.
 #[derive(Debug)]
 pub enum StreamError {
     /// R1
@@ -27,6 +28,10 @@ pub enum StreamError {
     /// was dropped, or the slot was created before it. Postgres 14 to 17
     /// fail so; 18 and later skip such changes with a warning.
     PublicationMissing { slot: String, publication: String },
+    /// A read of the table failed.
+    Read { at: String, reason: String },
+    /// A startup check that no longer holds.
+    Check(CheckError),
 }
 
 impl fmt::Display for StreamError {
@@ -55,6 +60,10 @@ impl fmt::Display for StreamError {
                 f,
                 "publication {publication} does not exist for a change in slot {slot}: the publication was dropped, or the slot was created before it. Postgres cannot read the slot past that change. Create the publication if it is missing, then recreate the slot:\n  SELECT pg_drop_replication_slot('{slot}');\n  SELECT pg_create_logical_replication_slot('{slot}', 'pgoutput');\n  If the change file already has changes, start a new file too."
             ),
+            StreamError::Read { at, reason } => {
+                write!(f, "a read of the table from {at} failed: {reason}")
+            }
+            StreamError::Check(error) => fmt::Display::fmt(error, f),
         }
     }
 }
@@ -104,6 +113,19 @@ mod tests {
                     publication: "pub_a".into(),
                 },
                 "publication pub_a does not exist for a change in slot slot_a: the publication was dropped, or the slot was created before it. Postgres cannot read the slot past that change. Create the publication if it is missing, then recreate the slot:\n  SELECT pg_drop_replication_slot('slot_a');\n  SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  If the change file already has changes, start a new file too.",
+            ),
+            (
+                StreamError::Read {
+                    at: "rep@db:5432/app".into(),
+                    reason: "connection closed".into(),
+                },
+                "a read of the table from rep@db:5432/app failed: connection closed",
+            ),
+            (
+                StreamError::Check(CheckError::NoSlot {
+                    slot: "slot_a".into(),
+                }),
+                "replication slot slot_a does not exist\n  SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');",
             ),
         ];
         for (error, expected) in cases {
