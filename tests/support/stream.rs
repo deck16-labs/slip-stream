@@ -209,6 +209,23 @@ impl Running {
         }
     }
 
+    /// Polls what the process has written to stderr until `pred` holds;
+    /// panics, showing it, after `timeout`.
+    pub fn wait_stderr(&self, pred: impl Fn(&str) -> bool, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let stderr = String::from_utf8_lossy(&self.stderr.lock().unwrap()).into_owned();
+            if pred(&stderr) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "stderr did not get what was expected within {timeout:?}:\n{stderr}"
+            );
+            thread::sleep(POLL);
+        }
+    }
+
     /// Kills the process with SIGKILL, as a crash would, and reaps it.
     /// Panics, showing its stderr, if it had already exited by itself.
     pub fn kill(mut self) {

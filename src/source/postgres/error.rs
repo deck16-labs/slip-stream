@@ -38,6 +38,9 @@ pub enum StreamError {
         code: String,
         slot: String,
     },
+    /// S22: every try of a read was cancelled because it held up WAL replay
+    /// on a standby.
+    RecoveryConflicts { at: String, tries: usize },
     /// A startup check that no longer holds.
     Check(CheckError),
 }
@@ -74,6 +77,10 @@ impl fmt::Display for StreamError {
             StreamError::KeyRejected { at, code, slot } => write!(
                 f,
                 "the source {at} rejected the last key copied as a value of the table's key (SQLSTATE {code}): the key column's type, or an enum label in it, changed while the table was being copied, so the copy cannot resume after that key. Start over with a new slot and a new destination: recreate slot {slot} on the source, then drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination."
+            ),
+            StreamError::RecoveryConflicts { at, tries } => write!(
+                f,
+                "the standby {at} cancelled a read of the table {tries} times in a row, because the read held up WAL replay. On the standby, let it hold replay back for queries:\n  ALTER SYSTEM SET hot_standby_feedback = on;\n  SELECT pg_reload_conf();\n  or let replay wait longer before it cancels them:\n  ALTER SYSTEM SET max_standby_streaming_delay = '5min';\n  SELECT pg_reload_conf();\n  Managed Postgres services set these in their parameter settings. The next start resumes the copy."
             ),
             StreamError::Check(error) => fmt::Display::fmt(error, f),
         }
@@ -151,5 +158,17 @@ mod tests {
         for (error, expected) in cases {
             assert_eq!(error.to_string(), expected);
         }
+    }
+
+    #[test]
+    fn s22_reads_as_specified() {
+        let error = StreamError::RecoveryConflicts {
+            at: "rep@standby:5432/app".into(),
+            tries: 5,
+        };
+        assert_eq!(
+            error.to_string(),
+            "the standby rep@standby:5432/app cancelled a read of the table 5 times in a row, because the read held up WAL replay. On the standby, let it hold replay back for queries:\n  ALTER SYSTEM SET hot_standby_feedback = on;\n  SELECT pg_reload_conf();\n  or let replay wait longer before it cancels them:\n  ALTER SYSTEM SET max_standby_streaming_delay = '5min';\n  SELECT pg_reload_conf();\n  Managed Postgres services set these in their parameter settings. The next start resumes the copy."
+        );
     }
 }

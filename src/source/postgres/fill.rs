@@ -3,6 +3,9 @@
 //! value read from the table, a key's included, because values are customer
 //! data.
 
+use std::future::Future;
+use std::time::Duration;
+
 use tokio_postgres::{Client, SimpleQueryMessage};
 
 use super::checks::{CheckError, sql_literal};
@@ -20,6 +23,57 @@ use crate::source::TableShape;
 /// security off, a policy that would hide rows makes a read fail instead,
 /// so a fill is never quietly short. The reader sits idle between reads.
 pub const READER_OPTIONS: &str = "-c row_security=off -c idle_session_timeout=0";
+
+/// How long a read waits after each time a standby's replay cancels it.
+/// With the first try, a read is tried five times in all.
+pub const CONFLICT_WAITS: [Duration; 4] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+];
+
+/// Whether an error is a standby cancelling a read because it held up WAL
+/// replay: SQLSTATE 40001 or 40P01 with "conflict with recovery" in the
+/// message.
+pub fn is_recovery_conflict(code: &str, message: &str) -> bool {
+    matches!(code, "40001" | "40P01") && message.contains("conflict with recovery")
+}
+
+/// Why `retry_conflicts` gave up.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Retried<E> {
+    /// The read failed another way.
+    Failed(E),
+    /// The read was cancelled by recovery this many times in a row.
+    Conflicts(usize),
+}
+
+/// Calls `read` until it succeeds, fails another way, or has been cancelled
+/// `waits.len() + 1` times; waits `waits[i]` after the (i+1)th cancellation.
+pub async fn retry_conflicts<T, E, Fut>(
+    waits: &[Duration],
+    is_conflict: impl Fn(&E) -> bool,
+    mut read: impl FnMut() -> Fut,
+) -> Result<T, Retried<E>>
+where
+    Fut: Future<Output = Result<T, E>>,
+{
+    let mut cancelled = 0;
+    loop {
+        match read().await {
+            Ok(value) => return Ok(value),
+            Err(error) if is_conflict(&error) => {
+                let Some(wait) = waits.get(cancelled) else {
+                    return Err(Retried::Conflicts(cancelled + 1));
+                };
+                cancelled += 1;
+                tokio::time::sleep(*wait).await;
+            }
+            Err(error) => return Err(Retried::Failed(error)),
+        }
+    }
+}
 
 /// Where the fill ends: the replay position on a standby, else the end of
 /// the WAL written so far.
@@ -132,7 +186,8 @@ impl Reader {
 
     /// The next rows in key order after `after`, or from the start, at most
     /// `limit` of them, as one batch of upserts in the shape's columns.
-    /// `None` when there are no more. An error of class 22 (data exception)
+    /// `None` when there are no more. A read that a standby's replay cancels
+    /// is tried again, up to five tries in all (S22). An error of class 22 (data exception)
     /// means the server refused a key value as the key's type, and its
     /// message would quote the value, so it is `KeyRejected` without it.
     pub async fn read(
@@ -142,16 +197,39 @@ impl Reader {
     ) -> Result<Option<ChangeBatch>, StreamError> {
         let shape = &self.shape;
         let sql = keyset_sql(&shape.table, &shape.columns, &shape.key, after, limit);
-        let messages = self.client.simple_query(&sql).await.map_err(|error| {
-            match error.code().map(|code| code.code()) {
-                Some(code) if code.starts_with("22") => StreamError::KeyRejected {
-                    at: self.at.to_string(),
-                    code: code.to_string(),
-                    slot: self.slot.clone(),
-                },
-                _ => self.failed(reason(&error)),
-            }
-        })?;
+        let conflict = |error: &tokio_postgres::Error| {
+            error
+                .as_db_error()
+                .is_some_and(|e| is_recovery_conflict(e.code().code(), e.message()))
+        };
+        let messages =
+            retry_conflicts(&CONFLICT_WAITS, conflict, || self.client.simple_query(&sql))
+                .await
+                .map_err(|retried| match retried {
+                    Retried::Conflicts(tries) => StreamError::RecoveryConflicts {
+                        at: self.at.to_string(),
+                        tries,
+                    },
+                    Retried::Failed(error) => {
+                        let message = error.as_db_error().map(|e| e.message());
+                        match (error.code().map(|code| code.code()), message) {
+                            (Some(code), _) if code.starts_with("22") => StreamError::KeyRejected {
+                                at: self.at.to_string(),
+                                code: code.to_string(),
+                                slot: self.slot.clone(),
+                            },
+                            (Some("42501"), Some(message))
+                                if message.contains("row-level security") =>
+                            {
+                                StreamError::Check(CheckError::RowSecurity {
+                                    table: shape.table.clone(),
+                                    user: self.at.user.clone(),
+                                })
+                            }
+                            _ => self.failed(reason(&error)),
+                        }
+                    }
+                })?;
         let mut builder = ChangeBatchBuilder::new(&shape.columns, &shape.key);
         let mut texts = Vec::with_capacity(shape.columns.len());
         for message in &messages {
@@ -207,6 +285,8 @@ impl Reader {
 mod tests {
     use super::*;
     use crate::change::ValueKind;
+    use std::cell::Cell;
+    use tokio::time::Instant;
 
     fn cols(names: &[&str]) -> Vec<ColumnSpec> {
         names
@@ -292,5 +372,72 @@ mod tests {
             row_values(&shape, &[Some("1"), Some("secret"), None]).unwrap_err(),
             "the value of column flag of public.orders is not a boolean (t or f)"
         );
+    }
+
+    #[test]
+    fn recovery_conflicts_are_told_from_other_errors() {
+        let conflict = "canceling statement due to conflict with recovery";
+        assert!(is_recovery_conflict("40001", conflict));
+        assert!(is_recovery_conflict("40P01", conflict));
+        assert!(!is_recovery_conflict(
+            "40001",
+            "could not serialize access due to concurrent update"
+        ));
+        assert!(!is_recovery_conflict(
+            "57014",
+            "canceling statement due to statement timeout"
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_cancelled_by_recovery_is_retried_then_stops_after_five_tries() {
+        // two conflicts, then a result
+        let calls = Cell::new(0);
+        let start = Instant::now();
+        let result: Result<i32, Retried<&str>> = retry_conflicts(
+            &CONFLICT_WAITS,
+            |e: &&str| *e == "conflict",
+            || {
+                calls.set(calls.get() + 1);
+                let n = calls.get();
+                async move { if n <= 2 { Err("conflict") } else { Ok(7) } }
+            },
+        )
+        .await;
+        assert!(matches!(result, Ok(7)));
+        assert_eq!(calls.get(), 3);
+        assert_eq!(start.elapsed(), Duration::from_secs(3));
+
+        // conflicts every time
+        let calls = Cell::new(0);
+        let start = Instant::now();
+        let result: Result<i32, Retried<&str>> = retry_conflicts(
+            &CONFLICT_WAITS,
+            |e: &&str| *e == "conflict",
+            || {
+                calls.set(calls.get() + 1);
+                async { Err("conflict") }
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(Retried::Conflicts(5))));
+        assert_eq!(calls.get(), 5);
+        assert_eq!(start.elapsed(), Duration::from_secs(15));
+
+        // another error is not retried
+        let calls = Cell::new(0);
+        let start = Instant::now();
+        let result: Result<i32, Retried<&str>> = retry_conflicts(
+            &CONFLICT_WAITS,
+            |e: &&str| *e == "conflict",
+            || {
+                calls.set(calls.get() + 1);
+                async { Err("broken") }
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(Retried::Failed("broken"))));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 }

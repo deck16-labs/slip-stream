@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use pgwire_replication::{Lsn, PgWireError, ReplicationClient};
 
 use checks::{
-    CheckError, SERVER, TableInfo, check_publication, check_slot, check_table, check_version,
-    server_instance,
+    CheckError, SERVER, TableInfo, check_publication, check_readable, check_slot, check_table,
+    check_version, server_instance,
 };
 use connect::{Endpoint, classify_connect, replication_config, sqlstate};
 use error::StreamError;
@@ -61,7 +61,7 @@ pub struct PostgresSource {
 
 impl PostgresSource {
     /// Connects and runs the startup checks over the replication session,
-    /// in the order server, table, publication, slot, then opens the reader.
+    /// in the order server, table, publication, slot, readable, then opens the reader.
     /// The replication session runs only `IDENTIFY_SYSTEM`, `SHOW`, `SET
     /// idle_session_timeout`, and `SELECT`s on the catalog. Gives up with S1
     /// if all of it takes longer than 30 s.
@@ -120,6 +120,7 @@ impl PostgresSource {
         )
         .await?;
         let confirmed = check_slot(&mut client, &config.slot, database, version_num).await?;
+        check_readable(&mut client, &table, &config.conn.user).await?;
         let shape = table.shape(stored_generated);
         let reader = Reader::open(&config.conn, &shape, &config.slot).await?;
 

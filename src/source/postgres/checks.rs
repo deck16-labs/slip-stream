@@ -181,6 +181,15 @@ pub enum CheckError {
     SlotInUse { slot: String, pid: i32 },
     /// S17
     SlotInvalidated { slot: String },
+    /// S18: `usage` and `select` say which privilege is missing.
+    CannotRead {
+        table: TableName,
+        user: String,
+        usage: bool,
+        select: bool,
+    },
+    /// S19
+    RowSecurity { table: TableName, user: String },
     /// A check's query failed.
     Query {
         purpose: &'static str,
@@ -333,6 +342,40 @@ impl fmt::Display for CheckError {
                     "replication slot {slot} has been invalidated, so the changes it held are lost. The usual cause is max_slot_wal_keep_size. Start over with a new slot and a new change file:\n  SELECT pg_drop_replication_slot({literal});\n  SELECT pg_create_logical_replication_slot({literal}, 'pgoutput');"
                 )
             }
+            CheckError::CannotRead {
+                table,
+                user,
+                usage,
+                select,
+            } => {
+                let schema = &table.schema;
+                let what = match (usage, select) {
+                    (true, true) => format!("USAGE on schema {schema} and SELECT on the table"),
+                    (true, false) => format!("USAGE on schema {schema}"),
+                    _ => "SELECT on the table".to_string(),
+                };
+                let u = quote_ident(user);
+                write!(
+                    f,
+                    "role {user} cannot read {table}, and slip-stream copies the table's rows before it streams changes: it lacks {what}"
+                )?;
+                if *usage {
+                    write!(
+                        f,
+                        "\n  GRANT USAGE ON SCHEMA {} TO {u};",
+                        quote_ident(schema)
+                    )?;
+                }
+                if *select {
+                    write!(f, "\n  GRANT SELECT ON TABLE {} TO {u};", table.sql())?;
+                }
+                Ok(())
+            }
+            CheckError::RowSecurity { table, user } => write!(
+                f,
+                "{table} has row-level security that applies to role {user}, so copying its rows would miss the rows its policies hide. A superuser can let the role bypass it:\n  ALTER ROLE {} BYPASSRLS;\n  Managed Postgres services grant this their own way: see docs/postgres-source-setup.md",
+                quote_ident(user)
+            ),
             CheckError::Query { purpose, reason } => {
                 write!(f, "cannot check {purpose}: {reason}")
             }
@@ -789,6 +832,68 @@ pub async fn check_slot(
     }
 }
 
+/// S18 and S19: the role can read the table, and no row-level security
+/// hides rows from it. The reader turns `row_security` off, so a policy that
+/// applies to the role makes a read fail rather than come back short; this
+/// says so up front. `user` only goes into messages.
+pub async fn check_readable(
+    client: &mut ReplicationClient,
+    table: &TableInfo,
+    user: &str,
+) -> Result<(), CheckError> {
+    let rows = select(
+        client,
+        TABLE,
+        &format!(
+            "select pg_catalog.has_schema_privilege({}, 'USAGE'), \
+             pg_catalog.has_table_privilege({}::oid, 'SELECT')",
+            sql_literal(&table.table.schema),
+            table.oid
+        ),
+    )
+    .await?;
+    let Some(row) = rows.first() else {
+        return Err(CheckError::Query {
+            purpose: TABLE,
+            reason: "the server's answer has no row".to_string(),
+        });
+    };
+    let row = Row::new(row, TABLE);
+    let (usage, select_privilege) = (row.flag(0)?, row.flag(1)?);
+    if !usage || !select_privilege {
+        return Err(CheckError::CannotRead {
+            table: table.table.clone(),
+            user: user.to_string(),
+            usage: !usage,
+            select: !select_privilege,
+        });
+    }
+
+    // A policy applies to the role unless it is a superuser, has BYPASSRLS,
+    // or owns the table without FORCE ROW LEVEL SECURITY.
+    let rows = select(
+        client,
+        TABLE,
+        &format!(
+            "select c.relrowsecurity and not r.rolsuper and not r.rolbypassrls \
+             and (c.relforcerowsecurity or not pg_catalog.pg_has_role(c.relowner, 'USAGE')) \
+             from pg_catalog.pg_class c, pg_catalog.pg_roles r \
+             where c.oid = {} and r.rolname = current_user",
+            table.oid
+        ),
+    )
+    .await?;
+    if let Some(row) = rows.first()
+        && Row::new(row, TABLE).flag(0)?
+    {
+        return Err(CheckError::RowSecurity {
+            table: table.table.clone(),
+            user: user.to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Which server, database, and encoding this is, for comparing with the
 /// destination's. `system_id` is the one `IDENTIFY_SYSTEM` gave.
 pub async fn server_instance(
@@ -960,6 +1065,40 @@ mod tests {
         let orders = TableName::parse("public.orders").unwrap();
         let spaced = TableName::parse("Sales.Order Lines").unwrap();
         let cases: Vec<(CheckError, &str)> = vec![
+            (
+                CheckError::CannotRead {
+                    table: orders.clone(),
+                    user: "replicator".into(),
+                    usage: true,
+                    select: true,
+                },
+                "role replicator cannot read public.orders, and slip-stream copies the table's rows before it streams changes: it lacks USAGE on schema public and SELECT on the table\n  GRANT USAGE ON SCHEMA public TO replicator;\n  GRANT SELECT ON TABLE public.orders TO replicator;",
+            ),
+            (
+                CheckError::CannotRead {
+                    table: TableName::parse("app.orders").unwrap(),
+                    user: "replicator".into(),
+                    usage: true,
+                    select: false,
+                },
+                "role replicator cannot read app.orders, and slip-stream copies the table's rows before it streams changes: it lacks USAGE on schema app\n  GRANT USAGE ON SCHEMA app TO replicator;",
+            ),
+            (
+                CheckError::CannotRead {
+                    table: orders.clone(),
+                    user: "replicator".into(),
+                    usage: false,
+                    select: true,
+                },
+                "role replicator cannot read public.orders, and slip-stream copies the table's rows before it streams changes: it lacks SELECT on the table\n  GRANT SELECT ON TABLE public.orders TO replicator;",
+            ),
+            (
+                CheckError::RowSecurity {
+                    table: orders.clone(),
+                    user: "replicator".into(),
+                },
+                "public.orders has row-level security that applies to role replicator, so copying its rows would miss the rows its policies hide. A superuser can let the role bypass it:\n  ALTER ROLE replicator BYPASSRLS;\n  Managed Postgres services grant this their own way: see docs/postgres-source-setup.md",
+            ),
             (
                 CheckError::CannotConnect {
                     at: at(),

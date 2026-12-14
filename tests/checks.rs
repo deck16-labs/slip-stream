@@ -12,7 +12,7 @@ use slip_stream::position::Position;
 use slip_stream::source::Source;
 use slip_stream::source::postgres::PostgresSource;
 use support::pg::{PG_PASSWORD, PgServer, free_port};
-use support::stream::{StreamFixture, wait_for};
+use support::stream::{StreamFixture, wait_for, wait_slot_inactive};
 use support::*;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -772,4 +772,116 @@ fn include_columns_are_not_part_of_the_key() {
         let source = connect(&StreamFixture::new(server, table, table, table));
         assert_eq!(source.table().key, [key], "{table}");
     }
+}
+
+/// A role that may log in and replicate, with the test password.
+fn replication_role(server: &PgServer, role: &str) {
+    setup(
+        server,
+        &format!("create role {role} login replication password '{PG_PASSWORD}'"),
+    );
+}
+
+#[test]
+fn a_role_that_cannot_read_the_table_is_s18() {
+    let server = PgServer::shared();
+    replication_role(server, "s18_rep");
+    setup(
+        server,
+        "create schema s18;
+         create table s18.t (id bigint primary key, note text);
+         alter table s18.t replica identity full;
+         create publication s18 for table s18.t;",
+    );
+    let _slot = Slot::logical(server, "s18");
+    let mut f = StreamFixture::new(server, "s18.t", "s18", "s18");
+    f.replace("user = \"postgres\"", "user = \"s18_rep\"");
+
+    let stderr = failed(&f.run_binary(TIMEOUT));
+    assert!(
+        stderr.contains(
+            "error: role s18_rep cannot read s18.t, and slip-stream copies the table's rows before it streams changes: it lacks USAGE on schema s18 and SELECT on the table\n  GRANT USAGE ON SCHEMA s18 TO s18_rep;\n  GRANT SELECT ON TABLE s18.t TO s18_rep;"
+        ),
+        "{stderr}"
+    );
+
+    setup(server, "grant usage on schema s18 to s18_rep");
+    let stderr = failed(&f.run_binary(TIMEOUT));
+    assert!(
+        stderr.contains("it lacks SELECT on the table\n  GRANT SELECT ON TABLE s18.t TO s18_rep;"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("GRANT USAGE"), "{stderr}");
+}
+
+#[test]
+fn row_security_on_the_table_is_s19() {
+    let server = PgServer::shared();
+    replication_role(server, "s19_rep");
+    table_and_publication(server, "s19", "s19");
+    setup(
+        server,
+        "grant select on s19 to s19_rep; alter table s19 enable row level security;",
+    );
+    let _slot = Slot::logical(server, "s19");
+    let mut f = StreamFixture::new(server, "s19", "s19", "s19");
+    f.replace("user = \"postgres\"", "user = \"s19_rep\"");
+
+    let stderr = failed(&f.run_binary(TIMEOUT));
+    assert_eq!(
+        stderr,
+        "error: public.s19 has row-level security that applies to role s19_rep, so copying its rows would miss the rows its policies hide. A superuser can let the role bypass it:\n  ALTER ROLE s19_rep BYPASSRLS;\n  Managed Postgres services grant this their own way: see docs/postgres-source-setup.md\n"
+    );
+
+    setup(server, "alter role s19_rep bypassrls");
+    let running = f.spawn();
+    running.wait_stderr(|e| e.contains("info: source checks passed"), TIMEOUT);
+    running.stop();
+}
+
+#[test]
+fn the_owner_of_a_table_with_row_security_is_not_s19_unless_forced() {
+    let server = PgServer::shared();
+    replication_role(server, "s19_owner");
+    setup(server, "grant create on schema public to s19_owner");
+    server
+        .admin()
+        .batch_execute(
+            "create table s19_owned (id bigint primary key, note text);
+             alter table s19_owned replica identity full;
+             alter table s19_owned owner to s19_owner;
+             alter table s19_owned enable row level security;
+             create publication s19_owned for table s19_owned;",
+        )
+        .unwrap();
+    let _slot = Slot::logical(server, "s19_owned");
+    let mut f = StreamFixture::new(server, "s19_owned", "s19_owned", "s19_owned");
+    f.replace("user = \"postgres\"", "user = \"s19_owner\"");
+
+    let running = f.spawn();
+    running.wait_stderr(|e| e.contains("info: source checks passed"), TIMEOUT);
+    running.stop();
+    wait_slot_inactive(server, "s19_owned");
+
+    setup(server, "alter table s19_owned force row level security");
+    let stderr = failed(&f.run_binary(TIMEOUT));
+    assert!(
+        stderr.contains("s19_owned has row-level security that applies to role s19_owner"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn s18_comes_after_the_slot_checks() {
+    let server = PgServer::shared();
+    replication_role(server, "s18_order");
+    table_and_publication(server, "s18_order", "s18_order");
+    let mut f = StreamFixture::new(server, "s18_order", "s18_order", "s18_order");
+    f.replace("user = \"postgres\"", "user = \"s18_order\"");
+    let stderr = failed(&f.run_binary(TIMEOUT));
+    assert!(
+        stderr.contains("replication slot s18_order does not exist"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("cannot read"), "{stderr}");
 }
