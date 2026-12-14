@@ -2,6 +2,7 @@
 
 pub mod checks;
 pub mod connect;
+pub mod error;
 pub mod mapper;
 pub mod pgoutput;
 
@@ -15,7 +16,8 @@ use checks::{
     server_instance,
 };
 use connect::{Endpoint, classify_connect, replication_config, sqlstate};
-use mapper::{ChangeMapper, StreamError};
+use error::StreamError;
+use mapper::ChangeMapper;
 
 use super::{Source, SourceEvent, StreamIdentity, TableShape};
 use crate::config::PostgresSourceConfig;

@@ -476,18 +476,6 @@ pub fn lock_key(schema: &str) -> (i32, i32) {
     (0x736C_6970, h as i32)
 }
 
-/// A server's own error with its SQLSTATE, else the client's text.
-pub fn reason(error: &tokio_postgres::Error) -> String {
-    match error.as_db_error() {
-        Some(db) => format!(
-            "server error: {} (SQLSTATE {})",
-            db.message(),
-            db.code().code()
-        ),
-        None => error.to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::sql::CopyColumn;

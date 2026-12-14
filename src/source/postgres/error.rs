@@ -1,0 +1,113 @@
+//! What can go wrong once the source is checked: the stream and the reads of
+//! the table. Messages never hold a value read from the table, because values
+//! are customer data.
+
+use std::fmt;
+
+use crate::config::TableName;
+use crate::position::Position;
+
+/// A problem with the stream. Messages never hold a value read from the
+/// table.
+#[derive(Debug)]
+pub enum StreamError {
+    /// R1
+    Lost { at: String, reason: String },
+    /// R2
+    MissingValue {
+        table: TableName,
+        column: String,
+        position: Position,
+    },
+    /// R3
+    Decode { position: Position, detail: String },
+    /// R4
+    KeyChanged { table: TableName, column: String },
+    /// R5: the publication does not exist for a change the slot holds: it
+    /// was dropped, or the slot was created before it. Postgres 14 to 17
+    /// fail so; 18 and later skip such changes with a warning.
+    PublicationMissing { slot: String, publication: String },
+}
+
+impl fmt::Display for StreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StreamError::Lost { at, reason } => {
+                write!(f, "lost the replication stream from {at}: {reason}")
+            }
+            StreamError::MissingValue {
+                table,
+                column,
+                position,
+            } => write!(
+                f,
+                "{table}: a change at {position} left out the value of {column}, and slip-stream has no copy of it, so this change cannot be recovered. Set REPLICA IDENTITY FULL on {table}, then start over with a new slot and a new change file."
+            ),
+            StreamError::Decode { position, detail } => write!(
+                f,
+                "cannot decode a change from the replication stream at {position}: {detail}"
+            ),
+            StreamError::KeyChanged { table, column } => write!(
+                f,
+                "{table}: key column {column} was dropped or changed while slip-stream was running; this is not supported yet"
+            ),
+            StreamError::PublicationMissing { slot, publication } => write!(
+                f,
+                "publication {publication} does not exist for a change in slot {slot}: the publication was dropped, or the slot was created before it. Postgres cannot read the slot past that change. Create the publication if it is missing, then recreate the slot:\n  SELECT pg_drop_replication_slot('{slot}');\n  SELECT pg_create_logical_replication_slot('{slot}', 'pgoutput');\n  If the change file already has changes, start a new file too."
+            ),
+        }
+    }
+}
+
+impl std::error::Error for StreamError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_errors_say_what_happened_and_what_to_do() {
+        let table = TableName::parse("public.orders").unwrap();
+        let cases = [
+            (
+                StreamError::Lost {
+                    at: "rep@db:5432/app".into(),
+                    reason: "the stream ended".into(),
+                },
+                "lost the replication stream from rep@db:5432/app: the stream ended",
+            ),
+            (
+                StreamError::MissingValue {
+                    table: table.clone(),
+                    column: "note".into(),
+                    position: Position(0x16B3748),
+                },
+                "public.orders: a change at 0/16B3748 left out the value of note, and slip-stream has no copy of it, so this change cannot be recovered. Set REPLICA IDENTITY FULL on public.orders, then start over with a new slot and a new change file.",
+            ),
+            (
+                StreamError::Decode {
+                    position: Position(0x16B3748),
+                    detail: "truncated pgoutput message: missing datum bytes".into(),
+                },
+                "cannot decode a change from the replication stream at 0/16B3748: truncated pgoutput message: missing datum bytes",
+            ),
+            (
+                StreamError::KeyChanged {
+                    table,
+                    column: "id".into(),
+                },
+                "public.orders: key column id was dropped or changed while slip-stream was running; this is not supported yet",
+            ),
+            (
+                StreamError::PublicationMissing {
+                    slot: "slot_a".into(),
+                    publication: "pub_a".into(),
+                },
+                "publication pub_a does not exist for a change in slot slot_a: the publication was dropped, or the slot was created before it. Postgres cannot read the slot past that change. Create the publication if it is missing, then recreate the slot:\n  SELECT pg_drop_replication_slot('slot_a');\n  SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  If the change file already has changes, start a new file too.",
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+}

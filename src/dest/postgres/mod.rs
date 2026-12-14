@@ -13,7 +13,7 @@ use tokio_postgres::{Client, Statement};
 use apply::reduce;
 use checks::{
     DestError, SlotCheck, SlotFault, StartOver, batch_difference, check_slot, check_version,
-    first_difference, lock_key, reason, startup_hints,
+    first_difference, lock_key, startup_hints,
 };
 use connect::open_client;
 
@@ -21,7 +21,7 @@ use crate::change::{ChangeBatch, SourceType};
 use crate::config::names::quote_ident;
 use crate::config::{PostgresDestConfig, TableName};
 use crate::dest::Destination;
-use crate::pg::{Endpoint, ServerInstance, no_answer};
+use crate::pg::{Endpoint, ServerInstance, no_answer, reason};
 use crate::position::Position;
 use crate::source::{StreamIdentity, TableShape};
 use sql::{CONFIRMED, CopyColumn, PROGRESS, copy_columns, create_sql, delete_sql, upsert_sql};
