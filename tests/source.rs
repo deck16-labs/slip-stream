@@ -6,10 +6,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use slip_stream::change::{ChangeBatch, Op, ValueRef};
-use slip_stream::fill::{KeyValue, RowKey};
+use slip_stream::fill::{FillStage, KeyValue, RowKey};
 use slip_stream::position::Position;
 use slip_stream::source::postgres::PostgresSource;
 use slip_stream::source::postgres::error::StreamError;
+use slip_stream::source::postgres::slot::SlotLoss;
 use slip_stream::source::{Source, SourceEvent};
 use support::pg::{PG_PASSWORD, PgServer};
 use support::stream::StreamFixture;
@@ -572,4 +573,193 @@ async fn a_role_with_a_short_idle_session_timeout_keeps_both_sessions() {
     tokio::time::timeout(TIMEOUT, source.shutdown())
         .await
         .expect("shutdown returned");
+}
+
+/// The slot's `safe_wal_size` and `wal_status` now, as the admin sees them.
+fn slot_room(server: &PgServer, slot: &str) -> (Option<i64>, Option<String>) {
+    blocking(|| {
+        let row = server
+            .admin()
+            .query_one(
+                "select safe_wal_size, wal_status from pg_replication_slots where slot_name = $1",
+                &[&slot],
+            )
+            .unwrap();
+        (row.get(0), row.get(1))
+    })
+}
+
+/// Writes a row to `fill_room_wal`, then moves the WAL on to its next
+/// segment, which the slot must keep too: with 1 MB segments, the slot's room
+/// shrinks by about 1 MB.
+fn next_segment(server: &PgServer) {
+    sql(server, "insert into fill_room_wal values (1)");
+    sql(server, "select pg_switch_wal()");
+}
+
+/// Moves the WAL on a segment at a time until the slot's room passes `below`.
+fn shrink_until(server: &PgServer, slot: &str, below: impl Fn(i64) -> bool) {
+    for _ in 0..100 {
+        let (room, status) = slot_room(server, slot);
+        let room = room.unwrap_or_else(|| panic!("slot {slot} has no room: {status:?}"));
+        if below(room) {
+            return;
+        }
+        next_segment(server);
+    }
+    panic!("the room of slot {slot} never shrank enough");
+}
+
+/// W1 and S21 need a small `max_slot_wal_keep_size`, and W2 needs
+/// `idle_replication_slot_timeout`: both are server-wide, so this test has
+/// its own server. A limit of 16 MB of 1 MB segments starts with 15 to 17 MB
+/// of room, so after whole segments the room passes a quarter at 3 or 4 MB
+/// and a tenth at 1 MB, each while the slot still keeps its WAL.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_fill_reports_the_slots_room_and_warns_as_it_shrinks() {
+    let server =
+        blocking(|| PgServer::start(&["--wal-segsize=1"], &[("max_slot_wal_keep_size", "16MB")]));
+    let idle_timeout = server.version_num >= 180000;
+    if idle_timeout {
+        sql(
+            &server,
+            "ALTER SYSTEM SET idle_replication_slot_timeout = '1d'",
+        );
+        sql(&server, "SELECT pg_reload_conf()");
+    }
+    sql(
+        &server,
+        "create table fill_room (id bigint primary key);
+         create publication fill_room for table fill_room;
+         create table fill_room_wal (n int);",
+    );
+    // its own statement: a transaction that wrote cannot create a logical slot
+    sql(
+        &server,
+        "select pg_create_logical_replication_slot('fill_room', 'pgoutput')",
+    );
+    let mut source = connect(&server, "fill_room").await;
+
+    let begun = source.begin_fill(0).await.unwrap();
+    assert!(begun.status.contains("can hold"), "{}", begun.status);
+    if idle_timeout {
+        assert_eq!(
+            begun.warnings,
+            [
+                "idle_replication_slot_timeout is 1d on the source, and nothing reads replication slot fill_room until slip-stream has copied the table (its row count is unknown). If the copy takes longer than that, a checkpoint invalidates the slot and the copy must start over. Turn the timeout off, or raise it above how long the copy will take:\n  ALTER SYSTEM SET idle_replication_slot_timeout = 0;\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings. slip-stream keeps going and needs no restart."
+            ]
+        );
+    } else {
+        assert_eq!(begun.warnings, Vec::<String>::new());
+    }
+    // read after the source's own reading, so it is no larger than that
+    let (start, _) = slot_room(&server, "fill_room");
+    let start = start.unwrap();
+
+    let copying = FillStage::Copying { rows_copied: 1 };
+    shrink_until(&server, "fill_room", |room| room * 4 < start);
+    let report = source.check_fill(copying).await.unwrap();
+    assert!(report.status.contains("can hold"), "{}", report.status);
+    let [warning] = &report.warnings[..] else {
+        panic!("{:?}", report.warnings);
+    };
+    assert!(
+        warning.starts_with("replication slot fill_room can hold only"),
+        "{warning}"
+    );
+    let again = source.check_fill(copying).await.unwrap();
+    assert_eq!(again.warnings, Vec::<String>::new());
+
+    shrink_until(&server, "fill_room", |room| room * 10 < start);
+    let report = source.check_fill(copying).await.unwrap();
+    let [warning] = &report.warnings[..] else {
+        panic!("{:?}", report.warnings);
+    };
+    assert!(
+        warning.starts_with("replication slot fill_room can hold only"),
+        "{warning}"
+    );
+
+    // past the limit, the next checkpoint invalidates the slot
+    let mut status = None;
+    for _ in 0..20 {
+        status = slot_room(&server, "fill_room").1;
+        if status.as_deref() == Some("lost") {
+            break;
+        }
+        next_segment(&server);
+        sql(&server, "checkpoint");
+    }
+    assert_eq!(status.as_deref(), Some("lost"));
+    let error = source.check_fill(copying).await.unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            StreamError::SlotLost {
+                loss: SlotLoss::WalRemoved { .. },
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    let text = error.to_string();
+    assert!(
+        text.contains("ALTER SYSTEM SET max_slot_wal_keep_size"),
+        "{text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_limit_the_fill_says_the_disk_is_the_limit() {
+    let server = blocking(PgServer::shared);
+    sql(
+        server,
+        "create table src_no_limit (id bigint primary key);
+         create publication src_no_limit for table src_no_limit;",
+    );
+    let _slot = Slot::logical(server, "src_no_limit");
+    let mut source = connect(server, "src_no_limit").await;
+
+    let begun = source.begin_fill(0).await.unwrap();
+    assert!(
+        begun.status.contains("max_slot_wal_keep_size is -1"),
+        "{}",
+        begun.status
+    );
+    assert_eq!(begun.warnings, Vec::<String>::new());
+    let report = source.check_fill(FillStage::CatchingUp).await.unwrap();
+    assert!(
+        report.status.starts_with("the slot holds ") && !report.status.contains("can hold"),
+        "{}",
+        report.status
+    );
+    assert_eq!(report.warnings, Vec::<String>::new());
+}
+
+/// Another consumer, played here by an admin advancing the slot, moves its
+/// confirmed position between startup and `start`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slot_another_consumer_moved_is_s20() {
+    let server = blocking(PgServer::shared);
+    sql(
+        server,
+        "create table src_moved (id bigint primary key);
+         create publication src_moved for table src_moved;",
+    );
+    let _slot = Slot::logical(server, "src_moved");
+    let mut source = connect(server, "src_moved").await;
+
+    sql(server, "insert into src_moved values (1)");
+    sql(
+        server,
+        "select pg_replication_slot_advance('src_moved', pg_current_wal_lsn())",
+    );
+    let error = source.start(None).await.unwrap_err();
+    let StreamError::SlotMoved { startup, now, .. } = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(*startup, source.identity().confirmed);
+    assert!(now > startup, "{now} is not past {startup}");
+    let text = error.to_string();
+    assert!(text.contains("moved from"), "{text}");
 }

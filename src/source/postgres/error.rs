@@ -5,6 +5,7 @@
 use std::fmt;
 
 use super::checks::CheckError;
+use super::slot::{SlotLoss, limit_bytes, size, start_over_steps};
 use crate::config::TableName;
 use crate::position::Position;
 
@@ -41,6 +42,20 @@ pub enum StreamError {
     /// S22: every try of a read was cancelled because it held up WAL replay
     /// on a standby.
     RecoveryConflicts { at: String, tries: usize },
+    /// S20: the slot's confirmed position moved past the one read at
+    /// startup, so another program reads from it.
+    SlotMoved {
+        slot: String,
+        startup: Position,
+        now: Position,
+    },
+    /// S21: the source invalidated the slot during the fill or the catch-up.
+    /// `progress` says how far the fill had come.
+    SlotLost {
+        slot: String,
+        loss: SlotLoss,
+        progress: String,
+    },
     /// A startup check that no longer holds.
     Check(CheckError),
 }
@@ -76,12 +91,45 @@ impl fmt::Display for StreamError {
             }
             StreamError::KeyRejected { at, code, slot } => write!(
                 f,
-                "the source {at} rejected the last key copied as a value of the table's key (SQLSTATE {code}): the key column's type, or an enum label in it, changed while the table was being copied, so the copy cannot resume after that key. Start over with a new slot and a new destination: recreate slot {slot} on the source, then drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination."
+                "the source {at} rejected the last key copied as a value of the table's key (SQLSTATE {code}): the key column's type, or an enum label in it, changed while the table was being copied, so the copy cannot resume after that key.{}",
+                start_over_steps(slot)
             ),
             StreamError::RecoveryConflicts { at, tries } => write!(
                 f,
                 "the standby {at} cancelled a read of the table {tries} times in a row, because the read held up WAL replay. On the standby, let it hold replay back for queries:\n  ALTER SYSTEM SET hot_standby_feedback = on;\n  SELECT pg_reload_conf();\n  or let replay wait longer before it cancels them:\n  ALTER SYSTEM SET max_standby_streaming_delay = '5min';\n  SELECT pg_reload_conf();\n  Managed Postgres services set these in their parameter settings. The next start resumes the copy."
             ),
+            StreamError::SlotMoved { slot, startup, now } => write!(
+                f,
+                "replication slot {slot} moved from {startup} to {now} while slip-stream was copying the table: another program is reading from it. A slot cannot be shared, and the changes in between are lost to slip-stream.{}",
+                start_over_steps(slot)
+            ),
+            StreamError::SlotLost {
+                slot,
+                loss,
+                progress,
+            } => {
+                let steps = start_over_steps(slot);
+                match loss {
+                    SlotLoss::WalRemoved {
+                        held,
+                        limit_mb,
+                        suggested_gb: g,
+                    } => write!(
+                        f,
+                        "replication slot {slot} was invalidated: it held more WAL than max_slot_wal_keep_size ({}) allows, {} when last checked. {progress}. Raise the limit before starting over; about {g} GB should cover the copy and the catch-up (an estimate):\n  ALTER SYSTEM SET max_slot_wal_keep_size = '{g}GB';\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings.{steps}",
+                        size(limit_bytes(*limit_mb)),
+                        size(*held)
+                    ),
+                    SlotLoss::IdleTimeout { timeout } => write!(
+                        f,
+                        "replication slot {slot} was invalidated: it was idle for longer than idle_replication_slot_timeout ({timeout}), and nothing reads it while slip-stream copies the table. {progress}. Turn the timeout off before starting over:\n  ALTER SYSTEM SET idle_replication_slot_timeout = 0;\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings.{steps}"
+                    ),
+                    SlotLoss::Other { reason } => write!(
+                        f,
+                        "replication slot {slot} was invalidated; Postgres gives the reason {reason}. {progress}.{steps}"
+                    ),
+                }
+            }
             StreamError::Check(error) => fmt::Display::fmt(error, f),
         }
     }
@@ -141,14 +189,6 @@ mod tests {
                 "a read of the table from rep@db:5432/app failed: connection closed",
             ),
             (
-                StreamError::KeyRejected {
-                    at: "rep@db:5432/app".into(),
-                    code: "22P02".into(),
-                    slot: "slot_a".into(),
-                },
-                "the source rep@db:5432/app rejected the last key copied as a value of the table's key (SQLSTATE 22P02): the key column's type, or an enum label in it, changed while the table was being copied, so the copy cannot resume after that key. Start over with a new slot and a new destination: recreate slot slot_a on the source, then drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.",
-            ),
-            (
                 StreamError::Check(CheckError::NoSlot {
                     slot: "slot_a".into(),
                 }),
@@ -158,6 +198,71 @@ mod tests {
         for (error, expected) in cases {
             assert_eq!(error.to_string(), expected);
         }
+
+        let rejected = StreamError::KeyRejected {
+            at: "rep@db:5432/app".into(),
+            code: "22P02".into(),
+            slot: "slot_a".into(),
+        };
+        assert_eq!(
+            rejected.to_string(),
+            format!(
+                "the source rep@db:5432/app rejected the last key copied as a value of the table's key (SQLSTATE 22P02): the key column's type, or an enum label in it, changed while the table was being copied, so the copy cannot resume after that key.{STEPS}"
+            )
+        );
+    }
+
+    /// The start-over steps for slot `slot_a`.
+    const STEPS: &str = "\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.";
+
+    #[test]
+    fn s20_and_s21_read_as_specified() {
+        let moved = StreamError::SlotMoved {
+            slot: "slot_a".into(),
+            startup: Position(0x16B3748),
+            now: Position(0x16B5000),
+        };
+        assert_eq!(
+            moved.to_string(),
+            format!(
+                "replication slot slot_a moved from 0/16B3748 to 0/16B5000 while slip-stream was copying the table: another program is reading from it. A slot cannot be shared, and the changes in between are lost to slip-stream.{STEPS}"
+            )
+        );
+
+        let lost = |loss| StreamError::SlotLost {
+            slot: "slot_a".into(),
+            loss,
+            progress: "slip-stream had copied 500 of about 2000 rows".into(),
+        };
+        let wal_removed = lost(SlotLoss::WalRemoved {
+            held: 3 << 30,
+            limit_mb: 10240,
+            suggested_gb: 24,
+        });
+        assert_eq!(
+            wal_removed.to_string(),
+            format!(
+                "replication slot slot_a was invalidated: it held more WAL than max_slot_wal_keep_size (10.0 GB) allows, 3.0 GB when last checked. slip-stream had copied 500 of about 2000 rows. Raise the limit before starting over; about 24 GB should cover the copy and the catch-up (an estimate):\n  ALTER SYSTEM SET max_slot_wal_keep_size = '24GB';\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings.{STEPS}"
+            )
+        );
+        let idle = lost(SlotLoss::IdleTimeout {
+            timeout: "1d".into(),
+        });
+        assert_eq!(
+            idle.to_string(),
+            format!(
+                "replication slot slot_a was invalidated: it was idle for longer than idle_replication_slot_timeout (1d), and nothing reads it while slip-stream copies the table. slip-stream had copied 500 of about 2000 rows. Turn the timeout off before starting over:\n  ALTER SYSTEM SET idle_replication_slot_timeout = 0;\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings.{STEPS}"
+            )
+        );
+        let other = lost(SlotLoss::Other {
+            reason: "rows_removed".into(),
+        });
+        assert_eq!(
+            other.to_string(),
+            format!(
+                "replication slot slot_a was invalidated; Postgres gives the reason rows_removed. slip-stream had copied 500 of about 2000 rows.{STEPS}"
+            )
+        );
     }
 
     #[test]

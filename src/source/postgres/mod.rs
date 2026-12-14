@@ -6,6 +6,7 @@ pub mod error;
 pub mod fill;
 pub mod mapper;
 pub mod pgoutput;
+pub mod slot;
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -20,11 +21,15 @@ use connect::{Endpoint, classify_connect, replication_config, sqlstate};
 use error::StreamError;
 use fill::Reader;
 use mapper::ChangeMapper;
+use slot::{
+    SlotState, fill_start_status, idle_timeout_warning, loss, low_room_warning, progress_text,
+    room_level, share, status,
+};
 
 use super::{Source, SourceEvent, StreamIdentity, TableShape};
 use crate::change::{BATCH_ROWS, ChangeBatch};
 use crate::config::PostgresSourceConfig;
-use crate::fill::RowKey;
+use crate::fill::{FillReport, FillStage, RowKey};
 use crate::pg::{ServerInstance, no_answer};
 use crate::position::Position;
 
@@ -47,7 +52,10 @@ pub struct PostgresSource {
     table: TableInfo,
     endpoint: Endpoint,
     server_version: String,
+    /// `server_version_num`, which picks the catalog queries.
+    version_num: u32,
     instance: ServerInstance,
+    database: String,
     slot: String,
     publication: String,
     mapper: ChangeMapper,
@@ -57,6 +65,20 @@ pub struct PostgresSource {
     confirmed: Option<Position>,
     /// Whether `start` sent START_REPLICATION.
     started: bool,
+    watch: Watch,
+}
+
+/// What the fill has seen of the slot's room.
+#[derive(Default)]
+struct Watch {
+    /// The slot's room when the fill started, or when catching up after a
+    /// restart first saw it; `None` without a limit.
+    start_room: Option<i64>,
+    /// The room level W1 last warned about: 0 for none, then 1, then 2.
+    warned: u8,
+    /// The WAL the slot held at the last check, for S21: a slot that has
+    /// lost its WAL no longer says.
+    last_held: u64,
 }
 
 impl PostgresSource {
@@ -144,12 +166,15 @@ impl PostgresSource {
             table,
             endpoint: at,
             server_version,
+            version_num,
             instance,
+            database: database.clone(),
             slot: config.slot.clone(),
             publication: config.publication.clone(),
             queue: VecDeque::new(),
             confirmed: None,
             started: false,
+            watch: Watch::default(),
         })
     }
 
@@ -195,6 +220,93 @@ impl PostgresSource {
     /// Where the fill ends: at or past the commit of every row read so far.
     pub async fn fill_end(&mut self) -> Result<Position, StreamError> {
         self.reader.fill_end().await
+    }
+
+    /// Reads the slot when the fill starts, or resumes after `rows_copied`
+    /// rows: the WAL it holds and its room, W2 when an idle-slot timeout is
+    /// set, and W1 when it is already past its limit. A lost slot is S21.
+    pub async fn begin_fill(&mut self, rows_copied: u64) -> Result<FillReport, StreamError> {
+        let stage = FillStage::Copying { rows_copied };
+        let state = self.watched_slot(stage).await?;
+        let estimate = self.estimated_rows();
+        self.watch = Watch {
+            start_room: state.safe_wal_size,
+            warned: 0,
+            last_held: state.held.unwrap_or(0),
+        };
+        let mut warnings = Vec::new();
+        if let Some(timeout) = &state.idle_timeout {
+            warnings.push(idle_timeout_warning(&self.slot, timeout, estimate));
+        }
+        if state.unreserved() {
+            warnings.push(low_room_warning(
+                &self.slot,
+                &state,
+                self.watch.start_room,
+                stage,
+                estimate,
+            ));
+            self.watch.warned = room_level(self.watch.start_room, &state);
+        }
+        Ok(FillReport {
+            status: fill_start_status(&state),
+            warnings,
+        })
+    }
+
+    /// Reads the slot at a progress line of the fill or the catch-up: W1 once
+    /// its room falls below a quarter of what it had at the start, and again
+    /// below a tenth. A lost slot is S21.
+    pub async fn check_fill(&mut self, stage: FillStage) -> Result<FillReport, StreamError> {
+        let state = self.watched_slot(stage).await?;
+        let estimate = self.estimated_rows();
+        let watch = &mut self.watch;
+        if watch.start_room.is_none() {
+            watch.start_room = state.safe_wal_size;
+        }
+        let mut warnings = Vec::new();
+        let level = room_level(watch.start_room, &state);
+        if level > watch.warned {
+            warnings.push(low_room_warning(
+                &self.slot,
+                &state,
+                watch.start_room,
+                stage,
+                estimate,
+            ));
+            watch.warned = level;
+        }
+        if let Some(held) = state.held {
+            watch.last_held = held;
+        }
+        Ok(FillReport {
+            status: status(&state),
+            warnings,
+        })
+    }
+
+    /// The slot as the reader finds it. A slot that no longer exists is S14
+    /// again, and one the source invalidated is S21, with `stage` for how
+    /// far the fill had come.
+    async fn watched_slot(&self, stage: FillStage) -> Result<SlotState, StreamError> {
+        let state = self
+            .reader
+            .slot_state(&self.slot, self.version_num)
+            .await?
+            .ok_or_else(|| {
+                StreamError::Check(CheckError::NoSlot {
+                    slot: self.slot.clone(),
+                })
+            })?;
+        if state.lost() {
+            let estimate = self.estimated_rows();
+            return Err(StreamError::SlotLost {
+                slot: self.slot.clone(),
+                loss: loss(&state, self.watch.last_held, share(stage, estimate)),
+                progress: progress_text(stage, estimate, true),
+            });
+        }
+        Ok(state)
     }
 
     /// The server's version, as `SHOW server_version` gives it.
@@ -260,6 +372,23 @@ impl Source for PostgresSource {
     }
 
     async fn start(&mut self, after: Option<Position>) -> Result<(), StreamError> {
+        // S20: a slot that moved since startup has another consumer, and the
+        // changes it took are gone. The fill can take hours, so check again.
+        let confirmed = check_slot(
+            &mut self.client,
+            &self.slot,
+            &self.database,
+            self.version_num,
+        )
+        .await
+        .map_err(StreamError::Check)?;
+        if confirmed > self.identity.confirmed {
+            return Err(StreamError::SlotMoved {
+                slot: self.slot.clone(),
+                startup: self.identity.confirmed,
+                now: confirmed,
+            });
+        }
         let sent = self.client.start().await;
         self.started = true;
         sent.map_err(|error| self.stream_error(error))?;

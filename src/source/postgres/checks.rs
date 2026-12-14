@@ -21,7 +21,7 @@ const MIN_VERSION_NUM: u32 = 140000;
 /// What each group of catalog queries checks, for `CheckError::Query`.
 const TABLE: &str = "the table";
 const PUBLICATION: &str = "the publication";
-const SLOT: &str = "the replication slot";
+pub(super) const SLOT: &str = "the replication slot";
 pub(super) const SERVER: &str = "the server";
 
 /// A column of the table, as the catalog has it.

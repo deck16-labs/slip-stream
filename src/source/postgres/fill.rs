@@ -8,9 +8,10 @@ use std::time::Duration;
 
 use tokio_postgres::{Client, SimpleQueryMessage};
 
-use super::checks::{CheckError, sql_literal};
+use super::checks::{CheckError, SLOT, sql_literal};
 use super::error::StreamError;
 use super::mapper::typed;
+use super::slot::SlotState;
 use crate::change::{ChangeBatch, ChangeBatchBuilder, ColumnSpec, Op, ValueRef};
 use crate::config::names::quote_ident;
 use crate::config::{PostgresConn, TableName};
@@ -80,6 +81,33 @@ where
 const FILL_END_SQL: &str = "select (case when pg_catalog.pg_is_in_recovery() \
      then pg_catalog.pg_last_wal_replay_lsn() \
      else pg_catalog.pg_current_wal_insert_lsn() end)::text";
+
+/// The slot's WAL and its limits on a server of `version_num`: its status,
+/// its room, the WAL it holds (from the replay position on a standby), why
+/// it was invalidated, `max_slot_wal_keep_size` in MB, and the idle-slot
+/// timeout when set. `$1` is the slot's name.
+fn slot_state_sql(version_num: u32) -> String {
+    // `conflicting` exists from 16; 17 adds `invalidation_reason`
+    let reason = match version_num {
+        170000.. => "s.invalidation_reason",
+        160000.. => "case when s.conflicting then 'rows_removed' end",
+        _ => "null::text",
+    };
+    let idle = match version_num {
+        180000.. => "nullif(pg_catalog.current_setting('idle_replication_slot_timeout'), '0')",
+        _ => "null::text",
+    };
+    format!(
+        "select s.wal_status, s.safe_wal_size, \
+         pg_catalog.pg_wal_lsn_diff(case when pg_catalog.pg_is_in_recovery() \
+         then pg_catalog.pg_last_wal_replay_lsn() else pg_catalog.pg_current_wal_lsn() end, \
+         s.restart_lsn)::bigint, \
+         {reason}, \
+         (select setting::bigint from pg_catalog.pg_settings where name = 'max_slot_wal_keep_size'), \
+         {idle} \
+         from pg_catalog.pg_replication_slots s where s.slot_name = $1"
+    )
+}
 
 /// The next read of `table`: at most `limit` rows after `after` in key
 /// order, or from the start. `columns` are in table order and `key` holds
@@ -273,6 +301,39 @@ impl Reader {
         })
     }
 
+    /// The slot's WAL and its limits on a server of `version_num`; `None`
+    /// when the slot no longer exists.
+    pub async fn slot_state(
+        &self,
+        slot: &str,
+        version_num: u32,
+    ) -> Result<Option<SlotState>, StreamError> {
+        let failed = |error: tokio_postgres::Error| {
+            StreamError::Check(CheckError::Query {
+                purpose: SLOT,
+                reason: reason(&error),
+            })
+        };
+        let row = self
+            .client
+            .query_opt(&slot_state_sql(version_num), &[&slot])
+            .await
+            .map_err(failed)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let held: Option<i64> = row.try_get(2).map_err(failed)?;
+        Ok(Some(SlotState {
+            wal_status: row.try_get(0).map_err(failed)?,
+            safe_wal_size: row.try_get(1).map_err(failed)?,
+            // a slot whose restart_lsn is past the position holds none
+            held: held.map(|held| u64::try_from(held).unwrap_or(0)),
+            reason: row.try_get(3).map_err(failed)?,
+            limit_mb: row.try_get(4).map_err(failed)?,
+            idle_timeout: row.try_get(5).map_err(failed)?,
+        }))
+    }
+
     fn failed(&self, reason: String) -> StreamError {
         StreamError::Read {
             at: self.at.to_string(),
@@ -334,6 +395,30 @@ mod tests {
                 2
             ),
             "SELECT \"Region\", \"select\", note FROM ONLY app.\"Order Lines\" WHERE (\"select\", \"Region\") > ('7', E'O''Brien\\\\x') ORDER BY \"select\", \"Region\" LIMIT 2"
+        );
+    }
+
+    /// Only Postgres 14 runs in the suite, so this pins what the later
+    /// versions are asked for.
+    #[test]
+    fn the_slot_query_asks_each_version_for_what_it_has() {
+        let reason_and_idle = |version_num| {
+            let sql = slot_state_sql(version_num);
+            let reason = ["s.invalidation_reason", "s.conflicting"]
+                .into_iter()
+                .find(|column| sql.contains(column));
+            (reason, sql.contains("idle_replication_slot_timeout"))
+        };
+        assert_eq!(reason_and_idle(140000), (None, false));
+        assert_eq!(reason_and_idle(159999), (None, false));
+        assert_eq!(reason_and_idle(160000), (Some("s.conflicting"), false));
+        assert_eq!(
+            reason_and_idle(170000),
+            (Some("s.invalidation_reason"), false)
+        );
+        assert_eq!(
+            reason_and_idle(180000),
+            (Some("s.invalidation_reason"), true)
         );
     }
 
