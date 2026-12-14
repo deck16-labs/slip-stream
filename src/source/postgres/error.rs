@@ -30,6 +30,14 @@ pub enum StreamError {
     PublicationMissing { slot: String, publication: String },
     /// A read of the table failed.
     Read { at: String, reason: String },
+    /// The source refused the last key copied as a value of the table's key
+    /// (an SQLSTATE of class 22). The server's message is left out, because
+    /// it quotes the key's value.
+    KeyRejected {
+        at: String,
+        code: String,
+        slot: String,
+    },
     /// A startup check that no longer holds.
     Check(CheckError),
 }
@@ -63,6 +71,10 @@ impl fmt::Display for StreamError {
             StreamError::Read { at, reason } => {
                 write!(f, "a read of the table from {at} failed: {reason}")
             }
+            StreamError::KeyRejected { at, code, slot } => write!(
+                f,
+                "the source {at} rejected the last key copied as a value of the table's key (SQLSTATE {code}): the key column's type, or an enum label in it, changed while the table was being copied, so the copy cannot resume after that key. Start over with a new slot and a new destination: recreate slot {slot} on the source, then drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination."
+            ),
             StreamError::Check(error) => fmt::Display::fmt(error, f),
         }
     }
@@ -120,6 +132,14 @@ mod tests {
                     reason: "connection closed".into(),
                 },
                 "a read of the table from rep@db:5432/app failed: connection closed",
+            ),
+            (
+                StreamError::KeyRejected {
+                    at: "rep@db:5432/app".into(),
+                    code: "22P02".into(),
+                    slot: "slot_a".into(),
+                },
+                "the source rep@db:5432/app rejected the last key copied as a value of the table's key (SQLSTATE 22P02): the key column's type, or an enum label in it, changed while the table was being copied, so the copy cannot resume after that key. Start over with a new slot and a new destination: recreate slot slot_a on the source, then drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.",
             ),
             (
                 StreamError::Check(CheckError::NoSlot {

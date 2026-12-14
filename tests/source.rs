@@ -9,6 +9,7 @@ use slip_stream::change::{ChangeBatch, Op, ValueRef};
 use slip_stream::fill::{KeyValue, RowKey};
 use slip_stream::position::Position;
 use slip_stream::source::postgres::PostgresSource;
+use slip_stream::source::postgres::error::StreamError;
 use slip_stream::source::{Source, SourceEvent};
 use support::pg::{PG_PASSWORD, PgServer};
 use support::stream::StreamFixture;
@@ -388,6 +389,39 @@ async fn reading_after_a_key_that_no_longer_exists_continues_after_it() {
         .unwrap()
         .unwrap();
     assert_eq!(show_rows(&next), ["upsert 4 40", "upsert 5 50"]);
+}
+
+/// A key value the table no longer accepts, here an enum label renamed
+/// between two reads, is refused with its SQLSTATE and never quoted: values
+/// are customer data.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_the_table_no_longer_accepts_is_refused_without_its_value() {
+    let server = blocking(PgServer::shared);
+    sql(
+        server,
+        "create type src_key_mood as enum ('happy', 'sad');
+         create table src_key_rename (m src_key_mood primary key);
+         insert into src_key_rename values ('happy'), ('sad');
+         create publication src_key_rename for table src_key_rename;",
+    );
+    let _slot = Slot::logical(server, "src_key_rename");
+    let mut source = connect(server, "src_key_rename").await;
+
+    let first = source.read_rows_up_to(None, 1).await.unwrap().unwrap();
+    assert_eq!(show_rows(&first), [r#"upsert "happy""#]);
+    let after = RowKey::last_of(&first).unwrap();
+
+    sql(
+        server,
+        "alter type src_key_mood rename value 'happy' to 'glad'",
+    );
+    let error = source.read_rows_up_to(Some(&after), 1).await.unwrap_err();
+    assert!(
+        matches!(&error, StreamError::KeyRejected { code, .. } if code == "22P02"),
+        "{error:?}"
+    );
+    let text = error.to_string();
+    assert!(!text.contains("happy"), "{text}");
 }
 
 /// A publication of a table includes the tables that inherit from it; the

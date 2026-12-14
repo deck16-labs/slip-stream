@@ -96,13 +96,19 @@ pub struct Reader {
     client: Client,
     at: Endpoint,
     shape: TableShape,
+    /// The source's slot, for the start-over steps in messages.
+    slot: String,
 }
 
 impl Reader {
     /// Opens the session with the source's TLS and `application_name`, and
     /// the settings both sides pin plus `READER_OPTIONS`. Failing to connect
-    /// is S1 and a rejected login S2.
-    pub async fn open(conn: &PostgresConn, shape: &TableShape) -> Result<Reader, CheckError> {
+    /// is S1 and a rejected login S2. `slot` only goes into messages.
+    pub async fn open(
+        conn: &PostgresConn,
+        shape: &TableShape,
+        slot: &str,
+    ) -> Result<Reader, CheckError> {
         let at = Endpoint::from(conn);
         let client = open_session(conn, &format!("{OPTIONS} {READER_OPTIONS}"))
             .await
@@ -120,12 +126,15 @@ impl Reader {
             client,
             at,
             shape: shape.clone(),
+            slot: slot.to_string(),
         })
     }
 
     /// The next rows in key order after `after`, or from the start, at most
     /// `limit` of them, as one batch of upserts in the shape's columns.
-    /// `None` when there are no more.
+    /// `None` when there are no more. An error of class 22 (data exception)
+    /// means the server refused a key value as the key's type, and its
+    /// message would quote the value, so it is `KeyRejected` without it.
     pub async fn read(
         &self,
         after: Option<&RowKey>,
@@ -133,11 +142,16 @@ impl Reader {
     ) -> Result<Option<ChangeBatch>, StreamError> {
         let shape = &self.shape;
         let sql = keyset_sql(&shape.table, &shape.columns, &shape.key, after, limit);
-        let messages = self
-            .client
-            .simple_query(&sql)
-            .await
-            .map_err(|error| self.failed(reason(&error)))?;
+        let messages = self.client.simple_query(&sql).await.map_err(|error| {
+            match error.code().map(|code| code.code()) {
+                Some(code) if code.starts_with("22") => StreamError::KeyRejected {
+                    at: self.at.to_string(),
+                    code: code.to_string(),
+                    slot: self.slot.clone(),
+                },
+                _ => self.failed(reason(&error)),
+            }
+        })?;
         let mut builder = ChangeBatchBuilder::new(&shape.columns, &shape.key);
         let mut texts = Vec::with_capacity(shape.columns.len());
         for message in &messages {

@@ -121,7 +121,7 @@ impl PostgresSource {
         .await?;
         let confirmed = check_slot(&mut client, &config.slot, database, version_num).await?;
         let shape = table.shape(stored_generated);
-        let reader = Reader::open(&config.conn, &shape).await?;
+        let reader = Reader::open(&config.conn, &shape, &config.slot).await?;
 
         let identity = StreamIdentity {
             names: vec![
