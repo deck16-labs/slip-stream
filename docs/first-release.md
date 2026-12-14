@@ -25,11 +25,11 @@ how we know it is done. How it is built is decided in that slice's brainstorm.
 | 1.1 | Project skeleton and configuration | The Rust project and one binary. A configuration file names sources, destinations, and the state directory. Model files load from a directory. Secrets come from the environment. | The binary starts from a configuration file and reports the pipeline it loaded. Each kind of configuration mistake gets a clear message. |
 | 1.2 | Live changes from Postgres to a file | The engine follows one Postgres table through logical replication and writes each insert, update, and delete as a JSON line. This sets the first form of the source contract, the Arrow change format, and the destination contract. The table, publication, and replication slot are named in configuration for now. The source's owner creates the publication and slot by following a setup guide. slip-stream checks them at startup and never creates or changes anything on the source. After a stop or crash, the file resumes from where it ends. | Every change to the table appears in the file once, in commit order, with its key, including across kills and restarts. |
 | 1.3 | Postgres destination | The engine creates the destination table and applies keyed upserts and deletes to a second Postgres. The copy lives in a schema slip-stream owns there. Readers see whole source transactions, never part of one. Built-in types keep their declared type. | Live changes to the source table show up in the destination table. Applying the same changes twice gives the same result. |
-| 1.4 | Initial snapshot and handoff | Rows that already exist are copied first. Live changes then follow without a gap. The slot already exists before the snapshot, because slip-stream does not create slots, so changes are replayed from the slot's position over the snapshot. Some rows briefly show older values while the replay catches up. | Starting against a table that is being written to gives a destination with no missing rows and no duplicates. |
+| 1.4 | Initial snapshot and handoff | Rows that already exist are copied first. Live changes then follow without a gap. The slot already exists before the snapshot, because slip-stream does not create slots, so changes are replayed from the slot's position over the snapshot. The snapshot reads the table in key-ordered batches, each a short read, so it holds no long transaction on the source and resumes after a crash. The copy fills under a hidden name and takes its real name in the same commit that makes it current, so readers never see a partial or stale copy. The WAL the slot holds during the fill is reported, and every warning about it gives the steps to fix it. A standby source is supported. | Starting against a table that is being written to gives a destination with no missing rows and no duplicates. |
 | 1.5 | Comparison test harness | A repeatable test that runs random inserts, updates, and deletes against the source, then compares the destination with the source. | The harness passes for a whole-table copy. It fails when a change is deliberately dropped. |
 | 1.6 | SQL models on one table | Model files replace the configured table list. A model selects columns, computes expressions, and filters with `WHERE` over one table. DataFusion parses and checks the SQL. The output key comes from the table's key: its primary key, or its replica identity index. A pipeline can hold several models. | The harness passes for filtered and reshaped models, including rows that move into and out of a filter. Unsupported SQL is refused at startup with a message naming the model and the construct. |
 | 1.7 | Postgres type coverage | A defined mapping from Postgres types to Arrow and back. Common types are covered fully. All other types travel as text and are restored at a Postgres destination. Since slice 1.3, built-in types already keep their declared type at a Postgres destination. This slice widens the Arrow mapping and restores the remaining types: enums, domains, composite types, and extension types. | A table with a column of every listed type arrives with identical values, including NULLs and extreme values. |
-| 1.8 | Restart and crash recovery | A local state store (redb behind the storage interface) for engine state, saved together with the source position. Since slice 1.2, each destination already reports the position it durably holds, and progress is confirmed to the source only after that. This slice adds the state store that later slices need for mirrors. | The harness passes with the process killed at random points and restarted. |
+| 1.8 | Restart and crash recovery | A local state store (redb behind the storage interface) for engine state, saved together with the source position. Since slice 1.2, each destination already reports the position it durably holds, and progress is confirmed to the source only after that. This slice adds the state store that later slices need for mirrors. It also makes positions opaque to everything but the source, takes the Postgres timeline out of the shared stream identity, and moves the resume checks (the file's F4, F6, and F7, and the destination's D12 to D15, with their start-over steps) from the destinations to the source side, before mirrors save positions too. | The harness passes with the process killed at random points and restarted. |
 | 1.9 | Lag measurement | Lag per model, measured from source commit to destination commit, reported in the logs. | Reported lag matches the lag the harness measures independently. |
 
 Known limit until slice 2.1: Postgres leaves unchanged large values out of
@@ -90,6 +90,22 @@ Known limits from slice 1.3, the Postgres destination:
 - A very large source transaction is applied correctly but slowly, delays the
   transactions around it, and is replayed whole after a crash (slice 4.4).
 - A lost destination connection stops the process. Slice 4.5 adds retrying.
+
+Known limits from slice 1.4, the initial snapshot:
+
+- The slot holds the source's WAL from before the fill until the replay
+  passes the fill's end. On a busy server with `max_slot_wal_keep_size` set, a
+  long fill can lose the slot. The fix is to raise the limit and start over.
+- The fill reads in key order and is not tuned for speed (slices 2.7 and 4.1).
+- A copy appears only once it is current. Until then, readers' queries find no
+  table.
+- Copies made by slice 1.3, and change files made by slice 1.2, must start
+  over.
+- A transaction that has committed but is still waiting for a synchronous
+  standby is invisible to the fill. If another consumer had advanced the slot
+  past such a transaction before slip-stream started, the copy misses its
+  changes. Slots made by following the source guide are new, so it does not
+  arise then.
 
 Connection strings: the plan to hand them to the client library's parser was
 dropped in slice 1.2. The replication client has no parser, and
