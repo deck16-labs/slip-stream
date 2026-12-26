@@ -21,6 +21,7 @@ use crate::change::{ChangeBatch, SourceType};
 use crate::config::names::quote_ident;
 use crate::config::{PostgresDestConfig, TableName};
 use crate::dest::Destination;
+use crate::fill::{Opened, RowKey};
 use crate::pg::{Endpoint, ServerInstance, no_answer, reason};
 use crate::position::Position;
 use crate::source::{StreamIdentity, TableShape};
@@ -800,7 +801,7 @@ impl Destination for PostgresDest {
         &mut self,
         identity: &StreamIdentity,
         shape: &TableShape,
-    ) -> Result<Option<Position>, DestError> {
+    ) -> Result<Opened, DestError> {
         let slot = identity
             .names
             .iter()
@@ -823,7 +824,7 @@ impl Destination for PostgresDest {
             committed_at: None,
         };
         let mut recorded = None;
-        let result = if self.state == SchemaState::Ours {
+        let position = if self.state == SchemaState::Ours {
             let row = self.read_progress(&start_over).await?;
             if let Some((field, copy_value, source_value)) =
                 other_name(&row.source, &identity.names)
@@ -903,7 +904,15 @@ impl Destination for PostgresDest {
             recorded,
             pruned: Instant::now(),
         });
-        Ok(result)
+        Ok(Opened::Current { position })
+    }
+
+    async fn fill_rows(&mut self, _batch: &ChangeBatch, _after: &RowKey) -> Result<(), DestError> {
+        unreachable!("open reports no fill until slice 1.4, Task 6 or 7")
+    }
+
+    async fn fill_end(&mut self, _end: Position) -> Result<(), DestError> {
+        unreachable!("open reports no fill until slice 1.4, Task 6 or 7")
     }
 
     async fn changes(&mut self, batch: &ChangeBatch) -> Result<(), DestError> {

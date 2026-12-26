@@ -6,6 +6,7 @@ use std::time::SystemTime;
 
 use crate::change::{ChangeBatch, ColumnSpec};
 use crate::config::TableName;
+use crate::fill::{FillReport, FillStage, RowKey};
 use crate::position::Position;
 
 /// What a change stream belongs to: the names that identify it, the server's
@@ -70,9 +71,33 @@ pub trait Source {
     fn identity(&self) -> &StreamIdentity;
     /// The columns this source's changes will carry.
     fn shape(&self) -> &TableShape;
+    /// About how many rows the table holds; `None` when the source cannot say.
+    fn estimated_rows(&self) -> Option<u64>;
+    /// Once, before the first `read_rows` of a run. `rows_copied` is what earlier runs
+    /// copied, for the source's messages.
+    fn begin_fill(
+        &mut self,
+        rows_copied: u64,
+    ) -> impl Future<Output = Result<FillReport, Self::Error>> + Send;
+    /// Up to `BATCH_ROWS` rows after `after`, or from the start, in key order: one batch
+    /// of upserts with `shape()`'s columns and hints; `None` when none are left. Each call
+    /// is its own short read. The engine drops it only to stop.
+    fn read_rows(
+        &mut self,
+        after: Option<&RowKey>,
+    ) -> impl Future<Output = Result<Option<ChangeBatch>, Self::Error>> + Send;
+    /// At or past the commit of every change an earlier read could have seen.
+    fn fill_end(&mut self) -> impl Future<Output = Result<Position, Self::Error>> + Send;
+    /// At each progress line of the fill and the catch-up; an error stops the run.
+    fn check_fill(
+        &mut self,
+        stage: FillStage,
+    ) -> impl Future<Output = Result<FillReport, Self::Error>> + Send;
     /// Starts the stream after `after`, the destination's position, or from the
     /// source's confirmed position (`identity().confirmed`) when it is `None`. The source
-    /// may still yield transactions at or before `after`; the engine skips them.
+    /// may still yield transactions at or before `after`; the engine skips them. Fails if
+    /// the source can no longer stream from where it was asked to, as when another
+    /// consumer moved its slot.
     fn start(
         &mut self,
         after: Option<Position>,

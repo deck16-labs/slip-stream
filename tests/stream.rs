@@ -518,6 +518,7 @@ fn a_quiet_tables_slot_moves_forward() {
         flush_delay: Duration::from_millis(100),
         quiet: Duration::from_millis(200),
         confirm_every: Duration::from_secs(1),
+        ..Timings::default()
     };
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();

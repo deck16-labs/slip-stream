@@ -1,8 +1,10 @@
-//! The engine: moves a source's events into a destination, and confirms
-//! positions back to the source only after the destination has made them durable.
+//! The engine: copies a source's rows into a new destination, then moves the
+//! source's events into it, and confirms positions back to the source only after
+//! the destination has made them durable.
 
 #[cfg(test)]
 mod fake;
+mod fill;
 
 use std::future::Future;
 use std::time::Duration;
@@ -10,10 +12,14 @@ use std::time::Duration;
 use tokio::time::{Instant, sleep_until};
 
 use crate::dest::Destination;
+use crate::fill::{FillReport, FillStage};
 use crate::position::Position;
 use crate::source::{Source, SourceEvent};
 
-/// When the engine flushes, confirms, and records a quiet stream's progress.
+pub use fill::fill;
+
+/// When the engine flushes, confirms, records a quiet stream's progress, and
+/// reports on a fill.
 #[derive(Debug, Clone, Copy)]
 pub struct Timings {
     /// The longest a marker waits for the flush that makes it durable. A flush
@@ -24,6 +30,11 @@ pub struct Timings {
     pub quiet: Duration,
     /// The least time between two confirmations to the source.
     pub confirm_every: Duration,
+    /// During the fill, the least time between two flushes.
+    pub fill_flush_every: Duration,
+    /// How often the fill and the catch-up check the source and log how far
+    /// they have come.
+    pub report_every: Duration,
 }
 
 impl Default for Timings {
@@ -32,6 +43,8 @@ impl Default for Timings {
             flush_delay: Duration::from_millis(100),
             quiet: Duration::from_secs(10),
             confirm_every: Duration::from_secs(1),
+            fill_flush_every: Duration::from_secs(1),
+            report_every: Duration::from_secs(10),
         }
     }
 }
@@ -106,10 +119,16 @@ impl Durability {
 /// after `dest.flush` has reported it durable. A stop or the source's end inside
 /// a transaction discards it and confirms nothing. A clean stop returns the last
 /// position the destination reported durable, or `resume`.
+///
+/// `fill_end` is where the fill ended, unless the destination is already past it.
+/// Until that position is durable the destination is catching up: the source is
+/// checked and the way left logged every `report_every`, and a position the source
+/// reports at or past the fill end is written and flushed at once.
 pub async fn stream<S: Source, D: Destination>(
     source: &mut S,
     dest: &mut D,
     resume: Position,
+    fill_end: Option<Position>,
     timings: Timings,
     stop: impl Future<Output = ()>,
 ) -> Result<Position, EngineError<S::Error, D::Error>> {
@@ -128,7 +147,17 @@ pub async fn stream<S: Source, D: Destination>(
     // The furthest position the source reported between transactions, past
     // the last marker.
     let mut pending_progress: Option<Position> = None;
+    let mut report_at = Instant::now() + timings.report_every;
+    if fill_end.is_some_and(|end| end <= resume) {
+        // Nothing to catch up on: say so, so that the destination knows.
+        dest.progress(resume)
+            .await
+            .map_err(EngineError::Destination)?;
+        state.flush(source, dest, true).await?;
+    }
     loop {
+        // The fill end, until it is durable.
+        let catching_up_to = fill_end.filter(|end| state.durable < *end);
         let flush_at = first_unflushed.map(|at| at + timings.flush_delay);
         let quiet_at = last_marker_at + timings.quiet;
         // Never inside a transaction: recovery could cut the file there.
@@ -158,6 +187,17 @@ pub async fn stream<S: Source, D: Destination>(
             }
             () = sleep_until(confirm_at.unwrap_or(quiet_at)), if confirm_at.is_some() => {
                 state.flush(source, dest, true).await?;
+            }
+            () = sleep_until(report_at), if catching_up_to.is_some() => {
+                if let Some(end) = catching_up_to {
+                    let report = source
+                        .check_fill(FillStage::CatchingUp)
+                        .await
+                        .map_err(EngineError::Source)?;
+                    eprintln!("info: {}", catch_up_line(last_marker, end, &report.status));
+                    log_warnings(&report);
+                    report_at = Instant::now() + timings.report_every;
+                }
             }
             event = source.next() => {
                 let Some(event) = event.map_err(EngineError::Source)? else {
@@ -199,13 +239,46 @@ pub async fn stream<S: Source, D: Destination>(
                         skipping = false;
                     }
                     SourceEvent::Progress { position } => {
-                        if position > last_marker {
+                        if position <= last_marker {
+                            // The last marker already says as much.
+                        } else if !in_txn && catching_up_to.is_some_and(|end| end <= position) {
+                            dest.progress(position).await.map_err(EngineError::Destination)?;
+                            last_marker = position;
+                            last_marker_at = Instant::now();
+                            // One still waiting is before the fill end.
+                            pending_progress = None;
+                            state.flush_due(source, dest).await?;
+                            first_unflushed = None;
+                        } else {
                             pending_progress = pending_progress.max(Some(position));
                         }
                     }
                 }
             }
         }
+    }
+}
+
+/// How far the catch-up has come, for the log.
+fn catch_up_line(at: Position, end: Position, status: &str) -> String {
+    with_status(
+        format!("catching up: at {at} of the fill end {end}"),
+        status,
+    )
+}
+
+/// `line`, then the source's status when it has one.
+fn with_status(line: String, status: &str) -> String {
+    if status.is_empty() {
+        line
+    } else {
+        format!("{line}; {status}")
+    }
+}
+
+fn log_warnings(report: &FillReport) {
+    for warning in &report.warnings {
+        eprintln!("warning: {warning}");
     }
 }
 
@@ -230,9 +303,6 @@ async fn finish<S: Source, D: Destination>(
 mod tests {
     use super::fake::*;
     use super::*;
-    use crate::change::{ColumnSpec, ValueKind};
-    use crate::config::TableName;
-    use crate::source::{StreamIdentity, TableShape};
 
     type Outcome = (
         Result<Position, EngineError<FakeError, FakeError>>,
@@ -242,36 +312,46 @@ mod tests {
     /// Streams `script` with the default timings until `stop_ms` has passed.
     async fn run(script: Vec<Step>, resume: u64, stop_ms: u64, fail: Option<Fail>) -> Outcome {
         let recorder = Recorder::new();
-        let mut source = FakeSource {
-            identity: StreamIdentity {
-                names: vec![("table", "public.orders".to_string())],
-                timeline: 1,
-                confirmed: Position(resume),
-                head: Position(resume),
-            },
-            shape: TableShape {
-                table: TableName::parse("public.orders").unwrap(),
-                columns: vec![ColumnSpec {
-                    name: "id".to_string(),
-                    kind: ValueKind::Int64,
-                    source_type: None,
-                }],
-                key: vec![0],
-            },
-            script: script.into(),
-            until: None,
-            recorder: recorder.clone(),
-        };
+        let mut source = FakeSource::new(&recorder, resume);
+        source.script = script.into();
+        play(source, None, stop_ms, fail).await
+    }
+
+    /// `run`, catching up to `fill_end`, with what each check gives.
+    async fn catch_up(
+        script: Vec<Step>,
+        resume: u64,
+        fill_end: u64,
+        checks: Vec<Result<FillReport, FakeError>>,
+        stop_ms: u64,
+    ) -> Outcome {
+        let recorder = Recorder::new();
+        let mut source = FakeSource::new(&recorder, resume);
+        source.script = script.into();
+        source.checks = checks.into();
+        play(source, Some(Position(fill_end)), stop_ms, None).await
+    }
+
+    /// Streams `source` from its confirmed position.
+    async fn play(
+        mut source: FakeSource,
+        fill_end: Option<Position>,
+        stop_ms: u64,
+        fail: Option<Fail>,
+    ) -> Outcome {
+        let recorder = source.recorder.clone();
+        let resume = source.identity.confirmed;
         let mut dest = FakeDest {
             recorder: recorder.clone(),
-            last: Some(Position(resume)),
+            last: Some(resume),
             fail,
         };
         let stop = tokio::time::sleep(Duration::from_millis(stop_ms));
         let result = stream(
             &mut source,
             &mut dest,
-            Position(resume),
+            resume,
+            fill_end,
             Timings::default(),
             stop,
         )
@@ -561,6 +641,120 @@ mod tests {
                 (3000, Flush(true, Some(0x310))),
                 (3000, Confirm(0x310)),
             ]
+        );
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_progress_at_or_past_the_fill_end_is_written_and_flushed_at_once() {
+        let mut script: Vec<Step> = txn(0x100, 1, 0x110).into();
+        script.extend([wait(1000), progress(0x150), wait(1000), progress(0x250)]);
+        // Past the quiet period, so that the earlier progress has its chance
+        // to be written after the later one.
+        let (result, calls) = catch_up(script, 0x10, 0x200, vec![], 15_000).await;
+        assert_eq!(position(result), 0x250);
+        assert_eq!(
+            calls,
+            [
+                (0, Changes(1)),
+                (0, Commit(0x110)),
+                (100, Flush(true, Some(0x110))),
+                (100, Confirm(0x110)),
+                (2000, Progress(0x250)),
+                (2000, Flush(true, Some(0x250))),
+                (2000, Confirm(0x250)),
+                (15_000, Flush(true, Some(0x250))),
+                (15_000, Confirm(0x250)),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_the_fill_end_progress_waits_for_the_quiet_period_again() {
+        let script = vec![progress(0x200), wait(1000), progress(0x300)];
+        let (result, calls) = catch_up(script, 0x10, 0x200, vec![], 10_500).await;
+        assert_eq!(position(result), 0x300);
+        assert_eq!(
+            calls,
+            [
+                (0, Progress(0x200)),
+                (0, Flush(true, Some(0x200))),
+                (0, Confirm(0x200)),
+                (10_000, Progress(0x300)),
+                (10_000, Flush(true, Some(0x300))),
+                (10_000, Confirm(0x300)),
+                (10_500, Flush(true, Some(0x300))),
+                (10_500, Confirm(0x300)),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fill_end_at_or_before_the_resume_position_is_reached_at_once() {
+        for fill_end in [0x200, 0x180] {
+            let script = txn(0x200, 1, 0x210).into();
+            let (result, calls) = catch_up(script, 0x200, fill_end, vec![], 20_000).await;
+            assert_eq!(position(result), 0x210);
+            assert_eq!(
+                calls,
+                [
+                    (0, Progress(0x200)),
+                    (0, Flush(true, Some(0x200))),
+                    (0, Confirm(0x200)),
+                    (0, Changes(1)),
+                    (0, Commit(0x210)),
+                    (100, Flush(false, Some(0x210))),
+                    (1000, Flush(true, Some(0x210))),
+                    (1000, Confirm(0x210)),
+                    (20_000, Flush(true, Some(0x210))),
+                    (20_000, Confirm(0x210)),
+                ]
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn catching_up_checks_the_source_until_the_fill_end_is_durable() {
+        let mut script = vec![wait(15_000)];
+        script.extend(txn(0x300, 1, 0x310));
+        let (result, calls) = catch_up(script, 0x10, 0x300, vec![], 30_000).await;
+        assert_eq!(position(result), 0x310);
+        assert_eq!(
+            calls,
+            [
+                (10_000, Check(None)),
+                (15_000, Changes(1)),
+                (15_000, Commit(0x310)),
+                (15_100, Flush(true, Some(0x310))),
+                (15_100, Confirm(0x310)),
+                (30_000, Flush(true, Some(0x310))),
+                (30_000, Confirm(0x310)),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_check_while_catching_up_stops_the_stream() {
+        let checks = vec![Ok(FillReport::default()), Err(FakeError)];
+        let (result, calls) = catch_up(vec![], 0x10, 0x300, checks, 60_000).await;
+        assert!(
+            matches!(result, Err(EngineError::Source(FakeError))),
+            "{result:?}"
+        );
+        assert_eq!(calls, [(10_000, Check(None)), (20_000, Check(None))]);
+    }
+
+    #[test]
+    fn the_catch_up_line_reads_as_specified() {
+        assert_eq!(
+            catch_up_line(
+                Position(0x150),
+                Position(0x200),
+                "the slot holds 12 MB of WAL"
+            ),
+            "catching up: at 0/150 of the fill end 0/200; the slot holds 12 MB of WAL"
+        );
+        assert_eq!(
+            catch_up_line(Position(0x150), Position(0x200), ""),
+            "catching up: at 0/150 of the fill end 0/200"
         );
     }
 }

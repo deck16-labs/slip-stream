@@ -9,6 +9,8 @@ use crate::dest::jsonl::JsonlFile;
 use crate::dest::postgres::PostgresDest;
 use crate::dest::postgres::checks::compare_servers;
 use crate::engine::{self, EngineError, Timings};
+use crate::fill::Opened;
+use crate::position::Position;
 use crate::source::Source;
 use crate::source::postgres::PostgresSource;
 
@@ -116,9 +118,10 @@ async fn connect_source(
 }
 
 /// The run itself, for any source and destination: checks the destination
-/// against the source's stream and recovers it, starts the source after the
-/// destination's position, and streams until `stop` resolves. A stop while the
-/// source starts ends the run at once.
+/// against the source's stream and recovers it, fills it with the source's rows
+/// if it is still to be filled, starts the source after the destination's
+/// position, and streams until `stop` resolves. A stop during the fill commits
+/// what was copied and ends the run; one while the source starts ends it at once.
 pub async fn run_with<S: Source, D: Destination>(
     mut source: S,
     mut dest: D,
@@ -126,39 +129,87 @@ pub async fn run_with<S: Source, D: Destination>(
     stop: impl Future<Output = ()>,
 ) -> Result<(), RunError> {
     let confirmed = source.identity().confirmed;
-    let file_position = dest
+    let opened = dest
         .open(source.identity(), source.shape())
         .await
         .map_err(|error| RunError::Destination(Box::new(error)))?;
-    match file_position {
-        Some(position) => eprintln!("info: resuming after {position}"),
-        None => eprintln!("info: starting at the source's confirmed position {confirmed}"),
-    }
+    eprintln!("info: {}", opened_line(&opened, confirmed));
     tokio::pin!(stop);
+    let position = opened.position();
+    let fill_end = match opened {
+        Opened::Filling { after, rows_copied } => {
+            let filled = engine::fill(
+                &mut source,
+                &mut dest,
+                after,
+                rows_copied,
+                timings,
+                stop.as_mut(),
+            )
+            .await
+            .map_err(run_error)?;
+            match filled {
+                Some(end) => Some(end),
+                // Stopped: the next start resumes the fill. Nothing was
+                // confirmed, so there is nothing for `shutdown` to deliver.
+                None => return Ok(()),
+            }
+        }
+        Opened::CatchingUp { fill_end, .. } => Some(fill_end),
+        Opened::Current { .. } => None,
+    };
     tokio::select! {
         biased;
-        // Nothing was written or confirmed yet. The source is dropped: its
-        // start did not finish, so there is nothing for `shutdown` to deliver.
+        // Nothing was confirmed yet. The source is dropped: its start did
+        // not finish, so there is nothing for `shutdown` to deliver.
         () = &mut stop => return stopped_before_streaming(),
-        started = source.start(file_position) => {
+        started = source.start(position) => {
             started.map_err(|error| RunError::Source(Box::new(error)))?;
         }
     }
-    // A new file starts at the source's confirmed position, its `slot_start`,
-    // and so never records a position at or below it.
-    let resume = file_position.unwrap_or(confirmed);
-    let stopped = engine::stream(&mut source, &mut dest, resume, timings, stop)
+    // A destination with no position yet starts at the source's confirmed
+    // position, its `slot_start`, and so never records a position below it.
+    let resume = position.unwrap_or(confirmed);
+    let stopped = engine::stream(&mut source, &mut dest, resume, fill_end, timings, stop)
         .await
-        .map_err(|error| match error {
-            EngineError::Source(error) => RunError::Source(Box::new(error)),
-            EngineError::Destination(error) => RunError::Destination(Box::new(error)),
-        })?;
+        .map_err(run_error)?;
     eprintln!("info: stopped cleanly at {stopped}");
     // Only after a clean stop. After an error the source is dropped with any
     // confirmation it has not sent: the file is then ahead of the source,
     // which recovery expects.
     source.shutdown().await;
     Ok(())
+}
+
+/// What `open` found, for the log.
+fn opened_line(opened: &Opened, confirmed: Position) -> String {
+    match opened {
+        Opened::Filling {
+            after: Some(_),
+            rows_copied,
+        } => format!("resuming the fill after {rows_copied} rows"),
+        Opened::CatchingUp { fill_end, position } => format!(
+            "resuming after {}; catching up to the fill end {fill_end}",
+            position.unwrap_or(confirmed)
+        ),
+        Opened::Current {
+            position: Some(position),
+        } => format!("resuming after {position}"),
+        Opened::Filling { after: None, .. } | Opened::Current { position: None } => {
+            format!("starting at the source's confirmed position {confirmed}")
+        }
+    }
+}
+
+fn run_error<S, D>(error: EngineError<S, D>) -> RunError
+where
+    S: std::error::Error + Send + Sync + 'static,
+    D: std::error::Error + Send + Sync + 'static,
+{
+    match error {
+        EngineError::Source(error) => RunError::Source(Box::new(error)),
+        EngineError::Destination(error) => RunError::Destination(Box::new(error)),
+    }
 }
 
 /// A stop that came before streaming began: nothing to flush or confirm.
@@ -173,9 +224,9 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::change::{ColumnSpec, ValueKind};
+    use crate::change::{ChangeBatch, ColumnSpec, ValueKind};
     use crate::config::TableName;
-    use crate::position::Position;
+    use crate::fill::{FillReport, FillStage, KeyValue, RowKey};
     use crate::source::{SourceEvent, StreamIdentity, TableShape};
 
     /// A source whose `start` never finishes.
@@ -193,6 +244,29 @@ mod tests {
 
         fn shape(&self) -> &TableShape {
             &self.shape
+        }
+
+        fn estimated_rows(&self) -> Option<u64> {
+            None
+        }
+
+        async fn begin_fill(&mut self, _rows_copied: u64) -> Result<FillReport, io::Error> {
+            std::future::pending().await
+        }
+
+        async fn read_rows(
+            &mut self,
+            _after: Option<&RowKey>,
+        ) -> Result<Option<ChangeBatch>, io::Error> {
+            std::future::pending().await
+        }
+
+        async fn fill_end(&mut self) -> Result<Position, io::Error> {
+            std::future::pending().await
+        }
+
+        async fn check_fill(&mut self, _stage: FillStage) -> Result<FillReport, io::Error> {
+            std::future::pending().await
         }
 
         async fn start(&mut self, _after: Option<Position>) -> Result<(), io::Error> {
@@ -236,5 +310,48 @@ mod tests {
             .await
             .expect("the run ended");
         assert!(result.is_ok(), "{result:?}");
+    }
+    #[test]
+    fn what_open_found_reads_as_specified() {
+        let line = |opened: Opened| opened_line(&opened, Position(0x10));
+        let at = |position: u64| Some(Position(position));
+        assert_eq!(
+            line(Opened::Filling {
+                after: None,
+                rows_copied: 0
+            }),
+            "starting at the source's confirmed position 0/10"
+        );
+        assert_eq!(
+            line(Opened::Filling {
+                after: Some(RowKey(vec![KeyValue::Int(7)])),
+                rows_copied: 3072
+            }),
+            "resuming the fill after 3072 rows"
+        );
+        assert_eq!(
+            line(Opened::CatchingUp {
+                fill_end: Position(0x200),
+                position: at(0x150)
+            }),
+            "resuming after 0/150; catching up to the fill end 0/200"
+        );
+        assert_eq!(
+            line(Opened::CatchingUp {
+                fill_end: Position(0x200),
+                position: None
+            }),
+            "resuming after 0/10; catching up to the fill end 0/200"
+        );
+        assert_eq!(
+            line(Opened::Current {
+                position: at(0x300)
+            }),
+            "resuming after 0/300"
+        );
+        assert_eq!(
+            line(Opened::Current { position: None }),
+            "starting at the source's confirmed position 0/10"
+        );
     }
 }

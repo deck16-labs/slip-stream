@@ -141,8 +141,8 @@ async fn open_with(
     shape: &TableShape,
 ) -> (PostgresDest, Option<Position>) {
     let mut dest = connect(server, schema).await;
-    let held = dest.open(&identity(confirmed), shape).await.unwrap();
-    (dest, held)
+    let opened = dest.open(&identity(confirmed), shape).await.unwrap();
+    (dest, opened.position())
 }
 
 async fn open(server: &PgServer, schema: &str) -> (PostgresDest, Option<Position>) {

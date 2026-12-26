@@ -11,12 +11,24 @@ use tokio::time::Instant;
 use crate::change::{ChangeBatch, ChangeBatchBuilder, ColumnSpec, Op, ValueKind, ValueRef};
 use crate::config::TableName;
 use crate::dest::Destination;
+use crate::fill::{FillReport, FillStage, KeyValue, Opened, RowKey};
 use crate::position::Position;
 use crate::source::{Source, SourceEvent, StreamIdentity, TableShape};
 
 /// What the fake source and destination were asked to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Call {
+    /// The start of a fill, with the rows earlier runs copied.
+    BeginFill(u64),
+    /// A read of the rows after this id, recorded when it starts.
+    Read(Option<i64>),
+    /// A batch of the fill, whose last row has this id.
+    FillRows(i64),
+    /// The destination was told where the fill ended.
+    FillEnd(u64),
+    /// The source was checked: the rows copied while copying, `None` while
+    /// catching up.
+    Check(Option<u64>),
     /// A batch holding the row with this id.
     Changes(i64),
     Truncate,
@@ -72,14 +84,53 @@ pub(super) enum Step {
     Wait(Duration),
 }
 
-/// Plays a script of events, then waits forever.
+pub(super) enum ReadStep {
+    /// A read returns the rows with these ids.
+    Rows(Vec<i64>),
+    /// The read that reaches this takes this much longer.
+    Wait(Duration),
+}
+
+/// Plays its reads to a fill, then a script of events, then waits forever.
 pub(super) struct FakeSource {
     pub(super) identity: StreamIdentity,
     pub(super) shape: TableShape,
     pub(super) script: VecDeque<Step>,
     /// Kept across cancelled `next` calls, so a wait is never restarted.
     pub(super) until: Option<Instant>,
+    /// Once empty, a read finds no rows.
+    pub(super) reads: VecDeque<ReadStep>,
+    /// What each check gives, in order; once empty, an empty report.
+    pub(super) checks: VecDeque<Result<FillReport, FakeError>>,
+    pub(super) fill_end: Position,
+    pub(super) estimate: Option<u64>,
     pub(super) recorder: Recorder,
+}
+
+impl FakeSource {
+    /// A source confirmed at `confirmed` that has no rows and no events.
+    pub(super) fn new(recorder: &Recorder, confirmed: u64) -> FakeSource {
+        FakeSource {
+            identity: StreamIdentity {
+                names: vec![("table", table().to_string())],
+                timeline: 1,
+                confirmed: Position(confirmed),
+                head: Position(confirmed),
+            },
+            shape: TableShape {
+                table: table(),
+                columns: columns(),
+                key: vec![0],
+            },
+            script: VecDeque::new(),
+            until: None,
+            reads: VecDeque::new(),
+            checks: VecDeque::new(),
+            fill_end: Position(0),
+            estimate: None,
+            recorder: recorder.clone(),
+        }
+    }
 }
 
 impl Source for FakeSource {
@@ -91,6 +142,43 @@ impl Source for FakeSource {
 
     fn shape(&self) -> &TableShape {
         &self.shape
+    }
+
+    fn estimated_rows(&self) -> Option<u64> {
+        self.estimate
+    }
+
+    async fn begin_fill(&mut self, rows_copied: u64) -> Result<FillReport, FakeError> {
+        self.recorder.record(Call::BeginFill(rows_copied));
+        Ok(FillReport::default())
+    }
+
+    async fn read_rows(
+        &mut self,
+        after: Option<&RowKey>,
+    ) -> Result<Option<ChangeBatch>, FakeError> {
+        self.recorder.record(Call::Read(after.map(id_of)));
+        while let Some(step) = self.reads.pop_front() {
+            match step {
+                ReadStep::Rows(ids) => return Ok(Some(batch(&ids))),
+                ReadStep::Wait(wait) => tokio::time::sleep(wait).await,
+            }
+        }
+        Ok(None)
+    }
+
+    async fn fill_end(&mut self) -> Result<Position, FakeError> {
+        Ok(self.fill_end)
+    }
+
+    async fn check_fill(&mut self, stage: FillStage) -> Result<FillReport, FakeError> {
+        self.recorder.record(Call::Check(match stage {
+            FillStage::Copying { rows_copied } => Some(rows_copied),
+            FillStage::CatchingUp => None,
+        }));
+        self.checks
+            .pop_front()
+            .unwrap_or_else(|| Ok(FillReport::default()))
     }
 
     async fn start(&mut self, _after: Option<Position>) -> Result<(), FakeError> {
@@ -139,8 +227,21 @@ impl Destination for FakeDest {
         &mut self,
         _identity: &StreamIdentity,
         _table: &TableShape,
-    ) -> Result<Option<Position>, FakeError> {
-        Ok(self.last)
+    ) -> Result<Opened, FakeError> {
+        Ok(Opened::Current {
+            position: self.last,
+        })
+    }
+
+    async fn fill_rows(&mut self, batch: &ChangeBatch, after: &RowKey) -> Result<(), FakeError> {
+        assert_eq!(RowKey::last_of(batch).as_ref(), Some(after));
+        self.recorder.record(Call::FillRows(id_of(after)));
+        Ok(())
+    }
+
+    async fn fill_end(&mut self, end: Position) -> Result<(), FakeError> {
+        self.recorder.record(Call::FillEnd(end.0));
+        Ok(())
     }
 
     async fn changes(&mut self, batch: &ChangeBatch) -> Result<(), FakeError> {
@@ -190,6 +291,36 @@ pub(super) fn table() -> TableName {
     TableName::parse("public.orders").unwrap()
 }
 
+/// The fake table's one column, which is its key.
+fn columns() -> Vec<ColumnSpec> {
+    vec![ColumnSpec {
+        name: "id".to_string(),
+        kind: ValueKind::Int64,
+        source_type: None,
+    }]
+}
+
+/// Upserts of the rows with these ids.
+fn batch(ids: &[i64]) -> ChangeBatch {
+    let mut builder = ChangeBatchBuilder::new(&columns(), &[0]);
+    for id in ids {
+        builder.push(Op::Upsert, &[ValueRef::Int(*id)]);
+    }
+    builder.finish(&table())
+}
+
+/// The key of the row with this id.
+pub(super) fn key(id: i64) -> RowKey {
+    RowKey(vec![KeyValue::Int(id)])
+}
+
+fn id_of(key: &RowKey) -> i64 {
+    match key.0[..] {
+        [KeyValue::Int(id)] => id,
+        _ => panic!("the fake keys are one id: {key:?}"),
+    }
+}
+
 pub(super) fn begin(commit: u64) -> Step {
     Step::Event(SourceEvent::Begin {
         commit: Position(commit),
@@ -198,14 +329,7 @@ pub(super) fn begin(commit: u64) -> Step {
 }
 
 pub(super) fn row(id: i64) -> Step {
-    let columns = [ColumnSpec {
-        name: "id".to_string(),
-        kind: ValueKind::Int64,
-        source_type: None,
-    }];
-    let mut builder = ChangeBatchBuilder::new(&columns, &[0]);
-    builder.push(Op::Upsert, &[ValueRef::Int(id)]);
-    Step::Event(SourceEvent::Changes(builder.finish(&table())))
+    Step::Event(SourceEvent::Changes(batch(&[id])))
 }
 
 pub(super) fn truncate() -> Step {

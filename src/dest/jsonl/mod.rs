@@ -13,6 +13,7 @@ use std::time::SystemTime;
 use crate::change::ChangeBatch;
 use crate::config::TableName;
 use crate::dest::Destination;
+use crate::fill::{Opened, RowKey};
 use crate::position::Position;
 use crate::source::{StreamIdentity, TableShape};
 use lines::{
@@ -187,7 +188,7 @@ impl JsonlFile {
     }
 
     /// Starts the file over with `identity`'s header, durably.
-    fn create(&mut self, identity: &StreamIdentity) -> Result<Option<Position>, FileError> {
+    fn create(&mut self, identity: &StreamIdentity) -> Result<(), FileError> {
         let path = &self.path;
         let file = self.out.get_mut();
         let mut header = Vec::new();
@@ -202,7 +203,7 @@ impl JsonlFile {
             .and_then(|folder| folder.sync_all())
             .map_err(io_error(path, "flush"))?;
         self.last = None;
-        Ok(None)
+        Ok(())
     }
 
     fn append(&mut self) -> Result<(), FileError> {
@@ -248,9 +249,12 @@ impl Destination for JsonlFile {
         &mut self,
         identity: &StreamIdentity,
         _table: &TableShape,
-    ) -> Result<Option<Position>, FileError> {
+    ) -> Result<Opened, FileError> {
         let (header, header_end) = match &self.found {
-            Found::New => return self.create(identity),
+            Found::New => {
+                self.create(identity)?;
+                return Ok(Opened::Current { position: None });
+            }
             Found::Existing { header, header_end } => (header, *header_end),
         };
         let path = &self.path;
@@ -303,7 +307,17 @@ impl Destination for JsonlFile {
         file.seek(SeekFrom::End(0))
             .map_err(io_error(path, "write"))?;
         self.last = recovery.position;
-        Ok(recovery.position)
+        Ok(Opened::Current {
+            position: recovery.position,
+        })
+    }
+
+    async fn fill_rows(&mut self, _batch: &ChangeBatch, _after: &RowKey) -> Result<(), FileError> {
+        unreachable!("open reports no fill until slice 1.4, Task 6 or 7")
+    }
+
+    async fn fill_end(&mut self, _end: Position) -> Result<(), FileError> {
+        unreachable!("open reports no fill until slice 1.4, Task 6 or 7")
     }
 
     async fn changes(&mut self, batch: &ChangeBatch) -> Result<(), FileError> {
@@ -385,6 +399,12 @@ mod tests {
         }
     }
 
+    fn current(position: Option<u64>) -> Opened {
+        Opened::Current {
+            position: position.map(Position),
+        }
+    }
+
     fn orders() -> TableName {
         TableName::parse("public.orders").unwrap()
     }
@@ -443,7 +463,7 @@ mod tests {
         let path = dir.path().join("changes.jsonl");
         let id = identity("public.orders", 1, 0x16B0000);
         let mut file = JsonlFile::lock(&path).unwrap();
-        assert_eq!(file.open(&id, &shape()).await.unwrap(), None);
+        assert_eq!(file.open(&id, &shape()).await.unwrap(), current(None));
         assert_eq!(fs::read(&path).unwrap(), header(&id));
         assert_eq!(file.flush(true).await.unwrap(), None);
     }
@@ -487,7 +507,7 @@ mod tests {
         fs::write(&path, b"{\"slip_stream\":\"cha").unwrap();
         let id = identity("public.orders", 1, 0x5);
         let mut file = JsonlFile::lock(&path).unwrap();
-        assert_eq!(file.open(&id, &shape()).await.unwrap(), None);
+        assert_eq!(file.open(&id, &shape()).await.unwrap(), current(None));
         assert_eq!(fs::read(&path).unwrap(), header(&id));
     }
 
@@ -609,7 +629,7 @@ mod tests {
         let path = dir.path().join("changes.jsonl");
         let id = identity("public.orders", 1, 0x5);
         let mut file = JsonlFile::lock(&path).unwrap();
-        assert_eq!(file.open(&id, &shape()).await.unwrap(), None);
+        assert_eq!(file.open(&id, &shape()).await.unwrap(), current(None));
         file.changes(&batch()).await.unwrap();
         assert_eq!(file.flush(true).await.unwrap(), None);
         file.truncate(&orders()).await.unwrap();
@@ -633,7 +653,7 @@ mod tests {
             file.open(&identity("public.orders", 1, 0x10), &shape())
                 .await
                 .unwrap(),
-            Some(Position(0x20))
+            current(Some(0x20))
         );
         assert_eq!(file.flush(true).await.unwrap(), Some(Position(0x20)));
         file.commit(Position(0x30), at()).await.unwrap();
@@ -660,7 +680,7 @@ mod tests {
             file.open(&identity("public.orders", 1, 0x10), &shape())
                 .await
                 .unwrap(),
-            Some(Position(0x10))
+            current(Some(0x10))
         );
         assert_eq!(fs::read(&path).unwrap(), kept);
         file.changes(&batch()).await.unwrap();

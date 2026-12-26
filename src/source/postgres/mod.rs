@@ -371,6 +371,29 @@ impl Source for PostgresSource {
         &self.shape
     }
 
+    fn estimated_rows(&self) -> Option<u64> {
+        PostgresSource::estimated_rows(self)
+    }
+
+    async fn begin_fill(&mut self, rows_copied: u64) -> Result<FillReport, StreamError> {
+        PostgresSource::begin_fill(self, rows_copied).await
+    }
+
+    async fn read_rows(
+        &mut self,
+        after: Option<&RowKey>,
+    ) -> Result<Option<ChangeBatch>, StreamError> {
+        PostgresSource::read_rows(self, after).await
+    }
+
+    async fn fill_end(&mut self) -> Result<Position, StreamError> {
+        PostgresSource::fill_end(self).await
+    }
+
+    async fn check_fill(&mut self, stage: FillStage) -> Result<FillReport, StreamError> {
+        PostgresSource::check_fill(self, stage).await
+    }
+
     async fn start(&mut self, after: Option<Position>) -> Result<(), StreamError> {
         // S20: a slot that moved since startup has another consumer, and the
         // changes it took are gone. The fill can take hours, so check again.
