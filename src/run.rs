@@ -229,7 +229,7 @@ mod tests {
     use crate::fill::{FillReport, FillStage, KeyValue, RowKey};
     use crate::source::{SourceEvent, StreamIdentity, TableShape};
 
-    /// A source whose `start` never finishes.
+    /// A source of an empty table, whose `start` never finishes.
     struct NeverStarts {
         identity: StreamIdentity,
         shape: TableShape,
@@ -251,18 +251,18 @@ mod tests {
         }
 
         async fn begin_fill(&mut self, _rows_copied: u64) -> Result<FillReport, io::Error> {
-            std::future::pending().await
+            Ok(FillReport::default())
         }
 
         async fn read_rows(
             &mut self,
             _after: Option<&RowKey>,
         ) -> Result<Option<ChangeBatch>, io::Error> {
-            std::future::pending().await
+            Ok(None)
         }
 
         async fn fill_end(&mut self) -> Result<Position, io::Error> {
-            std::future::pending().await
+            Ok(Position(0x20))
         }
 
         async fn check_fill(&mut self, _stage: FillStage) -> Result<FillReport, io::Error> {
@@ -287,7 +287,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_stop_while_the_source_starts_ends_the_run() {
         let dir = tempfile::tempdir().unwrap();
-        let dest = JsonlFile::lock(&dir.path().join("changes.jsonl")).unwrap();
+        let path = dir.path().join("changes.jsonl");
+        let dest = JsonlFile::lock(&path).unwrap();
         let source = NeverStarts {
             identity: StreamIdentity {
                 names: vec![("table", "public.orders".to_string())],
@@ -305,11 +306,18 @@ mod tests {
                 key: vec![0],
             },
         };
-        let run = run_with(source, dest, Timings::default(), async {});
+        // after the fill, which takes no time here
+        let stop = tokio::time::sleep(Duration::from_secs(1));
+        let run = run_with(source, dest, Timings::default(), stop);
         let result = tokio::time::timeout(Duration::from_secs(5), run)
             .await
             .expect("the run ended");
         assert!(result.is_ok(), "{result:?}");
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            written.ends_with("\n{\"fill\":\"done\",\"end\":\"0/20\"}\n"),
+            "{written}"
+        );
     }
     #[test]
     fn what_open_found_reads_as_specified() {

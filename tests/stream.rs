@@ -8,15 +8,20 @@ use std::fs;
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Output;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use slip_stream::engine::Timings;
 use slip_stream::position::Position;
 use slip_stream::run::run_pipeline;
+use support::copy::source_rows;
 use support::pg::PgServer;
 use support::stream::{
-    Slot, StreamFixture, confirmed_flush_lsn, wait_confirmed, wait_for, wait_slot_inactive,
+    Rng, Slot, StreamFixture, confirmed_flush_lsn, replay, wait_confirmed, wait_for,
+    wait_slot_inactive,
 };
 use support::*;
 
@@ -64,7 +69,35 @@ fn commits(lines: &[Value]) -> usize {
     lines.iter().filter(|line| is_commit(line)).count()
 }
 
-/// The position of the last marker among `lines`.
+/// Where the fill ended, once it has.
+fn fill_end(lines: &[Value]) -> Option<Position> {
+    let done = lines.iter().find(|line| line["fill"] == "done")?;
+    Some(done["end"].as_str().unwrap().parse().unwrap())
+}
+
+fn is_filled(lines: &[Value]) -> bool {
+    fill_end(lines).is_some()
+}
+
+/// The lines after the fill's.
+fn streamed(lines: &[Value]) -> &[Value] {
+    let done = lines.iter().position(|line| line["fill"] == "done");
+    &lines[done.expect("the fill is done") + 1..]
+}
+
+/// The position of the last commit or progress marker in the file. Until the
+/// stream has passed the fill's end, a progress marker can come at any time,
+/// so only the file of a run that has stopped has a last one.
+fn last_in_file(f: &StreamFixture) -> Position {
+    let text = fs::read_to_string(f.changes_path()).unwrap();
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    last_marker(&lines)
+}
+
+/// The position of the last commit or progress marker among `lines`.
 fn last_marker(lines: &[Value]) -> Position {
     lines
         .iter()
@@ -100,8 +133,9 @@ fn header_line(f: &StreamFixture) -> String {
 
 /// The file's lines after the header, as written, with each commit marker
 /// replaced by `commit` once its form is checked. Marker positions must
-/// strictly increase. Progress markers must sit between transactions, and are
-/// left out: how many a run writes depends on timing.
+/// strictly increase. Progress markers must sit between transactions, and
+/// fill markers before every other marker. Both are left out: how many a run
+/// writes depends on timing.
 fn lines(f: &StreamFixture) -> Vec<String> {
     let text = fs::read_to_string(f.changes_path()).unwrap();
     assert!(text.ends_with('\n'), "an unfinished last line: {text}");
@@ -116,9 +150,14 @@ fn lines(f: &StreamFixture) -> Vec<String> {
         );
         last = Some(position);
     };
+    let mut filling = true;
     for line in text.lines().skip(1) {
         let value: Value = serde_json::from_str(line).unwrap();
-        if is_commit(&value) {
+        if value.get("fill").is_some() {
+            assert!(filling, "a fill marker after the stream began: {text}");
+            between = true;
+        } else if is_commit(&value) {
+            filling = false;
             marker(&value, "commit");
             let at = value["committed_at"].as_str().unwrap();
             assert!(is_utc_micros(at), "{line}");
@@ -127,6 +166,7 @@ fn lines(f: &StreamFixture) -> Vec<String> {
             between = true;
         } else if value.get("progress").is_some() {
             assert!(between, "a progress marker inside a transaction: {text}");
+            filling = false;
             marker(&value, "progress");
             assert_eq!(value.as_object().unwrap().len(), 1, "{line}");
         } else {
@@ -146,7 +186,7 @@ fn header(
     slot_start: Position,
 ) -> String {
     format!(
-        "{{\"slip_stream\":\"changes\",\"version\":1,\"system_id\":\"{}\",\"timeline\":{timeline},\"database\":\"slip\",\"table\":\"{table}\",\"slot\":\"{slot}\",\"slot_start\":\"{slot_start}\"}}\n",
+        "{{\"slip_stream\":\"changes\",\"version\":2,\"system_id\":\"{}\",\"timeline\":{timeline},\"database\":\"slip\",\"table\":\"{table}\",\"slot\":\"{slot}\",\"slot_start\":\"{slot_start}\"}}\n",
         server.system_id()
     )
 }
@@ -185,6 +225,7 @@ fn each_kind_of_change_reaches_the_file() {
     let out = running.stop();
     let stderr = clean_exit(&out);
 
+    // the table is empty by the start, so the fill copies nothing
     assert_eq!(
         lines(&f),
         [
@@ -212,17 +253,40 @@ fn each_kind_of_change_reaches_the_file() {
         stdout.starts_with(&format!("loaded {}\n", f.config_path().display())),
         "{stdout}"
     );
+    // what depends on the shared server's other tests and on timing
+    let stderr: Vec<String> = stderr
+        .lines()
+        .map(|line| {
+            for (start, end) in [
+                ("info: the slot holds ", " of WAL; "),
+                ("info: copied 0 rows in ", " s; "),
+            ] {
+                let rest = line.strip_prefix(start);
+                if let Some((_, rest)) = rest.and_then(|rest| rest.split_once(end)) {
+                    return format!("{start}..{end}{rest}");
+                }
+            }
+            line.to_string()
+        })
+        .collect();
     assert_eq!(
         stderr,
-        format!(
-            "info: connected to postgres@127.0.0.1:{}/slip (Postgres {})\n\
-             info: source checks passed for public.e2e_kinds, publication e2e_kinds, slot e2e_kinds\n\
-             info: starting at the source's confirmed position {slot_start}\n\
-             info: stopped cleanly at {}\n",
-            server.port,
-            server_version(server),
-            last_marker(&found)
-        )
+        [
+            format!(
+                "info: connected to postgres@127.0.0.1:{}/slip (Postgres {})",
+                server.port,
+                server_version(server)
+            ),
+            "info: source checks passed for public.e2e_kinds, publication e2e_kinds, slot e2e_kinds".to_string(),
+            format!("info: starting at the source's confirmed position {slot_start}"),
+            "info: copying the rows of public.e2e_kinds first: its row count is unknown until it is analyzed".to_string(),
+            "info: the slot holds .. of WAL; max_slot_wal_keep_size is -1, so the source keeps the slot's WAL on its disk until the catch-up passes it, and its free disk space is the limit".to_string(),
+            format!(
+                "info: copied 0 rows in .. s; the fill ended at {}",
+                fill_end(&found).unwrap()
+            ),
+            format!("info: stopped cleanly at {}", last_in_file(&f)),
+        ]
     );
 }
 
@@ -255,19 +319,19 @@ fn typed_and_text_values_are_written_as_specified() {
     wait_for(&f, |lines| commits(lines) == 3, TIMEOUT);
     clean_exit(&running.stop());
 
+    let first = r#"{"table":"public.e2e_types","op":"upsert","key":{"id":9223372036854775807},"row":{"id":9223372036854775807,"s":-32768,"i":2147483647,"b":true,"n":"12.50","ts":"2026-01-02 03:04:05.123456+00","j":"{\"a\": [1, \"x\"]}","by":"\\x0102","t":"line1\nline2 \"q\" \\ é 😀"}}"#;
+    let second = r#"{"table":"public.e2e_types","op":"upsert","key":{"id":-9223372036854775808},"row":{"id":-9223372036854775808,"s":0,"i":-1,"b":false,"n":"-0.001","ts":null,"j":"null","by":"\\x","t":""}}"#;
+    let third = r#"{"table":"public.e2e_types","op":"upsert","key":{"id":0},"row":{"id":0,"s":null,"i":null,"b":null,"n":null,"ts":null,"j":null,"by":null,"t":null}}"#;
+    // the fill copies them in key order, and the stream brings the inserts:
+    // both write a value the same way
     assert_eq!(
         lines(&f),
         [
-            r#"{"table":"public.e2e_types","op":"upsert","key":{"id":9223372036854775807},"row":{"id":9223372036854775807,"s":-32768,"i":2147483647,"b":true,"n":"12.50","ts":"2026-01-02 03:04:05.123456+00","j":"{\"a\": [1, \"x\"]}","by":"\\x0102","t":"line1\nline2 \"q\" \\ é 😀"}}"#,
-            "commit",
-            r#"{"table":"public.e2e_types","op":"upsert","key":{"id":-9223372036854775808},"row":{"id":-9223372036854775808,"s":0,"i":-1,"b":false,"n":"-0.001","ts":null,"j":"null","by":"\\x","t":""}}"#,
-            "commit",
-            r#"{"table":"public.e2e_types","op":"upsert","key":{"id":0},"row":{"id":0,"s":null,"i":null,"b":null,"n":null,"ts":null,"j":null,"by":null,"t":null}}"#,
-            "commit",
+            second, third, first, first, "commit", second, "commit", third, "commit",
         ]
     );
     // the text comes back exactly
-    let first: Value = serde_json::from_str(&lines(&f)[0]).unwrap();
+    let first: Value = serde_json::from_str(first).unwrap();
     assert_eq!(first["row"]["t"], text);
 }
 
@@ -293,12 +357,12 @@ fn unchanged_large_values_are_filled_from_the_old_row() {
     clean_exit(&running.stop());
 
     let big = "x".repeat(5000);
-    assert_eq!(
-        found[2],
-        json!({"table": "public.e2e_toast", "op": "upsert", "key": {"id": 1},
-               "row": {"id": 1, "n": 2, "big": big}})
-    );
-    assert_eq!(lines(&f).len(), 4);
+    let updated = json!({"table": "public.e2e_toast", "op": "upsert", "key": {"id": 1},
+                         "row": {"id": 1, "n": 2, "big": big}});
+    // the fill's row, then the insert and the update
+    assert_eq!(found[0], updated);
+    assert_eq!(streamed(&found)[2], updated);
+    assert_eq!(lines(&f).len(), 5);
 }
 
 #[test]
@@ -323,6 +387,10 @@ fn interleaved_transactions_arrive_in_commit_order() {
     assert_eq!(
         lines(&f),
         [
+            // the fill, in key order
+            r#"{"table":"public.e2e_interleaved","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
+            r#"{"table":"public.e2e_interleaved","op":"upsert","key":{"id":2},"row":{"id":2}}"#,
+            // the stream, in commit order
             r#"{"table":"public.e2e_interleaved","op":"upsert","key":{"id":2},"row":{"id":2}}"#,
             "commit",
             r#"{"table":"public.e2e_interleaved","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
@@ -367,6 +435,7 @@ fn rolled_back_and_other_tables_never_appear() {
         lines(&f),
         [
             r#"{"table":"public.e2e_rollback","op":"upsert","key":{"id":3},"row":{"id":3}}"#,
+            r#"{"table":"public.e2e_rollback","op":"upsert","key":{"id":3},"row":{"id":3}}"#,
             "commit",
         ]
     );
@@ -388,24 +457,29 @@ fn a_large_transaction_streams_in_batches() {
     );
 
     let running = f.spawn();
-    let found = wait_for(&f, |lines| lines.last().is_some_and(is_commit), TIMEOUT);
+    let found = wait_for(&f, |lines| commits(lines) == 1, TIMEOUT);
     clean_exit(&running.stop());
 
-    assert_eq!(found.len() as i64, ROWS + 1);
+    // every row twice: from the fill, then from the transaction
+    let rows: Vec<&Value> = found
+        .iter()
+        .filter(|line| line.get("op").is_some())
+        .collect();
+    assert_eq!(rows.len() as i64, 2 * ROWS);
     assert_eq!(
-        found[0],
+        *rows[0],
         json!({"table": "public.e2e_large", "op": "upsert", "key": {"id": 1},
                "row": {"id": 1, "note": "row 1"}})
     );
-    for (i, line) in found[..found.len() - 1].iter().enumerate() {
-        let id = i as i64 + 1;
+    for (i, line) in rows.iter().enumerate() {
+        let id = i as i64 % ROWS + 1;
         assert!(
             line["op"] == "upsert" && line["key"]["id"] == id && line["row"]["id"] == id,
             "line {} is {line}",
             i + 1
         );
     }
-    assert_eq!(lines(&f).len() as i64, ROWS + 1);
+    assert_eq!(lines(&f).len() as i64, 2 * ROWS + 1);
 }
 
 #[test]
@@ -420,9 +494,9 @@ fn a_stop_and_restart_resume_without_duplicates() {
         sql(server, &format!("insert into e2e_restart values ({id})"));
     }
     let running = f.spawn();
-    let found = wait_for(&f, |lines| commits(lines) == 3, TIMEOUT);
+    wait_for(&f, |lines| commits(lines) == 3, TIMEOUT);
     let stderr = clean_exit(&running.stop());
-    let last = last_marker(&found);
+    let last = last_in_file(&f);
     let header = header_line(&f);
     assert!(
         stderr.ends_with(&format!("info: stopped cleanly at {last}\n")),
@@ -447,8 +521,10 @@ fn a_stop_and_restart_resume_without_duplicates() {
             r#"{{"table":"public.e2e_restart","op":"upsert","key":{{"id":{id}}},"row":{{"id":{id}}}}}"#
         )
     };
-    let expected: Vec<String> = (1..=5)
-        .flat_map(|id| [row(id), "commit".to_string()])
+    // the rows the first start found, copied once, then every insert
+    let expected: Vec<String> = (1..=3)
+        .map(row)
+        .chain((1..=5).flat_map(|id| [row(id), "commit".to_string()]))
         .collect();
     assert_eq!(lines(&f), expected);
     assert_eq!(header_line(&f), header);
@@ -467,9 +543,9 @@ fn a_new_file_starts_at_the_slots_position() {
         "insert into e2e_newfile values (1); insert into e2e_newfile values (2);",
     );
     let running = f.spawn();
-    let found = wait_for(&f, |lines| commits(lines) == 1, TIMEOUT);
+    wait_for(&f, |lines| commits(lines) == 1, TIMEOUT);
     clean_exit(&running.stop());
-    let last = last_marker(&found);
+    let last = last_in_file(&f);
     assert_eq!(wait_confirmed(server, "e2e_newfile", last), last);
 
     fs::rename(f.changes_path(), f.path("changes.old.jsonl")).unwrap();
@@ -491,6 +567,12 @@ fn a_new_file_starts_at_the_slots_position() {
     assert_eq!(
         lines(&f),
         [
+            // every row the table holds, then the changes since the slot's
+            // position
+            r#"{"table":"public.e2e_newfile","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
+            r#"{"table":"public.e2e_newfile","op":"upsert","key":{"id":2},"row":{"id":2}}"#,
+            r#"{"table":"public.e2e_newfile","op":"upsert","key":{"id":3},"row":{"id":3}}"#,
+            r#"{"table":"public.e2e_newfile","op":"upsert","key":{"id":4},"row":{"id":4}}"#,
             r#"{"table":"public.e2e_newfile","op":"upsert","key":{"id":3},"row":{"id":3}}"#,
             "commit",
             r#"{"table":"public.e2e_newfile","op":"upsert","key":{"id":4},"row":{"id":4}}"#,
@@ -529,34 +611,29 @@ fn a_quiet_tables_slot_moves_forward() {
         run_pipeline(&pipeline, timings, stop).await
     });
 
-    let found = wait_for(&f, |lines| commits(lines) == 1, TIMEOUT);
-    let commit = last_marker(&found);
+    // past the fill's end: until then, progress does not wait for the quiet
+    // period
+    let caught_up = |lines: &[Value]| {
+        commits(lines) == 1 && fill_end(lines).is_some_and(|end| last_marker(lines) >= end)
+    };
+    let found = wait_for(&f, caught_up, TIMEOUT);
+    let last = last_marker(&found);
     for _ in 0..3 {
         sql(server, "insert into e2e_quiet_unpublished default values");
     }
-    let found = wait_for(
-        &f,
-        |lines| {
-            lines
-                .last()
-                .is_some_and(|line| line.get("progress").is_some())
-        },
-        TIMEOUT,
-    );
-    let progress = last_marker(&found);
-    assert!(progress > commit, "progress {progress}, commit {commit}");
+    wait_for(&f, |lines| last_marker(lines) > last, TIMEOUT);
 
     let deadline = Instant::now() + TIMEOUT;
     let confirmed = loop {
         let confirmed = confirmed_flush_lsn(server, "e2e_quiet");
-        if confirmed > commit || Instant::now() > deadline {
+        if confirmed > last || Instant::now() > deadline {
             break confirmed;
         }
         std::thread::sleep(Duration::from_millis(20));
     };
     assert!(
-        confirmed > commit,
-        "the slot stayed at {confirmed}, the commit marker"
+        confirmed > last,
+        "the slot stayed at {confirmed}, not past {last}"
     );
     // a position the file recorded
     let text = fs::read_to_string(f.changes_path()).unwrap();
@@ -571,6 +648,7 @@ fn a_quiet_tables_slot_moves_forward() {
     assert_eq!(
         lines(&f),
         [
+            r#"{"table":"public.e2e_quiet","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
             r#"{"table":"public.e2e_quiet","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
             "commit",
         ]
@@ -610,6 +688,7 @@ fn a_killed_walsender_exits_1_and_a_restart_resumes() {
         lines(&f),
         [
             r#"{"table":"public.e2e_killed","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
+            r#"{"table":"public.e2e_killed","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
             "commit",
             r#"{"table":"public.e2e_killed","op":"upsert","key":{"id":2},"row":{"id":2}}"#,
             "commit",
@@ -645,6 +724,7 @@ fn a_table_whose_name_needs_quoting_streams() {
         lines(&f),
         [
             r#"{"table":"public.Order Lines","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
+            r#"{"table":"public.Order Lines","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
             "commit",
         ]
     );
@@ -672,6 +752,7 @@ fn a_new_column_is_followed() {
         lines(&f),
         [
             r#"{"table":"public.e2e_newcol","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
+            r#"{"table":"public.e2e_newcol","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
             "commit",
             r#"{"table":"public.e2e_newcol","op":"upsert","key":{"id":2},"row":{"id":2,"n":20,"extra":"x"}}"#,
             "commit",
@@ -690,8 +771,9 @@ fn a_large_column_added_without_full_is_r2() {
         "create table e2e_r2 (id bigint primary key, n int)",
     );
     let running = f.spawn();
-    // past the startup checks, which would refuse the large column
-    wait_for(&f, |_| true, TIMEOUT);
+    // past the startup checks, which would refuse the large column, and past
+    // the fill, which would copy the row as the update leaves it
+    wait_for(&f, is_filled, TIMEOUT);
 
     sql(
         server,
@@ -872,9 +954,9 @@ fn a_slot_past_the_file_is_f4() {
     );
     sql(server, "insert into e2e_f4 values (1)");
     let running = f.spawn();
-    let found = wait_for(&f, |lines| commits(lines) == 1, TIMEOUT);
+    wait_for(&f, |lines| commits(lines) == 1, TIMEOUT);
     clean_exit(&running.stop());
-    let last = last_marker(&found);
+    let last = last_in_file(&f);
 
     sql(server, "insert into e2e_f4 values (2)");
     wait_slot_inactive(server, "e2e_f4");
@@ -967,6 +1049,219 @@ fn another_timeline_is_f7() {
         stderr.ends_with(&format!(
             "\nerror: the source is on timeline 1, but {} was written on timeline 2: the source failed over or was restored, and the file may hold changes the source no longer has. Start over with a new slot and a new change file.\n",
             f.changes_path().display()
+        )),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_to_string(f.changes_path()).unwrap(), written);
+}
+
+#[test]
+fn the_rows_a_table_already_holds_are_written_first() {
+    let server = PgServer::shared();
+    let (_slot, f) = table(
+        server,
+        "e2e_held",
+        "create table e2e_held (id bigint primary key, n int);
+         insert into e2e_held values (3, 30), (1, 10), (2, null);",
+    );
+    let running = f.spawn();
+    wait_for(&f, is_filled, TIMEOUT);
+    sql(server, "update e2e_held set n = 11 where id = 1");
+    let found = wait_for(&f, |lines| commits(lines) == 1, TIMEOUT);
+    clean_exit(&running.stop());
+
+    let end = fill_end(&found).unwrap();
+    let text = fs::read_to_string(f.changes_path()).unwrap();
+    let first: Vec<&str> = text.lines().skip(1).take(5).collect();
+    assert_eq!(
+        first,
+        [
+            r#"{"table":"public.e2e_held","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
+            r#"{"table":"public.e2e_held","op":"upsert","key":{"id":2},"row":{"id":2,"n":null}}"#,
+            r#"{"table":"public.e2e_held","op":"upsert","key":{"id":3},"row":{"id":3,"n":30}}"#,
+            r#"{"fill":"rows","after":{"id":3},"rows_copied":3}"#,
+            &format!(r#"{{"fill":"done","end":"{end}"}}"#),
+        ]
+    );
+    // the rows are from before the slot, so the stream does not repeat them
+    assert_eq!(
+        lines(&f)[3..],
+        [
+            r#"{"table":"public.e2e_held","op":"upsert","key":{"id":1},"row":{"id":1,"n":11}}"#,
+            "commit",
+        ]
+    );
+}
+
+/// Copies a table while a writer changes it, from before the start until the
+/// stream has taken over. A truncate empties what the fill copied too, which
+/// would hide a gap in it, so one of the two tables is never truncated.
+#[test]
+fn a_table_written_to_during_the_start_is_copied_without_gaps_or_repeats() {
+    const ROWS: i64 = 2000;
+    let server = PgServer::shared();
+    for (name, truncate) in [("e2e_busy", false), ("e2e_busy_truncated", true)] {
+        let (_slot, f) = table(
+            server,
+            name,
+            &format!(
+                "create table {name} (id bigint primary key, note text);
+                 alter table {name} replica identity full;
+                 insert into {name} select g, 'row ' || g from generate_series(1, {ROWS}) g;"
+            ),
+        );
+        let filled = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let filled = filled.clone();
+            thread::spawn(move || {
+                let mut admin = server.admin();
+                let mut rng = Rng::new(14);
+                let mut run = |sql: String| admin.batch_execute(&sql).unwrap();
+                let mut new_id = 10_000;
+                // some changes after the fill, however quick it is
+                let mut after = 0;
+                for i in 0.. {
+                    if filled.load(Ordering::Relaxed) {
+                        after += 1;
+                    }
+                    if after > 20 && i > 100 {
+                        break;
+                    }
+                    if truncate && i == 50 {
+                        run(format!("truncate {name}"));
+                        run(format!(
+                            "insert into {name} select g, 'again ' || g from generate_series(1, 500) g"
+                        ));
+                    }
+                    let id = rng.range(1, ROWS);
+                    new_id += 1;
+                    run(match rng.below(4) {
+                        0 => format!("insert into {name} values ({new_id}, 'new {i}')"),
+                        1 => format!("update {name} set note = 'changed {i}' where id = {id}"),
+                        2 => format!("update {name} set id = {new_id} where id = {id}"),
+                        _ => format!("delete from {name} where id = {id}"),
+                    });
+                }
+                run(format!("insert into {name} values (-1, 'last')"));
+            })
+        };
+
+        let running = f.spawn();
+        wait_for(&f, is_filled, TIMEOUT);
+        filled.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        let found = wait_for(
+            &f,
+            |lines| {
+                let last = |line: &Value| line["op"] == "upsert" && line["key"]["id"] == -1;
+                is_filled(lines)
+                    && streamed(lines)
+                        .iter()
+                        .position(last)
+                        .is_some_and(|i| streamed(lines)[i..].iter().any(is_commit))
+            },
+            TIMEOUT,
+        );
+        clean_exit(&running.stop());
+
+        assert_eq!(
+            replay(&f.changes_path()).0,
+            source_rows(server, name, "id, note"),
+            "{name}"
+        );
+        // checks that the markers increase
+        lines(&f);
+        // the fill reads each key once, in order
+        let copied: Vec<i64> = found[..found.len() - streamed(&found).len()]
+            .iter()
+            .filter_map(|line| line["key"]["id"].as_i64())
+            .collect();
+        assert!(copied.is_sorted_by(|a, b| a < b), "{name}: {copied:?}");
+        assert!(copied.len() > 400, "{name}: {} rows", copied.len());
+    }
+}
+
+#[test]
+fn a_stop_during_the_fill_exits_0_and_the_next_start_resumes() {
+    let server = PgServer::shared();
+    let (_slot, f) = table(
+        server,
+        "e2e_stopped",
+        "create table e2e_stopped (id bigint primary key);
+         insert into e2e_stopped values (1), (2), (3);",
+    );
+    // holds up the fill's first read
+    let mut holder = server.admin();
+    holder
+        .batch_execute("begin; lock table e2e_stopped in access exclusive mode")
+        .unwrap();
+    let running = f.spawn();
+    let mut admin = server.admin();
+    let deadline = Instant::now() + TIMEOUT;
+    let waits = "select exists (select 1 from pg_locks where not granted and relation = 'e2e_stopped'::regclass)";
+    while !admin.query_one(waits, &[]).unwrap().get::<_, bool>(0) {
+        assert!(Instant::now() < deadline, "the fill did not read the table");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let stderr = clean_exit(&running.stop());
+    assert!(
+        stderr
+            .ends_with("\ninfo: stopped during the fill after 0 rows; the next start resumes it\n"),
+        "{stderr}"
+    );
+    holder.batch_execute("commit").unwrap();
+
+    wait_slot_inactive(server, "e2e_stopped");
+    let running = f.spawn();
+    wait_for(&f, is_filled, TIMEOUT);
+    clean_exit(&running.stop());
+    let table = source_rows(server, "e2e_stopped", "id");
+    assert_eq!(table.len(), 3);
+    assert_eq!(replay(&f.changes_path()).0, table);
+}
+
+#[test]
+fn an_empty_table_is_filled_at_once_and_streams() {
+    let server = PgServer::shared();
+    let (_slot, f) = table(
+        server,
+        "e2e_empty",
+        "create table e2e_empty (id bigint primary key)",
+    );
+    let running = f.spawn();
+    let found = wait_for(&f, is_filled, TIMEOUT);
+    assert_eq!(found[0]["fill"], "done", "{found:?}");
+    sql(server, "insert into e2e_empty values (1)");
+    wait_for(&f, |lines| commits(lines) == 1, TIMEOUT);
+    clean_exit(&running.stop());
+    assert_eq!(
+        lines(&f),
+        [
+            r#"{"table":"public.e2e_empty","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
+            "commit",
+        ]
+    );
+}
+
+#[test]
+fn a_change_file_from_slice_1_2_is_f8() {
+    let server = PgServer::shared();
+    let (_slot, f) = table(
+        server,
+        "e2e_f8",
+        "create table e2e_f8 (id bigint primary key)",
+    );
+    let slot_start = confirmed_flush_lsn(server, "e2e_f8");
+    let written = header(server, "public.e2e_f8", "e2e_f8", 1, slot_start)
+        .replace("\"version\":2", "\"version\":1");
+    assert!(written.contains("\"version\":1,"), "{written}");
+    fs::write(f.changes_path(), &written).unwrap();
+
+    let stderr = failed(&f.run_binary(TIMEOUT));
+    assert!(
+        stderr.ends_with(&format!(
+            "\nerror: {path} was written by an earlier slip-stream (format version 1), which did not copy the rows the table already held, so the file is missing every row that has not changed since its slot was made. Start over with a new slot and a new change file: recreate slot e2e_f8 on the source, then move {path} aside.\n",
+            path = f.changes_path().display()
         )),
         "{stderr}"
     );

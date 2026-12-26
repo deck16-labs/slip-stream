@@ -321,7 +321,12 @@ fn replay_keeps_only_complete_transactions() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("changes.jsonl");
     let lines = [
-        r#"{"slip_stream":"changes","version":1}"#,
+        r#"{"slip_stream":"changes","version":2}"#,
+        // the fill: a row that changes later, and one that does not
+        r#"{"table":"public.t","op":"upsert","key":{"id":1},"row":{"id":1,"n":0,"s":null,"amount":null,"flag":null}}"#,
+        r#"{"table":"public.t","op":"upsert","key":{"id":9},"row":{"id":9,"n":9,"s":null,"amount":null,"flag":null}}"#,
+        r#"{"fill":"rows","after":{"id":9},"rows_copied":2}"#,
+        r#"{"fill":"done","end":"0/18"}"#,
         r#"{"table":"public.t","op":"upsert","key":{"id":1},"row":{"id":1,"n":-5,"s":"a\"b","amount":"1.50","flag":true}}"#,
         r#"{"table":"public.t","op":"upsert","key":{"id":2},"row":{"id":2,"n":null,"s":null,"amount":null,"flag":false}}"#,
         r#"{"commit":"0/10","committed_at":"2026-12-10T00:00:00.000000Z"}"#,
@@ -344,8 +349,12 @@ fn replay_keeps_only_complete_transactions() {
     ]
     .map(|value| value.map(str::to_string))
     .to_vec();
+    let filled = [Some("9"), Some("9"), None, None, None].map(|value| value.map(str::to_string));
     // values in table order, not sorted by column name
-    assert_eq!(rows, Rows::from([("1".to_string(), row)]));
+    assert_eq!(
+        rows,
+        Rows::from([("1".to_string(), row), ("9".to_string(), filled.to_vec())])
+    );
     let commits: Vec<String> = commits.iter().map(ToString::to_string).collect();
     assert_eq!(commits, ["0/10", "0/20"]);
 }
@@ -579,8 +588,8 @@ fn table_rows(server: &PgServer) -> Rows {
 }
 
 /// The file's complete transactions, each as its change lines: `upsert 5`,
-/// `delete 5`, or `truncate`. Panics if a progress marker comes inside a
-/// transaction.
+/// `delete 5`, or `truncate`. The rows the fill copied are left out. Panics
+/// if a progress marker comes inside a transaction.
 fn transactions(path: &Path) -> Vec<Vec<String>> {
     let mut out = Vec::new();
     let mut current = Vec::new();
@@ -588,6 +597,9 @@ fn transactions(path: &Path) -> Vec<Vec<String>> {
         let line: Value = serde_json::from_str(&line).unwrap();
         if line.get("commit").is_some() {
             out.push(std::mem::take(&mut current));
+        } else if line.get("fill").is_some() {
+            // the rows before it are the fill's
+            current.clear();
         } else if line.get("progress").is_some() {
             assert!(
                 current.is_empty(),

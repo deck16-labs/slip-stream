@@ -98,6 +98,8 @@ pub(super) struct FakeSource {
     pub(super) script: VecDeque<Step>,
     /// Kept across cancelled `next` calls, so a wait is never restarted.
     pub(super) until: Option<Instant>,
+    /// How long `begin_fill` takes.
+    pub(super) begin_takes: Duration,
     /// Once empty, a read finds no rows.
     pub(super) reads: VecDeque<ReadStep>,
     /// What each check gives, in order; once empty, an empty report.
@@ -124,6 +126,7 @@ impl FakeSource {
             },
             script: VecDeque::new(),
             until: None,
+            begin_takes: Duration::ZERO,
             reads: VecDeque::new(),
             checks: VecDeque::new(),
             fill_end: Position(0),
@@ -150,6 +153,9 @@ impl Source for FakeSource {
 
     async fn begin_fill(&mut self, rows_copied: u64) -> Result<FillReport, FakeError> {
         self.recorder.record(Call::BeginFill(rows_copied));
+        if !self.begin_takes.is_zero() {
+            tokio::time::sleep(self.begin_takes).await;
+        }
         Ok(FillReport::default())
     }
 

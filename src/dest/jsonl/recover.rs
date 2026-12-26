@@ -13,13 +13,52 @@ pub const MAX_MARKERS_ABOVE_CONFIRMED: usize = 1_000_000;
 /// How much the backward scan reads at a time.
 const CHUNK: usize = 64 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recovery {
     /// Where the file ends once its unfinished tail is cut: just past its last
     /// marker kept, or the header's end when it keeps none.
     pub cut: u64,
-    /// The last marker kept, or `None` when the file keeps none.
+    /// The last commit or progress marker kept, or `None` when the file keeps
+    /// none.
     pub position: Option<Position>,
+    pub fill: FillMark,
+}
+
+/// How far the markers kept say the fill came.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FillMark {
+    /// There is no marker at all.
+    None,
+    /// The last fill marker, and the fill did not end.
+    Rows {
+        after: serde_json::Value,
+        rows_copied: u64,
+    },
+    /// The fill ended at this position.
+    Done(Position),
+    /// The fill ended, since changes follow it. Where it ended is further
+    /// back than the file was read.
+    Ended,
+}
+
+impl Recovery {
+    /// Keeps the file up to `end`, just past `line`, if `line` is a marker.
+    fn keep(&mut self, line: Line, end: u64) {
+        match line {
+            Line::Change => return,
+            Line::Commit(position) | Line::Progress(position) => {
+                self.position = Some(position);
+                if !matches!(self.fill, FillMark::Done(_)) {
+                    self.fill = FillMark::Ended;
+                }
+            }
+            Line::FillRows { after, rows_copied } => {
+                self.fill = FillMark::Rows { after, rows_copied };
+            }
+            Line::FillDone(position) => self.fill = FillMark::Done(position),
+        }
+        self.cut = end;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,21 +99,20 @@ fn recover_with(
     max_markers: usize,
     chunk: usize,
 ) -> Result<Result<Recovery, Fault>, io::Error> {
-    let anchor = match scan_back(file, len, header_end, confirmed, max_markers, chunk)? {
-        Back::Anchor(anchor) => Some(anchor),
-        Back::NoAnchor => None,
+    let mut recovery = Recovery {
+        cut: header_end,
+        position: None,
+        fill: FillMark::None,
+    };
+    match scan_back(file, len, header_end, confirmed, max_markers, chunk)? {
+        Back::Anchor { line, end } => recovery.keep(line, end),
+        Back::NoAnchor => {}
         Back::TooMany => return Ok(Err(Fault::SlotReplaced)),
-    };
-    let start = anchor.map_or(header_end, |a| a.end);
-    let last = scan_forward(file, start, len)?.or(anchor);
-    let recovery = Recovery {
-        cut: last.map_or(header_end, |m| m.end),
-        position: last.map(|m| m.position),
-    };
-    let matched = match anchor {
-        Some(anchor) => anchor.position == confirmed,
-        None => confirmed == header.slot_start,
-    };
+    }
+    // During the fill nothing is confirmed, so a slot whose position is in no
+    // marker must still be where it was when the file was made.
+    let matched = confirmed == recovery.position.unwrap_or(header.slot_start);
+    scan_forward(file, len, &mut recovery)?;
     if matched {
         return Ok(Ok(recovery));
     }
@@ -86,32 +124,31 @@ fn recover_with(
     }))
 }
 
-/// A marker line: its position, and the offset just past its `\n`.
-#[derive(Clone, Copy)]
-struct Marker {
-    position: Position,
-    end: u64,
-}
-
-fn marker(line: &[u8]) -> Option<Position> {
-    match parse_line(line)? {
-        Line::Commit(position) | Line::Progress(position) => Some(position),
-        Line::Change => None,
-    }
-}
-
 enum Back {
-    /// The last marker at or below the slot's position.
-    Anchor(Marker),
+    /// The last marker that is sure to be on disk with everything before it,
+    /// and the offset just past its `\n`.
+    Anchor {
+        line: Line,
+        end: u64,
+    },
     NoAnchor,
     /// More than the cap of markers above the slot's position.
     TooMany,
 }
 
 /// Reads lines backward from `len` to `header_end`, `chunk` bytes at a time,
-/// until a marker at or below `confirmed`. Lines that are not markers, or do not
-/// parse, are passed over. A last line without its `\n` was cut short before
-/// it was ever flushed, so it is passed over too, as the forward pass would.
+/// until a marker that is sure to be on disk with everything before it:
+///
+/// - a commit or progress marker at or below `confirmed`, which was confirmed
+///   only once it was on disk;
+/// - a fill marker with anything after it, since each is made durable before
+///   the next byte is written. One at the very end may have reached the disk
+///   without the rows before it when the server crashed, so it is left to the
+///   forward pass from the marker before it, which reads those rows.
+///
+/// Lines that are not markers, or do not parse, are passed over. A last line
+/// without its `\n` was cut short before it was ever flushed, so it is passed
+/// over too, as the forward pass would.
 fn scan_back(
     file: &mut (impl Read + Seek),
     len: u64,
@@ -123,13 +160,19 @@ fn scan_back(
     let mut above = 0;
     // What the line ending at `end` settles: the anchor, too many markers
     // above the slot, or nothing yet.
-    let mut examine = |line: &[u8], end: u64| match marker(line.strip_suffix(b"\n")?) {
-        Some(position) if position <= confirmed => Some(Back::Anchor(Marker { position, end })),
-        Some(_) => {
-            above += 1;
-            (above > max_markers).then_some(Back::TooMany)
+    let mut examine = |line: &[u8], end: u64| {
+        let line = parse_line(line.strip_suffix(b"\n")?)?;
+        match line {
+            Line::Commit(position) | Line::Progress(position) if position > confirmed => {
+                above += 1;
+                (above > max_markers).then_some(Back::TooMany)
+            }
+            Line::Commit(_) | Line::Progress(_) => Some(Back::Anchor { line, end }),
+            Line::FillRows { .. } | Line::FillDone(_) => {
+                (end < len).then_some(Back::Anchor { line, end })
+            }
+            Line::Change => None,
         }
-        None => None,
     };
     let mut buf = vec![0; chunk];
     // Bytes from `read_from` on have been read; the line being put together
@@ -189,27 +232,26 @@ fn join<'a>(first: &'a [u8], later: &mut Vec<Vec<u8>>, joined: &'a mut Vec<u8>) 
     joined
 }
 
-/// The last marker among the lines from `start`, stopping at the first line
-/// that is not complete or does not parse.
-fn scan_forward(file: &mut (impl Read + Seek), start: u64, len: u64) -> io::Result<Option<Marker>> {
+/// Keeps each marker among the lines after what `recovery` keeps already,
+/// stopping at the first line that is not complete or does not parse.
+fn scan_forward(
+    file: &mut (impl Read + Seek),
+    len: u64,
+    recovery: &mut Recovery,
+) -> io::Result<()> {
+    let start = recovery.cut;
     file.seek(SeekFrom::Start(start))?;
     let mut lines = BufReader::with_capacity(CHUNK, (&mut *file).take(len - start));
     let mut line = Vec::new();
     let mut end = start;
-    let mut last = None;
     loop {
         line.clear();
         let n = lines.read_until(b'\n', &mut line)?;
-        let Some(content) = line.strip_suffix(b"\n") else {
-            return Ok(last);
-        };
-        let Some(kind) = parse_line(content) else {
-            return Ok(last);
+        let Some(line) = line.strip_suffix(b"\n").and_then(parse_line) else {
+            return Ok(());
         };
         end += n as u64;
-        if let Line::Commit(position) | Line::Progress(position) = kind {
-            last = Some(Marker { position, end });
-        }
+        recovery.keep(line, end);
     }
 }
 
@@ -218,11 +260,14 @@ mod tests {
     use std::io::Cursor;
     use std::time::{Duration, UNIX_EPOCH};
 
+    use serde_json::json;
+
     use super::*;
     use crate::change::{ChangeBatch, ChangeBatchBuilder, ColumnSpec, Op, ValueKind, ValueRef};
     use crate::config::TableName;
     use crate::dest::jsonl::lines::{
-        parse_header, write_change, write_commit, write_header, write_progress, write_truncate,
+        parse_header, write_change, write_commit, write_fill_done, write_fill_rows, write_header,
+        write_progress, write_truncate,
     };
     use crate::source::StreamIdentity;
 
@@ -244,7 +289,7 @@ mod tests {
         b.finish(&TableName::parse("public.orders").unwrap())
     }
 
-    /// A change file in memory, built line by line with Task 8's writers.
+    /// A change file in memory, built line by line with the file's own writers.
     struct File {
         bytes: Vec<u8>,
         header: Header,
@@ -281,6 +326,17 @@ mod tests {
 
         fn progress(&mut self, position: u64) -> &mut Self {
             write_progress(Position(position), &mut self.bytes);
+            self
+        }
+
+        /// The marker of a fill that has copied the rows up to `id`, as many.
+        fn fill_rows(&mut self, id: u64) -> &mut Self {
+            write_fill_rows(&json!({"id": id}), id, &mut self.bytes);
+            self
+        }
+
+        fn fill_done(&mut self, end: u64) -> &mut Self {
+            write_fill_done(Position(end), &mut self.bytes);
             self
         }
 
@@ -334,7 +390,25 @@ mod tests {
         Ok(Recovery {
             cut,
             position: Some(Position(position)),
+            fill: FillMark::Ended,
         })
+    }
+
+    /// A file kept up to a fill marker, or only its header.
+    fn filling(cut: u64, fill: FillMark) -> Result<Recovery, Fault> {
+        Ok(Recovery {
+            cut,
+            position: None,
+            fill,
+        })
+    }
+
+    /// What `File::fill_rows(id)` says.
+    fn rows(id: u64) -> FillMark {
+        FillMark::Rows {
+            after: json!({"id": id}),
+            rows_copied: id,
+        }
     }
 
     #[test]
@@ -407,10 +481,7 @@ mod tests {
     #[test]
     fn a_header_only_file_resumes_with_no_position() {
         let f = file(0x5);
-        let none = Ok(Recovery {
-            cut: f.header_end,
-            position: None,
-        });
+        let none = filling(f.header_end, FillMark::None);
         assert_eq!(f.recover(0x5), none);
         // A transaction cut short before its first marker is cut back to the header.
         let mut f = file(0x5);
@@ -533,5 +604,160 @@ mod tests {
                 last: Position(0x10)
             })
         );
+    }
+    #[test]
+    fn a_fill_cut_short_goes_back_to_its_last_fill_marker() {
+        let mut f = file(0x5);
+        f.change().fill_rows(1).change().fill_rows(2);
+        let cut = f.len();
+        // cleanly, as after a stop
+        assert_eq!(f.recover(0x5), filling(cut, rows(2)));
+        f.change().change();
+        assert_eq!(f.recover(0x5), filling(cut, rows(2)));
+        f.raw(b"{\"table\":\"public.or");
+        assert_eq!(f.recover(0x5), filling(cut, rows(2)));
+        for chunk in [1, 2, 3, 5, 8, 13, 64, 100, 1000] {
+            assert_eq!(f.recover_with(0x5, 0, chunk), filling(cut, rows(2)));
+        }
+        // the marker itself cut short
+        let mut f = file(0x5);
+        f.change().fill_rows(1);
+        let cut = f.len();
+        f.change().fill_rows(2);
+        f.bytes.pop();
+        assert_eq!(f.recover(0x5), filling(cut, rows(1)));
+    }
+
+    #[test]
+    fn a_fill_with_no_marker_yet_goes_back_to_the_header() {
+        let mut f = file(0x5);
+        f.change().change();
+        assert_eq!(f.recover(0x5), filling(f.header_end, FillMark::None));
+    }
+
+    /// A crash of the server can keep a marker's page and lose the page with
+    /// the rows before it.
+    #[test]
+    fn a_fill_marker_on_disk_without_its_rows_is_not_trusted() {
+        for lost in [&b"\0\0\0\n"[..], b"\0\0\0"] {
+            let mut f = file(0x5);
+            f.raw(lost).fill_rows(1);
+            assert_eq!(f.recover(0x5), filling(f.header_end, FillMark::None));
+
+            let mut f = file(0x5);
+            f.change().fill_rows(1);
+            let cut = f.len();
+            f.raw(lost).fill_rows(2);
+            assert_eq!(f.recover(0x5), filling(cut, rows(1)));
+
+            // the same for the fill's end
+            let mut f = file(0x5);
+            f.change().fill_rows(1);
+            let cut = f.len();
+            f.raw(lost).fill_done(0x100);
+            assert_eq!(f.recover(0x5), filling(cut, rows(1)));
+        }
+    }
+
+    #[test]
+    fn a_finished_fill_keeps_its_end_and_what_streamed_after_it() {
+        // Nothing streamed yet; an empty table's file has nothing else.
+        let mut f = file(0x5);
+        f.fill_done(0x100);
+        let done = FillMark::Done(Position(0x100));
+        assert_eq!(f.recover(0x5), filling(f.len(), done.clone()));
+
+        let mut f = file(0x5);
+        f.change().fill_rows(1).fill_done(0x100);
+        assert_eq!(f.recover(0x5), filling(f.len(), done.clone()));
+        let end = f.len();
+        f.change();
+        assert_eq!(f.recover(0x5), filling(end, done.clone()));
+        f.commit(0x80);
+        let cut = f.len();
+        let streamed = Ok(Recovery {
+            cut,
+            position: Some(Position(0x80)),
+            fill: done,
+        });
+        assert_eq!(f.recover(0x5), streamed);
+        f.change();
+        assert_eq!(f.recover(0x5), streamed);
+    }
+
+    #[test]
+    fn a_position_marker_at_or_below_the_slot_means_the_fill_ended() {
+        let mut f = file(0x5);
+        f.change()
+            .fill_rows(1)
+            .fill_done(0x100)
+            .change()
+            .commit(0x80)
+            .change()
+            .commit(0x180);
+        assert_eq!(f.recover(0x80), kept(f.len(), 0x180));
+        assert_eq!(f.recover(0x180), kept(f.len(), 0x180));
+    }
+
+    #[test]
+    fn a_slot_that_moved_during_the_fill_is_f4_or_f6() {
+        let past = Err(Fault::SlotPastFile {
+            last: Position(0x5),
+        });
+        let mut f = file(0x5);
+        f.change().fill_rows(1).change();
+        assert_eq!(f.recover(0x10), past);
+        assert_eq!(f.recover(0x4), Err(Fault::SlotReplaced));
+        f.fill_rows(2).fill_done(0x100);
+        assert_eq!(f.recover(0x10), past);
+        // between the slot's start and the first marker
+        f.change().commit(0x180);
+        assert_eq!(f.recover(0x10), Err(Fault::SlotReplaced));
+    }
+
+    /// Counts how far back a file is read.
+    struct Reads<'a> {
+        file: Cursor<&'a [u8]>,
+        lowest: u64,
+    }
+
+    impl Read for Reads<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.lowest = self.lowest.min(self.file.position());
+            self.file.read(buf)
+        }
+    }
+
+    impl Seek for Reads<'_> {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.file.seek(to)
+        }
+    }
+
+    #[test]
+    fn the_backward_scan_stops_at_the_last_fill_marker() {
+        let mut f = file(0x5);
+        for _ in 0..3000 {
+            f.change();
+        }
+        f.fill_done(0x100);
+        for end in 0..100 {
+            f.commit(0x200 + end);
+        }
+        assert!(f.len() > 3 * CHUNK as u64);
+        let mut reads = Reads {
+            file: Cursor::new(f.bytes.as_slice()),
+            lowest: f.len(),
+        };
+        let recovered = recover(&mut reads, f.len(), f.header_end, &f.header, Position(0x5));
+        assert_eq!(
+            recovered.unwrap(),
+            Ok(Recovery {
+                cut: f.len(),
+                position: Some(Position(0x263)),
+                fill: FillMark::Done(Position(0x100)),
+            })
+        );
+        assert_eq!(reads.lowest, f.len() - CHUNK as u64);
     }
 }

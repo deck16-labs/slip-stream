@@ -11,16 +11,26 @@ use crate::source::StreamIdentity;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Header {
+    /// 2, or 1 for a file from a slip-stream that did not copy the rows the
+    /// table already held.
+    pub version: u32,
     pub names: Vec<(String, String)>,
     pub timeline: u32,
     pub slot_start: Position,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Line {
     Change,
     Commit(Position),
     Progress(Position),
+    /// The fill's rows up to the key `after` are in the file.
+    FillRows {
+        after: Value,
+        rows_copied: u64,
+    },
+    /// Every row is in the file, as the table was at some time up to here.
+    FillDone(Position),
 }
 
 fn string(s: &str, out: &mut Vec<u8>) {
@@ -90,6 +100,17 @@ pub fn write_progress(position: Position, out: &mut Vec<u8>) {
     out.extend_from_slice(format!("{{\"progress\":\"{position}\"}}\n").as_bytes());
 }
 
+pub fn write_fill_rows(after: &Value, rows_copied: u64, out: &mut Vec<u8>) {
+    out.extend_from_slice(
+        format!("{{\"fill\":\"rows\",\"after\":{after},\"rows_copied\":{rows_copied}}}\n")
+            .as_bytes(),
+    );
+}
+
+pub fn write_fill_done(end: Position, out: &mut Vec<u8>) {
+    out.extend_from_slice(format!("{{\"fill\":\"done\",\"end\":\"{end}\"}}\n").as_bytes());
+}
+
 fn name_field(name: &str, v: &str, out: &mut Vec<u8>) {
     string(name, out);
     out.push(b':');
@@ -97,7 +118,7 @@ fn name_field(name: &str, v: &str, out: &mut Vec<u8>) {
 }
 
 pub fn write_header(identity: &StreamIdentity, out: &mut Vec<u8>) {
-    out.extend_from_slice(b"{\"slip_stream\":\"changes\",\"version\":1,");
+    out.extend_from_slice(b"{\"slip_stream\":\"changes\",\"version\":2,");
     let mut names = identity.names.iter();
     if let Some((name, v)) = names.next() {
         name_field(name, v, out);
@@ -150,24 +171,25 @@ fn members(line: &[u8]) -> Option<Vec<(String, Value)>> {
 pub fn parse_header(line: &[u8]) -> Option<Header> {
     let members = members(line)?;
     let mut marker = false;
-    let mut version = false;
+    let mut version = None;
     let mut timeline = None;
     let mut slot_start = None;
     let mut names = Vec::new();
     for (key, v) in members {
         match (key.as_str(), v) {
             ("slip_stream", Value::String(s)) => marker = s == "changes",
-            ("version", v) => version = v.as_u64() == Some(1),
+            ("version", v) => version = v.as_u64().filter(|v| (1..=2).contains(v)),
             ("timeline", v) => timeline = Some(u32::try_from(v.as_u64()?).ok()?),
             ("slot_start", Value::String(s)) => slot_start = Some(s.parse().ok()?),
             (_, Value::String(s)) => names.push((key, s)),
             _ => {}
         }
     }
-    if !(marker && version) {
+    if !marker {
         return None;
     }
     Some(Header {
+        version: version? as u32,
         names,
         timeline: timeline?,
         slot_start: slot_start?,
@@ -184,6 +206,16 @@ pub fn parse_line(line: &[u8]) -> Option<Line> {
     }
     if map.contains_key("progress") {
         return position("progress").map(Line::Progress);
+    }
+    if let Some(fill) = map.get("fill") {
+        return match fill.as_str()? {
+            "rows" => Some(Line::FillRows {
+                after: map.get("after")?.clone(),
+                rows_copied: map.get("rows_copied")?.as_u64()?,
+            }),
+            "done" => position("end").map(Line::FillDone),
+            _ => None,
+        };
     }
     (map.get("table")?.is_string() && map.get("op")?.is_string()).then_some(Line::Change)
 }
@@ -219,6 +251,8 @@ pub fn rfc3339_micros(t: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, UNIX_EPOCH};
+
+    use serde_json::json;
 
     use super::*;
     use crate::change::{ChangeBatchBuilder, ColumnSpec, Op, ValueKind, ValueRef};
@@ -308,9 +342,10 @@ mod tests {
         let line = text(|o| write_header(&identity, o));
         assert_eq!(
             line,
-            "{\"slip_stream\":\"changes\",\"version\":1,\"system_id\":\"7381234567890123456\",\"timeline\":1,\"database\":\"app\",\"table\":\"public.orders\",\"slot\":\"slip_stream_app\",\"slot_start\":\"0/16B0000\"}\n"
+            "{\"slip_stream\":\"changes\",\"version\":2,\"system_id\":\"7381234567890123456\",\"timeline\":1,\"database\":\"app\",\"table\":\"public.orders\",\"slot\":\"slip_stream_app\",\"slot_start\":\"0/16B0000\"}\n"
         );
         let header = parse_header(line.as_bytes()).unwrap();
+        assert_eq!(header.version, 2);
         assert_eq!(header.timeline, 1);
         assert_eq!(header.slot_start, Position(0x16B0000));
         let expected: Vec<(String, String)> = identity
@@ -319,6 +354,59 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.clone()))
             .collect();
         assert_eq!(header.names, expected);
+    }
+
+    #[test]
+    fn fill_lines_are_written_and_read_back() {
+        let after = json!({"id": 3072});
+        let line = text(|o| write_fill_rows(&after, 3072, o));
+        assert_eq!(
+            line,
+            "{\"fill\":\"rows\",\"after\":{\"id\":3072},\"rows_copied\":3072}\n"
+        );
+        assert_eq!(
+            parse_line(line.as_bytes()),
+            Some(Line::FillRows {
+                after,
+                rows_copied: 3072
+            })
+        );
+
+        let line = text(|o| write_fill_done(Position(0x16C4000), o));
+        assert_eq!(line, "{\"fill\":\"done\",\"end\":\"0/16C4000\"}\n");
+        assert_eq!(
+            parse_line(line.as_bytes()),
+            Some(Line::FillDone(Position(0x16C4000)))
+        );
+
+        for other in [
+            &b"{\"fill\":\"other\"}"[..],
+            b"{\"fill\":5}",
+            b"{\"fill\":\"rows\",\"after\":{\"id\":1}}",
+            b"{\"fill\":\"rows\",\"rows_copied\":1}",
+            b"{\"fill\":\"done\"}",
+            b"{\"fill\":\"done\",\"end\":\"nope\"}",
+            // a fill marker is never a change, whatever else it says
+            b"{\"fill\":\"other\",\"table\":\"t\",\"op\":\"truncate\"}",
+        ] {
+            let shown = String::from_utf8_lossy(other);
+            assert_eq!(parse_line(other), None, "{shown}");
+        }
+    }
+
+    #[test]
+    fn headers_of_both_versions_parse_and_no_other() {
+        let version = |version: &str| {
+            let line = format!(
+                "{{\"slip_stream\":\"changes\",\"version\":{version},\"timeline\":1,\"slot_start\":\"0/5\"}}"
+            );
+            parse_header(line.as_bytes()).map(|header| header.version)
+        };
+        assert_eq!(version("1"), Some(1));
+        assert_eq!(version("2"), Some(2));
+        for other in ["0", "3", "-1", "1.5", "\"2\"", "null", "4294967298"] {
+            assert_eq!(version(other), None, "{other}");
+        }
     }
 
     #[test]

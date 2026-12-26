@@ -27,10 +27,11 @@ pub async fn fill<S: Source, D: Destination>(
 ) -> Result<Option<Position>, EngineError<S::Error, D::Error>> {
     let started = Instant::now();
     let estimate = source.estimated_rows();
-    let report = source
-        .begin_fill(rows_copied)
-        .await
-        .map_err(EngineError::Source)?;
+    let report = tokio::select! {
+        biased;
+        () = &mut stop => return stopped(dest, rows_copied).await,
+        report = source.begin_fill(rows_copied) => report.map_err(EngineError::Source)?,
+    };
     eprintln!("info: {}", start_line(&source.shape().table, estimate));
     if !report.status.is_empty() {
         eprintln!("info: {}", report.status);
@@ -44,14 +45,7 @@ pub async fn fill<S: Source, D: Destination>(
     loop {
         let batch = tokio::select! {
             biased;
-            () = &mut stop => {
-                dest.flush(false).await.map_err(EngineError::Destination)?;
-                eprintln!(
-                    "info: stopped during the fill after {} rows; the next start resumes it",
-                    rows_copied + copied
-                );
-                return Ok(None);
-            }
+            () = &mut stop => return stopped(dest, rows_copied + copied).await,
             batch = source.read_rows(after.as_ref()) => batch.map_err(EngineError::Source)?,
         };
         let Some(batch) = batch else { break };
@@ -97,6 +91,16 @@ pub async fn fill<S: Source, D: Destination>(
         started.elapsed().as_secs_f64()
     );
     Ok(Some(end))
+}
+
+/// A stop: keeps the rows copied so far, `rows` in all.
+async fn stopped<S, D: Destination>(
+    dest: &mut D,
+    rows: u64,
+) -> Result<Option<Position>, EngineError<S, D::Error>> {
+    dest.flush(false).await.map_err(EngineError::Destination)?;
+    eprintln!("info: stopped during the fill after {rows} rows; the next start resumes it");
+    Ok(None)
 }
 
 fn start_line(table: &TableName, estimate: Option<u64>) -> String {
@@ -283,6 +287,28 @@ mod tests {
                 (0, Read(Some(1))),
                 (300, Flush(false, None)),
             ]
+        );
+    }
+
+    /// A server that stops answering must not keep the run from stopping.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_while_the_fill_begins_ends_it() {
+        let recorder = Recorder::new();
+        let mut source = FakeSource::new(&recorder, 0x10);
+        source.begin_takes = Duration::from_secs(3600);
+        let mut dest = FakeDest {
+            recorder: recorder.clone(),
+            last: None,
+            fail: None,
+        };
+        let stop = tokio::time::sleep(Duration::from_millis(300));
+        tokio::pin!(stop);
+        let timings = Timings::default();
+        let result = fill(&mut source, &mut dest, None, 0, timings, stop).await;
+        assert_eq!(end(result), None);
+        assert_eq!(
+            recorder.calls(),
+            [(0, BeginFill(0)), (300, Flush(false, None))]
         );
     }
 

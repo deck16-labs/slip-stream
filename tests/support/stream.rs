@@ -505,9 +505,9 @@ impl Drop for Slot {
 }
 
 /// The change file's lines after the header, up to and including its last
-/// marker: its complete transactions. What follows the last marker is a
-/// transaction that a stop or a crash cut short, which the next start
-/// removes. A line counts only once its `\n` is written. Markers are told
+/// marker: the rows the fill copied and its complete transactions. What
+/// follows the last marker was cut short by a stop or a crash, and the next
+/// start removes it. A line counts only once its `\n` is written. Markers are told
 /// by how slip-stream starts them, which is quicker than parsing each line.
 pub fn complete_lines(path: &Path) -> Vec<String> {
     let bytes =
@@ -520,7 +520,9 @@ pub fn complete_lines(path: &Path) -> Vec<String> {
         };
         let line = String::from_utf8(line.to_vec())
             .unwrap_or_else(|_| panic!("{} has a line that is not UTF-8", path.display()));
-        let marker = line.starts_with(r#"{"commit":"#) || line.starts_with(r#"{"progress":"#);
+        let marker = [r#"{"commit":"#, r#"{"progress":"#, r#"{"fill":"#]
+            .iter()
+            .any(|start| line.starts_with(start));
         lines.push(line);
         if marker {
             end = lines.len();
@@ -530,7 +532,8 @@ pub fn complete_lines(path: &Path) -> Vec<String> {
     lines
 }
 
-/// Replays the change file's complete transactions onto an empty table.
+/// Replays the change file's copied rows and complete transactions onto an
+/// empty table.
 /// Returns the rows by key, and the commit markers' positions in file order.
 /// A row's values are in table order, each as `::text` gives it, `None` for
 /// NULL; a key is its columns' values joined by `,`.
@@ -551,7 +554,7 @@ pub fn replay(path: &Path) -> (BTreeMap<String, Vec<Option<String>>>, Vec<Positi
             );
             continue;
         }
-        if value.get("progress").is_some() {
+        if value.get("progress").is_some() || value.get("fill").is_some() {
             continue;
         }
         let fields = members(&line);
