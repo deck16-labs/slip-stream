@@ -22,7 +22,8 @@ use support::assert_no_secrets;
 use support::copy::{copy_rows, source_rows, wait_rows};
 use support::pg::PgServer;
 use support::stream::{
-    Rng, Running, Slot, StreamFixture, complete_lines, replay, wait_for, wait_slot_inactive,
+    Rng, Running, Slot, StreamFixture, complete_lines, replay, wait_for, wait_schema_unlocked,
+    wait_slot_inactive,
 };
 
 /// Transactions the writer runs before its last one.
@@ -109,13 +110,15 @@ fn random_kills(rng: &mut Rng) -> Vec<Kill> {
 }
 
 /// Runs the writer's `sql` against the source while `f` is started and
-/// killed as `kills` say, with `slot` as its slot; then starts the last run,
-/// waits for the writer to finish, and returns that run, still going, with
-/// how many kills came after the slot moved with the writer still writing.
+/// killed as `kills` say, with `slot` as its slot and `schema` as its
+/// destination schema, if it has one; then starts the last run, waits for the
+/// writer to finish, and returns that run, still going, with how many kills
+/// came after the slot moved with the writer still writing.
 fn kill_and_restart(
     f: &StreamFixture,
     server: &PgServer,
     slot: &str,
+    schema: Option<&str>,
     sql: Vec<String>,
     kills: &[Kill],
     seed: u64,
@@ -168,6 +171,9 @@ fn kill_and_restart(
         }
         running.kill();
         wait_slot_inactive(server, slot);
+        if let Some(schema) = schema {
+            wait_schema_unlocked(server, schema);
+        }
     }
 
     let running = f.spawn();
@@ -203,7 +209,7 @@ fn kills_at_random_points_lose_and_repeat_nothing() {
     let mut workload = Workload::generate(&mut rng, "kill_t");
     let kills = random_kills(&mut rng);
     let sql = std::mem::take(&mut workload.sql);
-    let (running, in_flight) = kill_and_restart(&f, server, "kill_t", sql, &kills, seed);
+    let (running, in_flight) = kill_and_restart(&f, server, "kill_t", None, sql, &kills, seed);
     wait_for(&f, has_last_transaction, TIMEOUT);
     let out = running.stop();
     assert_no_secrets(&out);
@@ -280,7 +286,8 @@ fn kills_at_random_points_keep_a_postgres_copy_equal_to_the_table() {
     let mut workload = Workload::generate(&mut rng, "kill_p");
     let kills = random_kills(&mut rng);
     let sql = std::mem::take(&mut workload.sql);
-    let (running, in_flight) = kill_and_restart(&f, server, "kill_p", sql, &kills, seed);
+    let (running, in_flight) =
+        kill_and_restart(&f, server, "kill_p", Some("kill_p"), sql, &kills, seed);
 
     let columns = "id, n, s, amount, flag";
     let expected = source_rows(server, "kill_p", columns);

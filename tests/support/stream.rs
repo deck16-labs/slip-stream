@@ -14,6 +14,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+use slip_stream::dest::postgres::checks::lock_key;
 use slip_stream::position::Position;
 
 use super::Fixture;
@@ -402,6 +403,36 @@ pub fn wait_slot_inactive(server: &PgServer, slot: &str) {
         assert!(
             Instant::now() < deadline,
             "replication slot {slot} is still in use after 10 s"
+        );
+        thread::sleep(POLL);
+    }
+}
+
+/// Polls until no session holds slip-stream's lock on the destination schema
+/// `schema`, for up to 10 s: the server ends a killed process's session only
+/// once it has finished what that session was running. Call it before every
+/// restart after a kill, or the restart can fail with D5.
+pub fn wait_schema_unlocked(server: &PgServer, schema: &str) {
+    let mut admin = server.admin();
+    // pg_locks shows the key's two halves as oids, which are unsigned
+    let (key1, key2) = lock_key(schema);
+    let (key1, key2) = (key1 as u32, key2 as u32);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let locked: bool = admin
+            .query_one(
+                "select exists (select 1 from pg_locks \
+                 where locktype = 'advisory' and classid = $1 and objid = $2 and objsubid = 2)",
+                &[&key1, &key2],
+            )
+            .unwrap()
+            .get(0);
+        if !locked {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "destination schema {schema} is still locked after 10 s"
         );
         thread::sleep(POLL);
     }
