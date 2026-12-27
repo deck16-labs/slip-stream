@@ -176,6 +176,7 @@ The order of these items is open.
 | 8 | A second source | A non-Postgres source, toward "take any data." | From the original goal. |
 | 9 | Models built on other models | A model can read another model's output. | Claude's suggestion. |
 | 10 | Adding models without a restart | New SQL files are picked up while the process runs. | Claude's suggestion. |
+| 11 | A dbt adapter | dbt projects can run on slip-stream. Needs item 9, because dbt models read each other. | Raised by the project owner in slice 1.6. |
 
 ## Not planned
 

@@ -27,15 +27,16 @@ how we know it is done. How it is built is decided in that slice's brainstorm.
 | 1.3 | Postgres destination | The engine creates the destination table and applies keyed upserts and deletes to a second Postgres. The copy lives in a schema slip-stream owns there. Readers see whole source transactions, never part of one. Built-in types keep their declared type. | Live changes to the source table show up in the destination table. Applying the same changes twice gives the same result. |
 | 1.4 | Initial snapshot and handoff | Rows that already exist are copied first. Live changes then follow without a gap. The slot already exists before the snapshot, because slip-stream does not create slots, so changes are replayed from the slot's position over the snapshot. The snapshot reads the table in key-ordered batches, each a short read, so it holds no long transaction on the source and resumes after a crash. The copy fills under a hidden name and takes its real name in the same commit that makes it current, so readers never see a partial or stale copy. The WAL the slot holds during the fill is reported, and every warning about it gives the steps to fix it. A standby source is supported. | Starting against a table that is being written to gives a destination with no missing rows and no duplicates. |
 | 1.5 | Comparison test harness | A repeatable test that runs random inserts, updates, and deletes against the source, and compares the destination with the source at checkpoints during the run, not only at the end. The kill tests share its workload and comparison. | The harness passes for a whole-table copy. It fails when a change is deliberately dropped. |
-| 1.6 | SQL models on one table | Model files replace the configured table list. A model selects columns, computes expressions, and filters with `WHERE` over one table. DataFusion parses and checks the SQL. The output key comes from the table's key: its primary key, or its replica identity index. A pipeline can hold several models. | The harness passes for filtered and reshaped models, including rows that move into and out of a filter. Unsupported SQL is refused at startup with a message naming the model and the construct. |
-| 1.7 | Postgres type coverage | A defined mapping from Postgres types to Arrow and back. Common types are covered fully. All other types travel as text and are restored at a Postgres destination. Since slice 1.3, built-in types already keep their declared type at a Postgres destination. This slice widens the Arrow mapping and restores the remaining types: enums, domains, composite types, and extension types. | A table with a column of every listed type arrives with identical values, including NULLs and extreme values. |
+| 1.6 | SQL models on one table | Model files replace the configured table list. A model selects columns, computes expressions, and filters with `WHERE` over one table, and different models may read different tables. Expressions cover integers, booleans, and equality on text; other types pass through until slice 1.7. DataFusion parses and checks the SQL. The output key comes from the table's key: its primary key, or its replica identity index. A pipeline can hold several models, which share one position and go live together. | The harness passes for filtered and reshaped models, including rows that move into and out of a filter. Unsupported SQL is refused at startup with a message naming the model and the construct. |
+| 1.7 | Postgres type coverage | A defined mapping from Postgres types to Arrow and back. Common types are covered fully. All other types travel as text and are restored at a Postgres destination. Since slice 1.3, built-in types already keep their declared type at a Postgres destination. This slice widens the Arrow mapping and restores the remaining types: enums, domains, composite types, and extension types. Models can then compute and compare with the types it maps, and use text functions and text ordering. | A table with a column of every listed type arrives with identical values, including NULLs and extreme values. Expressions over the mapped types give what Postgres gives. |
 | 1.8 | Restart and crash recovery | A local state store (redb behind the storage interface) for engine state, saved together with the source position. Since slice 1.2, each destination already reports the position it durably holds, and progress is confirmed to the source only after that. This slice adds the state store that later slices need for mirrors. It also makes positions opaque to everything but the source, takes the Postgres timeline out of the shared stream identity, and moves the resume checks (the file's F4, F6, and F7, and the destination's D12 to D15, with their start-over steps) from the destinations to the source side, before mirrors save positions too. | The harness passes with the process killed at random points and restarted, with checkpoints between the kills. |
 | 1.9 | Lag measurement | Lag per model, measured from source commit to destination commit, reported in the logs. | Reported lag matches the lag the harness measures independently. |
 
 Known limit until slice 2.1: Postgres leaves unchanged large values out of
 update messages, and the engine has no local copy to fill them in yet. Tables
 with columns that can hold large values (text, jsonb, bytea, and similar) must
-be `REPLICA IDENTITY FULL` until table mirrors exist. slip-stream refuses other
+be `REPLICA IDENTITY FULL` until table mirrors exist. From slice 1.6 this
+applies only when a model reads such a column. slip-stream refuses other
 tables at startup. Stopping in the middle of the stream instead would leave it
 stuck on the same change after every restart. `FULL` needs a primary key, so
 until 2.1 these tables need one. A replica identity index alone is not enough.
@@ -62,7 +63,8 @@ still wrong. The fix is to start over.
 Known limits from slice 1.3, the Postgres destination:
 
 - A source column change stops a pipeline with a `postgres` destination until
-  slice 4.7. The fix is to start over.
+  slice 4.7. From slice 1.6, only a change to a column a model reads does. The
+  fix is to start over.
 - Enums, domains, composite types, and extension types arrive as `text` until
   slice 1.7.
 - Generated columns the publication does not publish are missing from the
@@ -70,7 +72,8 @@ Known limits from slice 1.3, the Postgres destination:
   only when the publication sets `publish_generated_columns`. A stored
   generated column in the table's key is then missing from the copy's key
   too: rows that differ only in it collide in the copy, and a key made only of
-  such columns makes creating the copy fail.
+  such columns makes creating the copy fail. Slice 1.6 refuses a model that
+  reads such a column instead.
 - A change the replication stream does not show is not caught: a rewrite that
   keeps a column's type (`ALTER COLUMN note TYPE text USING upper(note)`), or
   dropping the table's last column and adding it back with the same name and
@@ -112,6 +115,21 @@ Known limits from slice 1.4, the initial snapshot:
   past such a transaction before slip-stream started, the copy misses its
   changes. Slots made by following the source guide are new, so it does not
   arise then.
+
+Known limits from slice 1.6, SQL models:
+
+- Adding, editing, or removing a model means starting every model over until
+  item 3. slip-stream detects it at startup and refuses to continue.
+- A row that a model cannot compute, such as a division by zero, stops all
+  models. During the catch-up, so does an old version of a row that has been
+  fixed since. The fix is a model that guards against it, and starting over.
+- On the first start all models wait for the largest table, and the slot holds
+  the WAL of all the fills together.
+- With `SELECT *`, a column added to the source makes the next start refuse the
+  copy. Naming the columns avoids it.
+- A delete can name a row the copy never had, until slice 2.1.
+- A table that other tables inherit from is not supported.
+- Copies and change files made by earlier slices must start over.
 
 Connection strings: the plan to hand them to the client library's parser was
 dropped in slice 1.2. The replication client has no parser, and
