@@ -1,12 +1,21 @@
 //! Models: the SQL files that say what the destination holds.
 
+mod check;
+mod expr;
 mod parse;
+mod plan;
 
 use std::path::{Path, PathBuf};
 
 use crate::config::TableName;
 
+pub use check::check_models;
+pub use expr::{Arith, Compare, Expr};
 pub use parse::Parsed;
+pub use plan::{
+    Catalog, CheckedModel, Collation, MissingTable, ModelsChanged, Output, Plan, RecordedModel,
+    RecordedTable, SourceColumn, SourceTable, TableChanged, Uses,
+};
 
 /// One model: a `.sql` file, parsed and found to hold nothing a model cannot.
 #[derive(Debug, Clone, PartialEq, Eq)]

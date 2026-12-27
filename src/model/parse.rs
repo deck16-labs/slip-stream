@@ -17,6 +17,7 @@ use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::{Location, Span, Token, TokenWithSpan, Tokenizer};
 
 use super::ModelProblem;
+use crate::change::ValueKind;
 use crate::config::TableName;
 
 /// A model's syntax tree and the table it reads.
@@ -47,7 +48,7 @@ pub(super) fn parse(path: &Path, sql: &str) -> Result<Parsed, Vec<ModelProblem>>
 }
 
 /// A problem's line and message.
-type Found = (usize, String);
+pub(super) type Found = (usize, String);
 
 fn read(sql: &str) -> Result<Parsed, Vec<Found>> {
     if let Some((at, mark)) = ["{{", "{%"]
@@ -226,10 +227,7 @@ impl<'a> Reader<'a> {
     }
 
     fn numeric(&mut self, line: usize, written: &str) {
-        self.report(
-            line,
-            format!("`{written}` is numeric, which a model cannot compute with until slice 1.7"),
-        );
+        self.report(line, numeric(written));
     }
 
     fn finish(mut self, statement: Statement) -> Result<Parsed, Vec<Found>> {
@@ -320,10 +318,7 @@ impl<'a> Reader<'a> {
             let tail = matches!(&pair[1].token, Token::Word(w) if w.keyword == Keyword::NoKeyword && w.quote_style.is_none());
             (number && tail).then(|| {
                 let written = self.written(Span::new(pair[0].span.start, pair[1].span.end));
-                let message = format!(
-                    "`{written}` is numeric, which a model cannot compute with until slice 1.7"
-                );
-                (pair[0].span.start.line as usize, message)
+                (pair[0].span.start.line as usize, numeric(written))
             })
         })
     }
@@ -431,26 +426,23 @@ impl<'a> Reader<'a> {
             .map_or(1, |t| t.span.start.line as usize)
     }
 
-    /// An identifier as Postgres reads it: ASCII lowercase unless quoted.
+    /// An identifier as Postgres reads it. Reports one it would not take, or
+    /// would cut.
     fn name(&mut self, ident: &Ident) -> String {
         let line = match ident.span.start.line {
             // sqlparser gives an alias written as a string no position.
             0 => self.string_line(&ident.value),
             line => line as usize,
         };
-        let name = match ident.quote_style {
-            None => ident.value.to_ascii_lowercase(),
-            Some('"') => ident.value.clone(),
-            // sqlparser takes a string for an alias; Postgres does not, and
-            // would join it to a string on the line before.
-            Some(_) => {
-                self.report(
-                    line,
-                    format!("syntax error: Expected: an identifier, found: {ident}"),
-                );
-                ident.value.clone()
-            }
-        };
+        // sqlparser takes a string for an alias; Postgres does not, and would
+        // join it to a string on the line before.
+        if !matches!(ident.quote_style, None | Some('"')) {
+            self.report(
+                line,
+                format!("syntax error: Expected: an identifier, found: {ident}"),
+            );
+        }
+        let name = name_of(ident);
         if name.len() > 63 {
             self.report(
                 line,
@@ -1083,20 +1075,8 @@ impl<'a> Reader<'a> {
                     let line = line_of(expr, fallback);
                     match kind {
                         CastKind::Cast | CastKind::DoubleColon if format.is_none() => {
-                            match data_type {
-                                DataType::SmallInt(None)
-                                | DataType::Int2(None)
-                                | DataType::Int(None)
-                                | DataType::Int4(None)
-                                | DataType::Integer(None)
-                                | DataType::BigInt(None)
-                                | DataType::Int8(None)
-                                | DataType::Boolean
-                                | DataType::Bool
-                                | DataType::Text => {}
-                                other => {
-                                    self.unsupported(line, format_args!("a cast to `{other}`"));
-                                }
+                            if cast_kind(data_type).is_none() {
+                                self.unsupported(line, format_args!("a cast to `{data_type}`"));
                             }
                         }
                         _ => self.refuse_expr(expr, line),
@@ -1311,8 +1291,33 @@ fn is_prefixed_hex(written: &str) -> bool {
     written.starts_with("0x") || written.starts_with("0X")
 }
 
+/// Why a number is refused.
+pub(super) fn numeric(written: &str) -> String {
+    format!("`{written}` is numeric, which a model cannot compute with until slice 1.7")
+}
+
+/// An identifier as Postgres reads it: ASCII lowercase unless quoted.
+pub(super) fn name_of(ident: &Ident) -> String {
+    match ident.quote_style {
+        None => ident.value.to_ascii_lowercase(),
+        Some(_) => ident.value.clone(),
+    }
+}
+
+/// The kind a cast gives, for the types a model may cast to.
+pub(super) fn cast_kind(data_type: &DataType) -> Option<ValueKind> {
+    Some(match data_type {
+        DataType::SmallInt(None) | DataType::Int2(None) => ValueKind::Int16,
+        DataType::Int(None) | DataType::Int4(None) | DataType::Integer(None) => ValueKind::Int32,
+        DataType::BigInt(None) | DataType::Int8(None) => ValueKind::Int64,
+        DataType::Boolean | DataType::Bool => ValueKind::Boolean,
+        DataType::Text => ValueKind::Text,
+        _ => return None,
+    })
+}
+
 /// Parentheses around an expression change nothing about it.
-fn unnest(mut expr: &Expr) -> &Expr {
+pub(super) fn unnest(mut expr: &Expr) -> &Expr {
     while let Expr::Nested(inner) = expr {
         expr = inner;
     }
@@ -1422,14 +1427,31 @@ fn window_parts(window: &WindowSpec) -> Vec<&Expr> {
 
 /// The line where `expr` starts. It goes down the left side itself, because
 /// `span` would recurse once for every link of a long chain.
-fn line_of(mut expr: &Expr, fallback: usize) -> usize {
+pub(super) fn line_of(mut expr: &Expr, fallback: usize) -> usize {
     loop {
         expr = match expr {
-            Expr::Nested(inner) => inner,
+            Expr::Nested(inner)
+            | Expr::IsFalse(inner)
+            | Expr::IsNotFalse(inner)
+            | Expr::IsTrue(inner)
+            | Expr::IsNotTrue(inner)
+            | Expr::IsNull(inner)
+            | Expr::IsNotNull(inner)
+            | Expr::IsUnknown(inner)
+            | Expr::IsNotUnknown(inner)
+            | Expr::IsDistinctFrom(inner, _)
+            | Expr::IsNotDistinctFrom(inner, _)
+            | Expr::UnaryOp { expr: inner, .. }
+            | Expr::Cast { expr: inner, .. }
+            | Expr::InList { expr: inner, .. }
+            | Expr::Between { expr: inner, .. } => inner,
             Expr::BinaryOp { left, .. } | Expr::AnyOp { left, .. } | Expr::AllOp { left, .. } => {
                 left
             }
             Expr::InSubquery { expr, .. } => expr,
+            Expr::Case { case_token, .. } => {
+                return case_token.0.span.start.line as usize;
+            }
             _ => break,
         };
     }
