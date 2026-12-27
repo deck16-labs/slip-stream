@@ -39,7 +39,9 @@ const FIRST_TRUNCATE: usize = 100;
 const SEED_ROWS: i64 = 40_000;
 /// Inserts, updates, and deletes pick one of this many ids, spread evenly
 /// over the seeded ones, so that every part of the fill has changes in it.
-const IDS: i64 = 300;
+/// Enough that many rows change only once: another change to a row would hide
+/// from a copy's final state that one was lost.
+const IDS: i64 = 3000;
 /// The most any wait takes; a passing test is done long before.
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// Characters for text values: quotes and a backslash for the SQL and JSON
