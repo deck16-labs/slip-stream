@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use slip_stream::position::Position;
 use support::assert_no_secrets;
-use support::copy::{copy_rows, source_rows, wait_rows};
+use support::copy::{copy_rows, source_rows, wait_phase, wait_rows};
 use support::pg::PgServer;
 use support::stream::{
     Rng, Running, Slot, StreamFixture, complete_lines, replay, wait_for, wait_schema_unlocked,
@@ -289,6 +289,7 @@ fn kills_at_random_points_keep_a_postgres_copy_equal_to_the_table() {
     let (running, in_flight) =
         kill_and_restart(&f, server, "kill_p", Some("kill_p"), sql, &kills, seed);
 
+    wait_phase(server, "kill_p", "current", TIMEOUT);
     let columns = "id, n, s, amount, flag";
     let expected = source_rows(server, "kill_p", columns);
     let read = || copy_rows(server, "slip_dest", "kill_p.kill_p", columns);

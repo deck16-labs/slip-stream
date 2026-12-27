@@ -10,9 +10,12 @@ use std::process::{Command, Output};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use support::copy::{Rows, copy_rows, progress, source_rows, wait_rows};
+use support::copy::{Rows, copy_rows, hidden, progress, source_rows, wait_phase, wait_rows};
 use support::pg::PgServer;
-use support::stream::{Running, Slot, StreamFixture, dest_url, wait_slot_inactive};
+use support::stream::{
+    HeldReads, Running, Slot, StreamFixture, Writer, dest_url, wait_schema_unlocked,
+    wait_slot_inactive,
+};
 use support::*;
 
 /// The most any wait takes; a passing test is done long before.
@@ -58,16 +61,9 @@ fn clean_exit(out: &Output) -> String {
     stderr
 }
 
-/// Waits until the copy's progress row exists in `slip_dest`.
+/// Waits until the copy in `slip_dest` is current, and so has its name.
 fn wait_for_copy(server: &PgServer, schema: &str) {
-    let deadline = Instant::now() + TIMEOUT;
-    while progress(server, schema).is_none() {
-        assert!(
-            Instant::now() < deadline,
-            "the copy {schema} did not appear"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
+    wait_phase(server, schema, "current", TIMEOUT);
 }
 
 /// Waits until the copy in `slip_dest` holds what `table` holds at `columns`.
@@ -155,15 +151,12 @@ fn built_in_types_keep_their_type_and_values() {
         server,
         "built_in",
         "built_in",
-        "create type built_in_mood as enum ('happy', 'sad');
+        r#"create type built_in_mood as enum ('happy', 'sad');
          create table public.built_in (id bigint primary key, s smallint, i int, b boolean,
            n numeric, n2 numeric(10,2), ts timestamptz, t3 timestamp(3), d date, iv interval,
            j jsonb, by bytea, t text, v varchar(5), ia int[], ta text[], u uuid, m built_in_mood);
-         alter table public.built_in replica identity full",
-    );
-    sql(
-        server,
-        r#"insert into built_in values
+         alter table public.built_in replica identity full;
+         insert into built_in values
         (1, -32768, -2147483648, true, -123456789012345678901234567890.123456789, -99999999.99,
          '1970-01-01 00:00:00.123456+00', '2000-02-29 23:59:59.999', '2000-02-29',
          '-1 year 2 mons 3 days 04:05:06.789', '{"a": [1, 2, {"b": null}], "c": "d"}',
@@ -179,7 +172,16 @@ fn built_in_types_keep_their_type_and_values() {
     );
     let run = f.spawn();
     let columns = "id, s, i, b, n, n2, ts, t3, d, iv, j, by, t, v, ia, ta, u, m";
-    wait_equal(server, "built_in", columns);
+    // the fill copies these: they are older than the slot
+    let filled = wait_equal(server, "built_in", columns);
+    assert_eq!(filled.len(), 4);
+    // the stream brings the same values
+    sql(
+        server,
+        "insert into built_in select id + 10, s, i, b, n, n2, ts, t3, d, iv, j, by, t, v, ia, ta, u, m from built_in",
+    );
+    let both = wait_equal(server, "built_in", columns);
+    assert_eq!(both.len(), 8);
     clean_exit(&run.stop());
     let types = |db: &str, table: &str| -> Vec<(String, String)> {
         server
@@ -249,13 +251,13 @@ fn a_generated_column_is_left_out_of_the_copy() {
         "generated",
         "create table public.generated (id bigint primary key, n int,
            twice int generated always as (n * 2) stored);
-         alter table public.generated replica identity full",
-    );
-    sql(
-        server,
-        "insert into generated (id, n) values (1, 5), (2, 6)",
+         alter table public.generated replica identity full;
+         insert into generated (id, n) values (1, 5), (2, 6)",
     );
     let run = f.spawn();
+    let filled = wait_equal(server, "generated", "id, n");
+    assert_eq!(filled.len(), 2);
+    sql(server, "insert into generated (id, n) values (3, 7)");
     wait_equal(server, "generated", "id, n");
     let columns: Vec<String> = server
         .admin_db("slip_dest")
@@ -496,4 +498,271 @@ fn two_schemas_in_one_database_stream_side_by_side() {
     assert_eq!((rows_a.len(), rows_b.len()), (3, 1));
     clean_exit(&run_a.stop());
     clean_exit(&run_b.stop());
+}
+
+/// A table of `rows` rows, `(id, 'row ' || id)`, older than its slot.
+fn holding(server: &PgServer, name: &str, rows: i64) -> (Slot, StreamFixture) {
+    stream_of(
+        server,
+        name,
+        name,
+        &format!(
+            "create table public.{name} (id bigint primary key, note text);
+             alter table public.{name} replica identity full;
+             insert into public.{name} select g, 'row ' || g from generate_series(1, {rows}) g"
+        ),
+    )
+}
+
+#[test]
+fn rows_the_table_already_holds_are_copied_first() {
+    let server = PgServer::shared();
+    let (_slot, f) = holding(server, "held", 3);
+    let run = f.spawn();
+    let rows = wait_equal(server, "held", "id, note");
+    assert_eq!(rows.len(), 3);
+    assert_eq!(progress(server, "held").unwrap().rows_copied, 3);
+    sql(
+        server,
+        "update held set note = 'changed' where id = 1; insert into held values (4, 'new')",
+    );
+    wait_equal(server, "held", "id, note");
+    let stderr = clean_exit(&run.stop());
+    let lines: Vec<&str> = stderr.lines().collect();
+    let created = format!(
+        "info: created the copy held.held; it fills as {} and takes its name once it is current",
+        hidden("held", "held")
+    );
+    let line = |text: &str| {
+        let found = lines.iter().position(|line| line.starts_with(text));
+        found.unwrap_or_else(|| panic!("no line {text:?} in {stderr}"))
+    };
+    assert!(line(&created) < line("info: copied 3 rows in "), "{stderr}");
+    assert!(
+        line("info: copied 3 rows in ") < line("info: the copy held.held is live"),
+        "{stderr}"
+    );
+}
+
+/// A truncate empties the copy, which would hide a gap in the fill, so one of
+/// the two tables is never truncated.
+#[test]
+fn a_table_written_to_during_the_start_ends_equal_to_its_copy() {
+    let server = PgServer::shared();
+    for (name, truncate) in [("busy", false), ("busy_truncated", true)] {
+        let (_slot, f) = holding(server, name, 3000);
+        let writer = Writer::start(server, name, 3000, truncate);
+        let run = f.spawn();
+        wait_for_copy(server, name);
+        writer.finish();
+        let rows = wait_equal(server, name, "id, note");
+        assert!(rows.contains_key("-1"), "{name}");
+        assert!(rows.len() > 400, "{name}: {} rows", rows.len());
+        clean_exit(&run.stop());
+    }
+}
+
+#[test]
+fn the_copy_takes_its_name_in_the_commit_that_makes_it_current() {
+    let server = PgServer::shared();
+    let (_slot, f) = holding(server, "atomic", 3000);
+    let held = HeldReads::of(server, "public.atomic");
+    let writer = Writer::start(server, "atomic", 3000, false);
+    let run = f.spawn();
+    held.wait_for_the_fill(TIMEOUT);
+    // both come from tables, so one statement reads them at one moment;
+    // to_regclass would look the name up at a later one
+    let look = "select exists (select 1 from pg_class c join pg_namespace n on n.oid = c.relnamespace \
+                where n.nspname = 'atomic' and c.relname = 'atomic'), \
+                (select phase from atomic._slip_stream_progress)";
+    let mut watcher = server.admin_db("slip_dest");
+    let look = watcher.prepare(look).unwrap();
+    let mut seen = BTreeSet::new();
+    let mut see = || {
+        let row = watcher.query_one(&look, &[]).unwrap();
+        let state: (bool, String) = (row.get(0), row.get(1));
+        seen.insert(state.clone());
+        state
+    };
+    assert_eq!(see(), (false, "filling".to_string()));
+    held.release();
+    let deadline = Instant::now() + TIMEOUT;
+    while !see().0 {
+        assert!(Instant::now() < deadline, "the copy did not go live");
+        thread::sleep(Duration::from_millis(1));
+    }
+    for (exists, phase) in &seen {
+        assert_eq!(*exists, phase == "current", "{seen:?}");
+    }
+    writer.finish();
+    wait_equal(server, "atomic", "id, note");
+    clean_exit(&run.stop());
+}
+
+/// Nothing else writes to this source, and its WAL ends at a page boundary,
+/// where the insert position is past anything the stream reports. The server
+/// keeps its default `wal_sender_timeout`, which a regular message to the
+/// client depends on.
+#[test]
+fn a_quiet_source_goes_live_within_seconds() {
+    let source = PgServer::start(&[], &[("wal_sender_timeout", "60s")]);
+    let dest = PgServer::shared();
+    let (slot, f) = holding(&source, "quiet", 10);
+    let f = f.with_dest_url(&dest_url(dest, "postgres", "slip_dest"));
+    source.end_wal_at_a_page_boundary();
+    let started = Instant::now();
+    let run = f.spawn();
+    wait_for_copy(dest, "quiet");
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(5), "took {took:?}");
+    let rows = copy_rows(dest, "slip_dest", "quiet.quiet", "id, note");
+    assert_eq!(rows, source_rows(&source, "public.quiet", "id, note"));
+    assert_eq!(rows.len(), 10);
+    clean_exit(&run.stop());
+    drop(slot);
+}
+
+#[test]
+fn an_empty_table_goes_live_at_once() {
+    let server = PgServer::shared();
+    let (_slot, f) = simple(server, "empty");
+    let run = f.spawn();
+    let live = wait_phase(server, "empty", "current", TIMEOUT);
+    assert_eq!(live.rows_copied, 0);
+    assert!(wait_equal(server, "empty", "id, note").is_empty());
+    sql(server, "insert into empty values (1, 'a')");
+    assert_eq!(wait_equal(server, "empty", "id, note").len(), 1);
+    clean_exit(&run.stop());
+}
+
+#[test]
+fn rows_of_inheriting_tables_stay_out_of_the_copy() {
+    let server = PgServer::shared();
+    let (_slot, f) = stream_of(
+        server,
+        "parent",
+        "parent",
+        "create table public.parent (id bigint primary key, note text);
+         create table public.child (primary key (id)) inherits (public.parent);
+         alter table public.parent replica identity full;
+         alter table public.child replica identity full;
+         insert into parent values (1, 'parent'), (2, 'parent');
+         insert into child values (2, 'child'), (3, 'child')",
+    );
+    let run = f.spawn();
+    let equal = |rows: usize| {
+        wait_for_copy(server, "parent");
+        let expected = source_rows(server, "only public.parent", "id, note");
+        assert_eq!(expected.len(), rows);
+        wait_rows(
+            || copy_rows(server, "slip_dest", "parent.parent", "id, note"),
+            &expected,
+            TIMEOUT,
+        );
+    };
+    equal(2);
+    sql(
+        server,
+        "insert into child values (4, 'child'); insert into parent values (5, 'parent')",
+    );
+    equal(3);
+    clean_exit(&run.stop());
+}
+
+#[test]
+fn a_stop_during_the_fill_exits_0_and_resumes() {
+    let server = PgServer::shared();
+    let (_slot, f) = holding(server, "stop_fill", 10);
+    let held = HeldReads::of(server, "public.stop_fill");
+    let run = f.spawn();
+    held.wait_for_the_fill(TIMEOUT);
+    let stderr = clean_exit(&run.stop());
+    assert!(
+        stderr
+            .ends_with("\ninfo: stopped during the fill after 0 rows; the next start resumes it\n"),
+        "{stderr}"
+    );
+    assert_eq!(progress(server, "stop_fill").unwrap().phase, "filling");
+    held.release();
+    wait_slot_inactive(server, "stop_fill");
+
+    let run = f.spawn();
+    let rows = wait_equal(server, "stop_fill", "id, note");
+    assert_eq!(rows.len(), 10);
+    let stderr = clean_exit(&run.stop());
+    let found = format!(
+        "info: found the copy stop_fill.stop_fill, hidden as {} until it is current\n",
+        hidden("stop_fill", "stop_fill")
+    );
+    assert!(stderr.contains(&found), "{stderr}");
+}
+
+#[test]
+fn a_kill_during_the_fill_then_a_restart_ends_equal() {
+    let server = PgServer::shared();
+    let (_slot, f) = holding(server, "kill_fill", 3000);
+    let held = HeldReads::of(server, "public.kill_fill");
+    let writer = Writer::start(server, "kill_fill", 3000, false);
+    let run = f.spawn();
+    held.wait_for_the_fill(TIMEOUT);
+    run.kill();
+    held.release();
+    wait_slot_inactive(server, "kill_fill");
+    wait_schema_unlocked(server, "kill_fill");
+    assert_eq!(progress(server, "kill_fill").unwrap().phase, "filling");
+
+    let run = f.spawn();
+    wait_for_copy(server, "kill_fill");
+    writer.finish();
+    wait_equal(server, "kill_fill", "id, note");
+    clean_exit(&run.stop());
+}
+
+#[test]
+fn a_kill_during_the_catch_up_then_a_restart_ends_equal() {
+    let server = PgServer::shared();
+    let (_slot, f) = holding(server, "kill_catch_up", 3000);
+    let held = HeldReads::of(server, "public.kill_catch_up");
+    let writer = Writer::start(server, "kill_catch_up", 3000, false);
+    let run = f.spawn();
+    held.wait_for_the_fill(TIMEOUT);
+    // a reader of the hidden copy: writes go on beside it, the rename waits
+    let mut reader = server.admin_db("slip_dest");
+    let table = hidden("kill_catch_up", "kill_catch_up");
+    reader
+        .batch_execute(&format!("begin; select count(*) from {table}"))
+        .unwrap();
+    held.release();
+    wait_phase(server, "kill_catch_up", "catching up", TIMEOUT);
+    let mut admin = server.admin_db("slip_dest");
+    let deadline = Instant::now() + TIMEOUT;
+    let renaming = "select exists (select 1 from pg_locks where not granted \
+                    and relation = $1::text::regclass and mode = 'AccessExclusiveLock')";
+    while !admin
+        .query_one(renaming, &[&table])
+        .unwrap()
+        .get::<_, bool>(0)
+    {
+        assert!(Instant::now() < deadline, "the rename did not start");
+        thread::sleep(Duration::from_millis(5));
+    }
+    run.kill();
+    // only now does the killed process's session go on, and end
+    reader.batch_execute("commit").unwrap();
+    wait_slot_inactive(server, "kill_catch_up");
+    wait_schema_unlocked(server, "kill_catch_up");
+    assert_eq!(
+        progress(server, "kill_catch_up").unwrap().phase,
+        "catching up"
+    );
+
+    let run = f.spawn();
+    wait_for_copy(server, "kill_catch_up");
+    writer.finish();
+    wait_equal(server, "kill_catch_up", "id, note");
+    let stderr = clean_exit(&run.stop());
+    assert!(
+        stderr.contains("; catching up to the fill end "),
+        "{stderr}"
+    );
 }

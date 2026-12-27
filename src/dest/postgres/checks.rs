@@ -15,6 +15,8 @@ use crate::position::Position;
 pub struct StartOver {
     pub schema: String,
     pub copy: String,
+    /// The copy's name until it is current. Only one of the two exists.
+    pub hidden: String,
     pub slot: Option<String>,
 }
 
@@ -22,9 +24,10 @@ impl fmt::Display for StartOver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = quote_ident(&self.schema);
         let c = quote_ident(&self.copy);
+        let h = quote_ident(&self.hidden);
         write!(
             f,
-            "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS {s}.{c}, {s}.{PROGRESS}, {s}.{CONFIRMED};\n  and "
+            "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS {s}.{c}, {s}.{h}, {s}.{PROGRESS}, {s}.{CONFIRMED};\n  and "
         )?;
         match &self.slot {
             Some(slot) => write!(
@@ -115,6 +118,8 @@ pub enum DestError {
         start_over: Box<StartOver>,
     },
     CopyDiffers {
+        /// Which of the copy's two names it has, as `CopyMissing` words it.
+        copy: String,
         table: String,
         difference: String,
         start_over: Box<StartOver>,
@@ -126,6 +131,10 @@ pub enum DestError {
     },
     ProgressUnreadable {
         detail: String,
+        start_over: Box<StartOver>,
+    },
+    /// D19
+    FromEarlierSlice {
         start_over: Box<StartOver>,
     },
     Failed {
@@ -273,13 +282,13 @@ impl fmt::Display for DestError {
                 start_over.schema
             ),
             DestError::CopyDiffers {
+                copy,
                 table,
                 difference,
                 start_over,
             } => write!(
                 f,
-                "the copy {}.{} does not match the source table {table}: {difference}.{start_over}",
-                start_over.schema, start_over.copy
+                "{copy} does not match the source table {table}: {difference}.{start_over}"
             ),
             DestError::ColumnsChanged {
                 table,
@@ -292,6 +301,11 @@ impl fmt::Display for DestError {
             DestError::ProgressUnreadable { detail, start_over } => write!(
                 f,
                 "{}.{PROGRESS} does not hold the one row slip-stream wrote: {detail}.{start_over}",
+                start_over.schema
+            ),
+            DestError::FromEarlierSlice { start_over } => write!(
+                f,
+                "{}.{PROGRESS} was written by an earlier slip-stream (format version 1), which did not copy the rows the table already held, so the copy is missing every row that has not changed since its slot was made.{start_over}",
                 start_over.schema
             ),
             DestError::Failed { at, during, reason } => {
@@ -466,14 +480,16 @@ pub fn batch_difference(
     first_difference(copy, key, &source, key)
 }
 
+/// The 32-bit FNV-1a hash of `text`.
+pub fn fnv1a(text: &str) -> u32 {
+    text.bytes().fold(0x811C_9DC5, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    })
+}
+
 /// The advisory lock's key: "slip" and a hash of the schema's name.
 pub fn lock_key(schema: &str) -> (i32, i32) {
-    let mut h: u32 = 0x811C_9DC5;
-    for b in schema.bytes() {
-        h ^= u32::from(b);
-        h = h.wrapping_mul(0x0100_0193);
-    }
-    (0x736C_6970, h as i32)
+    (0x736C_6970, fnv1a(schema) as i32)
 }
 
 #[cfg(test)]
@@ -497,11 +513,12 @@ mod tests {
         StartOver {
             schema: "search".into(),
             copy: "orders".into(),
+            hidden: "_slip_stream_fill_orders_325e96ec".into(),
             slot: Some("slot_a".into()),
         }
     }
 
-    const DROP: &str = "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS search.orders, search._slip_stream_progress, search._slip_stream_confirmed;\n  and on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');";
+    const DROP: &str = "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS search.orders, search._slip_stream_fill_orders_325e96ec, search._slip_stream_progress, search._slip_stream_confirmed;\n  and on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');";
 
     #[test]
     fn every_destination_problem_says_what_to_fix() {
@@ -663,7 +680,7 @@ mod tests {
                 start_over: start_over().into()
             }
             .to_string(),
-            "the source's slot has confirmed position 0/10, behind the copy's position 0/20 in schema search, at a position slip-stream never confirmed: the slot was most likely replaced, and continuing could skip changes.\n  To start over, in the destination:\n    DROP TABLE IF EXISTS search.orders, search._slip_stream_progress, search._slip_stream_confirmed;\n  and on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');"
+            "the source's slot has confirmed position 0/10, behind the copy's position 0/20 in schema search, at a position slip-stream never confirmed: the slot was most likely replaced, and continuing could skip changes.\n  To start over, in the destination:\n    DROP TABLE IF EXISTS search.orders, search._slip_stream_fill_orders_325e96ec, search._slip_stream_progress, search._slip_stream_confirmed;\n  and on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');"
         );
         assert_eq!(
             DestError::CopyMissing {
@@ -687,6 +704,7 @@ mod tests {
         );
         assert_eq!(
             DestError::CopyDiffers {
+                copy: s("the copy search.orders"),
                 table: s("public.orders"),
                 difference: s("column 2 is a in the copy but b in the source"),
                 start_over: start_over().into()
@@ -718,6 +736,15 @@ mod tests {
             )
         );
         assert_eq!(
+            DestError::FromEarlierSlice {
+                start_over: start_over().into()
+            }
+            .to_string(),
+            format!(
+                "search._slip_stream_progress was written by an earlier slip-stream (format version 1), which did not copy the rows the table already held, so the copy is missing every row that has not changed since its slot was made.{DROP}"
+            )
+        );
+        assert_eq!(
             DestError::Failed {
                 at: at().into(),
                 during: "the copy",
@@ -730,11 +757,12 @@ mod tests {
         let no_slot = StartOver {
             schema: "search".into(),
             copy: "orders".into(),
+            hidden: "Hidden".into(),
             slot: None,
         };
         assert_eq!(
             no_slot.to_string(),
-            "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS search.orders, search._slip_stream_progress, search._slip_stream_confirmed;\n  and drop and recreate the source's replication slot."
+            "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS search.orders, search.\"Hidden\", search._slip_stream_progress, search._slip_stream_confirmed;\n  and drop and recreate the source's replication slot."
         );
     }
 

@@ -1,18 +1,18 @@
-//! The Postgres destination's startup checks (D1 to D10), each run through
+//! The Postgres destination's startup checks (D1 to D19), each run through
 //! the binary against a throwaway Postgres. The destination is database
 //! `slip_dest` unless a test needs another.
 
 mod support;
 
 use std::process::Output;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use slip_stream::position::Position;
-use support::copy::{copy_rows, progress, source_rows, wait_rows};
+use support::copy::{copy_rows, hidden, progress, source_rows, wait_phase, wait_rows};
 use support::pg::{PG_PASSWORD, PgServer, free_port};
 use support::stream::{
-    Slot, StreamFixture, confirmed_flush_lsn, dest_url, wait_confirmed, wait_slot_inactive,
+    HeldReads, Slot, StreamFixture, confirmed_flush_lsn, dest_url, wait_confirmed,
+    wait_slot_inactive,
 };
 use support::*;
 
@@ -317,13 +317,10 @@ fn copy_made(f: &StreamFixture, server: &PgServer, table: &str) {
     wait_slot_inactive(server, table);
 }
 
-/// Waits until the copy `schema.copy` equals the source table `public.{table}`.
+/// Waits until the copy `schema.copy` is live and equals the source table
+/// `public.{table}`.
 fn wait_copy(server: &PgServer, schema: &str, table: &str) {
-    let deadline = Instant::now() + TIMEOUT;
-    while progress(server, schema).is_none() {
-        assert!(Instant::now() < deadline, "no copy in {schema}");
-        thread::sleep(Duration::from_millis(20));
-    }
+    wait_phase(server, schema, "current", TIMEOUT);
     let expected = source_rows(server, &format!("public.{table}"), "id, note");
     wait_rows(
         || {
@@ -355,7 +352,8 @@ fn error_of(stderr: &str) -> String {
 
 fn start_over(name: &str, slot: &str) -> String {
     format!(
-        "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS {name}.{name}, {name}._slip_stream_progress, {name}._slip_stream_confirmed;\n  and on the source:\n    SELECT pg_drop_replication_slot('{slot}');\n    SELECT pg_create_logical_replication_slot('{slot}', 'pgoutput');\n"
+        "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS {name}.{name}, {}, {name}._slip_stream_progress, {name}._slip_stream_confirmed;\n  and on the source:\n    SELECT pg_drop_replication_slot('{slot}');\n    SELECT pg_create_logical_replication_slot('{slot}', 'pgoutput');\n",
+        hidden(name, name)
     )
 }
 
@@ -508,6 +506,79 @@ fn a_changed_copy_is_d17() {
         format!(
             "error: the copy d17.d17 does not match the source table public.d17: column id is integer in the copy but bigint in the source.{}",
             start_over("d17", "d17")
+        )
+    );
+}
+
+/// Runs until the fill waits to read the table, and stops there: the copy
+/// is left hidden, in phase `filling`.
+fn stopped_during_the_fill(f: &StreamFixture, server: &PgServer, table: &str) {
+    let held = HeldReads::of(server, &format!("public.{table}"));
+    let run = f.spawn();
+    held.wait_for_the_fill(TIMEOUT);
+    let out = run.stop();
+    assert_no_secrets(&out);
+    assert_eq!(out.status.code(), Some(0), "{:?}", out.stderr);
+    held.release();
+    wait_slot_inactive(server, table);
+    assert_eq!(progress(server, table).unwrap().phase, "filling");
+}
+
+#[test]
+fn a_dropped_hidden_copy_is_d16() {
+    let server = PgServer::shared();
+    let (f, _slot) = simple(server, "d16_hidden");
+    stopped_during_the_fill(&f, server, "d16_hidden");
+    let table = hidden("d16_hidden", "d16_hidden");
+    setup_dest(server, &format!("drop table {table}"));
+    let stderr = error_of(&failed(&f.run_binary(TIMEOUT)));
+    assert_eq!(
+        stderr,
+        format!(
+            "error: schema d16_hidden has _slip_stream_progress, but the hidden copy {table} is gone: someone dropped it.{}",
+            start_over("d16_hidden", "d16_hidden")
+        )
+    );
+}
+
+#[test]
+fn a_changed_hidden_copy_is_d17() {
+    let server = PgServer::shared();
+    let (f, _slot) = simple(server, "d17_hidden");
+    stopped_during_the_fill(&f, server, "d17_hidden");
+    let table = hidden("d17_hidden", "d17_hidden");
+    setup_dest(server, &format!("alter table {table} drop column note"));
+    let stderr = error_of(&failed(&f.run_binary(TIMEOUT)));
+    assert_eq!(
+        stderr,
+        format!(
+            "error: the hidden copy {table} does not match the source table public.d17_hidden: the source has column note, which the copy does not.{}",
+            start_over("d17_hidden", "d17_hidden")
+        )
+    );
+}
+
+#[test]
+fn a_copy_from_slice_1_3_is_d19() {
+    let server = PgServer::shared();
+    let (f, _slot) = simple(server, "d19");
+    // as slice 1.3 made them; it was written for another stream too, but D19
+    // comes first
+    setup_dest(
+        server,
+        "create schema d19;
+         create table d19.d19 (id bigint, note text, primary key (id));
+         create table d19._slip_stream_progress (version integer not null, source jsonb not null,
+           source_timeline bigint not null, slot_start pg_lsn not null, position pg_lsn, last_commit_at timestamptz);
+         create table d19._slip_stream_confirmed (position pg_lsn primary key, recorded_at timestamptz not null);
+         insert into d19._slip_stream_progress values (1, '{\"slot\": \"other\"}', 1, '0/10', '0/20', now())",
+    );
+    let stderr = error_of(&failed(&f.run_binary(TIMEOUT)));
+    assert_eq!(
+        stderr,
+        format!(
+            "error: d19._slip_stream_progress was written by an earlier slip-stream (format version 1), which did not copy the rows the table already held, so the copy is missing every row that has not changed since its slot was made.{}",
+            start_over("d19", "d19")
         )
     );
 }

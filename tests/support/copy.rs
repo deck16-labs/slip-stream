@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use slip_stream::dest::postgres::sql::hidden_name;
 use slip_stream::position::Position;
 
 use super::pg::PgServer;
@@ -45,6 +46,16 @@ pub struct Progress {
     pub position: Option<Position>,
     /// UTC, as `YYYY-MM-DDTHH:MM:SS.UUUUUU`.
     pub last_commit_at: Option<String>,
+    /// `filling`, `catching up`, or `current`.
+    pub phase: String,
+    pub rows_copied: i64,
+    pub fill_end: Option<Position>,
+}
+
+/// The table `{schema}.{copy}` is in until it is current. For names that need
+/// no quotes.
+pub fn hidden(schema: &str, copy: &str) -> String {
+    format!("{schema}.{}", hidden_name(copy))
 }
 
 /// The progress row of the copy in `schema` (database `slip_dest`), or `None`
@@ -63,16 +74,42 @@ pub fn progress(server: &PgServer, schema: &str) -> Option<Progress> {
         .query_one(
             &format!(
                 "select position::text, to_char(last_commit_at at time zone 'UTC', \
-                 'YYYY-MM-DD\"T\"HH24:MI:SS.US') from {table}"
+                 'YYYY-MM-DD\"T\"HH24:MI:SS.US'), phase, rows_copied, fill_end::text from {table}"
             ),
             &[],
         )
         .unwrap();
-    let position: Option<String> = row.get(0);
+    let position = |i: usize| -> Option<Position> {
+        let text: Option<String> = row.get(i);
+        text.map(|text| text.parse().unwrap())
+    };
     Some(Progress {
-        position: position.map(|p| p.parse().unwrap()),
+        position: position(0),
         last_commit_at: row.get(1),
+        phase: row.get(2),
+        rows_copied: row.get(3),
+        fill_end: position(4),
     })
+}
+
+/// Polls until the copy in `schema` (database `slip_dest`) is in `phase`:
+/// `filling`, `catching up`, or `current`, when it has its name. Panics on
+/// timeout.
+pub fn wait_phase(server: &PgServer, schema: &str, phase: &str, timeout: Duration) -> Progress {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let found = progress(server, schema);
+        if let Some(progress) = &found
+            && progress.phase == phase
+        {
+            return found.unwrap();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the copy in {schema} was not {phase} within {timeout:?}: {found:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// Polls `read` every 20 ms until it equals `expected`; panics with the

@@ -9,6 +9,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -405,6 +406,125 @@ pub fn wait_slot_inactive(server: &PgServer, slot: &str) {
             "replication slot {slot} is still in use after 10 s"
         );
         thread::sleep(POLL);
+    }
+}
+
+/// Holds a table of the source locked against every read, so that a fill
+/// waits at its next one. Dropping it lets the reads go on.
+pub struct HeldReads<'a> {
+    server: &'a PgServer,
+    table: String,
+    session: postgres::Client,
+}
+
+impl<'a> HeldReads<'a> {
+    pub fn of(server: &'a PgServer, table: &str) -> HeldReads<'a> {
+        let mut session = server.admin();
+        session
+            .batch_execute(&format!(
+                "begin; lock table {table} in access exclusive mode"
+            ))
+            .unwrap();
+        HeldReads {
+            server,
+            table: table.to_string(),
+            session,
+        }
+    }
+
+    /// Polls until slip-stream waits to read the table.
+    pub fn wait_for_the_fill(&self, timeout: Duration) {
+        let mut admin = self.server.admin();
+        let deadline = Instant::now() + timeout;
+        loop {
+            let waiting: bool = admin
+                .query_one(
+                    "select exists (select 1 from pg_locks l join pg_stat_activity a using (pid) \
+                     where not l.granted and l.relation = $1::text::regclass \
+                     and a.application_name = 'slip-stream')",
+                    &[&self.table],
+                )
+                .unwrap()
+                .get(0);
+            if waiting {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the fill did not read {} within {timeout:?}",
+                self.table
+            );
+            thread::sleep(POLL);
+        }
+    }
+
+    pub fn release(mut self) {
+        self.session.batch_execute("commit").unwrap();
+    }
+}
+
+/// Changes a source table from its own session, one row at a time: inserts,
+/// updates, updates of the key, and deletes.
+pub struct Writer {
+    finish: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Writer {
+    /// Starts changing `table`, `(id bigint, note text)` with the rows 1 to
+    /// `rows`. With `truncate`, one of the first changes empties the table and
+    /// inserts 500 rows.
+    pub fn start(server: &'static PgServer, table: &str, rows: i64, truncate: bool) -> Writer {
+        let finish = Arc::new(AtomicBool::new(false));
+        let (table, finishing) = (table.to_string(), finish.clone());
+        let thread = thread::spawn(move || {
+            let mut admin = server.admin();
+            let mut rng = Rng::new(14);
+            let mut run = |sql: String| admin.batch_execute(&sql).unwrap();
+            let mut new_id = 10_000;
+            // some changes after `finish`, however soon it comes
+            let mut last = 0;
+            for i in 0.. {
+                if finishing.load(Ordering::Relaxed) {
+                    last += 1;
+                }
+                if last > 20 && i > 100 {
+                    break;
+                }
+                if truncate && i == 50 {
+                    run(format!("truncate {table}"));
+                    run(format!(
+                        "insert into {table} select g, 'again ' || g from generate_series(1, 500) g"
+                    ));
+                }
+                let id = rng.range(1, rows);
+                new_id += 1;
+                run(match rng.below(4) {
+                    0 => format!("insert into {table} values ({new_id}, 'new {i}')"),
+                    1 => format!("update {table} set note = 'changed {i}' where id = {id}"),
+                    2 => format!("update {table} set id = {new_id} where id = {id}"),
+                    _ => format!("delete from {table} where id = {id}"),
+                });
+            }
+            run(format!("insert into {table} values (-1, 'last')"));
+        });
+        Writer {
+            finish,
+            thread: Some(thread),
+        }
+    }
+
+    /// Makes a few more changes, then a last one that inserts id -1, and
+    /// returns once it is committed.
+    pub fn finish(mut self) {
+        self.finish.store(true, Ordering::Relaxed);
+        self.thread.take().unwrap().join().unwrap();
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.finish.store(true, Ordering::Relaxed);
     }
 }
 

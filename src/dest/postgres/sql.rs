@@ -1,11 +1,36 @@
 //! The SQL text for the Postgres destination's copy and its bookkeeping
 //! tables. Pure functions: nothing here talks to a server.
 
+use super::checks::fnv1a;
 use crate::change::{ColumnSpec, SourceType, ValueKind};
 use crate::config::names::quote_ident;
 
 pub const PROGRESS: &str = "_slip_stream_progress";
 pub const CONFIRMED: &str = "_slip_stream_confirmed";
+
+/// `name` cut to at most `max_bytes`, at a character boundary.
+pub fn clip(name: &str, max_bytes: usize) -> &str {
+    &name[..name.floor_char_boundary(max_bytes)]
+}
+
+/// The copy's name until it is current. Postgres cuts a name longer than 63
+/// bytes without a word; this one never is, and the hash keeps the names of
+/// two copies that begin alike apart.
+pub fn hidden_name(copy: &str) -> String {
+    format!("_slip_stream_fill_{}_{:08x}", clip(copy, 36), fnv1a(copy))
+}
+
+/// The name Postgres would give the key of a table named `copy`, so that
+/// taking that name leaves nothing else to rename. A 63-byte name can end in
+/// `_pkey` itself: its key needs another name, or the rename would fail.
+pub fn pkey_name(copy: &str) -> String {
+    let name = format!("{}_pkey", clip(copy, 58));
+    if name == copy {
+        format!("{}_pkey1", clip(copy, 57))
+    } else {
+        name
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyColumn {
@@ -91,10 +116,11 @@ fn names(columns: &[CopyColumn], indices: impl Iterator<Item = usize>) -> Vec<St
     indices.map(|i| quote_ident(&columns[i].name)).collect()
 }
 
-/// One `;`-separated script: the schema (optionally), the copy, and the
-/// progress and confirmed tables.
+/// One `;`-separated script: the schema (optionally), the copy under its
+/// `hidden` name, and the progress and confirmed tables.
 pub fn create_sql(
     schema: &str,
+    hidden: &str,
     copy: &str,
     columns: &[CopyColumn],
     key: &[usize],
@@ -110,15 +136,17 @@ pub fn create_sql(
         .map(|c| format!("{} {}", quote_ident(&c.name), c.sql_type))
         .collect();
     statements.push(format!(
-        "CREATE TABLE {} ({}, PRIMARY KEY ({}))",
-        qualified(schema, copy),
+        "CREATE TABLE {} ({}, CONSTRAINT {} PRIMARY KEY ({}))",
+        qualified(schema, hidden),
         defs.join(", "),
+        quote_ident(&pkey_name(copy)),
         names(columns, key.iter().copied()).join(", ")
     ));
     statements.push(format!(
         "CREATE TABLE {s}.{PROGRESS} (version integer NOT NULL, source jsonb NOT NULL, \
          source_timeline bigint NOT NULL, slot_start pg_lsn NOT NULL, position pg_lsn, \
-         last_commit_at timestamptz)"
+         last_commit_at timestamptz, phase text NOT NULL, rows_copied bigint NOT NULL, \
+         fill_after jsonb, fill_end pg_lsn)"
     ));
     statements.push(format!(
         "CREATE TABLE {s}.{CONFIRMED} (position pg_lsn PRIMARY KEY, recorded_at timestamptz NOT NULL)"
@@ -207,13 +235,52 @@ mod tests {
     #[test]
     fn the_copy_is_created_with_its_bookkeeping() {
         assert_eq!(
-            create_sql("search", "orders", &cols(), &[0], true),
+            create_sql("search", "hidden", "orders", &cols(), &[0], true),
             "CREATE SCHEMA search; \
-             CREATE TABLE search.orders (id bigint, \"Note\" text, total numeric(10,2), PRIMARY KEY (id)); \
-             CREATE TABLE search._slip_stream_progress (version integer NOT NULL, source jsonb NOT NULL, source_timeline bigint NOT NULL, slot_start pg_lsn NOT NULL, position pg_lsn, last_commit_at timestamptz); \
+             CREATE TABLE search.hidden (id bigint, \"Note\" text, total numeric(10,2), CONSTRAINT orders_pkey PRIMARY KEY (id)); \
+             CREATE TABLE search._slip_stream_progress (version integer NOT NULL, source jsonb NOT NULL, source_timeline bigint NOT NULL, slot_start pg_lsn NOT NULL, position pg_lsn, last_commit_at timestamptz, phase text NOT NULL, rows_copied bigint NOT NULL, fill_after jsonb, fill_end pg_lsn); \
              CREATE TABLE search._slip_stream_confirmed (position pg_lsn PRIMARY KEY, recorded_at timestamptz NOT NULL)"
         );
-        assert!(!create_sql("search", "orders", &cols(), &[0], false).contains("CREATE SCHEMA"));
+        let mixed = create_sql("search", "H", "Order Lines", &cols(), &[0], false);
+        assert!(!mixed.contains("CREATE SCHEMA"));
+        assert!(mixed.contains("CREATE TABLE search.\"H\" ("), "{mixed}");
+        assert!(
+            mixed.contains("CONSTRAINT \"Order Lines_pkey\" PRIMARY KEY (id)"),
+            "{mixed}"
+        );
+    }
+
+    #[test]
+    fn the_hidden_copy_and_its_key_are_named_within_63_bytes() {
+        assert_eq!(hidden_name("orders"), "_slip_stream_fill_orders_325e96ec");
+        assert_eq!(
+            hidden_name("Order Lines"),
+            "_slip_stream_fill_Order Lines_7bf0ae0c"
+        );
+        let long = hidden_name(&"a".repeat(70));
+        assert_eq!(
+            long,
+            format!("_slip_stream_fill_{}_5904740b", "a".repeat(36))
+        );
+        assert_eq!(long.len(), 63);
+
+        // cut between characters, never inside one
+        let accented = hidden_name(&"é".repeat(30));
+        assert!(accented.len() <= 63, "{accented}");
+        let hash = accented
+            .strip_prefix(&format!("_slip_stream_fill_{}_", "é".repeat(18)))
+            .unwrap_or_else(|| panic!("{accented}"));
+        assert_eq!(hash.len(), 8);
+        assert!(hash.chars().all(|c| c.is_ascii_hexdigit()), "{hash}");
+
+        assert_eq!(pkey_name("orders"), "orders_pkey");
+        assert_eq!(pkey_name("orders_pkey"), "orders_pkey_pkey");
+        assert_eq!(pkey_name(&"a".repeat(63)), "a".repeat(58) + "_pkey");
+        // the copy's own name is taken once the copy has it
+        assert_eq!(
+            pkey_name(&("b".repeat(58) + "_pkey")),
+            "b".repeat(57) + "_pkey1"
+        );
     }
 
     #[test]

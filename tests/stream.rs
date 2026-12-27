@@ -8,9 +8,6 @@ use std::fs;
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Output;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -20,7 +17,7 @@ use slip_stream::run::run_pipeline;
 use support::copy::source_rows;
 use support::pg::PgServer;
 use support::stream::{
-    Rng, Slot, StreamFixture, confirmed_flush_lsn, replay, wait_confirmed, wait_for,
+    HeldReads, Slot, StreamFixture, Writer, confirmed_flush_lsn, replay, wait_confirmed, wait_for,
     wait_slot_inactive,
 };
 use support::*;
@@ -1110,46 +1107,11 @@ fn a_table_written_to_during_the_start_is_copied_without_gaps_or_repeats() {
                  insert into {name} select g, 'row ' || g from generate_series(1, {ROWS}) g;"
             ),
         );
-        let filled = Arc::new(AtomicBool::new(false));
-        let writer = {
-            let filled = filled.clone();
-            thread::spawn(move || {
-                let mut admin = server.admin();
-                let mut rng = Rng::new(14);
-                let mut run = |sql: String| admin.batch_execute(&sql).unwrap();
-                let mut new_id = 10_000;
-                // some changes after the fill, however quick it is
-                let mut after = 0;
-                for i in 0.. {
-                    if filled.load(Ordering::Relaxed) {
-                        after += 1;
-                    }
-                    if after > 20 && i > 100 {
-                        break;
-                    }
-                    if truncate && i == 50 {
-                        run(format!("truncate {name}"));
-                        run(format!(
-                            "insert into {name} select g, 'again ' || g from generate_series(1, 500) g"
-                        ));
-                    }
-                    let id = rng.range(1, ROWS);
-                    new_id += 1;
-                    run(match rng.below(4) {
-                        0 => format!("insert into {name} values ({new_id}, 'new {i}')"),
-                        1 => format!("update {name} set note = 'changed {i}' where id = {id}"),
-                        2 => format!("update {name} set id = {new_id} where id = {id}"),
-                        _ => format!("delete from {name} where id = {id}"),
-                    });
-                }
-                run(format!("insert into {name} values (-1, 'last')"));
-            })
-        };
+        let writer = Writer::start(server, name, ROWS, truncate);
 
         let running = f.spawn();
         wait_for(&f, is_filled, TIMEOUT);
-        filled.store(true, Ordering::Relaxed);
-        writer.join().unwrap();
+        writer.finish();
         let found = wait_for(
             &f,
             |lines| {
@@ -1190,26 +1152,16 @@ fn a_stop_during_the_fill_exits_0_and_the_next_start_resumes() {
         "create table e2e_stopped (id bigint primary key);
          insert into e2e_stopped values (1), (2), (3);",
     );
-    // holds up the fill's first read
-    let mut holder = server.admin();
-    holder
-        .batch_execute("begin; lock table e2e_stopped in access exclusive mode")
-        .unwrap();
+    let held = HeldReads::of(server, "e2e_stopped");
     let running = f.spawn();
-    let mut admin = server.admin();
-    let deadline = Instant::now() + TIMEOUT;
-    let waits = "select exists (select 1 from pg_locks where not granted and relation = 'e2e_stopped'::regclass)";
-    while !admin.query_one(waits, &[]).unwrap().get::<_, bool>(0) {
-        assert!(Instant::now() < deadline, "the fill did not read the table");
-        thread::sleep(Duration::from_millis(20));
-    }
+    held.wait_for_the_fill(TIMEOUT);
     let stderr = clean_exit(&running.stop());
     assert!(
         stderr
             .ends_with("\ninfo: stopped during the fill after 0 rows; the next start resumes it\n"),
         "{stderr}"
     );
-    holder.batch_execute("commit").unwrap();
+    held.release();
 
     wait_slot_inactive(server, "e2e_stopped");
     let running = f.spawn();
