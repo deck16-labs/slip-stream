@@ -61,7 +61,11 @@ pub fn hidden(schema: &str, copy: &str) -> String {
 /// The progress row of the copy in `schema` (database `slip_dest`), or `None`
 /// when the table is missing.
 pub fn progress(server: &PgServer, schema: &str) -> Option<Progress> {
-    let mut client = server.admin_db("slip_dest");
+    read_progress(&mut server.admin_db("slip_dest"), schema)
+}
+
+/// `progress`, on a session that is already open.
+pub fn read_progress(client: &mut postgres::Client, schema: &str) -> Option<Progress> {
     let table = format!("{schema}._slip_stream_progress");
     let exists: bool = client
         .query_one("select to_regclass($1) is not null", &[&table])

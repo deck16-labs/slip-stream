@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -228,6 +228,14 @@ impl Running {
         }
     }
 
+    /// How the process ended, if it has. Joins the output readers first, so
+    /// that the stderr a panic prints is complete.
+    pub fn exited(&mut self) -> Option<ExitStatus> {
+        let status = self.child.try_wait().unwrap()?;
+        self.join_readers();
+        Some(status)
+    }
+
     /// Kills the process with SIGKILL, as a crash would, and reaps it.
     /// Panics, showing its stderr, if it had already exited by itself.
     pub fn kill(mut self) {
@@ -264,13 +272,18 @@ impl Running {
             self.child.kill().unwrap();
         }
         let status = self.child.wait().unwrap();
-        for reader in self.readers.drain(..) {
-            reader.join().unwrap();
-        }
+        self.join_readers();
         Output {
             status,
             stdout: self.stdout.lock().unwrap().clone(),
             stderr: self.stderr.lock().unwrap().clone(),
+        }
+    }
+
+    /// Waits until the output of a process that has ended is all read.
+    fn join_readers(&mut self) {
+        for reader in self.readers.drain(..) {
+            reader.join().unwrap();
         }
     }
 }

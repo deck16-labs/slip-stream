@@ -1,14 +1,20 @@
-//! The comparison harness: tests that it tells a wrong copy from a right one.
+//! The comparison harness: runs of the real binary under a random workload, with
+//! the copy compared with its source at checkpoints; and tests of the harness
+//! itself, that it tells a wrong copy from a right one, and from a late one.
+//! Prints its seeds; `SLIP_STREAM_TEST_SEED` repeats a run.
 
 mod support;
 
 use std::collections::BTreeSet;
+use std::process::Command;
+use std::time::{Duration, Instant};
 
 use support::compare::{self, Table, compare};
 use support::copy::source_rows;
+use support::harness::{Failure, Harness, Sides, TIMEOUT};
 use support::pg::PgServer;
-use support::stream::Rng;
-use support::workload::{Batch, COLUMNS, Change, Kind, Workload};
+use support::stream::{Rng, Slot, StreamFixture};
+use support::workload::{Batch, COLUMNS, Change, Kind, MARKER_ID, Workload};
 
 fn table(columns: &[&str], rows: &[&[Option<&str>]]) -> Table {
     Table {
@@ -235,4 +241,145 @@ fn the_workloads_account_matches_the_table() {
     let after = source_rows(server, "account", "id");
     let ids: BTreeSet<i64> = after.keys().map(|id| id.parse().unwrap()).collect();
     assert_eq!(&ids, workload.ids(), "seed {seed}");
+}
+
+/// A new table `name` with its workload, slot, and harness. Bind them in this
+/// order: the harness must be dropped, and slip-stream with it, before the slot.
+fn harness(name: &str, rng: &mut Rng, seed: u64, checkpoints: usize) -> (Workload, Slot, Harness) {
+    let server = PgServer::shared();
+    let workload = Workload::half_full(rng, name, IDS);
+    server.admin().batch_execute(&workload.setup_sql()).unwrap();
+    let slot = Slot::logical(server, name);
+    let fixture = StreamFixture::postgres(server, name, name, name, name);
+    let query = format!("select {COLUMNS} from {name}");
+    let sides = Sides::new(server, &query, name, name, &["id"]);
+    let harness = Harness::new(fixture, sides, workload.marker(), seed, checkpoints);
+    (workload, slot, harness)
+}
+
+fn a_whole_copy_passes(name: &str, checkpoints: usize, transactions: usize, truncates: bool) {
+    let started = Instant::now();
+    let (mut rng, seed) = Rng::from_env();
+    let (mut workload, _slot, mut harness) = harness(name, &mut rng, seed, checkpoints);
+    let (mut changes, mut rows) = (0, 0);
+    for _ in 0..checkpoints {
+        let batch = workload.batch(&mut rng, transactions, truncates);
+        let changed: usize = batch.changes.iter().map(Vec::len).sum();
+        // one transaction alone may be rolled back, or find no rows
+        assert!(
+            changed > 0 || transactions == 1,
+            "seed {seed}: a batch changed nothing"
+        );
+        changes += changed;
+        rows += harness
+            .checkpoint(&batch.sql)
+            .unwrap_or_else(|failed| panic!("{failed}"));
+    }
+    assert!(changes > 0, "seed {seed}: the whole run changed nothing");
+    let table = source_rows(PgServer::shared(), name, "id");
+    let mut ids: BTreeSet<i64> = table.keys().map(|id| id.parse().unwrap()).collect();
+    assert!(
+        ids.remove(&MARKER_ID),
+        "seed {seed}: the marker row is gone"
+    );
+    assert_eq!(
+        &ids,
+        workload.ids(),
+        "seed {seed}: the workload's account is wrong"
+    );
+    harness.stop();
+    eprintln!(
+        "seed {seed}: {checkpoints} checkpoints, {} transactions, {changes} changes, {rows} rows compared, in {:.2?}",
+        checkpoints * transactions,
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_whole_table_copy_passes() {
+    a_whole_copy_passes("whole", 20, 30, false);
+}
+
+#[test]
+fn a_whole_table_copy_passes_with_truncates() {
+    a_whole_copy_passes("whole_truncates", 20, 30, true);
+}
+
+#[test]
+fn a_whole_table_copy_passes_after_every_transaction() {
+    a_whole_copy_passes("whole_each", 40, 1, false);
+}
+
+#[test]
+fn an_emptied_table_passes_its_checkpoint() {
+    let (mut rng, seed) = Rng::from_env();
+    let (_workload, _slot, mut harness) = harness("emptied", &mut rng, seed, 2);
+    for _ in 0..2 {
+        let rows = harness.checkpoint(&["truncate emptied".to_string()]);
+        // the marker's
+        assert_eq!(rows.unwrap_or_else(|failed| panic!("{failed}")), 1);
+    }
+    harness.stop();
+}
+
+#[test]
+fn a_held_up_copy_is_late_not_wrong() {
+    let (mut rng, seed) = Rng::from_env();
+    let (mut workload, _slot, mut harness) = harness("held", &mut rng, seed, 3);
+    let mut next = |harness: &mut Harness| {
+        let batch = workload.batch(&mut rng, 5, false);
+        harness.checkpoint(&batch.sql)
+    };
+    next(&mut harness).unwrap_or_else(|failed| panic!("{failed}"));
+
+    // readers go on, slip-stream's writes wait
+    let mut holder = PgServer::shared().admin_db("slip_dest");
+    holder
+        .batch_execute("begin; lock table held.held in share mode")
+        .unwrap();
+    harness.timeout = Duration::from_secs(1);
+    let failed = next(&mut harness).unwrap_err();
+    assert!(matches!(failed.why, Failure::Late { .. }), "{failed}");
+    let text = failed.to_string();
+    let start = format!(
+        "seed {seed}: checkpoint 2 of 3 (transactions 6 to 10): did not catch up within 1 s: it is current at "
+    );
+    assert!(text.starts_with(&start), "{text}");
+    assert!(
+        text.ends_with(&format!("\nrepeat with SLIP_STREAM_TEST_SEED={seed}")),
+        "{text}"
+    );
+
+    holder.batch_execute("rollback").unwrap();
+    harness.timeout = TIMEOUT;
+    next(&mut harness).unwrap_or_else(|failed| panic!("{failed}"));
+    harness.stop();
+}
+
+#[test]
+fn an_exit_is_reported_as_an_exit() {
+    let (mut rng, seed) = Rng::from_env();
+    let (_workload, _slot, mut harness) = harness("exited", &mut rng, seed, 2);
+    let change = ["update exited set n = n".to_string()];
+    harness
+        .checkpoint(&change)
+        .unwrap_or_else(|failed| panic!("{failed}"));
+    let pid = harness.running.as_ref().unwrap().id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-KILL", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let started = Instant::now();
+    let failed = harness.checkpoint(&change).unwrap_err();
+    assert!(matches!(failed.why, Failure::Exited(_)), "{failed}");
+    assert!(
+        failed
+            .to_string()
+            .contains("checkpoint 2 of 2 (transaction 2): slip-stream exited by itself: signal: 9"),
+        "{failed}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
 }

@@ -1,0 +1,292 @@
+//! Runs slip-stream on a source that changes, and compares the copy with the
+//! source at checkpoints: it commits a batch, waits until the copy's recorded
+//! position is past it, and compares once. It is given the SQL, the source
+//! query, and the marker, and knows nothing else of the tables.
+
+use std::fmt;
+use std::process::ExitStatus;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use slip_stream::config::names::quote_ident;
+use slip_stream::position::Position;
+
+use super::assert_no_secrets;
+use super::compare::{Differences, compare, read};
+use super::copy::{Progress, read_progress};
+use super::pg::PgServer;
+use super::stream::{Running, StreamFixture};
+use super::workload::Marker;
+
+/// The most a checkpoint waits for the copy.
+pub const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How often the copy's progress is looked at while waiting.
+const POLL: Duration = Duration::from_millis(5);
+
+/// The source query and the copy it should equal, with a session on each side.
+pub struct Sides {
+    source: postgres::Client,
+    copy: postgres::Client,
+    query: String,
+    schema: String,
+    table: String,
+    key: Vec<String>,
+}
+
+impl Sides {
+    /// `query` runs in database `slip`; the copy is `schema.table` in
+    /// `slip_dest`. The query's columns are the copy's, and `key` names those
+    /// that tell its rows apart.
+    pub fn new(server: &PgServer, query: &str, schema: &str, table: &str, key: &[&str]) -> Sides {
+        Sides {
+            source: server.pinned("slip"),
+            copy: server.pinned("slip_dest"),
+            query: query.to_string(),
+            schema: schema.to_string(),
+            table: table.to_string(),
+            key: key.iter().map(|name| name.to_string()).collect(),
+        }
+    }
+
+    /// Waits until the copy has everything committed to the source before this
+    /// call. Does not look at the rows, so a wrong copy is not taken for a
+    /// late one.
+    pub fn catch_up(
+        &mut self,
+        marker: &Marker,
+        running: &mut Running,
+        timeout: Duration,
+    ) -> Result<(), Failure> {
+        // a truncate may have removed the marker
+        self.source.batch_execute(&marker.ensure).unwrap();
+        let past: String = self
+            .source
+            .query_one("select pg_current_wal_lsn()::text", &[])
+            .unwrap()
+            .get(0);
+        let past: Position = past.parse().unwrap();
+        // everything so far is at or before `past`, so a position greater than
+        // it has all of it; without this, a quiet source may never give one
+        self.source.batch_execute(&marker.touch).unwrap();
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            let found = read_progress(&mut self.copy, &self.schema);
+            if let Some(progress) = &found
+                && progress.phase == "current"
+                && progress.position > Some(past)
+            {
+                return Ok(());
+            }
+            if let Some(status) = running.exited() {
+                return Err(Failure::Exited(status));
+            }
+            if Instant::now() >= deadline {
+                return Err(Failure::Late {
+                    past,
+                    found: found.map(Box::new),
+                    timeout,
+                });
+            }
+            thread::sleep(POLL);
+        }
+    }
+
+    /// Compares once. Gives the number of source rows, the marker's included.
+    pub fn compare(&mut self) -> Result<usize, Failure> {
+        let source = read(&mut self.source, &self.query);
+        let columns: Vec<String> = source.columns.iter().map(|c| quote_ident(c)).collect();
+        let copy = read(
+            &mut self.copy,
+            &format!(
+                "select {} from {}.{}",
+                columns.join(", "),
+                quote_ident(&self.schema),
+                quote_ident(&self.table)
+            ),
+        );
+        let key: Vec<&str> = self.key.iter().map(String::as_str).collect();
+        let differences = compare(&copy, &source, &key);
+        if differences.is_empty() {
+            Ok(source.rows.len())
+        } else {
+            Err(Failure::Differs(differences))
+        }
+    }
+}
+
+/// Why a copy did not pass.
+#[derive(Debug)]
+pub enum Failure {
+    /// The copy was not current and past `past` in time.
+    Late {
+        past: Position,
+        /// Boxed to keep the error small.
+        found: Option<Box<Progress>>,
+        timeout: Duration,
+    },
+    /// slip-stream ended by itself.
+    Exited(ExitStatus),
+    Differs(Differences),
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Failure::Late {
+                past,
+                found,
+                timeout,
+            } => {
+                write!(
+                    f,
+                    "did not catch up within {} s: it ",
+                    timeout.as_secs_f64()
+                )?;
+                match found {
+                    None => write!(f, "has no progress row")?,
+                    Some(found) => {
+                        write!(f, "is {} ", found.phase)?;
+                        match found.position {
+                            None => write!(f, "with no position")?,
+                            Some(position) => write!(f, "at {position}")?,
+                        }
+                    }
+                }
+                write!(f, ", and should be current and past {past}")
+            }
+            Failure::Exited(status) => write!(f, "slip-stream exited by itself: {status}"),
+            Failure::Differs(differences) => differences.fmt(f),
+        }
+    }
+}
+
+/// Drives slip-stream one checkpoint at a time, so that a test can act in
+/// between.
+pub struct Harness {
+    /// `None` until the first checkpoint starts it. Declared first, so that it
+    /// is killed before the fixture's folder goes.
+    pub running: Option<Running>,
+    /// `TIMEOUT`, unless a test changes it.
+    pub timeout: Duration,
+    fixture: StreamFixture,
+    sides: Sides,
+    marker: Marker,
+    seed: u64,
+    checkpoints: usize,
+    /// The checkpoints begun so far.
+    checkpoint: usize,
+    /// The transactions committed so far.
+    transactions: usize,
+}
+
+impl Harness {
+    /// `checkpoints` is how many the test will run, for messages.
+    pub fn new(
+        fixture: StreamFixture,
+        sides: Sides,
+        marker: Marker,
+        seed: u64,
+        checkpoints: usize,
+    ) -> Harness {
+        Harness {
+            running: None,
+            timeout: TIMEOUT,
+            fixture,
+            sides,
+            marker,
+            seed,
+            checkpoints,
+            checkpoint: 0,
+            transactions: 0,
+        }
+    }
+
+    /// Commits `sql`, one transaction each, waits for the copy, and compares.
+    /// When slip-stream does not run, it starts after the first half of them,
+    /// so that the first batch begins before it does and may go on during its
+    /// fill.
+    pub fn checkpoint(&mut self, sql: &[String]) -> Result<usize, FailedCheckpoint> {
+        self.checkpoint += 1;
+        let first = self.transactions + 1;
+        let (before, after) = sql.split_at(sql.len().div_ceil(2));
+        self.commit(before);
+        let fixture = &self.fixture;
+        self.running.get_or_insert_with(|| fixture.spawn());
+        self.commit(after);
+
+        let running = self.running.as_mut().unwrap();
+        self.sides
+            .catch_up(&self.marker, running, self.timeout)
+            .and_then(|()| self.sides.compare())
+            .map_err(|why| FailedCheckpoint {
+                why,
+                seed: self.seed,
+                checkpoint: self.checkpoint,
+                checkpoints: self.checkpoints,
+                first,
+                last: self.transactions,
+            })
+    }
+
+    /// A transaction that fails is a mistake in the test.
+    fn commit(&mut self, sql: &[String]) {
+        for sql in sql {
+            self.transactions += 1;
+            if let Err(error) = self.sides.source.batch_execute(sql) {
+                panic!(
+                    "seed {}: transaction {} failed: {error}",
+                    self.seed, self.transactions
+                );
+            }
+        }
+    }
+
+    /// Stops slip-stream. Panics unless it exits with 0, no `error:`, and no
+    /// secret.
+    pub fn stop(self) {
+        let running = self.running.expect("a checkpoint starts slip-stream");
+        let out = running.stop();
+        assert_no_secrets(&out);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.code() == Some(0) && !stderr.contains("error:"),
+            "seed {}: slip-stream did not stop cleanly: {}; stderr:\n{stderr}",
+            self.seed,
+            out.status
+        );
+    }
+}
+
+/// Which checkpoint failed, and why.
+#[derive(Debug)]
+pub struct FailedCheckpoint {
+    pub why: Failure,
+    seed: u64,
+    checkpoint: usize,
+    checkpoints: usize,
+    /// The batch's first and last transaction, counted from the run's start.
+    first: usize,
+    last: usize,
+}
+
+impl fmt::Display for FailedCheckpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let FailedCheckpoint {
+            why,
+            seed,
+            checkpoint,
+            checkpoints,
+            first,
+            last,
+        } = self;
+        write!(f, "seed {seed}: checkpoint {checkpoint} of {checkpoints} ")?;
+        if first == last {
+            write!(f, "(transaction {first})")?;
+        } else {
+            write!(f, "(transactions {first} to {last})")?;
+        }
+        write!(f, ": {why}\nrepeat with SLIP_STREAM_TEST_SEED={seed}")
+    }
+}

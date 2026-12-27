@@ -3,6 +3,7 @@
 pub mod cases;
 pub mod compare;
 pub mod copy;
+pub mod harness;
 pub mod pg;
 pub mod stream;
 pub mod workload;
