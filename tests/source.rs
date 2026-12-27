@@ -720,7 +720,7 @@ async fn the_fill_reports_the_slots_room_and_warns_as_it_shrinks() {
         assert_eq!(
             begun.warnings,
             [
-                "idle_replication_slot_timeout is 1d on the source, and nothing reads replication slot fill_room until slip-stream has copied the table (its row count is unknown). If the copy takes longer than that, a checkpoint invalidates the slot and the copy must start over. Turn the timeout off, or raise it above how long the copy will take:\n  ALTER SYSTEM SET idle_replication_slot_timeout = 0;\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings. slip-stream keeps going and needs no restart."
+                "idle_replication_slot_timeout is 1d on the source, and nothing reads replication slot fill_room until slip-stream has copied the table (its row count is unknown). If the slot goes unread for longer than that, counted from when it was made or last read, a checkpoint invalidates it and the copy must start over. Turn the timeout off, or raise it to cover the copy too:\n  ALTER SYSTEM SET idle_replication_slot_timeout = 0;\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings. slip-stream keeps going and needs no restart."
             ]
         );
     } else {

@@ -54,6 +54,15 @@ privilege on the tables in it. Owning it is simpler.
 The copy takes the source table's name, without the source's schema. With
 `schema = "search"`, the source table `public.orders` becomes `search.orders`.
 
+`search.orders` does not exist until the copy is current. On its first start,
+slip-stream copies the table's rows into a hidden table in the same schema,
+whose name starts with `_slip_stream_fill_`, and applies the changes made in
+the meantime. Then it gives the table its real name, in the commit that brings
+it up to date. So readers never see part of a copy. Until then a query on
+`search.orders` fails, because there is no such table. The hidden table is
+slip-stream's own: do not read it, change it, or build anything on it. Step 7
+shows how far the copy has got.
+
 Give readers `USAGE` on the schema and `SELECT` on the tables in it:
 
 ```sql
@@ -61,9 +70,13 @@ GRANT USAGE ON SCHEMA search TO reader;
 GRANT SELECT ON ALL TABLES IN SCHEMA search TO reader;
 ```
 
-`GRANT ... ON ALL TABLES` covers only tables that exist now. Cover the ones
-slip-stream creates later (from slice 1.6) with a default privilege for the
-role that will create them:
+`GRANT ... ON ALL TABLES` covers only tables that exist now. A grant on the
+hidden table stays when the table gets its real name, so you can run it as soon
+as slip-stream has made its tables. A `GRANT` that names `search.orders` fails
+until the copy has that name.
+
+Cover the tables slip-stream creates later, such as a new copy after starting
+over, with a default privilege for the role that will create them:
 
 ```sql
 ALTER DEFAULT PRIVILEGES FOR ROLE slip_stream IN SCHEMA search
@@ -76,10 +89,10 @@ exists only after slip-stream has started once. Run these grants then.
 
 ## 4. Add indexes to the copy
 
-slip-stream creates the copy with its primary key and nothing else. Readers
-may add indexes. Only the table's owner, or a member of the owner's role, can
-create one. The owner is `slip_stream`, so either connect as `slip_stream`, or
-make a role a member of it:
+slip-stream creates the copy with its primary key and nothing else. Readers may
+add indexes, once the copy has its real name. Only the table's owner, or a
+member of the owner's role, can create one. The owner is `slip_stream`, so
+either connect as `slip_stream`, or make a role a member of it:
 
 ```sql
 GRANT slip_stream TO indexer;
@@ -94,7 +107,7 @@ A member uses the role's rights directly, unless the member role was created
 a member gets `must be owner of table orders`.
 
 Build indexes with `CONCURRENTLY`. A plain `CREATE INDEX` blocks slip-stream's
-writes to the copy until the build ends.
+writes to the copy until the build ends, which on a big table takes long.
 
 ```sql
 CREATE INDEX CONCURRENTLY orders_ref_idx ON search.orders (ref);
@@ -105,13 +118,18 @@ over (below) drops them along with the table.
 
 ## 5. Create views in your own schema
 
-Readers may create views over the copy. Create them in a schema of your own,
-not in `search`. A view left in slip-stream's schema counts as an object
-slip-stream did not create, and after starting over the schema would be
-refused.
+Readers may create views over the copy, once it has its real name. Create them
+in a schema of your own, not in `search`. A view left in slip-stream's schema
+counts as an object slip-stream did not create, and after starting over the
+schema would be refused.
 
 ```sql
 CREATE SCHEMA reporting AUTHORIZATION reader;
+```
+
+Then, connected as `reader`, so that `reader` owns the view:
+
+```sql
 CREATE VIEW reporting.recent_orders AS
     SELECT id, ref FROM search.orders WHERE note IS NOT NULL;
 ```
@@ -131,7 +149,25 @@ Any of these can make slip-stream's writes fail, or make the copy wrong:
 
 Add indexes (step 4) and views (step 5) only.
 
-## 7. Check how fresh the copy is
+## 7. Check how far and how fresh the copy is
+
+While the first copy runs, see how far it has got:
+
+```sql
+SELECT phase, rows_copied FROM search._slip_stream_progress;
+```
+
+`phase` is one of these:
+
+- `filling`: the table's rows are being copied. `rows_copied` says how many
+  are, and grows about once a second.
+- `catching up`: every row is copied, and the changes made in the meantime are
+  being applied.
+- `current`: the copy has its real name and follows the source.
+
+If slip-stream stops in the first two, its next start resumes where it was.
+
+Once the copy is current, see how fresh it is:
 
 ```sql
 SELECT last_commit_at FROM search._slip_stream_progress;
@@ -141,7 +177,8 @@ SELECT last_commit_at FROM search._slip_stream_progress;
 transaction slip-stream applied. It is null before the first one. A quiet
 table leaves it unchanged, so an old value means no changes arrived, not that
 slip-stream is behind. The table's other columns are slip-stream's own
-bookkeeping. `_slip_stream_confirmed` is too. Leave both alone.
+bookkeeping. `_slip_stream_confirmed` is too. Read them if you like, but never
+change them.
 
 ## 8. Long queries delay a source `TRUNCATE`
 
@@ -198,15 +235,25 @@ copy would collide with slip-stream's own tables.
 ## Starting over
 
 Some mistakes cannot be repaired in place: the source failed over or was
-restored, the slot was replaced, the copy was dropped, or the copy's columns
-no longer match the source. The startup message says so. To start over:
+restored, the slot was replaced or invalidated, the copy was dropped, the
+copy's columns no longer match the source, or the copy was made by an earlier
+slip-stream that did not copy the rows the table already held. The error
+message says so. To start over:
 
 1. Stop slip-stream, and drop your views on the copy (step 5).
 2. In the destination, as `slip_stream` (the tables' owner) or a member of
-   it, drop the copy and slip-stream's two tables:
+   it, drop the copy, under its real name and its hidden one, and
+   slip-stream's two tables:
 
    ```sql
-   DROP TABLE IF EXISTS search.orders, search._slip_stream_progress, search._slip_stream_confirmed;
+   DROP TABLE IF EXISTS search.orders, search._slip_stream_fill_orders_325e96ec, search._slip_stream_progress, search._slip_stream_confirmed;
+   ```
+
+   The end of the hidden name depends on the table's name. This lists the
+   tables in the schema, with yours if it is there:
+
+   ```sql
+   SELECT tablename FROM pg_tables WHERE schemaname = 'search';
    ```
 
 3. On the source, drop the slot and create it again:
@@ -216,11 +263,16 @@ no longer match the source. The startup message says so. To start over:
    SELECT pg_create_logical_replication_slot('slip_stream_app', 'pgoutput');
    ```
 
-The slot has to be replaced. Its backlog would otherwise replay the changes
-that caused the problem. Until slice 1.4, the new copy holds only the rows
-changed after the new slot was made.
+4. Start slip-stream. It copies the whole table again. Readers have no
+   `search.orders` until the new copy is current. Then run step 3's grants
+   again unless a default privilege covers them, and create your indexes and
+   views again.
 
-The error message prints this SQL with your names filled in. Use that text.
+The slot has to be replaced. Its backlog would otherwise replay the changes
+that caused the problem.
+
+Most of these error messages print this SQL with your names filled in. Use that
+text when you have it.
 
 ## Retiring a pipeline
 

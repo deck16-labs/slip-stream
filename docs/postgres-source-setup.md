@@ -1,10 +1,10 @@
 # Setting up a Postgres source
 
-slip-stream reads changes from Postgres through logical replication. It never
-creates or changes anything on the source: no tables, publications, slots, or
-settings. Whoever owns the database does the setup below, once, and slip-stream
-checks it at startup and refuses to run on a mistake, with a message saying
-what to fix.
+slip-stream copies the rows a table already holds, then follows its changes
+through logical replication. It never creates or changes anything on the
+source: no tables, publications, slots, or settings. Whoever owns the database
+does the setup below, once, and slip-stream checks it at startup and refuses to
+run on a mistake, with a message saying what to fix.
 
 Do the steps in this order. The slot comes last, and the order matters (see
 step 6).
@@ -39,18 +39,31 @@ CREATE ROLE replicator WITH LOGIN REPLICATION PASSWORD '<password>';
 ```
 
 Grant it `SELECT` on the table, and `USAGE` on the table's schema if it is not
-`public`. slip-stream does not read rows yet, but the initial snapshot in
-slice 1.4 will:
+`public`. slip-stream needs both to copy the rows the table already holds, and
+checks them at startup:
 
 ```sql
 GRANT USAGE ON SCHEMA public TO replicator;
 GRANT SELECT ON TABLE public.orders TO replicator;
 ```
 
+If the table has row-level security, its policies could hide rows from the
+copy, so slip-stream refuses to start when they apply to its role. They do not
+apply to a superuser or to a role with `BYPASSRLS`. They do not apply to the
+table's owner either, unless the table is set to `FORCE ROW LEVEL SECURITY`. To
+let the role bypass them, run this as a superuser:
+
+```sql
+ALTER ROLE replicator BYPASSRLS;
+```
+
+The role then bypasses the policies of every table it can read, not only this
+one.
+
 `REPLICATION` is a highly privileged attribute. Use it only on the role
 slip-stream uses. Managed providers have their own equivalent (a role
-membership, for example) instead of the attribute. Slice 4.10 will cover
-them.
+membership, for example) instead of the attribute, and may have one for
+`BYPASSRLS` too. Slice 4.10 will cover them.
 
 Your `pg_hba.conf` must also let this role connect to the database from the
 machine slip-stream runs on. One line for the database is enough, for
@@ -149,6 +162,10 @@ SELECT pg_create_logical_replication_slot('slip_stream_app', 'pgoutput');
 Use `pgoutput`. Slot names are lowercase letters, digits, and underscores, up
 to 63 bytes.
 
+The table can already hold rows, and can be written to all the while. On its
+first start, slip-stream copies the rows, then applies the changes the slot
+has kept since it was made.
+
 A slot holds history from the moment it is created, and only from then. That
 is why it comes last:
 
@@ -167,8 +184,9 @@ SELECT pg_drop_replication_slot('slip_stream_app');
 SELECT pg_create_logical_replication_slot('slip_stream_app', 'pgoutput');
 ```
 
-Then start with a new output file. A file written from the old slot does not
-match the new one.
+Then start with a new output file, or start a Postgres copy over (see
+"Starting over" in `docs/postgres-destination-setup.md`). What was written from
+the old slot does not match the new one.
 
 A slot keeps WAL until slip-stream confirms it. If slip-stream is stopped for
 a long time, the WAL piles up on the source's disk (see steps 7 and 8).
@@ -192,9 +210,47 @@ applies it at each checkpoint, to the WAL files kept in `pg_wal`. A slot whose
 `restart_lsn` has fallen more than that far behind the current WAL position by
 then may lose WAL it still needs. When that happens the slot's `wal_status`
 becomes `lost` and the slot cannot be used again. slip-stream then refuses to
-start, because the changes since are lost. The fix is a new slot (step 6) and
-a new output file. Pick a size you can afford on the disk, and long enough to
-cover the longest time slip-stream might be stopped.
+start, because the changes since are lost. The fix is a new slot (step 6), and
+a new output file or a Postgres copy started over. Pick a size you can afford
+on the disk, and long enough to cover the longest time slip-stream might be
+stopped.
+
+### While the first copy runs
+
+slip-stream confirms nothing to the slot while it copies the table's rows. So
+the slot keeps all the WAL written since it was made, by every table on the
+server, until the copy is done and slip-stream has caught up on the changes.
+The cap has to cover that whole time, or Postgres invalidates the slot and the
+copy must start over. Create the slot shortly before you start slip-stream.
+
+You do not have to guess the size. While it copies and catches up, slip-stream
+logs every 10 seconds how much WAL the slot holds, and with a cap how much more
+it can hold. It warns when less than a quarter of the room is left, and again
+below a tenth, with the SQL to raise the cap to a size it suggests. Raising it
+takes a reload, and slip-stream keeps going.
+
+### `idle_replication_slot_timeout`
+
+Postgres 18 and later can also invalidate a slot for being idle. Check the
+setting on those versions:
+
+```sql
+SHOW idle_replication_slot_timeout;
+```
+
+`0`, the default, means never. A value without a unit is in seconds. Any other
+setting is a risk to the first copy: nothing reads the slot until the rows are
+copied, and Postgres counts the idle time from when the slot was made or last
+read. The first checkpoint after the timeout invalidates the slot. Turn the
+timeout off, or raise it to cover the copy too:
+
+```sql
+ALTER SYSTEM SET idle_replication_slot_timeout = 0;
+SELECT pg_reload_conf();
+```
+
+slip-stream warns about it when the copy starts. Later, the timeout also limits
+how long slip-stream can be stopped.
 
 ## 8. See how much WAL a slot is holding
 
@@ -212,8 +268,9 @@ WHERE slot_name = 'slip_stream_app';
   position: about how much WAL the slot is keeping, as a readable size such as
   `120 MB`.
 - `wal_status` is `reserved` or `extended` while the WAL is kept, `unreserved`
-  when some of it is about to be removed, and `lost` when the slot is no
-  longer usable.
+  when some of it is to be removed at the next checkpoint, and `lost` when the
+  slot is no longer usable. An `unreserved` slot can still be saved by raising
+  the cap before that checkpoint.
 - `safe_wal_size` is how many more bytes can be written before the slot is in
   danger of `lost`. It is null when `max_slot_wal_keep_size` is `-1`, and for
   lost slots.
@@ -222,6 +279,47 @@ Watch `held` and `wal_status` on any slot that is stopped.
 
 On a standby, `pg_current_wal_lsn()` fails because the server is in recovery.
 Use `pg_last_wal_replay_lsn()` in its place there.
+
+## Running from a standby
+
+On Postgres 16 and later, the source can be a physical standby. That keeps the
+first copy's reads, and the decoding of changes, off the primary. In the
+config, `host` and `port` are then the standby's.
+
+Do steps 2 to 5 on the primary. The standby gets the role, the grants, the key,
+and the publication from there. These belong on the standby:
+
+- **`wal_level = logical`** (step 1), on the primary and on the standby.
+- **`pg_hba.conf`** (step 2), which each server has for itself.
+- **`hot_standby_feedback = on`**, and a physical slot on the primary that the
+  standby streams through (`primary_slot_name`). Without both, the primary can
+  remove catalog rows the logical slot still needs, and Postgres then
+  invalidates the slot. Set them before you make the logical slot. Each takes a
+  reload.
+- **The logical slot** (step 6). Making it waits until the primary has logged
+  its running transactions, which can take a while when the primary is quiet.
+  To speed it up, run this on the primary while the slot is being made:
+
+  ```sql
+  SELECT pg_log_standby_snapshot();
+  ```
+
+- **The limits on the slot** (step 7), and the query in step 8.
+
+A standby cancels queries that hold up its replay of the primary's WAL for
+longer than `max_standby_streaming_delay`, 30 seconds by default. The copy
+reads in short queries, and tries a cancelled one again, up to five times in
+all. If the standby still cancels it, slip-stream stops, and the next start
+resumes the copy.
+
+`hot_standby_feedback` prevents the conflicts that come from the primary
+removing old rows. The primary keeps those rows longer, so its tables can grow.
+It does not prevent conflicts over locks, such as the one an `ALTER TABLE` on
+the primary takes. For those, raise `max_standby_streaming_delay` on the
+standby, which takes a reload.
+
+If the standby is promoted, slip-stream does not resume from it. The startup
+message gives the steps to start over.
 
 ## The config
 
@@ -261,8 +359,14 @@ To write to a Postgres destination instead of a file, see
 matched exactly, with no case folding or quoting. Publication and slot names
 are lowercase letters, digits, and underscores.
 
+The first start copies the rows the table holds, then streams its changes. A
+file gets the copied rows first, and then the changes made since the slot was
+made, some of which are in the copied rows already. Replaying the whole file in
+order gives the table.
+
 Stop slip-stream with SIGTERM or Ctrl-C. It flushes the file and exits with
-code 0. Starting it again resumes from where the file ends.
+code 0. Starting it again resumes from where the file ends, also in the middle
+of the first copy.
 
 ### TLS
 

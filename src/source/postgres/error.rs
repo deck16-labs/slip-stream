@@ -96,7 +96,7 @@ impl fmt::Display for StreamError {
             ),
             StreamError::RecoveryConflicts { at, tries } => write!(
                 f,
-                "the standby {at} cancelled a read of the table {tries} times in a row, because the read held up WAL replay. On the standby, let it hold replay back for queries:\n  ALTER SYSTEM SET hot_standby_feedback = on;\n  SELECT pg_reload_conf();\n  or let replay wait longer before it cancels them:\n  ALTER SYSTEM SET max_standby_streaming_delay = '5min';\n  SELECT pg_reload_conf();\n  Managed Postgres services set these in their parameter settings. The next start resumes the copy."
+                "the standby {at} cancelled a read of the table {tries} times in a row, because the read held up WAL replay. On the standby, have the primary keep the rows that queries there still need:\n  ALTER SYSTEM SET hot_standby_feedback = on;\n  SELECT pg_reload_conf();\n  or, if that is on already or a lock on the table is the cause, let replay wait longer before it cancels them:\n  ALTER SYSTEM SET max_standby_streaming_delay = '5min';\n  SELECT pg_reload_conf();\n  Managed Postgres services set these in their parameter settings. The next start resumes the copy."
             ),
             StreamError::SlotMoved { slot, startup, now } => write!(
                 f,
@@ -273,7 +273,7 @@ mod tests {
         };
         assert_eq!(
             error.to_string(),
-            "the standby rep@standby:5432/app cancelled a read of the table 5 times in a row, because the read held up WAL replay. On the standby, let it hold replay back for queries:\n  ALTER SYSTEM SET hot_standby_feedback = on;\n  SELECT pg_reload_conf();\n  or let replay wait longer before it cancels them:\n  ALTER SYSTEM SET max_standby_streaming_delay = '5min';\n  SELECT pg_reload_conf();\n  Managed Postgres services set these in their parameter settings. The next start resumes the copy."
+            "the standby rep@standby:5432/app cancelled a read of the table 5 times in a row, because the read held up WAL replay. On the standby, have the primary keep the rows that queries there still need:\n  ALTER SYSTEM SET hot_standby_feedback = on;\n  SELECT pg_reload_conf();\n  or, if that is on already or a lock on the table is the cause, let replay wait longer before it cancels them:\n  ALTER SYSTEM SET max_standby_streaming_delay = '5min';\n  SELECT pg_reload_conf();\n  Managed Postgres services set these in their parameter settings. The next start resumes the copy."
         );
     }
 }

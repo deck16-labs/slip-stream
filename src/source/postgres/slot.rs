@@ -185,7 +185,7 @@ pub fn idle_timeout_warning(slot: &str, timeout: &str, estimate: Option<u64>) ->
         None => "its row count is unknown".to_string(),
     };
     format!(
-        "idle_replication_slot_timeout is {timeout} on the source, and nothing reads replication slot {slot} until slip-stream has copied the table ({rows}). If the copy takes longer than that, a checkpoint invalidates the slot and the copy must start over. Turn the timeout off, or raise it above how long the copy will take:\n  ALTER SYSTEM SET idle_replication_slot_timeout = 0;\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings. slip-stream keeps going and needs no restart."
+        "idle_replication_slot_timeout is {timeout} on the source, and nothing reads replication slot {slot} until slip-stream has copied the table ({rows}). If the slot goes unread for longer than that, counted from when it was made or last read, a checkpoint invalidates it and the copy must start over. Turn the timeout off, or raise it to cover the copy too:\n  ALTER SYSTEM SET idle_replication_slot_timeout = 0;\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings. slip-stream keeps going and needs no restart."
     )
 }
 
@@ -384,7 +384,7 @@ mod tests {
             )
         );
 
-        let w2_tail = ". If the copy takes longer than that, a checkpoint invalidates the slot and the copy must start over. Turn the timeout off, or raise it above how long the copy will take:\n  ALTER SYSTEM SET idle_replication_slot_timeout = 0;\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings. slip-stream keeps going and needs no restart.";
+        let w2_tail = ". If the slot goes unread for longer than that, counted from when it was made or last read, a checkpoint invalidates it and the copy must start over. Turn the timeout off, or raise it to cover the copy too:\n  ALTER SYSTEM SET idle_replication_slot_timeout = 0;\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings. slip-stream keeps going and needs no restart.";
         assert_eq!(
             idle_timeout_warning("slip_stream_app", "1d", Some(2000)),
             format!(
