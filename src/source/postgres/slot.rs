@@ -35,7 +35,8 @@ pub struct SlotState {
     pub wal_status: Option<String>,
     pub safe_wal_size: Option<i64>,
     pub held: Option<u64>,
-    /// invalidation_reason (17+), or "rows_removed" when `conflicting` (16).
+    /// invalidation_reason (17+), or "rows_removed" when `conflicting` with
+    /// its WAL still there (16).
     pub reason: Option<String>,
     /// max_slot_wal_keep_size in MB; -1 is no limit.
     pub limit_mb: i64,

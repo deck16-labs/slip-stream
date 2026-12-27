@@ -108,10 +108,12 @@ fn last_record_end(insert: Position, page_size: u64, segment_size: u64) -> Posit
 /// it was invalidated, `max_slot_wal_keep_size` in MB, and the idle-slot
 /// timeout when set. `$1` is the slot's name.
 fn slot_state_sql(version_num: u32) -> String {
-    // `conflicting` exists from 16; 17 adds `invalidation_reason`
+    // `conflicting` exists from 16; 17 adds `invalidation_reason`. On 16
+    // `conflicting` is true for every invalidated slot, but only one that
+    // lost its WAL has no `restart_lsn`.
     let reason = match version_num {
         170000.. => "s.invalidation_reason",
-        160000.. => "case when s.conflicting then 'rows_removed' end",
+        160000.. => "case when s.conflicting and s.restart_lsn is not null then 'rows_removed' end",
         _ => "null::text",
     };
     let idle = match version_num {
@@ -458,6 +460,8 @@ mod tests {
         assert_eq!(reason_and_idle(140000), (None, false));
         assert_eq!(reason_and_idle(159999), (None, false));
         assert_eq!(reason_and_idle(160000), (Some("s.conflicting"), false));
+        // on 16 a slot that lost its WAL is `conflicting` too
+        assert!(slot_state_sql(160000).contains("s.conflicting and s.restart_lsn is not null"));
         assert_eq!(
             reason_and_idle(170000),
             (Some("s.invalidation_reason"), false)
