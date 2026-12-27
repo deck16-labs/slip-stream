@@ -13,12 +13,12 @@ use tokio_postgres::{Client, Statement};
 
 use apply::reduce;
 use checks::{
-    DestError, SlotCheck, SlotFault, StartOver, batch_difference, check_slot, check_version,
-    first_difference, lock_key, startup_hints,
+    DestError, SlotCheck, SlotFault, StartOver, check_slot, check_version, first_difference,
+    lock_key,
 };
 use connect::open_client;
 
-use crate::change::{ChangeBatch, SourceType};
+use crate::change::ChangeBatch;
 use crate::config::names::quote_ident;
 use crate::config::{PostgresDestConfig, TableName};
 use crate::dest::Destination;
@@ -77,11 +77,7 @@ pub struct PostgresDest {
 /// What opening learned and the writes keep: the copy's columns and key, the
 /// prepared statements, and where the copy stands.
 struct Write {
-    table: String,
-    start_over: StartOver,
     columns: Vec<CopyColumn>,
-    /// Each column's Postgres source type, as the startup columns gave it.
-    hints: Vec<Option<SourceType>>,
     key: Vec<String>,
     /// The key as indices into `columns`, in key order.
     key_columns: Vec<usize>,
@@ -840,22 +836,9 @@ impl PostgresDest {
     }
 
     /// Writes the last change per key of `batch`, in a transaction the next
-    /// flush commits; D18 when its columns are not the copy's.
+    /// flush commits. Its columns are the copy's: the source stops a run
+    /// whose columns change.
     async fn apply(&mut self, batch: &ChangeBatch, during: &'static str) -> Result<(), DestError> {
-        let write = self.write_mut();
-        // the copy's key on both sides: the source stops key changes itself
-        if let Some(difference) = batch_difference(
-            &write.columns,
-            &write.hints,
-            &write.key,
-            &batch.column_specs(),
-        ) {
-            return Err(DestError::ColumnsChanged {
-                table: write.table.clone(),
-                difference,
-                start_over: Box::new(write.start_over.clone()),
-            });
-        }
         self.begin(during).await?;
         let reduced = reduce(batch);
         let write = self.write_mut();
@@ -981,10 +964,7 @@ impl Destination for PostgresDest {
         let target = self.table_in(phase).to_string();
         let (upsert, delete) = self.prepare(&target, &columns, &shape.key).await?;
         self.write = Some(Write {
-            table: shape.table.to_string(),
-            start_over,
             columns,
-            hints: startup_hints(&shape.columns),
             key,
             key_columns: shape.key.clone(),
             target,

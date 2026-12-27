@@ -161,8 +161,8 @@ impl PostgresSource {
             client,
             reader,
             identity,
+            mapper: ChangeMapper::new(vec![(table.clone(), shape.clone())], config.slot.clone()),
             shape,
-            mapper: ChangeMapper::new(table.clone()),
             table,
             endpoint: at,
             server_version,
@@ -200,7 +200,7 @@ impl PostgresSource {
     }
 
     /// The next rows of the table in key order after `after`, or from the
-    /// start, as one batch of upserts; `None` when there are no more.
+    /// start, as one batch of inserts; `None` when there are no more.
     pub async fn read_rows(
         &mut self,
         after: Option<&RowKey>,

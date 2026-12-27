@@ -236,7 +236,7 @@ impl Reader {
     }
 
     /// The next rows in key order after `after`, or from the start, at most
-    /// `limit` of them, as one batch of upserts in the shape's columns.
+    /// `limit` of them, as one batch of inserts in the shape's columns.
     /// `None` when there are no more. A read that a standby's replay cancels
     /// is tried again, up to five tries in all (S22). An error of class 22 (data exception)
     /// means the server refused a key value as the key's type, and its
@@ -295,7 +295,7 @@ impl Reader {
                 );
             }
             let values = row_values(shape, &texts).map_err(|reason| self.failed(reason))?;
-            builder.push(Op::Upsert, &values);
+            builder.push(Op::Insert, &values);
         }
         Ok((!builder.is_empty()).then(|| builder.finish(&shape.table)))
     }

@@ -3,8 +3,7 @@
 
 use std::fmt;
 
-use super::sql::{CONFIRMED, CopyColumn, PROGRESS, copy_columns, postgres_hint};
-use crate::change::{ColumnSpec, SourceType};
+use super::sql::{CONFIRMED, CopyColumn, PROGRESS};
 use crate::config::names::quote_ident;
 use crate::pg::{Endpoint, ServerInstance};
 use crate::position::Position;
@@ -120,11 +119,6 @@ pub enum DestError {
     CopyDiffers {
         /// Which of the copy's two names it has, as `CopyMissing` words it.
         copy: String,
-        table: String,
-        difference: String,
-        start_over: Box<StartOver>,
-    },
-    ColumnsChanged {
         table: String,
         difference: String,
         start_over: Box<StartOver>,
@@ -290,14 +284,6 @@ impl fmt::Display for DestError {
                 f,
                 "{copy} does not match the source table {table}: {difference}.{start_over}"
             ),
-            DestError::ColumnsChanged {
-                table,
-                difference,
-                start_over,
-            } => write!(
-                f,
-                "the source table {table} changed while slip-stream was running: {difference}. slip-stream follows column changes from slice 4.7.{start_over}"
-            ),
             DestError::ProgressUnreadable { detail, start_over } => write!(
                 f,
                 "{}.{PROGRESS} does not hold the one row slip-stream wrote: {detail}.{start_over}",
@@ -442,44 +428,6 @@ pub fn first_difference(
     None
 }
 
-/// Each column's Postgres source type as the startup columns gave it, which
-/// `batch_difference` holds later batches to.
-pub fn startup_hints(columns: &[ColumnSpec]) -> Vec<Option<SourceType>> {
-    columns.iter().map(|c| postgres_hint(c).cloned()).collect()
-}
-
-/// D18: the first way a batch's columns differ from the copy's. Besides
-/// names and the copy's types, a column must keep the Postgres source type
-/// the startup columns gave it (`hints`). The source drops a column's type
-/// once the column no longer matches the startup catalog, so a column
-/// without it was retyped, even to a type the copy would hold the same way
-/// (`text` to `varchar(10)`, or one enum to another).
-pub fn batch_difference(
-    copy: &[CopyColumn],
-    hints: &[Option<SourceType>],
-    key: &[String],
-    batch: &[ColumnSpec],
-) -> Option<String> {
-    let source = copy_columns(batch);
-    for (i, (c, s)) in copy.iter().zip(&source).enumerate() {
-        if c.name != s.name {
-            break;
-        }
-        if let Some(Some(hint)) = hints.get(i)
-            && postgres_hint(&batch[i]) != Some(hint)
-        {
-            return Some(format!(
-                "column {} is {} in the copy but no longer {} in the source",
-                c.name, c.sql_type, hint.name
-            ));
-        }
-        if c.sql_type != s.sql_type {
-            break;
-        }
-    }
-    first_difference(copy, key, &source, key)
-}
-
 /// The 32-bit FNV-1a hash of `text`.
 pub fn fnv1a(text: &str) -> u32 {
     text.bytes().fold(0x811C_9DC5, |h, b| {
@@ -496,7 +444,6 @@ pub fn lock_key(schema: &str) -> (i32, i32) {
 mod tests {
     use super::super::sql::CopyColumn;
     use super::*;
-    use crate::change::ValueKind;
     use crate::pg::{Endpoint, ServerInstance};
     use crate::position::Position;
 
@@ -715,17 +662,6 @@ mod tests {
             )
         );
         assert_eq!(
-            DestError::ColumnsChanged {
-                table: s("public.orders"),
-                difference: s("the source has column x, which the copy does not"),
-                start_over: start_over().into()
-            }
-            .to_string(),
-            format!(
-                "the source table public.orders changed while slip-stream was running: the source has column x, which the copy does not. slip-stream follows column changes from slice 4.7.{DROP}"
-            )
-        );
-        assert_eq!(
             DestError::ProgressUnreadable {
                 detail: s("it has 2 rows"),
                 start_over: start_over().into()
@@ -911,91 +847,6 @@ mod tests {
             )
             .as_deref(),
             Some("the copy's primary key is (id, a) but the source's key is (id)")
-        );
-    }
-
-    fn spec(name: &str, kind: ValueKind, hint: Option<(&str, &str, bool)>) -> ColumnSpec {
-        ColumnSpec {
-            name: name.into(),
-            kind,
-            source_type: hint.map(|(system, name, builtin)| SourceType {
-                system: system.into(),
-                name: name.into(),
-                builtin,
-            }),
-        }
-    }
-
-    #[test]
-    fn a_batch_column_that_lost_its_startup_type_was_retyped() {
-        let pg = |name, kind, ty| spec(name, kind, Some(("postgres", ty, true)));
-        let startup = [
-            pg("id", ValueKind::Int64, "bigint"),
-            pg("note", ValueKind::Text, "text"),
-            spec("mood", ValueKind::Text, Some(("postgres", "mood", false))),
-            pg("amount", ValueKind::Text, "numeric(10,2)"),
-        ];
-        let copy = copy_columns(&startup);
-        let hints = startup_hints(&startup);
-        let key = keys(&["id"]);
-        let diff = |batch: &[ColumnSpec]| batch_difference(&copy, &hints, &key, batch);
-        let with = |i: usize, column: ColumnSpec| {
-            let mut batch = startup.to_vec();
-            batch[i] = column;
-            batch
-        };
-
-        assert_eq!(diff(&startup), None);
-        // varchar(10), or text with a USING rewrite the source cannot tell apart
-        assert_eq!(
-            diff(&with(1, spec("note", ValueKind::Text, None))).as_deref(),
-            Some("column note is text in the copy but no longer text in the source")
-        );
-        assert_eq!(
-            diff(&with(2, spec("mood", ValueKind::Text, None))).as_deref(),
-            Some("column mood is text in the copy but no longer mood in the source")
-        );
-        // the batch's own type would be text, which is not what changed
-        assert_eq!(
-            diff(&with(3, spec("amount", ValueKind::Text, None))).as_deref(),
-            Some(
-                "column amount is numeric(10,2) in the copy but no longer numeric(10,2) in the source"
-            )
-        );
-        assert_eq!(
-            diff(&with(1, spec("note", ValueKind::Int32, None))).as_deref(),
-            Some("column note is text in the copy but no longer text in the source")
-        );
-        // names and added columns are told as before
-        assert_eq!(
-            diff(&with(1, spec("memo", ValueKind::Text, None))).as_deref(),
-            Some("column 2 is note in the copy but memo in the source")
-        );
-        let mut wider = startup.to_vec();
-        wider.push(spec("extra", ValueKind::Int32, None));
-        assert_eq!(
-            diff(&wider).as_deref(),
-            Some("the source has column extra, which the copy does not")
-        );
-
-        // a hint from another system means nothing here, and its absence neither
-        let other = [
-            spec("id", ValueKind::Int64, Some(("other", "long", true))),
-            spec("note", ValueKind::Text, None),
-        ];
-        let (copy, hints) = (copy_columns(&other), startup_hints(&other));
-        let plain = [
-            spec("id", ValueKind::Int64, None),
-            spec("note", ValueKind::Text, None),
-        ];
-        assert_eq!(batch_difference(&copy, &hints, &key, &plain), None);
-        let retyped = [
-            spec("id", ValueKind::Int64, None),
-            spec("note", ValueKind::Int32, None),
-        ];
-        assert_eq!(
-            batch_difference(&copy, &hints, &key, &retyped).as_deref(),
-            Some("column note is text in the copy but integer in the source")
         );
     }
 

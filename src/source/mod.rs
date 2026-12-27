@@ -80,7 +80,7 @@ pub trait Source {
         rows_copied: u64,
     ) -> impl Future<Output = Result<FillReport, Self::Error>> + Send;
     /// Up to `BATCH_ROWS` rows after `after`, or from the start, in key order: one batch
-    /// of upserts with `shape()`'s columns and hints; `None` when none are left. Each call
+    /// of inserts with `shape()`'s columns and hints; `None` when none are left. Each call
     /// is its own short read. The engine drops it only to stop.
     fn read_rows(
         &mut self,

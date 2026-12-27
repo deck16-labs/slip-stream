@@ -728,7 +728,7 @@ fn a_table_whose_name_needs_quoting_streams() {
 }
 
 #[test]
-fn a_new_column_is_followed() {
+fn a_new_column_is_ignored_while_running() {
     let server = PgServer::shared();
     let (_slot, f) = table(
         server,
@@ -751,32 +751,30 @@ fn a_new_column_is_followed() {
             r#"{"table":"public.e2e_newcol","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
             r#"{"table":"public.e2e_newcol","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
             "commit",
-            r#"{"table":"public.e2e_newcol","op":"upsert","key":{"id":2},"row":{"id":2,"n":20,"extra":"x"}}"#,
+            r#"{"table":"public.e2e_newcol","op":"upsert","key":{"id":2},"row":{"id":2,"n":20}}"#,
             "commit",
-            r#"{"table":"public.e2e_newcol","op":"upsert","key":{"id":1},"row":{"id":1,"n":11,"extra":null}}"#,
+            r#"{"table":"public.e2e_newcol","op":"upsert","key":{"id":1},"row":{"id":1,"n":11}}"#,
             "commit",
         ]
     );
 }
 
 #[test]
-fn a_large_column_added_without_full_is_r2() {
+fn a_large_value_left_out_once_full_is_gone_is_r2() {
     let server = PgServer::shared();
     let (_slot, f) = table(
         server,
         "e2e_r2",
-        "create table e2e_r2 (id bigint primary key, n int)",
+        "create table e2e_r2 (id bigint primary key, n int, big text);
+         alter table e2e_r2 alter column big set storage external;
+         alter table e2e_r2 replica identity full;",
     );
     let running = f.spawn();
-    // past the startup checks, which would refuse the large column, and past
-    // the fill, which would copy the row as the update leaves it
+    // past the startup checks, which would refuse the table without FULL, and
+    // past the fill, which would copy the row as the update leaves it
     wait_for(&f, is_filled, TIMEOUT);
 
-    sql(
-        server,
-        "alter table e2e_r2 add column big text;
-         alter table e2e_r2 alter column big set storage external;",
-    );
+    sql(server, "alter table e2e_r2 replica identity default");
     sql(
         server,
         "insert into e2e_r2 values (1, 1, repeat('x', 5000))",

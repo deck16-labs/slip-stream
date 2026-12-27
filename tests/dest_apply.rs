@@ -553,60 +553,6 @@ async fn a_discarded_truncate_leaves_the_rows_in_place() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_batch_whose_columns_differ_is_d18_and_is_not_applied() {
-    let server = shared();
-    let schema = "apply_d18";
-    let mut dest = current(server, schema).await;
-    transaction(&mut dest, &[up(1, "a")], "0/2000").await;
-    dest.flush(false).await.unwrap();
-
-    let mut wider = columns();
-    wider.push(hinted("extra", ValueKind::Int32, "integer"));
-    let mut b = ChangeBatchBuilder::new(&wider, &[0]);
-    b.push(
-        Op::Upsert,
-        &[
-            ValueRef::Int(2),
-            ValueRef::Text("b"),
-            ValueRef::Text("1.00"),
-            ValueRef::Int(7),
-        ],
-    );
-    let error = dest.changes(&b.finish(&table())).await.unwrap_err();
-    let text = error.to_string();
-    assert!(
-        text.contains("the source has column extra, which the copy does not"),
-        "{text}"
-    );
-    assert!(
-        text.ends_with("SELECT pg_create_logical_replication_slot('s', 'pgoutput');"),
-        "{text}"
-    );
-
-    // the same columns, but note lost the type it had at startup
-    let mut retyped = columns();
-    retyped[1].source_type = None;
-    let mut b = ChangeBatchBuilder::new(&retyped, &[0]);
-    b.push(
-        Op::Upsert,
-        &[
-            ValueRef::Int(3),
-            ValueRef::Text("c"),
-            ValueRef::Text("1.00"),
-        ],
-    );
-    let error = dest.changes(&b.finish(&table())).await.unwrap_err();
-    let text = error.to_string();
-    assert!(
-        text.contains("column note is text in the copy but no longer text in the source"),
-        "{text}"
-    );
-    // a flush would commit either batch had any of it been applied
-    assert_eq!(dest.flush(false).await.unwrap(), Some(pos("0/2000")));
-    assert_eq!(ids(server, schema), ["1"]);
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_table_of_only_key_columns_takes_upserts_and_deletes() {
     let server = shared();
     let schema = "apply_keys_only";
@@ -887,32 +833,6 @@ async fn a_live_copy_and_its_key_have_the_names_postgres_would_give_them() {
         assert_eq!(key, pkey_name(name));
         assert_eq!(key, key_name(server, &format!("plain_names.\"{name}\"")));
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_fill_batch_whose_columns_differ_is_d18_and_is_not_applied() {
-    let server = shared();
-    let schema = "apply_fill_d18";
-    let (mut dest, _) = open(server, schema).await;
-    let mut retyped = columns();
-    retyped[1].source_type = None;
-    let mut b = ChangeBatchBuilder::new(&retyped, &[0]);
-    b.push(
-        Op::Upsert,
-        &[
-            ValueRef::Int(1),
-            ValueRef::Text("a"),
-            ValueRef::Text("1.00"),
-        ],
-    );
-    let error = dest
-        .fill_rows(&b.finish(&table()), &key(1))
-        .await
-        .unwrap_err();
-    assert!(matches!(error, DestError::ColumnsChanged { .. }), "{error}");
-    dest.flush(false).await.unwrap();
-    assert!(hidden_ids(server, schema).is_empty());
-    assert_eq!(progress_of(server, schema).rows_copied, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

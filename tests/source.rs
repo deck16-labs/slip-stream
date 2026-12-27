@@ -207,7 +207,7 @@ async fn an_idle_stream_outlives_a_sender_that_was_held_up() {
 
     sql(&server, "insert into src_stalled values (1)");
     let (_, batches, _) = transaction_batches(&mut source).await;
-    assert_eq!(show_rows(&batches[0]), ["upsert 1"]);
+    assert_eq!(show_rows(&batches[0]), ["insert 1"]);
     source.shutdown().await;
     blocking(|| drop(server));
 }
@@ -278,7 +278,7 @@ async fn inserts_updates_and_deletes_arrive_as_whole_transactions() {
     assert_eq!(
         rows,
         [
-            &[r#"upsert 1 "one" 10 true"#.to_string()][..],
+            &[r#"insert 1 "one" 10 true"#.to_string()][..],
             &[r#"upsert 1 "uno" 11 true"#.to_string()][..],
             &["delete 1 null null null".to_string()][..],
         ]
@@ -352,9 +352,9 @@ async fn the_rows_are_read_in_key_order_in_short_batches() {
     assert_eq!(
         rows,
         [
-            vec![r#"upsert 1 "a" 10 true"#, r#"upsert 2 "b" 20 false"#],
-            vec![r#"upsert 3 "c" 30 true"#, "upsert 4 null null null"],
-            vec![r#"upsert 5 "e" 50 false"#],
+            vec![r#"insert 1 "a" 10 true"#, r#"insert 2 "b" 20 false"#],
+            vec![r#"insert 3 "c" 30 true"#, "insert 4 null null null"],
+            vec![r#"insert 5 "e" 50 false"#],
         ]
     );
 }
@@ -382,8 +382,8 @@ async fn a_numeric_key_is_read_in_numeric_order() {
     assert_eq!(
         rows,
         [
-            [r#"upsert "2""#, r#"upsert "9.5""#],
-            [r#"upsert "10""#, r#"upsert "100""#],
+            [r#"insert "2""#, r#"insert "9.5""#],
+            [r#"insert "10""#, r#"insert "100""#],
         ]
     );
 }
@@ -408,11 +408,11 @@ async fn text_keys_that_need_escaping_are_read_after_exactly() {
     assert_eq!(
         rows,
         [
-            [r#"upsert "eu" "a'b""#],
-            [r#"upsert "eu" "c\\d""#],
-            [r#"upsert "eu" "plain""#],
-            [r#"upsert "eu" "é""#],
-            [r#"upsert "us" "a""#],
+            [r#"insert "eu" "a'b""#],
+            [r#"insert "eu" "c\\d""#],
+            [r#"insert "eu" "plain""#],
+            [r#"insert "eu" "é""#],
+            [r#"insert "us" "a""#],
         ]
     );
 }
@@ -430,7 +430,7 @@ async fn reading_after_a_key_that_no_longer_exists_continues_after_it() {
     let mut source = connect(server, "src_gone").await;
 
     let first = source.read_rows_up_to(None, 2).await.unwrap().unwrap();
-    assert_eq!(show_rows(&first), ["upsert 1 10", "upsert 2 20"]);
+    assert_eq!(show_rows(&first), ["insert 1 10", "insert 2 20"]);
     let after = RowKey::last_of(&first).unwrap();
     assert_eq!(after, RowKey(vec![KeyValue::Int(2)]));
 
@@ -440,7 +440,7 @@ async fn reading_after_a_key_that_no_longer_exists_continues_after_it() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(show_rows(&next), ["upsert 4 40", "upsert 5 50"]);
+    assert_eq!(show_rows(&next), ["insert 4 40", "insert 5 50"]);
 }
 
 /// A key value the table no longer accepts, here an enum label renamed
@@ -460,7 +460,7 @@ async fn a_key_the_table_no_longer_accepts_is_refused_without_its_value() {
     let mut source = connect(server, "src_key_rename").await;
 
     let first = source.read_rows_up_to(None, 1).await.unwrap().unwrap();
-    assert_eq!(show_rows(&first), [r#"upsert "happy""#]);
+    assert_eq!(show_rows(&first), [r#"insert "happy""#]);
     let after = RowKey::last_of(&first).unwrap();
 
     sql(
@@ -505,7 +505,7 @@ async fn rows_of_inheriting_tables_are_left_out() {
         .iter()
         .flat_map(show_rows)
         .collect();
-    assert_eq!(rows, ["upsert 1 10", "upsert 3 30"]);
+    assert_eq!(rows, ["insert 1 10", "insert 3 30"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -524,7 +524,7 @@ async fn a_generated_column_the_publication_leaves_out_is_not_read() {
     let batch = source.read_rows(None).await.unwrap().unwrap();
     assert_eq!(batch.column_specs(), source.shape().columns);
     assert_eq!(batch.columns(), ["id", "n"]);
-    assert_eq!(show_rows(&batch), ["upsert 1 5"]);
+    assert_eq!(show_rows(&batch), ["insert 1 5"]);
 }
 
 /// A row read from the table and the same row from the stream give the same
@@ -581,7 +581,7 @@ async fn the_fill_end_is_at_or_past_every_commit_a_read_saw() {
     // the insert's commit is flushed by now, and ends at or before this
     let before = wal_lsn(server, "flush");
     let read = source.read_rows(None).await.unwrap().unwrap();
-    assert_eq!(show_rows(&read), ["upsert 1"]);
+    assert_eq!(show_rows(&read), ["insert 1"]);
     let end = source.fill_end().await.unwrap();
     let after = wal_lsn(server, "insert");
     assert!(
@@ -643,7 +643,7 @@ async fn a_role_with_a_short_idle_session_timeout_keeps_both_sessions() {
 
     tokio::time::sleep(Duration::from_secs(1)).await;
     let read = source.read_rows(None).await.unwrap().unwrap();
-    assert_eq!(show_rows(&read), ["upsert 1"]);
+    assert_eq!(show_rows(&read), ["insert 1"]);
     source.start(None).await.unwrap();
     tokio::time::timeout(TIMEOUT, source.shutdown())
         .await

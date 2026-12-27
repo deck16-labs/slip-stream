@@ -295,7 +295,7 @@ fn a_latin1_destination_is_d10() {
     );
 }
 
-// ---- the checks against an existing copy (D11 to D18) ----
+// ---- the checks against an existing copy (D11 to D17), and R6 ----
 
 /// The usual source of an existing-copy test: table, publication, and slot
 /// `name`, schema `name` in the destination.
@@ -584,68 +584,75 @@ fn a_copy_from_slice_1_3_is_d19() {
 }
 
 #[test]
-fn a_column_added_while_running_is_d18() {
+fn a_new_column_is_ignored_while_running() {
     let server = PgServer::shared();
-    let (f, _slot) = simple(server, "d18");
+    let (f, _slot) = simple(server, "new_column");
     server
         .admin()
-        .batch_execute("insert into public.d18 values (1, 'one')")
+        .batch_execute("insert into public.new_column values (1, 'one')")
         .unwrap();
     let run = f.spawn();
-    wait_copy(server, "d18", "d18");
+    wait_copy(server, "new_column", "new_column");
     server
         .admin()
         .batch_execute(
-            "alter table public.d18 add column extra int; insert into public.d18 values (2, 'two', 5)",
+            "alter table public.new_column add column extra int;
+             insert into public.new_column values (2, 'two', 5);
+             update public.new_column set note = 'uno' where id = 1;",
         )
         .unwrap();
-    let out = run.wait(TIMEOUT);
-    let stderr = error_of(&failed(&out));
-    assert_eq!(
-        stderr,
-        format!(
-            "error: the source table public.d18 changed while slip-stream was running: the source has column extra, which the copy does not. slip-stream follows column changes from slice 4.7.{}",
-            start_over("d18", "d18")
+    // the copy gets the later changes, and the run goes on
+    wait_copy(server, "new_column", "new_column");
+    let out = run.stop();
+    assert_no_secrets(&out);
+    assert_eq!(out.status.code(), Some(0), "{:?}", out.stderr);
+    let columns: Vec<String> = server
+        .admin_db("slip_dest")
+        .query(
+            "select column_name::text from information_schema.columns
+             where table_schema = 'new_column' and table_name = 'new_column'
+             order by ordinal_position",
+            &[],
         )
-    );
-    let rows = copy_rows(server, "slip_dest", "d18.d18", "id");
-    assert!(!rows.contains_key("2"), "{rows:?}");
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(columns, ["id", "note"]);
 }
 
 #[test]
-fn a_column_retyped_while_running_is_d18_and_none_of_its_transaction_lands() {
+fn a_column_retyped_while_running_is_r6_and_none_of_its_transaction_lands() {
     let server = PgServer::shared();
-    let (f, _slot) = simple(server, "d18_type");
+    let (f, _slot) = simple(server, "r6_type");
     server
         .admin()
-        .batch_execute("insert into public.d18_type values (1, 'one')")
+        .batch_execute("insert into public.r6_type values (1, 'one')")
         .unwrap();
     let run = f.spawn();
-    wait_copy(server, "d18_type", "d18_type");
-    let held = progress(server, "d18_type");
-    // the copy would hold note as text either way; the update goes out in a
-    // batch of its own, before the retype
+    wait_copy(server, "r6_type", "r6_type");
+    let held = progress(server, "r6_type");
+    // the copy would hold note as text either way; the rows before the retype
+    // are more than a batch, so some of them reach the destination first
     server
         .admin()
         .batch_execute(
-            "update public.d18_type set note = 'uno' where id = 1;
-             alter table public.d18_type alter column note type varchar(10);
-             insert into public.d18_type values (2, 'two')",
+            "update public.r6_type set note = 'uno' where id = 1;
+             insert into public.r6_type select n, 'many' from generate_series(10, 1500) n;
+             alter table public.r6_type alter column note type varchar(10);
+             insert into public.r6_type values (2, 'two')",
         )
         .unwrap();
     let out = run.wait(TIMEOUT);
     let stderr = error_of(&failed(&out));
     assert_eq!(
         stderr,
-        format!(
-            "error: the source table public.d18_type changed while slip-stream was running: column note is text in the copy but no longer text in the source. slip-stream follows column changes from slice 4.7.{}",
-            start_over("d18_type", "d18_type")
-        )
+        "error: public.r6_type: column note, which a model reads, was dropped, renamed, or given another type while slip-stream was running. slip-stream follows column changes from slice 4.7.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('r6_type');\n    SELECT pg_create_logical_replication_slot('r6_type', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.\n"
     );
-    let rows = copy_rows(server, "slip_dest", "d18_type.d18_type", "id, note");
+    let rows = copy_rows(server, "slip_dest", "r6_type.r6_type", "id, note");
     let before = [("1".to_string(), vec![Some("1".into()), Some("one".into())])];
     assert_eq!(rows, before.into());
-    assert_eq!(progress(server, "d18_type"), held);
+    assert_eq!(progress(server, "r6_type"), held);
 }
 
 /// Inserts `rows` into `public.r`.

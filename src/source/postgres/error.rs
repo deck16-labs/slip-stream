@@ -25,6 +25,12 @@ pub enum StreamError {
     Decode { position: Position, detail: String },
     /// R4
     KeyChanged { table: TableName, column: String },
+    /// R6: a column a model reads is no longer as it was at startup.
+    ColumnChanged {
+        table: TableName,
+        column: String,
+        slot: String,
+    },
     /// R5: the publication does not exist for a change the slot holds: it
     /// was dropped, or the slot was created before it. Postgres 14 to 17
     /// fail so; 18 and later skip such changes with a warning.
@@ -81,6 +87,15 @@ impl fmt::Display for StreamError {
             StreamError::KeyChanged { table, column } => write!(
                 f,
                 "{table}: key column {column} was dropped or changed while slip-stream was running; this is not supported yet"
+            ),
+            StreamError::ColumnChanged {
+                table,
+                column,
+                slot,
+            } => write!(
+                f,
+                "{table}: column {column}, which a model reads, was dropped, renamed, or given another type while slip-stream was running. slip-stream follows column changes from slice 4.7.{}",
+                start_over_steps(slot)
             ),
             StreamError::PublicationMissing { slot, publication } => write!(
                 f,
@@ -173,6 +188,14 @@ mod tests {
                     column: "id".into(),
                 },
                 "public.orders: key column id was dropped or changed while slip-stream was running; this is not supported yet",
+            ),
+            (
+                StreamError::ColumnChanged {
+                    table: TableName::parse("public.orders").unwrap(),
+                    column: "total".into(),
+                    slot: "slot_a".into(),
+                },
+                "public.orders: column total, which a model reads, was dropped, renamed, or given another type while slip-stream was running. slip-stream follows column changes from slice 4.7.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.",
             ),
             (
                 StreamError::PublicationMissing {
