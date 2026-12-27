@@ -24,8 +24,9 @@ pub enum Expr {
     Bool(bool),
     Text(String),
     Null(ValueKind),
-    /// Also a cast of a column or a text to the kind it already has, because that
-    /// can change its declared type.
+    /// Also a cast to the kind it already has, of a column or a text, because that
+    /// can change its declared type, and of an `IN` list's constants, which are
+    /// one part to Postgres.
     Cast(Box<Expr>, ValueKind),
     /// Both sides are of the result's kind.
     Arith(Arith, Box<Expr>, Box<Expr>),

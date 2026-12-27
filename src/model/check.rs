@@ -698,11 +698,11 @@ impl<'a> Checker<'a> {
             }
             E::IsDistinctFrom(left, right) => {
                 let line = line_of(expr, scope.line);
-                self.comparison(line, Compare::Distinct, left, right, scope)
+                self.distinction(line, Compare::Distinct, left, right, scope)
             }
             E::IsNotDistinctFrom(left, right) => {
                 let line = line_of(expr, scope.line);
-                self.comparison(line, Compare::NotDistinct, left, right, scope)
+                self.distinction(line, Compare::NotDistinct, left, right, scope)
             }
             E::IsNull(inner) => self.null_test(inner, scope),
             E::IsNotNull(inner) => {
@@ -896,6 +896,25 @@ impl<'a> Checker<'a> {
         self.compare(line, op, (left, left_value?), (right, right_value?))
     }
 
+    /// `IS [NOT] DISTINCT FROM`. A boolean constant goes to the left: on the right
+    /// it would be `IS TRUE`, of which Postgres 19 knows that it is never NULL.
+    fn distinction(
+        &mut self,
+        line: usize,
+        op: Compare,
+        left: &ast::Expr,
+        right: &ast::Expr,
+        scope: &Scope<'a>,
+    ) -> Option<Value<'a>> {
+        let mut value = self.comparison(line, op, left, right, scope)?;
+        if let Expr::Compare(_, left, right) = &mut value.expr
+            && matches!(**right, Expr::Bool(_))
+        {
+            std::mem::swap(left, right);
+        }
+        Some(value)
+    }
+
     /// Compares two operands, each given as written and as read.
     fn compare(
         &mut self,
@@ -1003,18 +1022,28 @@ impl<'a> Checker<'a> {
             });
             tests.push(test);
         }
-        let mut tests: Vec<_> = tests.into_iter().collect::<Option<_>>()?;
+        let tests = tests.into_iter().collect::<Option<Vec<_>>>()?;
         // Postgres makes one array of the items that name no column, when
         // there are at least two, and tries it first. That decides whether
         // `n IN (10 / n, 0, 5)` fails for an `n` of 0.
-        if tests.iter().filter(|(any, _)| !any).count() > 1 {
-            tests.sort_by_key(|(any, _)| *any);
-        }
+        let has_array = tests.iter().filter(|(any, _)| !any).count() > 1;
         let mut mentions = Mentions::default();
-        let mut parts = Vec::with_capacity(tests.len());
-        for (_, test) in tests {
+        let (mut array, mut parts) = (Vec::new(), Vec::new());
+        for (any, test) in tests {
             mentions.add(test.mentions);
-            parts.push(test.expr);
+            match test.expr {
+                Expr::Compare(_, value, item) if has_array && !any => {
+                    array.push(Expr::Compare(Compare::Eq, value, item));
+                }
+                test => parts.push(test),
+            }
+        }
+        if has_array {
+            // The cast does nothing but keep an `AND` or `OR` around it from
+            // taking the array apart, as Postgres never does.
+            let found = Expr::cast(Expr::any(array), ValueKind::Boolean);
+            let found = if negated { Expr::negated(found) } else { found };
+            parts.insert(0, found);
         }
         let expr = if negated {
             Expr::all(parts)
@@ -1116,7 +1145,18 @@ impl<'a> Checker<'a> {
         }
         let last = otherwise.and_then(|_| results.exprs.pop());
         let results_of_arms = std::mem::take(&mut results.exprs);
-        let arms = conditions.into_iter().zip(results_of_arms).collect();
+        let arms = conditions.into_iter().zip(results_of_arms);
+        let arms = arms.map(|(when, then)| {
+            // `COALESCE` is lowered to such arms, and Postgres 19 knows of it, but
+            // not of a `CASE`, that it is never NULL when `then` is not.
+            let when = if eval::is_not_null_test(&when, &then) {
+                Expr::compare(Compare::NotDistinct, when, Expr::Bool(true))
+            } else {
+                when
+            };
+            (when, then)
+        });
+        let arms = arms.collect();
         results.mentions.add(mentions);
         Some(results.of_case(arms, last))
     }
@@ -1635,6 +1675,11 @@ pub(super) mod tests {
         let compare = |op, left: Expr, right: Expr| Expr::compare(op, left, right);
         let n = || col("quantity");
         let zero_minus = |value| Expr::arith(Arith::Subtract, int(0), value);
+        // One part, whatever is around it.
+        let one_or_two = || {
+            let either = Expr::Or(vec![compare(Eq, n(), int(1)), compare(Eq, n(), int(2))]);
+            Expr::cast(either, ValueKind::Boolean)
+        };
         for (written, lowered) in [
             ("-quantity", zero_minus(n())),
             (
@@ -1709,13 +1754,14 @@ pub(super) mod tests {
             ),
             ("quantity is not null", Expr::negated(Expr::is_null(n()))),
             ("quantity in (5)", compare(Eq, n(), int(5))),
+            ("quantity in (1, 2)", one_or_two()),
+            ("quantity not in (1, 2)", Expr::negated(one_or_two())),
             (
-                "quantity in (1, 2)",
-                Expr::Or(vec![compare(Eq, n(), int(1)), compare(Eq, n(), int(2))]),
-            ),
-            (
-                "quantity not in (1, 2)",
-                Expr::And(vec![compare(Ne, n(), int(1)), compare(Ne, n(), int(2))]),
+                "quantity not in (1, small::integer, 2)",
+                Expr::And(vec![
+                    Expr::negated(one_or_two()),
+                    compare(Ne, n(), Expr::cast(col("small"), ValueKind::Int32)),
+                ]),
             ),
             (
                 "flag and (flag and (not flag or flag))",
@@ -1761,15 +1807,15 @@ pub(super) mod tests {
     #[test]
     fn an_in_list_is_tried_in_postgres_order() {
         let order = |sql: &str| -> Vec<Expr> {
-            let model = checked(sql);
-            let Expr::Or(parts) = &model.conditions[0] else {
-                panic!("{:?}", model.conditions);
-            };
-            let items = parts.iter().map(|part| match part {
-                Expr::Compare(Compare::Eq, _, item) => item.as_ref().clone(),
-                other => panic!("{other:?}"),
-            });
-            items.collect()
+            fn items(test: &Expr) -> Vec<Expr> {
+                match test {
+                    Expr::Compare(Compare::Eq, _, item) => vec![item.as_ref().clone()],
+                    Expr::Or(parts) => parts.iter().flat_map(items).collect(),
+                    Expr::Cast(array, ValueKind::Boolean) => items(array),
+                    other => panic!("{other:?}"),
+                }
+            }
+            items(&checked(sql).conditions[0])
         };
         let tenth = || Expr::arith(Arith::Divide, int(10), col("quantity"));
         assert_eq!(

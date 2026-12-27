@@ -14,8 +14,8 @@ use slip_stream::change::{
     ChangeBatch, ChangeBatchBuilder, ColumnSpec, Op, SourceType, ValueKind, ValueRef,
 };
 use slip_stream::model::{
-    Catalog, CheckedModel, Collation, Evaluator, Model, SourceColumn, SourceTable, Uses,
-    check_models,
+    Catalog, CheckedModel, Collation, Evaluator, FailureKind, Model, SourceColumn, SourceTable,
+    Uses, check_models,
 };
 use slip_stream::source::TableShape;
 use support::TableName;
@@ -60,11 +60,11 @@ enum Value {
     Text(&'static str),
 }
 
-/// What an expression gives for each id: its text, or that it fails.
-type Outcomes = BTreeMap<i64, Result<Option<String>, Failed>>;
+/// What an expression gives for a row: its text, or how it fails.
+type Outcome = Result<Option<String>, FailureKind>;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Failed;
+/// The outcome for each id, but for those that a filter drops.
+type Outcomes = BTreeMap<i64, Outcome>;
 
 /// The same rows in Postgres and in a batch.
 struct Edge {
@@ -197,7 +197,7 @@ impl Edge {
             if self
                 .client
                 .query(&sql, &[])
-                .is_err_and(|error| is_failure(&error))
+                .is_err_and(|error| failure_kind(&error).is_some())
             {
                 return Ok(None);
             }
@@ -226,11 +226,11 @@ impl Edge {
                 (id, Ok(text))
             })
             .collect();
-        for (row, _) in &applied.failures {
+        for (row, failure) in &applied.failures {
             let ValueRef::Int(id) = self.batch.value(0, *row) else {
                 panic!("a row without its key");
             };
-            let written = outcomes.insert(id, Err(Failed));
+            let written = outcomes.insert(id, Err(failure.kind));
             assert_eq!(written, None, "a row that fails is not written");
         }
         outcomes
@@ -243,17 +243,17 @@ impl Edge {
         self.client
             .batch_execute(&format!(
                 "create or replace function pg_temp.one_by_one()
-                 returns table (the_id bigint, gives boolean, the_text text, fails boolean)
+                 returns table (the_id bigint, gives boolean, the_text text, fails text)
                  language plpgsql as $one_by_one$
                  begin
                    for the_id in select {table}.id from {table} order by 1 loop
-                     fails := false;
+                     fails := null;
                      gives := false;
                      begin
                        {sql};
                        gives := found;
                      exception when division_by_zero or numeric_value_out_of_range then
-                       fails := true;
+                       fails := sqlstate;
                      end;
                      return next;
                    end loop;
@@ -266,9 +266,9 @@ impl Edge {
             .unwrap();
         let outcomes = rows.iter().filter_map(|row| {
             let outcome = match (row.get("fails"), row.get("gives")) {
-                (true, _) => Err(Failed),
-                (false, true) => Ok(row.get("the_text")),
-                (false, false) => return None,
+                (Some(code), _) => Err(kind_of(code).expect("only these are caught")),
+                (None, true) => Ok(row.get("the_text")),
+                (None, false) => return None,
             };
             Some((row.get("the_id"), outcome))
         });
@@ -278,10 +278,8 @@ impl Edge {
     /// Compares an expression as an output column. `false` when there is
     /// nothing to compare.
     fn compare_expression(&mut self, expression: &Written) -> Result<bool, String> {
-        let Written {
-            text: expression,
-            tested_never_null,
-        } = expression;
+        let excused = self.excused(expression);
+        let expression = &expression.text;
         let table = self.table().to_string();
         let sql = format!("select id, {expression} as x from {table}");
         let Some(its_type) = self.prepare(&sql) else {
@@ -305,32 +303,27 @@ impl Edge {
             ));
         }
         let query = format!("select id, ({expression})::text from {table}");
-        let mut ours = self.compute(&model);
-        let mut theirs: Outcomes = match self.client.query(&query, &[]) {
+        let theirs: Outcomes = match self.client.query(&query, &[]) {
             Ok(rows) => rows
                 .iter()
                 .map(|row| (row.get(0), Ok(row.get(1))))
                 .collect(),
-            Err(error) if is_failure(&error) => self.one_by_one(&format!(
+            Err(error) if failure_kind(&error).is_some() => self.one_by_one(&format!(
                 "select ({expression})::text into the_text from {table} where id = the_id"
             )),
             Err(error) => return Err(format!("Postgres fails otherwise: {error:?}")),
         };
-        if *tested_never_null && self.version < 190_000 {
-            theirs.retain(|id, their| {
-                let only_they_fail = their.is_err() && matches!(ours.get(id), Some(Ok(_)));
-                if only_they_fail {
-                    ours.remove(id);
-                }
-                !only_they_fail
-            });
-        }
-        self.same(&ours, &theirs).map(|()| true)
+        self.same(&self.compute(&model), &theirs, |our, their| {
+            our == their || (excused && matches!(their, Some(Err(_))))
+        })?;
+        Ok(true)
     }
 
     /// Compares an expression as a `WHERE`. `false` when there is nothing to
     /// compare.
-    fn compare_filter(&mut self, filter: &str) -> Result<bool, String> {
+    fn compare_filter(&mut self, filter: &Written) -> Result<bool, String> {
+        let excused = self.excused(filter);
+        let filter = &filter.text;
         let table = self.table().to_string();
         let sql = format!("select id from {table} where {filter}");
         if self.prepare(&sql).is_none() {
@@ -339,38 +332,56 @@ impl Edge {
         let Some(model) = self.check(&sql)? else {
             return Ok(false);
         };
-        let ours: Outcomes = self
-            .compute(&model)
-            .into_iter()
-            .map(|(id, outcome)| (id, outcome.map(|_| None)))
-            .collect();
-        match self.client.query(&sql, &[]) {
-            Ok(rows) => {
-                let theirs = rows.iter().map(|row| (row.get(0), Ok(None))).collect();
-                self.same(&ours, &theirs)?;
-            }
-            // Where one row fails, the others still have an answer.
-            Err(error) if is_failure(&error) => {
-                let theirs = self.one_by_one(&format!(
-                    "select null::text into the_text from {table} where id = the_id and ({filter})"
-                ));
-                let failing = |id: &i64| theirs.get(id) == Some(&Err(Failed));
-                let without = |outcomes: &Outcomes| -> Outcomes {
-                    let rest = outcomes.iter().filter(|(id, _)| !failing(id));
-                    rest.map(|(id, outcome)| (*id, outcome.clone())).collect()
-                };
-                self.same(&without(&ours), &without(&theirs))?;
-            }
+        let theirs: Outcomes = match self.client.query(&sql, &[]) {
+            Ok(rows) => rows.iter().map(|row| (row.get(0), Ok(None))).collect(),
+            Err(error) if failure_kind(&error).is_some() => self.one_by_one(&format!(
+                "select null::text into the_text from {table} where id = the_id and ({filter})"
+            )),
             Err(error) => return Err(format!("Postgres fails otherwise: {error:?}")),
+        };
+        let mut ours = self.compute(&model);
+        ours.values_mut()
+            .for_each(|our| *our = our.clone().map(|_| None));
+        // Where several conditions fail, slip-stream names the first as written,
+        // and Postgres the first it tries, which is the cheapest.
+        for condition in &model.conditions {
+            let alone = CheckedModel {
+                conditions: vec![condition.clone()],
+                ..model.clone()
+            };
+            for (id, outcome) in self.compute(&alone) {
+                if let (Some(our @ Err(_)), Some(their)) = (ours.get_mut(&id), theirs.get(&id))
+                    && outcome.is_err()
+                    && outcome == *their
+                {
+                    *our = outcome;
+                }
+            }
         }
+        self.same(&ours, &theirs, |our, their| {
+            // Postgres may fail for a row that another condition drops.
+            let fails = matches!(their, Some(Err(_)));
+            our == their || (fails && (our.is_none() || excused))
+        })?;
         Ok(true)
     }
 
-    /// Nothing, or the first row that differs.
-    fn same(&self, ours: &Outcomes, theirs: &Outcomes) -> Result<(), String> {
+    /// Whether Postgres is older than what slip-stream follows for `written`, and
+    /// may fail in a part that slip-stream does not compute.
+    fn excused(&self, written: &Written) -> bool {
+        written.tested_never_null && self.version < 190_000
+    }
+
+    /// The first row whose outcomes, ours and Postgres's, are not the `same`.
+    fn same(
+        &self,
+        ours: &Outcomes,
+        theirs: &Outcomes,
+        same: impl Fn(Option<&Outcome>, Option<&Outcome>) -> bool,
+    ) -> Result<(), String> {
         for id in 1..=ROWS {
             let (our, their) = (ours.get(&id), theirs.get(&id));
-            if our != their {
+            if !same(our, their) {
                 let row = usize::try_from(id - 1).unwrap();
                 let values: Vec<String> = (0..self.shape.columns.len())
                     .map(|column| {
@@ -390,21 +401,25 @@ impl Edge {
     }
 }
 
-fn show(outcome: Option<&Result<Option<String>, Failed>>) -> String {
+fn show(outcome: Option<&Outcome>) -> String {
     match outcome {
         None => "drops the row".into(),
         Some(Ok(value)) => format!("gives {value:?}"),
-        Some(Err(Failed)) => "fails".into(),
+        Some(Err(kind)) => format!("fails ({kind:?})"),
     }
 }
 
-/// Whether Postgres failed as slip-stream may too.
-fn is_failure(error: &postgres::Error) -> bool {
-    use postgres::error::SqlState;
-    matches!(
-        error.code(),
-        Some(&SqlState::DIVISION_BY_ZERO | &SqlState::NUMERIC_VALUE_OUT_OF_RANGE)
-    )
+/// How Postgres failed, if it did as slip-stream may too.
+fn failure_kind(error: &postgres::Error) -> Option<FailureKind> {
+    kind_of(error.code()?.code())
+}
+
+fn kind_of(sqlstate: &str) -> Option<FailureKind> {
+    match sqlstate {
+        "22012" => Some(FailureKind::DivisionByZero),
+        "22003" => Some(FailureKind::OutOfRange),
+        _ => None,
+    }
 }
 
 fn edge_value(rng: &mut Rng, kind: ValueKind) -> Value {
@@ -487,10 +502,11 @@ struct Writer<'a> {
     tested_never_null: bool,
 }
 
-/// An expression, and whether it holds a test for NULL of a part that is never
-/// NULL, such as `coalesce(10 / n1, 0) is null`. Postgres 19 answers that without
-/// computing the part, and slip-stream does the same. Earlier versions compute
-/// it, and may fail.
+/// An expression, and whether it tests for NULL a part that is never NULL, as in
+/// `coalesce(10 / n1, 0) is null`, or compares such a part with itself. Postgres
+/// 19 answers the first without computing the part, and the second where it is a
+/// condition, and slip-stream does the same. Earlier versions compute it, and may
+/// fail.
 struct Written {
     text: String,
     tested_never_null: bool,
@@ -704,7 +720,7 @@ impl Writer<'_> {
         let never_null = Cell::new(false);
         let place = |writer: &Self, place: u8, operand: &Sql| {
             varies.set(varies.get() | operand.varies);
-            never_null.set(never_null.get() | (operand.never_null && operand.varies));
+            never_null.set(never_null.get() | operand.never_null);
             writer.at(place, operand)
         };
         let (text, binds) = match self.rng.below(12) {
@@ -716,8 +732,11 @@ impl Writer<'_> {
                     Family::Text => pick(self.rng, &["=", "<>"]),
                     _ => pick(self.rng, &["=", "<>", "<", "<=", ">", ">="]),
                 };
+                self.tested_never_null |= is_same_never_null(&left, &right);
+                let known = is_never_null_and_constant(&left, &right);
                 let left = place(self, binds::RANGE, &left);
                 let right = place(self, binds::RANGE, &right);
+                never_null.set(known);
                 (format!("{left} {operator} {right}"), binds::COMPARISON)
             }
             3..=5 => {
@@ -742,8 +761,9 @@ impl Writer<'_> {
                 let family = self.family();
                 let value = self.expression(family, depth);
                 let test = pick(self.rng, &["is null", "is not null"]);
+                self.tested_never_null |= value.never_null && value.varies;
                 let value = place(self, binds::COMPARISON, &value);
-                self.tested_never_null |= never_null.replace(true);
+                never_null.set(true);
                 (format!("{value} {test}"), binds::IS)
             }
             8 => {
@@ -759,8 +779,9 @@ impl Writer<'_> {
                         "is not unknown",
                     ],
                 );
+                self.tested_never_null |= value.never_null && value.varies;
                 let value = place(self, binds::COMPARISON, &value);
-                self.tested_never_null |= never_null.replace(true);
+                never_null.set(true);
                 (format!("{value} {test}"), binds::IS)
             }
             9 => {
@@ -781,16 +802,23 @@ impl Writer<'_> {
             10 => {
                 let family = self.family();
                 let value = self.expression(family, depth);
-                let value = place(self, binds::SUM, &value);
                 let not = pick(self.rng, &["", "not "]);
                 let count = 1 + self.rng.below(4);
+                let mut known = false;
                 let items: Vec<String> = (0..count)
                     .map(|_| {
                         let depth = pick(self.rng, &[0, depth]);
                         let item = self.expression(family, depth);
+                        // One item is a plain comparison.
+                        if count == 1 {
+                            self.tested_never_null |= is_same_never_null(&value, &item);
+                            known = is_never_null_and_constant(&value, &item);
+                        }
                         place(self, binds::OR, &item)
                     })
                     .collect();
+                let value = place(self, binds::SUM, &value);
+                never_null.set(known);
                 (
                     format!("{value} {not}in ({})", items.join(", ")),
                     binds::RANGE,
@@ -811,9 +839,14 @@ impl Writer<'_> {
                     let left = self.expression(family, depth);
                     let right = self.expression(family, depth);
                     let not = pick(self.rng, &["", "not "]);
+                    self.tested_never_null |= is_same_never_null(&left, &right)
+                        || is_never_null_and_constant(&left, &right);
+                    // It is a NULL test if one of them is NULL, and may be a constant
+                    // if both are.
+                    let may_test = left.never_null || right.never_null;
                     let left = place(self, binds::COMPARISON, &left);
                     let right = place(self, binds::COMPARISON, &right);
-                    self.tested_never_null |= never_null.replace(true);
+                    never_null.set(may_test);
                     (format!("{left} is {not}distinct from {right}"), binds::IS)
                 }
             },
@@ -823,7 +856,7 @@ impl Writer<'_> {
             kind: ValueKind::Boolean,
             binds,
             varies: varies.get(),
-            never_null: never_null.get(),
+            never_null: never_null.get() || !varies.get(),
         }
     }
 
@@ -882,9 +915,22 @@ impl Writer<'_> {
             kind: kind.expect("each form has a result"),
             binds: binds::WHOLE,
             varies: varies.get(),
-            never_null,
+            never_null: never_null || !varies.get(),
         }
     }
+}
+
+/// Whether they are one thing that names a column and may never be NULL. Postgres
+/// 19 does not compute it for the condition that it equals itself.
+fn is_same_never_null(a: &Sql, b: &Sql) -> bool {
+    a.never_null && a.varies && a.text == b.text
+}
+
+/// Whether one names a column and may never be NULL, and the other is constant or
+/// may be simplified to a constant.
+fn is_never_null_and_constant(a: &Sql, b: &Sql) -> bool {
+    let known = |a: &Sql, b: &Sql| a.never_null && a.varies && (b.never_null || !b.varies);
+    known(a, b) || known(b, a)
 }
 
 fn wider(a: ValueKind, b: ValueKind) -> ValueKind {
@@ -1031,6 +1077,10 @@ const LISTED: &[&str] = &[
     "case when true then n2 else 10 / n1 end",
     "coalesce(5, 10 / n1)",
     "nullif(5, 10 / n1)",
+    // Every Postgres computes these, though 19 knows that some like them are
+    // never NULL.
+    "((10 / n1 > 1) is distinct from true) is not null",
+    "case when 10 / n1 is not null then 10 / n1 else 5 end is not null",
     // The order in which operators bind.
     "not n1 = n2 is null",
     "n1 + 2 * n2",
@@ -1056,15 +1106,30 @@ const FILTERED: &[&str] = &[
     "(10 / n1 > 1 and nullif(1, 1) = 1) or f1",
     "(not n1 = 0 and 10 / n1 > 1) or (n1 <> 0 and f1)",
     "n1 in (0, 5) or (n1 in (0, 5) and 10 / n2 > 1)",
+    "(not n1 in (0, 5) and 10 / n2 > 1) or n1 not in (0, 5)",
+    "(n1 in (0, 5) and 10 / n2 > 1) or n1 in (0, 5) or f1",
+    "((n1 = 0 or n1 = 5) and 10 / n2 > 1) or n1 = 0 or n1 = 5",
     "coalesce(10 / n1 > 1 and f1)",
     "(10 / n1 > 1 and f1)::boolean",
     "(10 / n1 > 1 and f1) = true",
-    "coalesce(10 / n1, 5) is not null",
-    "(10 / n1 is null) is not unknown",
-    "(10 / n1 is null) is not distinct from (10 / n1 is null)",
+    "10 / n1 = 10 / n1",
+    "10 / n1 is not distinct from 10 / n1",
+    "(n1 + 1) is not distinct from (n1 + 1)",
+    "not (10 / n1 is distinct from 10 / n1)",
+    "f1 or 10 / n1 is not distinct from 10 / n1",
+    "f1 or (10 / n1 is null) = (10 / n1 is null)",
     "true",
     "false",
     "nullif(true, true)",
+];
+
+/// What Postgres 19 answers without computing `10 / n1`: see `Written`.
+const NEVER_NULL: &[&str] = &[
+    "coalesce(10 / n1, 5) is not null",
+    "(10 / n1 is null) is not unknown",
+    "(10 / n1 is null) = (10 / n1 is null)",
+    "(10 / n1 is null) is not distinct from (10 / n1 is null)",
+    "((10 / n1 > 1) is not true) is not null",
 ];
 
 #[test]
@@ -1072,28 +1137,33 @@ fn every_listed_construct_matches_postgres() {
     let (mut rng, seed) = Rng::from_env();
     let mut edge = Edge::new(&mut rng, "listed");
     let mut differences = Vec::new();
-    for expression in LISTED {
-        let written = Written {
-            text: expression.to_string(),
-            tested_never_null: false,
-        };
-        match edge.compare_expression(&written) {
+    let written = |tested_never_null: bool| {
+        move |text: &&str| Written {
+            text: text.to_string(),
+            tested_never_null,
+        }
+    };
+    let never_null: Vec<Written> = NEVER_NULL.iter().map(written(true)).collect();
+    let listed: Vec<Written> = LISTED.iter().map(written(false)).collect();
+    for expression in listed.iter().chain(&never_null) {
+        match edge.compare_expression(expression) {
             Ok(true) => {}
-            Ok(false) => differences.push(format!("{expression}: Postgres refuses it")),
-            Err(difference) => differences.push(format!("{expression}: {difference}")),
+            Ok(false) => differences.push(format!("{}: Postgres refuses it", expression.text)),
+            Err(difference) => differences.push(format!("{}: {difference}", expression.text)),
         }
     }
     let table = edge.table().to_string();
-    let conditions = LISTED.iter().filter(|expression| {
-        let its_type = edge.prepare(&format!("select {expression} from {table}"));
+    let filtered: Vec<Written> = FILTERED.iter().map(written(false)).collect();
+    let conditions = listed.iter().filter(|expression| {
+        let its_type = edge.prepare(&format!("select {} from {table}", expression.text));
         its_type == Some(Type::BOOL)
     });
-    let conditions: Vec<&str> = conditions.chain(FILTERED).copied().collect();
+    let conditions: Vec<&Written> = conditions.chain(&filtered).chain(&never_null).collect();
     for filter in conditions {
         match edge.compare_filter(filter) {
             Ok(true) => {}
-            Ok(false) => differences.push(format!("where {filter}: Postgres refuses it")),
-            Err(difference) => differences.push(format!("where {filter}: {difference}")),
+            Ok(false) => differences.push(format!("where {}: Postgres refuses it", filter.text)),
+            Err(difference) => differences.push(format!("where {}: {difference}", filter.text)),
         }
     }
     assert!(
@@ -1130,10 +1200,10 @@ fn random_expressions_match_postgres() {
         }
     }
     for index in 0..FILTERS {
-        let filter = write(index, Some(Family::Boolean)).text;
+        let filter = write(index, Some(Family::Boolean));
         match edge.compare_filter(&filter) {
             Ok(compared) => skipped += usize::from(!compared),
-            Err(difference) => panic!("seed {seed}: {difference}\n  where {filter}"),
+            Err(difference) => panic!("seed {seed}: {difference}\n  where {}", filter.text),
         }
     }
     assert!(

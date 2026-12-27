@@ -130,7 +130,8 @@ fn never_null(expr: &Expr) -> bool {
     }
 }
 
-/// Whether `expr` is an `IS [NOT] NULL`, `TRUE`, `FALSE`, or `UNKNOWN`.
+/// Whether `expr` is an `IS [NOT] NULL`, `TRUE`, `FALSE`, or `UNKNOWN`, and not
+/// `IS [NOT] DISTINCT FROM true`, which has its constant on the left.
 fn is_test(expr: &Expr) -> bool {
     match expr {
         Expr::IsNull(_) => true,
@@ -142,8 +143,9 @@ fn is_test(expr: &Expr) -> bool {
     }
 }
 
-/// Whether `test` is `value IS NOT NULL`, as `COALESCE` writes it.
-fn is_not_null_test(test: &Expr, value: &Expr) -> bool {
+/// Whether `test` and `value` are an arm of a `COALESCE`: `WHEN value IS NOT NULL
+/// THEN value`. An arm that a model writes so itself has `IS TRUE` behind it.
+pub(super) fn is_not_null_test(test: &Expr, value: &Expr) -> bool {
     let Expr::Not(test) = test else {
         return false;
     };
@@ -249,11 +251,20 @@ fn compute_constant(expr: Expr) -> Result<Expr, (Expr, FailureKind)> {
 /// makes them: `NOT` is moved inward, and what every arm of an `OR` has in
 /// common is taken out in front.
 pub fn conditions(filter: Expr) -> Vec<Expr> {
-    match canonical(filter, false) {
+    let mut conditions = match canonical(filter, false) {
         Expr::Bool(true) => Vec::new(),
         Expr::And(parts) => parts,
         condition => vec![condition],
-    }
+    };
+    // A condition that something equals itself keeps every row where it is not
+    // NULL. If it never is, Postgres 19 does not compute it.
+    conditions.retain(|condition| match condition {
+        Expr::Compare(Compare::Eq | Compare::NotDistinct, left, right) => {
+            left != right || !never_null(left)
+        }
+        _ => true,
+    });
+    conditions
 }
 
 /// `filter`, or `NOT filter`, in the form that `conditions` splits. A NULL is as
@@ -269,12 +280,7 @@ fn canonical(filter: Expr, negate: bool) -> Expr {
         Expr::Null(_) => Expr::Bool(false),
         Expr::Compare(op, left, right) => {
             let op = if negate { op.negated() } else { op };
-            match op {
-                // Postgres 19 sees both, though not in an output.
-                Compare::NotDistinct if left == right => Expr::Bool(true),
-                Compare::Eq if left == right && never_null(&left) => Expr::Bool(true),
-                op => Expr::Compare(op, left, right),
-            }
+            Expr::Compare(op, left, right)
         }
         filter if negate => Expr::negated(filter),
         filter => filter,
@@ -288,21 +294,9 @@ fn any_of(arms: Vec<Expr>) -> Expr {
         Expr::Or(arms) => arms,
         other => return other,
     };
-    // To Postgres an `IN` is one arm. Here it is an `OR`, whose parts have become
-    // arms of this one: `n IN (1, 2) OR (n IN (1, 2) AND b)` is `n IN (1, 2)`.
-    let repeats = |arm: &Expr| match arm {
-        Expr::And(parts) => parts.iter().any(|part| match part {
-            Expr::Or(inner) => inner.iter().all(|part| arms.contains(part)),
-            _ => false,
-        }),
-        _ => false,
-    };
-    let repeated: Vec<bool> = arms.iter().map(repeats).collect();
     let arms: Vec<Vec<Expr>> = arms
         .into_iter()
-        .zip(repeated)
-        .filter(|(_, repeated)| !repeated)
-        .map(|(arm, _)| match arm {
+        .map(|arm| match arm {
             Expr::And(parts) => parts,
             part => vec![part],
         })
@@ -1012,6 +1006,26 @@ mod tests {
                 Expr::Bool(true),
             ),
             ("(n + 1)::integer is null", Expr::is_null(plus_one())),
+            // These look like the tests and the `COALESCE` above, and to Postgres
+            // they are not.
+            (
+                "(flag is distinct from true) is null",
+                Expr::is_null(Expr::compare(Compare::Distinct, Expr::Bool(true), flag())),
+            ),
+            (
+                "case when n is not null then n else 5 end is null",
+                Expr::is_null(Expr::Case(
+                    vec![(
+                        Expr::compare(
+                            Compare::NotDistinct,
+                            Expr::negated(Expr::is_null(n())),
+                            Expr::Bool(true),
+                        ),
+                        n(),
+                    )],
+                    Some(Box::new(int(5))),
+                )),
+            ),
         ] {
             let model = model(&format!("select id, {written} as x from t"));
             assert_eq!(model.outputs[1].expr, folded, "{written}");
@@ -1063,13 +1077,34 @@ mod tests {
             ("coalesce(flag and n = 1)", vec!["flag", "n = 1"]),
             ("(flag and n = 1) = true", vec!["flag", "n = 1"]),
             ("(flag and n = 1) is true", vec!["(flag and n = 1) is true"]),
-            // An `IN` is one part of an `OR` around it.
+            // An `IN` is one part, and an `OR` is not.
             (
                 "n in (1, 2) or (b = 1 and n in (1, 2))",
-                vec!["n = 1 or n = 2"],
+                vec!["n in (1, 2)"],
+            ),
+            (
+                "(not n in (1, 2) and flag) or n not in (1, 2)",
+                vec!["n not in (1, 2)"],
+            ),
+            (
+                "n = 1 or n = 2 or (b = 1 and (n = 1 or n = 2))",
+                vec!["n = 1 or n = 2 or (b = 1 and (n = 1 or n = 2))"],
+            ),
+            (
+                "(n in (1, 2) and b = 1) or n in (1, 2) or flag",
+                vec!["(n in (1, 2) and b = 1) or n in (1, 2) or flag"],
             ),
             ("(n is null) = (n is null) and flag", vec!["flag"]),
-            ("10 / n is not distinct from 10 / n", vec![]),
+            ("(n is null) is not distinct from (n is null)", vec![]),
+            // Postgres computes these, and may fail.
+            (
+                "10 / n is not distinct from 10 / n",
+                vec!["10 / n is not distinct from 10 / n"],
+            ),
+            (
+                "flag or (n is null) = (n is null)",
+                vec!["flag or (n is null) = (n is null)"],
+            ),
         ] {
             let parts: Vec<Expr> = parts
                 .iter()
