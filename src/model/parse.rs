@@ -17,6 +17,7 @@ use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::{Location, Span, Token, TokenWithSpan, Tokenizer};
 
 use super::ModelProblem;
+use super::expr::{MAX_DEPTH, too_deep};
 use crate::change::ValueKind;
 use crate::config::TableName;
 
@@ -193,6 +194,8 @@ struct Reader<'a> {
     joined: bool,
     /// The CTEs in scope where the walk is.
     ctes: Vec<String>,
+    /// An expression nests too deep to be worked with.
+    too_deep: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -204,6 +207,7 @@ impl<'a> Reader<'a> {
             tables: Vec::new(),
             joined: false,
             ctes: Vec::new(),
+            too_deep: false,
         }
     }
 
@@ -256,11 +260,16 @@ impl<'a> Reader<'a> {
                     database,
                 })
             }
-            _ => {
+            (statement, _) => {
                 // Every `SELECT` has a `FROM` or is reported, so this is only
                 // a guard against a tree the walk did not foresee.
                 if self.problems.is_empty() {
                     self.report(1, NO_TABLE.into());
+                }
+                if self.too_deep {
+                    // Dropping it could take more stack than there is. The run
+                    // ends with this problem.
+                    std::mem::forget(statement);
                 }
                 Err(self.problems)
             }
@@ -998,7 +1007,18 @@ impl<'a> Reader<'a> {
     /// position.
     fn expr(&mut self, root: &Expr, fallback: usize) {
         let mut rest = vec![root];
-        while let Some(expr) = rest.pop() {
+        // The operations around each of `rest`.
+        let mut depths = vec![0];
+        let mut deep = false;
+        while let (Some(expr), Some(depth)) = (rest.pop(), depths.pop()) {
+            if depth > MAX_DEPTH {
+                if !deep {
+                    self.report(line_of(expr, fallback), too_deep());
+                }
+                deep = true;
+                self.too_deep = true;
+                continue;
+            }
             match expr {
                 Expr::Identifier(ident) => {
                     let name = self.name(ident);
@@ -1128,6 +1148,15 @@ impl<'a> Reader<'a> {
                     }
                 }
             }
+            let inside = match expr {
+                Expr::Nested(_)
+                | Expr::BinaryOp {
+                    op: BinaryOperator::And | BinaryOperator::Or,
+                    ..
+                } => depth,
+                _ => depth + 1,
+            };
+            depths.resize(rest.len(), inside);
         }
     }
 
@@ -2241,6 +2270,29 @@ mod tests {
             assert_eq!(found.len(), 1, "{written}: {found:?}");
             assert!(found[0].1.starts_with("the literal `"), "{found:?}");
         }
+    }
+
+    #[test]
+    fn an_expression_that_nests_too_deep_is_refused() {
+        let sum = |terms: usize| {
+            let sum = vec!["a"; terms].join("\n+ ");
+            format!("select id,\n{sum} as x from orders")
+        };
+        read(&sum(MAX_DEPTH + 1));
+        // The longest could not even be dropped.
+        for terms in [MAX_DEPTH + 2, 3000, 50_000] {
+            assert_eq!(
+                problems(&sum(terms)),
+                [(
+                    2,
+                    "the expression nests more than 100 operations deep; split it up".into()
+                )]
+            );
+        }
+        // Parentheses, and `AND` and `OR`, are no operations here.
+        let nested = format!("{}a = 1{}", "(b or (b and ".repeat(11), "))".repeat(11));
+        let ands = vec![nested.as_str(); 200].join(" and ");
+        read(&format!("select id from orders where {ands}"));
     }
 
     #[test]

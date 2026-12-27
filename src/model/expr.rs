@@ -5,6 +5,17 @@ use std::collections::BTreeSet;
 
 use crate::change::ValueKind;
 
+/// The most operations that may be in one another, of which an `AND` or `OR`
+/// of any length is one. Checking, folding, and computing an expression, and
+/// dropping it, call themselves once for each. At this depth the worst of them,
+/// checking a sum, takes 0.9 MB of stack in a debug build, and a thread has 2 MB.
+pub(super) const MAX_DEPTH: usize = 100;
+
+/// The message for a model that passes `MAX_DEPTH`.
+pub(super) fn too_deep() -> String {
+    format!("the expression nests more than {MAX_DEPTH} operations deep; split it up")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr {
     /// A column of the source table.
@@ -13,8 +24,8 @@ pub enum Expr {
     Bool(bool),
     Text(String),
     Null(ValueKind),
-    /// Also a cast to the kind the value already has: only a bare `Column` is
-    /// the column itself.
+    /// Also a cast of a column or a text to the kind it already has, because that
+    /// can change its declared type.
     Cast(Box<Expr>, ValueKind),
     /// Both sides are of the result's kind.
     Arith(Arith, Box<Expr>, Box<Expr>),
@@ -49,6 +60,22 @@ pub enum Compare {
     Ge,
     Distinct,
     NotDistinct,
+}
+
+impl Compare {
+    /// The comparison that is true where this one is false.
+    pub(super) fn negated(self) -> Compare {
+        match self {
+            Compare::Eq => Compare::Ne,
+            Compare::Ne => Compare::Eq,
+            Compare::Lt => Compare::Ge,
+            Compare::Le => Compare::Gt,
+            Compare::Gt => Compare::Le,
+            Compare::Ge => Compare::Lt,
+            Compare::Distinct => Compare::NotDistinct,
+            Compare::NotDistinct => Compare::Distinct,
+        }
+    }
 }
 
 impl Expr {
@@ -106,26 +133,48 @@ impl Expr {
 
     /// The names of the columns it reads.
     pub(super) fn columns(&self) -> BTreeSet<&str> {
-        let mut names = BTreeSet::new();
-        let mut rest = vec![self];
-        while let Some(expr) = rest.pop() {
+        let names = self.walk().filter_map(|(expr, _)| match expr {
+            Expr::Column(name) => Some(name.as_str()),
+            _ => None,
+        });
+        names.collect()
+    }
+
+    /// How many expressions it is made of, itself included.
+    pub(super) fn parts(&self) -> usize {
+        self.walk().count()
+    }
+
+    /// How many operations are in one another where that is most.
+    pub(super) fn depth(&self) -> usize {
+        self.walk().map(|(_, depth)| depth).max().unwrap_or(0)
+    }
+
+    /// Itself and all it is made of, each with the number of operations around it.
+    fn walk(&self) -> impl Iterator<Item = (&Expr, usize)> {
+        let mut rest = vec![(self, 0)];
+        std::iter::from_fn(move || {
+            let (expr, depth) = rest.pop()?;
+            let mut push = |part| rest.push((part, depth + 1));
             match expr {
-                Expr::Column(name) => {
-                    names.insert(name.as_str());
+                Expr::Column(_) | Expr::Int(..) | Expr::Bool(_) | Expr::Text(_) | Expr::Null(_) => {
                 }
-                Expr::Int(..) | Expr::Bool(_) | Expr::Text(_) | Expr::Null(_) => {}
-                Expr::Cast(value, _) | Expr::Not(value) | Expr::IsNull(value) => rest.push(value),
+                Expr::Cast(value, _) | Expr::Not(value) | Expr::IsNull(value) => push(value),
                 Expr::Arith(_, left, right) | Expr::Compare(_, left, right) => {
-                    rest.extend([&**left, &**right]);
+                    push(left);
+                    push(right);
                 }
-                Expr::And(parts) | Expr::Or(parts) => rest.extend(parts),
+                Expr::And(parts) | Expr::Or(parts) => parts.iter().for_each(push),
                 Expr::Case(arms, otherwise) => {
-                    rest.extend(arms.iter().flat_map(|(when, then)| [when, then]));
-                    rest.extend(otherwise.as_deref());
+                    for (when, then) in arms {
+                        push(when);
+                        push(then);
+                    }
+                    otherwise.as_deref().into_iter().for_each(push);
                 }
             }
-        }
-        names
+            Some((expr, depth))
+        })
     }
 }
 

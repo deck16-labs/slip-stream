@@ -43,7 +43,7 @@ pub fn reduce(batch: &ChangeBatch) -> Reduced {
     };
     for row in rows {
         match batch.op(row) {
-            Op::Upsert => {
+            Op::Upsert | Op::Insert => {
                 for (c, column) in reduced.upserts.iter_mut().enumerate() {
                     column.push(text(batch.value(c, row)));
                 }
@@ -89,7 +89,7 @@ mod tests {
         b.push(Op::Upsert, &up(1, "a"));
         b.push(Op::Upsert, &up(2, "b"));
         b.push(Op::Delete, &del(1));
-        b.push(Op::Upsert, &up(3, "c"));
+        b.push(Op::Insert, &up(3, "c"));
         b.push(Op::Upsert, &up(2, "d"));
         b.push(Op::Delete, &del(4));
         let r = reduce(&b.finish(&table()));

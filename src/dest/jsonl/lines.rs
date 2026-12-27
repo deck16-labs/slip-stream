@@ -57,7 +57,7 @@ fn table_prefix(table: &TableName, op: &str, out: &mut Vec<u8>) {
 }
 
 pub fn write_change(batch: &ChangeBatch, row: usize, out: &mut Vec<u8>) {
-    let upsert = batch.op(row) == Op::Upsert;
+    let upsert = batch.op(row) != Op::Delete;
     table_prefix(&batch.table, if upsert { "upsert" } else { "delete" }, out);
     let columns = batch.columns();
     out.extend_from_slice(b",\"key\":{");
@@ -302,7 +302,21 @@ mod tests {
                 ValueRef::Null,
             ],
         );
+        // An insert is written as an upsert.
+        b.push(
+            Op::Insert,
+            &[
+                ValueRef::Int(42),
+                ValueRef::Int(7),
+                ValueRef::Text("129.50"),
+                ValueRef::Null,
+            ],
+        );
         let batch = b.finish(&table());
+        assert_eq!(
+            text(|o| write_change(&batch, 2, o)),
+            text(|o| write_change(&batch, 0, o))
+        );
         assert_eq!(
             text(|o| write_change(&batch, 0, o)),
             "{\"table\":\"public.orders\",\"op\":\"upsert\",\"key\":{\"id\":42},\"row\":{\"id\":42,\"customer_id\":7,\"total\":\"129.50\",\"note\":null}}\n"

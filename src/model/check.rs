@@ -2,18 +2,26 @@
 //! typed as Postgres types it, and every CTE and nested select folded into the
 //! one table they read.
 
+use std::rc::Rc;
+
 use sqlparser::ast::{
     self, BinaryOperator, CaseWhen, FunctionArg, FunctionArgExpr, FunctionArguments, Ident,
     ObjectName, ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind,
     SetExpr, TableAlias, TableFactor, TableWithJoins, UnaryOperator, WildcardAdditionalOptions,
 };
 
-use super::expr::{Arith, Compare, Expr, kind_name};
+use super::eval::{self, FailureKind};
+use super::expr::{Arith, Compare, Expr, MAX_DEPTH, kind_name, too_deep};
 use super::parse::{Found, cast_kind, line_of, name_of, numeric, unnest};
 use super::plan::{Catalog, CheckedModel, Output, SourceColumn, SourceTable, Uses};
 use super::{Model, ModelProblem};
 use crate::change::{ColumnSpec, ValueKind};
 use crate::config::problem::suggest;
+
+/// The most parts a model may come to. `COALESCE` and its like repeat their
+/// operands, so nesting them doubles the parts at each level: without a limit,
+/// a line of SQL could take all the memory there is.
+const MAX_PARTS: usize = 1_000_000;
 
 /// The models that hold on the source, and every problem of the others. A model
 /// whose table is in neither list of `catalog` is in neither result: the source
@@ -77,9 +85,14 @@ fn check(
         table,
         found: Vec::new(),
         ctes: Vec::new(),
+        parts: 0,
     };
     let relation = checker.query(&parsed.query);
-    let key = checker.key(&relation);
+    // A model that grew too large lost columns to that.
+    let key = match checker.parts {
+        0..=MAX_PARTS => checker.key(&relation),
+        _ => Vec::new(),
+    };
     checker.report_unreadable(&relation);
     if !checker.found.is_empty() {
         return Err(checker.found);
@@ -102,7 +115,11 @@ fn check(
         sql: model.sql.clone(),
         table: table.name.clone(),
         outputs: outputs.collect(),
-        conditions: relation.conditions,
+        conditions: relation
+            .conditions
+            .into_iter()
+            .map(Rc::unwrap_or_clone)
+            .collect(),
         key,
     }))
 }
@@ -115,14 +132,16 @@ struct Checker<'a> {
     /// The CTEs in scope where the walk is. A later one hides an earlier one of
     /// its name.
     ctes: Vec<(String, Relation<'a>)>,
+    /// How many parts have been made for the model so far, its CTEs' too.
+    parts: usize,
 }
 
 /// What a query gives, in terms of the source table.
 #[derive(Clone, Default)]
 struct Relation<'a> {
     columns: Vec<Column<'a>>,
-    /// What its rows have passed.
-    conditions: Vec<Expr>,
+    /// What its rows have passed. A CTE shares them with each one that reads it.
+    conditions: Vec<Rc<Expr>>,
     mentions: Mentions<'a>,
     /// Where its `SELECT` is.
     line: usize,
@@ -329,12 +348,14 @@ impl<'a> Checker<'a> {
             mut mentions,
             ..
         } = scope.relation;
-        if let Some(filter) = filter {
+        if let (Some(filter), Some(written)) = (filter, &select.selection) {
             mentions.add(filter.mentions);
-            match filter.expr {
-                Expr::And(parts) => conditions.extend(parts),
-                other => conditions.push(other),
+            let split = eval::conditions(filter.expr);
+            // What an `OR` shares, taken out in front, can be one level more.
+            if split.iter().any(|condition| condition.depth() > MAX_DEPTH) {
+                self.report(line_of(written, line), too_deep());
             }
+            conditions.extend(split.into_iter().map(Rc::new));
         }
         Relation {
             columns,
@@ -432,7 +453,7 @@ impl<'a> Checker<'a> {
                     let line = alias.span.start.line as usize;
                     columns.push(self.output(name_of(alias), line, expr, scope));
                 }
-                SelectItem::Wildcard(options) => columns.extend(star(options, scope)),
+                SelectItem::Wildcard(options) => columns.extend(self.star(options, scope)),
                 SelectItem::QualifiedWildcard(
                     SelectItemQualifiedWildcardKind::ObjectName(name),
                     options,
@@ -440,7 +461,7 @@ impl<'a> Checker<'a> {
                     let parts: Vec<&Ident> =
                         name.0.iter().filter_map(ObjectNamePart::as_ident).collect();
                     if self.is_in_from(&parts, scope) {
-                        columns.extend(star(options, scope));
+                        columns.extend(self.star(options, scope));
                     }
                 }
                 other => self.unsupported(scope.line, other),
@@ -453,6 +474,21 @@ impl<'a> Checker<'a> {
             }
         }
         columns
+    }
+
+    /// The columns `*` stands for.
+    fn star(&mut self, options: &WildcardAdditionalOptions, scope: &Scope<'a>) -> Vec<Column<'a>> {
+        let line = options.wildcard_token.0.span.start.line as usize;
+        let columns = scope.relation.columns.iter().map(|column| Column {
+            name: column.name.clone(),
+            line,
+            value: column
+                .value
+                .as_ref()
+                .and_then(|value| self.copy(line, value))
+                .map(|value| value.named(&column.name, line)),
+        });
+        columns.collect()
     }
 
     fn output(
@@ -538,7 +574,8 @@ impl<'a> Checker<'a> {
         // Postgres refuses a name that two columns have, so the first will do.
         let columns = &scope.relation.columns;
         if let Some(column) = columns.iter().find(|column| column.name == name) {
-            return column.value.clone().map(|value| value.named(&name, line));
+            let value = self.copy(line, column.value.as_ref()?)?;
+            return Some(value.named(&name, line));
         }
         let names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
         // Any two names as short as `id` are within two edits of each other.
@@ -554,12 +591,69 @@ impl<'a> Checker<'a> {
         None
     }
 
-    /// The value of `expr`, or `None` when a problem was reported. A column that
-    /// comes back may be of a type a model can only select: see `operand`.
+    /// Counts `parts` more parts of the model, before they are made. `None` when
+    /// they are too many, which the first line that says so reports.
+    fn grow(&mut self, line: usize, parts: usize) -> Option<()> {
+        let had_room = self.parts <= MAX_PARTS;
+        self.parts = self.parts.saturating_add(parts);
+        if self.parts <= MAX_PARTS {
+            return Some(());
+        }
+        if had_room {
+            self.report(
+                line,
+                format!(
+                    "the model comes to more than {MAX_PARTS} parts once its CTEs, COALESCE, \
+                     NULLIF, BETWEEN, CASE, and abs are written out; nest them less deeply"
+                ),
+            );
+        }
+        None
+    }
+
+    /// Another `value`, if the model has room for it.
+    fn copy(&mut self, line: usize, value: &Value<'a>) -> Option<Value<'a>> {
+        self.grow(line, value.expr.parts())?;
+        Some(value.clone())
+    }
+
+    /// `value` as often as `count` says, if the model has room for that.
+    fn copies(&mut self, line: usize, value: Value<'a>, count: usize) -> Option<Vec<Value<'a>>> {
+        let more = value.expr.parts().saturating_mul(count.saturating_sub(1));
+        self.grow(line, more)?;
+        Some(vec![value; count])
+    }
+
+    /// The value of `expr`, simplified, or `None` when a problem was reported. A
+    /// column that comes back may be of a type a model can only select: see
+    /// `operand`.
     fn value(&mut self, expr: &ast::Expr, scope: &Scope<'a>) -> Option<Value<'a>> {
+        let expr = unnest(expr);
+        let line = line_of(expr, scope.line);
+        // A name counts as what it stands for.
+        if written_name(expr).is_none() {
+            self.grow(line, 1)?;
+        }
+        let value = self.lower(expr, scope)?;
+        match eval::fold(value.expr) {
+            Ok(simplified) if simplified.depth() > MAX_DEPTH => {
+                self.report(line, too_deep());
+                None
+            }
+            Ok(simplified) => Some(Value {
+                expr: simplified,
+                ..value
+            }),
+            Err((part, kind)) => {
+                self.report(line, always_fails(expr, &part, kind));
+                None
+            }
+        }
+    }
+
+    fn lower(&mut self, expr: &ast::Expr, scope: &Scope<'a>) -> Option<Value<'a>> {
         use ast::Expr as E;
         match expr {
-            E::Nested(inner) => self.value(inner, scope),
             E::Identifier(ident) => self.column(std::slice::from_ref(ident), scope),
             E::CompoundIdentifier(parts) => self.column(parts, scope),
             E::Value(value) => match &value.value {
@@ -799,7 +893,7 @@ impl<'a> Checker<'a> {
     ) -> Option<Value<'a>> {
         let left_value = self.operand(left, scope);
         let right_value = self.operand(right, scope);
-        self.compare(line, op, (left, &left_value?), (right, &right_value?))
+        self.compare(line, op, (left, left_value?), (right, right_value?))
     }
 
     /// Compares two operands, each given as written and as read.
@@ -807,8 +901,8 @@ impl<'a> Checker<'a> {
         &mut self,
         line: usize,
         op: Compare,
-        (left, left_value): (&ast::Expr, &Value<'a>),
-        (right, right_value): (&ast::Expr, &Value<'a>),
+        (left, left_value): (&ast::Expr, Value<'a>),
+        (right, right_value): (&ast::Expr, Value<'a>),
     ) -> Option<Value<'a>> {
         let Some(kind) = common(left_value.kind, right_value.kind) else {
             self.report(
@@ -855,11 +949,7 @@ impl<'a> Checker<'a> {
         let mut mentions = left_value.mentions.clone();
         mentions.add(right_value.mentions.clone());
         Some(Value::boolean(
-            Expr::compare(
-                op,
-                left_value.clone().into_kind(kind),
-                right_value.clone().into_kind(kind),
-            ),
+            Expr::compare(op, left_value.into_kind(kind), right_value.into_kind(kind)),
             mentions,
         ))
     }
@@ -901,14 +991,15 @@ impl<'a> Checker<'a> {
             .iter()
             .map(|item| (item, self.operand(item, scope)))
             .collect();
-        let value = value?;
+        let values = self.copies(line_of(expr, scope.line), value?, items.len())?;
         let op = if negated { Compare::Ne } else { Compare::Eq };
         let mut tests = Vec::with_capacity(items.len());
-        for (item, item_value) in &items {
-            let test = item_value.as_ref().and_then(|item_value| {
+        for (value, (item, item_value)) in values.into_iter().zip(items) {
+            let test = item_value.and_then(|item_value| {
                 let line = line_of(item, scope.line);
-                let test = self.compare(line, op, (expr, &value), (item, item_value))?;
-                Some((item_value.mentions.any, test))
+                let any = item_value.mentions.any;
+                let test = self.compare(line, op, (expr, value), (item, item_value))?;
+                Some((any, test))
             });
             tests.push(test);
         }
@@ -953,8 +1044,9 @@ impl<'a> Checker<'a> {
             (Compare::Ge, Compare::Le)
         };
         let line = line_of(expr, scope.line);
-        let from = self.compare(line, from, (expr, &value), (low, &low_value));
-        let to = self.compare(line, to, (expr, &value), (high, &high_value));
+        let again = self.copy(line, &value)?;
+        let from = self.compare(line, from, (expr, value), (low, low_value));
+        let to = self.compare(line, to, (expr, again), (high, high_value));
         let (from, to) = (from?, to?);
         let mut mentions = from.mentions;
         mentions.add(to.mentions);
@@ -975,24 +1067,26 @@ impl<'a> Checker<'a> {
         otherwise: Option<&ast::Expr>,
         scope: &Scope<'a>,
     ) -> Option<Value<'a>> {
-        let operand = operand.map(|expr| {
+        // One for each arm.
+        let mut operand = operand.map(|expr| {
             let value = self.operand(expr, scope).map(Value::settled);
-            (expr, value)
+            let copies = value.and_then(|value| self.copies(line, value, arms.len()));
+            (expr, copies.unwrap_or_default().into_iter())
         });
         let mut complete = true;
         let mut mentions = Mentions::default();
         let (mut conditions, mut results) = (Vec::new(), Vec::new());
         for CaseWhen { condition, result } in arms {
-            let test = match &operand {
+            let test = match &mut operand {
                 None => self.boolean(condition, scope),
-                Some((expr, value)) => {
+                Some((expr, values)) => {
                     let when = self.operand(condition, scope);
-                    match (value, when) {
+                    match (values.next(), when) {
                         (Some(value), Some(when)) => self.compare(
                             line_of(condition, line),
                             Compare::Eq,
                             (expr, value),
-                            (condition, &when),
+                            (condition, when),
                         ),
                         _ => None,
                     }
@@ -1083,6 +1177,11 @@ impl<'a> Checker<'a> {
             );
             return None;
         }
+        // To Postgres this is no operation. It stays on a column and on a text,
+        // where it can change the type that the output is declared with.
+        if value.kind == kind && kind != Text && value.column.is_none() {
+            return Some(value);
+        }
         let was = (value.kind, value.collation);
         let mut cast = Value::computed(Expr::cast(value.expr, kind), kind, value.mentions);
         // A text keeps its collation through a cast to `text`.
@@ -1117,10 +1216,11 @@ impl<'a> Checker<'a> {
             ("abs", [argument]) => {
                 let value = self.integer_operand(whole, argument, scope)?;
                 let kind = value.kind;
-                let x = value.expr;
-                let below = Expr::compare(Compare::Lt, x.clone(), Expr::Int(0, kind));
-                let arms = vec![(below, minus(kind, x.clone()))];
-                let expr = Expr::Case(arms, Some(Box::new(x)));
+                let tested = self.copy(line, &value)?.expr;
+                let negated = self.copy(line, &value)?.expr;
+                let below = Expr::compare(Compare::Lt, tested, Expr::Int(0, kind));
+                let arms = vec![(below, minus(kind, negated))];
+                let expr = Expr::Case(arms, Some(Box::new(value.expr)));
                 Some(Value::computed(expr, kind, value.mentions))
             }
             // `CASE WHEN a IS NOT NULL THEN a ELSE b END`
@@ -1135,28 +1235,23 @@ impl<'a> Checker<'a> {
                     1 => None,
                     _ => results.exprs.pop(),
                 };
-                let arms = std::mem::take(&mut results.exprs)
-                    .into_iter()
-                    .map(|value| {
-                        let test = Expr::negated(Expr::is_null(value.clone()));
-                        (test, value)
-                    })
-                    .collect();
-                Some(results.of_case(arms, last))
+                let values = std::mem::take(&mut results.exprs);
+                self.grow(line, values.iter().map(Expr::parts).sum())?;
+                let arms = values.into_iter().map(|value| {
+                    let test = Expr::negated(Expr::is_null(value.clone()));
+                    (test, value)
+                });
+                Some(results.of_case(arms.collect(), last))
             }
             // `CASE WHEN a = b THEN NULL ELSE a END`
             ("nullif", [left, right]) => {
                 let left_value = self.operand(left, scope);
                 let right_value = self.operand(right, scope);
                 let (left_value, right_value) = (left_value?, right_value?);
-                let same = self.compare(
-                    line,
-                    Compare::Eq,
-                    (left, &left_value),
-                    (right, &right_value),
-                )?;
                 let kind = left_value.kind;
                 let collation = left_value.collation.and(right_value.collation);
+                let tested = self.copy(line, &left_value)?;
+                let same = self.compare(line, Compare::Eq, (left, tested), (right, right_value))?;
                 let arms = vec![(same.expr, Expr::Null(kind))];
                 let expr = Expr::Case(arms, Some(Box::new(left_value.expr)));
                 Some(Value {
@@ -1178,10 +1273,12 @@ struct Results<'a> {
 }
 
 impl<'a> Results<'a> {
-    /// The value of the `CASE` that gives them.
+    /// The value of the `CASE` that gives them. Without an `ELSE` that is a NULL
+    /// of their kind.
     fn of_case(self, arms: Vec<(Expr, Expr)>, otherwise: Option<Expr>) -> Value<'a> {
+        let otherwise = otherwise.unwrap_or(Expr::Null(self.kind));
         Value {
-            expr: Expr::Case(arms, otherwise.map(Box::new)),
+            expr: Expr::Case(arms, Some(Box::new(otherwise))),
             kind: self.kind,
             column: None,
             collation: self.collation,
@@ -1198,20 +1295,6 @@ fn rename(columns: &mut [Column<'_>], alias: &TableAlias) {
     }
 }
 
-/// The columns `*` stands for.
-fn star<'a>(options: &WildcardAdditionalOptions, scope: &Scope<'a>) -> Vec<Column<'a>> {
-    let line = options.wildcard_token.0.span.start.line as usize;
-    let columns = scope.relation.columns.iter().map(|column| Column {
-        name: column.name.clone(),
-        line,
-        value: column
-            .value
-            .clone()
-            .map(|value| value.named(&column.name, line)),
-    });
-    columns.collect()
-}
-
 /// The column name that is all of `expr`, but for a qualifier and parentheses.
 fn written_name(expr: &ast::Expr) -> Option<String> {
     match unnest(expr) {
@@ -1224,6 +1307,24 @@ fn written_name(expr: &ast::Expr) -> Option<String> {
 /// How a message names `expr`: a column by its name alone.
 fn subject(expr: &ast::Expr) -> String {
     written_name(expr).unwrap_or_else(|| expr.to_string())
+}
+
+/// The message for `expr`, of which the constant `part` fails.
+fn always_fails(expr: &ast::Expr, part: &Expr, why: FailureKind) -> String {
+    let kind = match part {
+        Expr::Cast(_, kind) => kind_name(*kind),
+        Expr::Arith(_, left, _) => match **left {
+            Expr::Int(_, kind) => kind_name(kind),
+            _ => "value",
+        },
+        _ => "value",
+    };
+    let why = match why {
+        FailureKind::DivisionByZero => "division by zero".into(),
+        FailureKind::OutOfRange => format!("{kind} out of range"),
+        FailureKind::Other => "a value it cannot compute".into(),
+    };
+    format!("`{expr}` always fails: {why}")
 }
 
 /// Why a model cannot compute with `column`, if it cannot: the rest of a
@@ -1480,7 +1581,7 @@ pub(super) mod tests {
             ("-9223372036854775808", Int64),
             ("-((9223372036854775808))", Int64),
             ("-(-(-(9223372036854775808)))", Int64),
-            ("-32768::smallint", Int16),
+            ("-32767::smallint", Int16),
             ("case when flag then code else 'x' end", Text),
             ("coalesce(status, code)", Text),
             ("code::text", Text),
@@ -1509,14 +1610,12 @@ pub(super) mod tests {
             expr("-(9223372036854775808)"),
             Expr::Int(i64::MIN, ValueKind::Int64)
         );
-        // `::` binds first, and what it gives is no literal.
+        // `::` binds first, and what it gives is no literal: `32768::smallint`
+        // fails here.
+        assert_eq!(expr("-5::smallint"), Expr::Int(-5, ValueKind::Int16));
         assert_eq!(
-            expr("-5::smallint"),
-            Expr::arith(
-                Arith::Subtract,
-                Expr::Int(0, ValueKind::Int16),
-                Expr::cast(int(5), ValueKind::Int16)
-            )
+            problems("select id, -32768::smallint as x from orders").len(),
+            1
         );
         // Postgres reads the least bigint without its sign as numeric.
         assert_eq!(
@@ -1560,7 +1659,7 @@ pub(super) mod tests {
                         (compare(Eq, n(), int(1)), Expr::Text("a".into())),
                         (compare(Eq, n(), int(2)), Expr::Text("b".into())),
                     ],
-                    None,
+                    Some(Box::new(Expr::Null(ValueKind::Text))),
                 ),
             ),
             (
@@ -1579,10 +1678,7 @@ pub(super) mod tests {
                     Some(Box::new(int(1))),
                 ),
             ),
-            (
-                "coalesce(quantity)",
-                Expr::Case(vec![(Expr::negated(Expr::is_null(n())), n())], None),
-            ),
+            ("coalesce(quantity)", n()),
             (
                 "nullif(quantity, 0)",
                 Expr::Case(
@@ -2227,6 +2323,63 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_constant_part_that_fails_is_refused() {
+        let by_zero = |part: &str| format!("`{part}` always fails: division by zero");
+        let out_of_range =
+            |part: &str, kind: &str| format!("`{part}` always fails: {kind} out of range");
+        for (written, message) in [
+            ("1 / 0", by_zero("1 / 0")),
+            ("quantity + 5 % (2 - 2)", by_zero("5 % (2 - 2)")),
+            ("2147483647 + 1", out_of_range("2147483647 + 1", "integer")),
+            (
+                "-(-2147483648)::integer",
+                out_of_range("-(-2147483648)::INTEGER", "integer"),
+            ),
+            (
+                "3000000000::integer",
+                out_of_range("3000000000::INTEGER", "integer"),
+            ),
+            (
+                "-32768::smallint",
+                out_of_range("32768::SMALLINT", "smallint"),
+            ),
+            (
+                "abs(-9223372036854775808)",
+                out_of_range("abs(-9223372036854775808)", "bigint"),
+            ),
+            // Also in a branch that is never taken.
+            ("case when quantity = 5 then 1 / 0 end", by_zero("1 / 0")),
+            ("case when false then 1 / 0 end", by_zero("1 / 0")),
+            ("case when true then 1 else 1 / 0 end", by_zero("1 / 0")),
+            ("coalesce(1, 1 / 0)", by_zero("1 / 0")),
+            ("flag and false and 1 / 0 = 1", by_zero("1 / 0")),
+            ("nullif(1, 1) + 1 / 0", by_zero("1 / 0")),
+        ] {
+            for (sql, line) in [
+                (format!("select id,\n{written} as x from orders"), 2),
+                (
+                    format!("select id from orders\n\nwhere ({written}) is null"),
+                    3,
+                ),
+                (
+                    format!(
+                        "with unused as (select\n{written} as x from orders) select id from orders"
+                    ),
+                    2,
+                ),
+            ] {
+                assert_eq!(problems(&sql), [(line, message.clone())], "{sql}");
+            }
+        }
+        // A constant that comes from an inner select.
+        assert_eq!(
+            problems("select id,\n1 / z as x from (select id, 0 as z from orders) s"),
+            [(2, by_zero("1 / z"))]
+        );
+        checked("select id, 1 / nullif(0, 0) as x, 2147483647::bigint + 1 as y from orders");
+    }
+
+    #[test]
     fn an_unused_cte_is_checked_too() {
         assert_eq!(
             problems("with x as (select\ntotal + 1 as y from orders) select id from orders"),
@@ -2402,7 +2555,10 @@ pub(super) mod tests {
 
     #[test]
     fn a_long_chain_is_checked_and_stays_flat() {
-        let chain = |op: &str| vec!["quantity <> 1\n"; 2000].join(op);
+        let chain = |op: &str| {
+            let conditions: Vec<String> = (0..2000).map(|n| format!("quantity <> {n}\n")).collect();
+            conditions.join(op)
+        };
         let model = checked(&format!("select id from orders where {}", chain(" and ")));
         assert_eq!(model.conditions.len(), 2000);
         let model = checked(&format!("select id from orders where {}", chain(" or ")));
@@ -2417,7 +2573,8 @@ pub(super) mod tests {
             chain(" and "),
             chain(" or "),
         ));
-        assert_eq!(model.conditions.len(), 2);
+        // `NOT` of an `OR` is an `AND`.
+        assert_eq!(model.conditions.len(), 2001);
         let found = problems(&format!(
             "select id, 1 + ({}) as x from orders",
             chain(" and ")
@@ -2432,7 +2589,76 @@ pub(super) mod tests {
             let nested = format!("{}quantity{}", open.repeat(depth), ")".repeat(depth));
             checked(&format!("select id, {nested} as x from orders"));
         }
-        let sum = vec!["quantity"; 200].join(" + ");
+        let sum = vec!["quantity"; MAX_DEPTH + 1].join(" + ");
         checked(&format!("select id, {sum} as x from orders"));
+    }
+
+    #[test]
+    fn a_model_that_nests_too_deep_is_refused() {
+        // Each CTE is one more operation on the last one's column.
+        let nested = |count: usize| {
+            let mut sql = "with c0 as (select id, quantity as x from orders)".to_string();
+            for n in 1..=count {
+                sql += &format!(",\nc{n} as (select id, -x as x from c{})", n - 1);
+            }
+            sql + &format!("\nselect id, x from c{count}")
+        };
+        checked(&nested(MAX_DEPTH));
+        let message = "the expression nests more than 100 operations deep; split it up";
+        assert_eq!(
+            problems(&nested(MAX_DEPTH + 1)),
+            [(MAX_DEPTH + 2, message.into())]
+        );
+    }
+
+    #[test]
+    fn a_model_that_grows_too_large_is_refused() {
+        let message = "the model comes to more than 1000000 parts once its CTEs, COALESCE, \
+                       NULLIF, BETWEEN, CASE, and abs are written out; nest them less deeply";
+        // Each `COALESCE` doubles what is in it.
+        let nested = |count: usize| {
+            format!(
+                "select id,\n{}quantity{} as x from orders",
+                "coalesce(\n".repeat(count),
+                ", small)".repeat(count)
+            )
+        };
+        checked(&nested(17));
+        assert_eq!(problems(&nested(18)), [(2, message.into())]);
+        assert_eq!(problems(&nested(40)), [(24, message.into())]);
+
+        for (open, close) in [
+            ("nullif(", ", small)"),
+            ("abs(", ")"),
+            ("case ", " when 1 then 2 when 3 then 4 end"),
+            ("(", " in (1, 2, 3))::integer"),
+            ("(", " between 1 and 2)::integer"),
+        ] {
+            let sql = format!(
+                "select id, {}quantity{} as x from orders",
+                open.repeat(40),
+                close.repeat(40)
+            );
+            assert_eq!(problems(&sql), [(1, message.into())], "{open}{close}");
+        }
+        // Also when CTEs multiply it.
+        let mut sql = "with c0 as (select id, quantity as x from orders)".to_string();
+        for n in 1..=40 {
+            sql += &format!(",\nc{n} as (select id, x + x as x from c{})", n - 1);
+        }
+        assert_eq!(
+            problems(&format!("{sql} select id from c40")),
+            [(19, message.into())]
+        );
+        // A filter that many CTEs pass on is still only one.
+        let ids: Vec<String> = (0..2000).map(|id| format!("{id}\n")).collect();
+        let mut sql = format!(
+            "with c0 as (select * from orders where id in ({}))",
+            ids.join(",")
+        );
+        for n in 1..=200 {
+            sql += &format!(", c{n} as (select * from c{})", n - 1);
+        }
+        checked(&format!("{sql} select id from c200"));
     }
 }

@@ -91,7 +91,7 @@ pub struct CheckedModel {
     pub table: TableName,
     pub outputs: Vec<Output>,
     /// A row must pass them all: every `WHERE` that is used, the innermost
-    /// first, split at its top-level `AND`s.
+    /// first, each split as `eval::conditions` does.
     pub conditions: Vec<Expr>,
     /// Indices into `outputs`, in key order.
     pub key: Vec<usize>,
@@ -111,7 +111,7 @@ impl CheckedModel {
     }
 
     /// The columns of the table that its outputs and conditions read.
-    fn columns(&self) -> BTreeSet<&str> {
+    pub(super) fn columns(&self) -> BTreeSet<&str> {
         let outputs = self.outputs.iter().map(|output| &output.expr);
         outputs
             .chain(&self.conditions)

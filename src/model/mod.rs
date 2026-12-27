@@ -1,6 +1,7 @@
 //! Models: the SQL files that say what the destination holds.
 
 mod check;
+mod eval;
 mod expr;
 mod parse;
 mod plan;
@@ -10,6 +11,7 @@ use std::path::{Path, PathBuf};
 use crate::config::TableName;
 
 pub use check::check_models;
+pub use eval::{Applied, Evaluator, Failure, FailureKind, Place};
 pub use expr::{Arith, Compare, Expr};
 pub use parse::Parsed;
 pub use plan::{

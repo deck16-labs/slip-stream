@@ -574,6 +574,7 @@ mod tests {
                         .map(|row| {
                             let op = match batch.op(row) {
                                 Op::Upsert => "upsert",
+                                Op::Insert => "insert",
                                 Op::Delete => "delete",
                             };
                             let values: Vec<String> = (0..batch.columns().len())

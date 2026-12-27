@@ -29,8 +29,11 @@ pub const BATCH_ROWS: usize = 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Op {
+    /// The row now has these values.
     Upsert = 0,
     Delete = 1,
+    /// A row that was not there before.
+    Insert = 2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,35 +125,45 @@ pub struct ChangeBatchBuilder {
     columns: Vec<ColumnBuilder>,
 }
 
+/// The Arrow type a kind's values have in a batch.
+pub(crate) fn data_type(kind: ValueKind) -> DataType {
+    match kind {
+        ValueKind::Int16 => DataType::Int16,
+        ValueKind::Int32 => DataType::Int32,
+        ValueKind::Int64 => DataType::Int64,
+        ValueKind::Boolean => DataType::Boolean,
+        ValueKind::Text => DataType::Utf8,
+    }
+}
+
+/// The schema of a batch of `columns`: the operation column, then each of them.
+/// `key` holds column indices in key order.
+pub(crate) fn schema(columns: &[ColumnSpec], key: &[usize]) -> Schema {
+    let mut fields = vec![Field::new(OP_COLUMN, DataType::UInt8, false)];
+    for (index, column) in columns.iter().enumerate() {
+        let mut metadata = HashMap::new();
+        if let Some(place) = key.iter().position(|&k| k == index) {
+            metadata.insert(KEY_METADATA.to_string(), place.to_string());
+        }
+        if let Some(source) = &column.source_type {
+            metadata.insert(SOURCE_SYSTEM_METADATA.to_string(), source.system.clone());
+            metadata.insert(SOURCE_TYPE_METADATA.to_string(), source.name.clone());
+            metadata.insert(
+                SOURCE_BUILTIN_METADATA.to_string(),
+                source.builtin.to_string(),
+            );
+        }
+        let field = Field::new(&column.name, data_type(column.kind), true);
+        fields.push(field.with_metadata(metadata));
+    }
+    Schema::new(fields)
+}
+
 impl ChangeBatchBuilder {
     /// `key` holds column indices in key order.
     pub fn new(columns: &[ColumnSpec], key: &[usize]) -> Self {
-        let mut fields = vec![Field::new(OP_COLUMN, DataType::UInt8, false)];
-        for (index, column) in columns.iter().enumerate() {
-            let data_type = match column.kind {
-                ValueKind::Int16 => DataType::Int16,
-                ValueKind::Int32 => DataType::Int32,
-                ValueKind::Int64 => DataType::Int64,
-                ValueKind::Boolean => DataType::Boolean,
-                ValueKind::Text => DataType::Utf8,
-            };
-            let mut metadata = HashMap::new();
-            if let Some(place) = key.iter().position(|&k| k == index) {
-                metadata.insert(KEY_METADATA.to_string(), place.to_string());
-            }
-            if let Some(source) = &column.source_type {
-                metadata.insert(SOURCE_SYSTEM_METADATA.to_string(), source.system.clone());
-                metadata.insert(SOURCE_TYPE_METADATA.to_string(), source.name.clone());
-                metadata.insert(
-                    SOURCE_BUILTIN_METADATA.to_string(),
-                    source.builtin.to_string(),
-                );
-            }
-            let field = Field::new(&column.name, data_type, true).with_metadata(metadata);
-            fields.push(field);
-        }
         ChangeBatchBuilder {
-            schema: Arc::new(Schema::new(fields)),
+            schema: Arc::new(schema(columns, key)),
             ops: UInt8Builder::new(),
             columns: columns.iter().map(|c| ColumnBuilder::new(c.kind)).collect(),
         }
@@ -201,6 +214,7 @@ impl ChangeBatch {
         match self.batch.column(0).as_primitive::<UInt8Type>().value(row) {
             0 => Op::Upsert,
             1 => Op::Delete,
+            2 => Op::Insert,
             other => panic!("unknown operation code {other}"),
         }
     }
@@ -330,11 +344,13 @@ mod tests {
                 ValueRef::Null,
             ],
         );
+        b.push(Op::Insert, &[ValueRef::Null; 4]);
         let batch = b.finish(&TableName::parse("public.t").unwrap());
         assert!(b.is_empty());
+        assert_eq!(batch.num_rows(), 3);
         assert_eq!(
-            (batch.num_rows(), batch.op(0), batch.op(1)),
-            (2, Op::Upsert, Op::Delete)
+            [batch.op(0), batch.op(1), batch.op(2)],
+            [Op::Upsert, Op::Delete, Op::Insert]
         );
         assert_eq!(batch.columns(), ["id", "flag", "name", "n"]);
         assert_eq!(batch.key(), [0]);
