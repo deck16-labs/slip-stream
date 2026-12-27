@@ -88,13 +88,14 @@ fn a_key_that_appears_twice_is_a_difference_even_on_both_sides() {
 
 #[test]
 fn compound_keys_are_never_confused() {
+    // joined by commas, both first keys would be z,x,y
     let copy = table(
         &["a", "b"],
         &[&[Some("x,y"), Some("z")], &[Some("k"), None]],
     );
     let source = table(
         &["a", "b"],
-        &[&[Some("x"), Some("y,z")], &[Some("k"), Some("")]],
+        &[&[Some("y"), Some("z,x")], &[Some("k"), Some("")]],
     );
     let found = compare(&copy, &source, &["b", "a"]);
     assert_eq!(found.rows.len(), 4);
