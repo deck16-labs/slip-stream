@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use support::compare::{self, Table, compare};
+use support::compare::{self, Difference, Table, compare};
 use support::copy::source_rows;
 use support::harness::{Failure, Harness, Sides, TIMEOUT};
 use support::pg::PgServer;
@@ -382,4 +382,106 @@ fn an_exit_is_reported_as_an_exit() {
         "{failed}"
     );
     assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+/// Makes the copy `{name}.{name}` skip the first write to `id`, and record it in
+/// `{name}_drop.skipped`. A schema of its own keeps slip-stream's as it was.
+fn skip_first_write(copy: &mut postgres::Client, name: &str, id: i64) {
+    copy.batch_execute(&format!(
+        "create schema {name}_drop;
+         create table {name}_drop.skipped (op text not null, id bigint not null);
+         create function {name}_drop.skip_first() returns trigger language plpgsql as $$
+         declare
+           row_id bigint;
+         begin
+           if tg_op = 'DELETE' then row_id := old.id; else row_id := new.id; end if;
+           if row_id = {id} and not exists (select 1 from {name}_drop.skipped) then
+             insert into {name}_drop.skipped values (tg_op, row_id);
+             return null;
+           end if;
+           -- returning new from a delete would skip it: new is null there
+           if tg_op = 'DELETE' then return old; end if;
+           return new;
+         end $$;
+         create trigger skip_first before insert or delete on {name}.{name}
+           for each row execute function {name}_drop.skip_first();"
+    ))
+    .unwrap();
+}
+
+fn a_dropped_change_is_caught(name: &str, kind: Kind) {
+    let (mut rng, seed) = Rng::from_env();
+    let server = PgServer::shared();
+    let (mut workload, _slot, mut harness) = harness(name, &mut rng, seed, 3);
+    for _ in 0..2 {
+        let batch = workload.batch(&mut rng, 30, false);
+        harness
+            .checkpoint(&batch.sql)
+            .unwrap_or_else(|failed| panic!("{failed}"));
+    }
+
+    let batch = workload.batch(&mut rng, 30, false);
+    let ids = batch.changed_once(kind);
+    assert!(
+        !ids.is_empty(),
+        "seed {seed}: no id changed once by {kind:?}"
+    );
+    let id = ids[rng.below(ids.len() as u64) as usize];
+    let mut copy = server.admin_db("slip_dest");
+    skip_first_write(&mut copy, name, id);
+    let old = source_rows(server, name, COLUMNS).remove(&id.to_string());
+    let failed = harness.checkpoint(&batch.sql).unwrap_err();
+    let new = source_rows(server, name, COLUMNS).remove(&id.to_string());
+
+    let there = (old.is_some(), new.is_some());
+    let expected = match kind {
+        Kind::Insert => (false, true),
+        Kind::Update => (true, true),
+        Kind::Delete => (true, false),
+    };
+    assert_eq!(there, expected, "seed {seed}: {kind:?} of id {id}");
+    let Failure::Differs(differences) = &failed.why else {
+        panic!("{failed}")
+    };
+    assert_eq!(
+        differences.rows,
+        [Difference {
+            key: vec![Some(id.to_string())],
+            copy: Vec::from_iter(old),
+            source: Vec::from_iter(new),
+        }],
+        "{failed}"
+    );
+    let start = format!(
+        "seed {seed}: checkpoint 3 of 3 (transactions 61 to 90): 1 row differs\n  id {id}: the copy has "
+    );
+    assert!(failed.to_string().starts_with(&start), "{failed}");
+
+    let skipped = copy
+        .query(&format!("select op, id from {name}_drop.skipped"), &[])
+        .unwrap();
+    let skipped: Vec<(String, i64)> = skipped.iter().map(|row| (row.get(0), row.get(1))).collect();
+    // an upsert is an INSERT .. ON CONFLICT, for an update too
+    let op = if kind == Kind::Delete {
+        "DELETE"
+    } else {
+        "INSERT"
+    };
+    assert_eq!(skipped, [(op.to_string(), id)], "seed {seed}");
+    harness.stop();
+}
+
+#[test]
+fn a_dropped_insert_is_caught() {
+    a_dropped_change_is_caught("drop_insert", Kind::Insert);
+}
+
+#[test]
+fn a_dropped_update_is_caught() {
+    a_dropped_change_is_caught("drop_update", Kind::Update);
+}
+
+#[test]
+fn a_dropped_delete_is_caught() {
+    a_dropped_change_is_caught("drop_delete", Kind::Delete);
 }
