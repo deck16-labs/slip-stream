@@ -28,8 +28,9 @@ pub struct PgServer {
     /// The wrapper's stdin; dropping it stops the server.
     stdin: Option<ChildStdin>,
     wrapper: Child,
-    /// The `postgres` arguments after `-D`, reused by `restart_immediately`.
-    args: Vec<String>,
+    /// The server settings, each as `-c` and `key=value`, reused by
+    /// `restart_immediately` and `standby_of`.
+    settings: Vec<String>,
     /// The server started by `restart_immediately`, stopped before the
     /// wrapper deletes the folder.
     restarted: Option<Child>,
@@ -70,12 +71,7 @@ impl PgServer {
             );
         }
 
-        let port = free_port();
-        let mut args: Vec<String> = ["-p", &port.to_string(), "-k"]
-            .into_iter()
-            .map(String::from)
-            .chain([dir.display().to_string()])
-            .collect();
+        let mut args = Vec::new();
         for setting in [
             "listen_addresses=127.0.0.1",
             "wal_level=logical",
@@ -92,13 +88,58 @@ impl PgServer {
         for (key, value) in settings {
             args.extend(["-c".to_string(), format!("{key}={value}")]);
         }
-        let mut command = Command::new("sh");
-        command
+        let server = PgServer::launch(bin, dir, args);
+        let mut admin = server.admin_db("postgres");
+        admin.batch_execute("create database slip").unwrap();
+        // its own statement: CREATE DATABASE cannot share a batch
+        admin.batch_execute("create database slip_dest").unwrap();
+        server
+    }
+
+    /// A physical standby of this server, with its settings, that streams
+    /// from it through the physical slot `physical_slot`, made here. It is
+    /// stopped when dropped; drop it before this server. Its databases are
+    /// this server's.
+    pub fn standby_of(&self, physical_slot: &str) -> PgServer {
+        let dir = tempfile::tempdir().unwrap().keep();
+        let out = Command::new(self.bin("pg_basebackup"))
+            .arg("-h")
+            .arg(&self.dir)
+            .args(["-p", &self.port.to_string(), "-U", "postgres"])
+            .arg("-D")
+            .arg(dir.join("data"))
+            // -R makes it a standby of the server it copies
+            .args(["-R", "-X", "stream", "-C", "-S", physical_slot])
+            .args(["--checkpoint=fast", "--no-sync"])
+            .output();
+        let failed = match out {
+            Ok(out) if out.status.success() => None,
+            Ok(out) => Some(String::from_utf8_lossy(&out.stderr).into_owned()),
+            Err(error) => Some(error.to_string()),
+        };
+        if let Some(error) = failed {
+            let _ = fs::remove_dir_all(&dir);
+            panic!("pg_basebackup failed: {error}");
+        }
+        let mut settings = self.settings.clone();
+        // the feedback keeps the rows its reads need, and what its logical
+        // slots need, on the primary
+        for setting in ["hot_standby=on", "hot_standby_feedback=on"] {
+            settings.extend(["-c".to_string(), setting.to_string()]);
+        }
+        PgServer::launch(self.bin.clone(), dir, settings)
+    }
+
+    /// Starts Postgres on the cluster in `dir`, on a free port, and waits
+    /// until it accepts connections.
+    fn launch(bin: PathBuf, dir: PathBuf, settings: Vec<String>) -> PgServer {
+        let port = free_port();
+        let mut wrapper = Command::new("sh")
             .args(["-c", WRAPPER])
             .arg(&bin)
             .arg(&dir)
-            .args(&args);
-        let mut wrapper = command
+            .args(place(port, &dir))
+            .args(&settings)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -112,15 +153,11 @@ impl PgServer {
             bin,
             stdin,
             wrapper,
-            args,
+            settings,
             restarted: None,
         };
-
-        let mut admin = server.wait_until_ready();
-        admin.batch_execute("create database slip").unwrap();
-        // its own statement: CREATE DATABASE cannot share a batch
-        admin.batch_execute("create database slip_dest").unwrap();
-        let version: String = admin
+        let version: String = server
+            .wait_until_ready()
             .query_one("show server_version_num", &[])
             .unwrap()
             .get(0);
@@ -196,7 +233,8 @@ impl PgServer {
         let child = Command::new(self.bin.join("postgres"))
             .arg("-D")
             .arg(self.dir.join("data"))
-            .args(&self.args)
+            .args(place(self.port, &self.dir))
+            .args(&self.settings)
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
@@ -287,6 +325,12 @@ fn default_encoding(initdb_args: &[&str]) -> &'static [&'static str] {
     } else {
         &["--encoding=UTF8", "--no-locale"]
     }
+}
+
+/// The `postgres` arguments for its port and for its socket's folder.
+fn place(port: u16, dir: &Path) -> [String; 4] {
+    let dir = dir.display().to_string();
+    ["-p".to_string(), port.to_string(), "-k".to_string(), dir]
 }
 
 /// A port that nothing listens on, as far as anyone can tell.

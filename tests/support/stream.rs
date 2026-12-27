@@ -474,11 +474,11 @@ impl Writer {
     /// Starts changing `table`, `(id bigint, note text)` with the rows 1 to
     /// `rows`. With `truncate`, one of the first changes empties the table and
     /// inserts 500 rows.
-    pub fn start(server: &'static PgServer, table: &str, rows: i64, truncate: bool) -> Writer {
+    pub fn start(server: &PgServer, table: &str, rows: i64, truncate: bool) -> Writer {
         let finish = Arc::new(AtomicBool::new(false));
         let (table, finishing) = (table.to_string(), finish.clone());
+        let mut admin = server.admin();
         let thread = thread::spawn(move || {
-            let mut admin = server.admin();
             let mut rng = Rng::new(14);
             let mut run = |sql: String| admin.batch_execute(&sql).unwrap();
             let mut new_id = 10_000;
@@ -596,6 +596,11 @@ pub struct Slot {
 impl Slot {
     pub fn logical(server: &PgServer, name: &str) -> Slot {
         let mut admin = server.admin();
+        // making a slot waits for the transactions running, and on a standby
+        // for its primary: fail rather than hang
+        admin
+            .batch_execute("set statement_timeout = '30s'")
+            .unwrap();
         admin
             .execute(
                 "select pg_create_logical_replication_slot($1, 'pgoutput')",
