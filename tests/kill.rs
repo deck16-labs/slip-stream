@@ -9,7 +9,7 @@
 
 mod support;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,7 +21,9 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use slip_stream::position::Position;
 use support::assert_no_secrets;
-use support::copy::{copy_rows, progress, source_rows, wait_phase, wait_rows};
+use support::compare::{Table, compare, read};
+use support::copy::{Rows, progress};
+use support::harness::Sides;
 use support::pg::PgServer;
 use support::stream::{
     Rng, Running, Slot, StreamFixture, complete_lines, replay, wait_for, wait_schema_unlocked,
@@ -349,9 +351,6 @@ fn kill_and_restart(
     (running, ended)
 }
 
-/// Rows by key text, each value as `::text` gives it.
-type Rows = BTreeMap<String, Vec<Option<String>>>;
-
 /// A new table `name` with its `SEED_ROWS` rows and a publication, then a slot
 /// of the same name, so that the slot knows nothing of the rows.
 fn seeded(server: &PgServer, name: &str) -> (Workload, Slot) {
@@ -419,8 +418,10 @@ fn kills_leave_a_complete_file(name: &str, truncates: bool) {
     );
 
     let path = f.changes_path();
-    let table = source_rows(server, name, COLUMNS);
-    let mut ids: BTreeSet<i64> = table.keys().map(|id| id.parse().unwrap()).collect();
+    let query = format!("select {COLUMNS} from {name}");
+    let table = read(&mut server.pinned("slip"), &query);
+    let ids = table.rows.iter().map(|row| row[0].as_ref().unwrap());
+    let mut ids: BTreeSet<i64> = ids.map(|id| id.parse().unwrap()).collect();
     assert!(ids.remove(&MARKER_ID), "seed {seed}: the last row is gone");
     assert_eq!(
         &ids,
@@ -428,10 +429,14 @@ fn kills_leave_a_complete_file(name: &str, truncates: bool) {
         "seed {seed}: the workload's own account of the table's ids is wrong"
     );
     let (rows, commits) = replay(&path);
+    let replayed = Table {
+        columns: table.columns.clone(),
+        rows: rows.into_values().collect(),
+    };
+    let differences = compare(&replayed, &table, &["id"]);
     assert!(
-        rows == table,
-        "seed {seed}: replaying the file does not give the table: {}",
-        differences(&rows, &table)
+        differences.is_empty(),
+        "seed {seed}: replaying the file does not give the table: {differences}"
     );
     for pair in commits.windows(2) {
         assert!(
@@ -466,7 +471,7 @@ fn kills_leave_a_complete_file(name: &str, truncates: bool) {
         "seed {seed}: {ended}; {} rows copied, {} transactions, {} rows, in {:.2?}",
         copied.len(),
         commits.len(),
-        rows.len(),
+        replayed.rows.len(),
         started.elapsed()
     );
 }
@@ -495,13 +500,15 @@ fn kills_leave_an_equal_copy(name: &str, truncates: bool) {
         server,
         schema: name.to_string(),
     };
-    let (running, ended) = kill_and_restart(&f, server, name, &dest, sql, &kills, seed);
+    let (mut running, ended) = kill_and_restart(&f, server, name, &dest, sql, &kills, seed);
 
-    wait_phase(server, name, "current", TIMEOUT);
-    let expected = source_rows(server, name, COLUMNS);
-    let read = || copy_rows(server, "slip_dest", &format!("{name}.{name}"), COLUMNS);
-    // the writer is done, so the table is final; the copy catches up to it
-    let copy = wait_rows(read, &expected, TIMEOUT);
+    let query = format!("select {COLUMNS} from {name}");
+    let mut sides = Sides::new(server, &query, name, name, &["id"]);
+    // before the stop, so that a failure still shows what slip-stream wrote
+    let rows = sides
+        .catch_up(&workload.marker(), &mut running, TIMEOUT)
+        .and_then(|()| sides.compare())
+        .unwrap_or_else(|failure| panic!("seed {seed}: {failure}"));
     let out = running.stop();
     assert_no_secrets(&out);
     assert_eq!(
@@ -510,14 +517,8 @@ fn kills_leave_an_equal_copy(name: &str, truncates: bool) {
         "seed {seed}: the last run did not stop cleanly; stderr:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(
-        copy == expected,
-        "seed {seed}: the copy does not equal the table: {}",
-        differences(&copy, &expected)
-    );
     eprintln!(
-        "seed {seed}: {ended}; {} rows, in {:.2?}",
-        copy.len(),
+        "seed {seed}: {ended}; {rows} rows, in {:.2?}",
         started.elapsed()
     );
 }
@@ -620,41 +621,6 @@ fn transactions(path: &Path) -> Vec<Vec<String>> {
         }
     }
     out
-}
-
-/// The keys whose rows differ, the first ten in full but with values cut to
-/// 40 characters.
-fn differences(file: &Rows, table: &Rows) -> String {
-    let brief = |row: Option<&Vec<Option<String>>>| match row {
-        None => "no row".to_string(),
-        Some(values) => {
-            let values: Vec<String> = values
-                .iter()
-                .map(|value| match value {
-                    None => "null".to_string(),
-                    Some(text) => format!("{:?}", text.chars().take(40).collect::<String>()),
-                })
-                .collect();
-            values.join(", ")
-        }
-    };
-    let keys: BTreeSet<&String> = file.keys().chain(table.keys()).collect();
-    let differ: Vec<String> = keys
-        .into_iter()
-        .filter(|key| file.get(*key) != table.get(*key))
-        .map(|key| {
-            format!(
-                "\n  id {key}: the file has {}; the table has {}",
-                brief(file.get(key)),
-                brief(table.get(key))
-            )
-        })
-        .collect();
-    format!(
-        "{} rows differ; the first ones:{}",
-        differ.len(),
-        differ[..differ.len().min(10)].concat()
-    )
 }
 
 /// Names the seed again after a failure's own message.
