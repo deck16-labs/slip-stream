@@ -10,6 +10,8 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
+use slip_stream::pg::OPTIONS;
+
 /// The superuser's password, used for TCP logins.
 pub const PG_PASSWORD: &str = "pw-pg-5e1d";
 
@@ -253,6 +255,15 @@ impl PgServer {
         self.connect(db).unwrap()
     }
 
+    /// Like `admin_db`, with the settings slip-stream's own sessions have, so
+    /// that both sides of a comparison print values alike.
+    pub fn pinned(&self, db: &str) -> postgres::Client {
+        self.config(db)
+            .options(OPTIONS)
+            .connect(postgres::NoTls)
+            .unwrap()
+    }
+
     /// The path of one of the Postgres programs.
     pub fn bin(&self, program: &str) -> PathBuf {
         self.bin.join(program)
@@ -270,12 +281,17 @@ impl PgServer {
     }
 
     fn connect(&self, db: &str) -> Result<postgres::Client, postgres::Error> {
-        postgres::Config::new()
+        self.config(db).connect(postgres::NoTls)
+    }
+
+    fn config(&self, db: &str) -> postgres::Config {
+        let mut config = postgres::Config::new();
+        config
             .host_path(&self.dir)
             .port(self.port)
             .user("postgres")
-            .dbname(db)
-            .connect(postgres::NoTls)
+            .dbname(db);
+        config
     }
 
     /// Retries an admin connection to database `postgres` until the server

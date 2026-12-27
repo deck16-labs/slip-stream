@@ -1,6 +1,7 @@
 #![allow(dead_code)] // each test crate uses a different part of this module
 
 pub mod cases;
+pub mod compare;
 pub mod copy;
 pub mod pg;
 pub mod stream;
