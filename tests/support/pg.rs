@@ -13,9 +13,7 @@ use std::{env, fs, thread};
 /// The superuser's password, used for TCP logins.
 pub const PG_PASSWORD: &str = "pw-pg-5e1d";
 
-/// Long, because a server that restarts after a crash first syncs every file
-/// it has, which a busy disk can draw out.
-const READY_TIMEOUT: Duration = Duration::from_secs(90);
+const READY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Stops Postgres and deletes the folder once stdin closes. It ignores
 /// SIGINT, so a Ctrl-C of the test run, which reaches the whole process
@@ -53,6 +51,7 @@ impl PgServer {
         let dir = tempfile::tempdir().unwrap().keep();
         fs::write(dir.join("pw"), PG_PASSWORD).unwrap();
         let out = Command::new(bin.join("initdb"))
+            .arg("--no-sync")
             .arg("-D")
             .arg(dir.join("data"))
             .args(["-U", "postgres", "--auth-local=trust"])
@@ -83,6 +82,10 @@ impl PgServer {
             "max_replication_slots=64",
             "max_wal_senders=64",
             "wal_sender_timeout=6s",
+            // the tests crash processes, never the machine, and what a
+            // process has written outlives it: waiting for the disk would
+            // only slow them down
+            "fsync=off",
         ] {
             args.extend(["-c".to_string(), setting.to_string()]);
         }
