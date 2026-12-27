@@ -6,10 +6,10 @@ use std::path::Path;
 use sqlparser::ast::{
     BinaryOperator, CaseWhen, CastKind, Cte, CteAsMaterialized, DataType, Distinct, Expr, Function,
     FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident,
-    LimitClause, LockType, ObjectName, ObjectNamePart, OrderByKind, Query, Select, SelectFlavor,
-    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, Spanned, Statement,
-    TableAlias, TableFactor, TableWithJoins, UnaryOperator, Value, ValueWithSpan,
-    WildcardAdditionalOptions, With,
+    LimitClause, LockType, NamedWindowDefinition, NamedWindowExpr, ObjectName, ObjectNamePart,
+    OrderByKind, Query, Select, SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
+    SetOperator, Spanned, Statement, TableAlias, TableFactor, TableWithJoins, UnaryOperator, Value,
+    ValueWithSpan, WildcardAdditionalOptions, WindowFrameBound, WindowSpec, WindowType, With,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::keywords::Keyword;
@@ -70,6 +70,7 @@ fn read(sql: &str) -> Result<Parsed, Vec<Found>> {
             let line = error.location.line as usize;
             vec![(line, format!("syntax error: {}", error.message))]
         })?;
+    let tokens = split_operators(tokens);
     let mut reader = Reader::new(sql, &tokens);
     if let Some(found) = reader.number_with_a_tail() {
         return Err(vec![found]);
@@ -81,7 +82,8 @@ fn read(sql: &str) -> Result<Parsed, Vec<Found>> {
         reader.unsupported(line, "the operator `==`");
     }
 
-    let mut parser = Parser::new(&dialect).with_tokens_with_locations(tokens.clone());
+    let rewritten = reader.spell_out_isnull();
+    let mut parser = Parser::new(&dialect).with_tokens_with_locations(rewritten);
     let statement = parser
         .parse_statement()
         .map_err(|error| vec![reader.syntax_error(error)])?;
@@ -106,6 +108,66 @@ fn read(sql: &str) -> Result<Parsed, Vec<Found>> {
         _ => reader.not_a_select(),
     }
     reader.finish(statement)
+}
+
+/// Ends an operator where Postgres does: it cannot end in `+` or `-` unless it
+/// holds one of ``~!@#^&|`?%``. sqlparser reads `>-1` as an operator `>-`.
+fn split_operators(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut split = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        let Token::CustomBinaryOperator(written) = &token.token else {
+            split.push(token);
+            continue;
+        };
+        // Postgres starts a comment there, so what follows is not an operand:
+        // the operator stays whole and is refused.
+        if written.contains("--") || written.contains("/*") {
+            split.push(token);
+            continue;
+        }
+        let mut operator = written.as_str();
+        let mut signs = Vec::new();
+        while operator.len() > 1
+            && !operator.contains(['~', '!', '@', '#', '^', '&', '|', '`', '?', '%'])
+        {
+            let sign = match operator.as_bytes().last() {
+                Some(b'+') => Token::Plus,
+                Some(b'-') => Token::Minus,
+                _ => break,
+            };
+            signs.push(sign);
+            operator = &operator[..operator.len() - 1];
+        }
+        if signs.is_empty() {
+            split.push(token);
+            continue;
+        }
+        let rest = match operator {
+            "=" => Token::Eq,
+            "<>" => Token::Neq,
+            "<" => Token::Lt,
+            ">" => Token::Gt,
+            "<=" => Token::LtEq,
+            ">=" => Token::GtEq,
+            "+" => Token::Plus,
+            "-" => Token::Minus,
+            "*" => Token::Mul,
+            "/" => Token::Div,
+            other => Token::CustomBinaryOperator(other.into()),
+        };
+        // An operator is ASCII on one line, so a byte is a column.
+        let start = token.span.start;
+        let mut column = start.column + operator.len() as u64;
+        let mut at = Location::new(start.line, column);
+        split.push(TokenWithSpan::new(rest, Span::new(start, at)));
+        for sign in signs.into_iter().rev() {
+            column += 1;
+            let end = Location::new(start.line, column);
+            split.push(TokenWithSpan::new(sign, Span::new(at, end)));
+            at = end;
+        }
+    }
+    split
 }
 
 /// Walks one statement, collecting its problems and the tables it names.
@@ -253,6 +315,37 @@ impl<'a> Reader<'a> {
                 (pair[0].span.start.line as usize, message)
             })
         })
+    }
+
+    /// The tokens to parse, with `IS NULL` for each `isnull` operator, which
+    /// is refused. sqlparser would read it as an alias. Postgres reserves the
+    /// word, so unquoted it is the operator, except after `AS` or a `.`.
+    fn spell_out_isnull(&mut self) -> Vec<TokenWithSpan> {
+        let mut rewritten = Vec::with_capacity(self.tokens.len());
+        let mut names_follow = false;
+        for token in self.tokens {
+            match &token.token {
+                Token::Word(word)
+                    if !names_follow
+                        && word.quote_style.is_none()
+                        && word.value.eq_ignore_ascii_case("isnull") =>
+                {
+                    let line = token.span.start.line as usize;
+                    self.unsupported(line, format_args!("the operator `{}`", word.value));
+                    for word in ["IS", "NULL"] {
+                        let word = Token::make_keyword(word);
+                        rewritten.push(TokenWithSpan::new(word, token.span));
+                    }
+                }
+                _ => rewritten.push(token.clone()),
+            }
+            names_follow = match &token.token {
+                Token::Whitespace(_) => names_follow,
+                Token::Word(word) => word.keyword == Keyword::AS,
+                other => *other == Token::Period,
+            };
+        }
+        rewritten
     }
 
     /// The file's text from `span`'s start to its end.
@@ -621,6 +714,18 @@ impl<'a> Reader<'a> {
         }
         for expr in group_by.unwrap_or_default().iter().chain(having) {
             self.expr(expr, line);
+        }
+        if let Some(Distinct::On(on)) = distinct {
+            for expr in on {
+                self.expr(expr, line);
+            }
+        }
+        for NamedWindowDefinition(_, window) in named_window {
+            if let NamedWindowExpr::WindowSpec(window) = window {
+                for expr in window_parts(window) {
+                    self.expr(expr, line);
+                }
+            }
         }
 
         self.outputs(projection, line);
@@ -995,7 +1100,10 @@ impl<'a> Reader<'a> {
                 _ => {
                     let line = line_of(expr, fallback);
                     match by_name(expr) {
-                        Some(what) => self.unsupported(line, what),
+                        Some((what, parts)) => {
+                            self.unsupported(line, what);
+                            rest.extend(parts.into_iter().rev());
+                        }
                         None => self.refuse_expr(expr, line),
                     }
                 }
@@ -1120,6 +1228,9 @@ impl<'a> Reader<'a> {
             self.unsupported(line, format_args!("the function `{name}`"));
         }
 
+        if let Some(WindowType::WindowSpec(window)) = over {
+            rest.extend(window_parts(window));
+        }
         rest.extend(filter.as_deref());
         rest.extend(within_group.iter().map(|item| &item.expr));
         rest.extend(arguments.into_iter().rev());
@@ -1190,26 +1301,104 @@ fn unnest(mut expr: &Expr) -> &Expr {
 }
 
 /// How to name what `expr` does, for the operators and functions that sqlparser
-/// gives a syntax of their own.
-fn by_name(expr: &Expr) -> Option<String> {
+/// gives a syntax of their own, and the parts it is applied to.
+fn by_name(expr: &Expr) -> Option<(String, Vec<&Expr>)> {
     let not = |negated: &bool| if *negated { "NOT " } else { "" };
     let operator = |name: String| format!("the operator `{name}`");
     let function = |name: &str| format!("the function `{name}`");
     Some(match expr {
-        Expr::Like { negated, .. } => operator(format!("{}LIKE", not(negated))),
-        Expr::ILike { negated, .. } => operator(format!("{}ILIKE", not(negated))),
-        Expr::SimilarTo { negated, .. } => operator(format!("{}SIMILAR TO", not(negated))),
-        Expr::AtTimeZone { .. } => operator("AT TIME ZONE".into()),
-        Expr::Collate { .. } => "COLLATE".into(),
-        Expr::Ceil { .. } => function("ceil"),
-        Expr::Extract { .. } => function("extract"),
-        Expr::Floor { .. } => function("floor"),
-        Expr::Overlay { .. } => function("overlay"),
-        Expr::Position { .. } => function("position"),
-        Expr::Substring { .. } => function("substring"),
-        Expr::Trim { .. } => function("trim"),
+        Expr::Like {
+            negated,
+            expr,
+            pattern,
+            ..
+        } => (
+            operator(format!("{}LIKE", not(negated))),
+            vec![expr, pattern],
+        ),
+        Expr::ILike {
+            negated,
+            expr,
+            pattern,
+            ..
+        } => (
+            operator(format!("{}ILIKE", not(negated))),
+            vec![expr, pattern],
+        ),
+        Expr::SimilarTo {
+            negated,
+            expr,
+            pattern,
+            ..
+        } => (
+            operator(format!("{}SIMILAR TO", not(negated))),
+            vec![expr, pattern],
+        ),
+        Expr::AtTimeZone {
+            timestamp,
+            time_zone,
+        } => (operator("AT TIME ZONE".into()), vec![timestamp, time_zone]),
+        Expr::Collate { expr, .. } => ("COLLATE".into(), vec![expr]),
+        Expr::Ceil { expr, .. } => (function("ceil"), vec![expr]),
+        Expr::Extract { expr, .. } => (function("extract"), vec![expr]),
+        Expr::Floor { expr, .. } => (function("floor"), vec![expr]),
+        Expr::Overlay {
+            expr,
+            overlay_what,
+            overlay_from,
+            overlay_for,
+        } => {
+            let mut parts: Vec<&Expr> = vec![expr, overlay_what, overlay_from];
+            parts.extend(overlay_for.as_deref());
+            (function("overlay"), parts)
+        }
+        Expr::Position { expr, r#in } => (function("position"), vec![expr, r#in]),
+        Expr::Substring {
+            expr,
+            substring_from,
+            substring_for,
+            ..
+        } => {
+            let mut parts: Vec<&Expr> = vec![expr];
+            parts.extend(substring_from.as_deref());
+            parts.extend(substring_for.as_deref());
+            (function("substring"), parts)
+        }
+        Expr::Trim {
+            expr,
+            trim_what,
+            trim_characters,
+            ..
+        } => {
+            let mut parts: Vec<&Expr> = vec![expr];
+            parts.extend(trim_what.as_deref());
+            parts.extend(trim_characters.iter().flatten());
+            (function("trim"), parts)
+        }
         _ => return None,
     })
+}
+
+/// The expressions a window is made of.
+fn window_parts(window: &WindowSpec) -> Vec<&Expr> {
+    let WindowSpec {
+        window_name: _,
+        partition_by,
+        order_by,
+        window_frame,
+    } = window;
+    let mut parts: Vec<&Expr> = partition_by.iter().collect();
+    parts.extend(order_by.iter().map(|item| &item.expr));
+    if let Some(frame) = window_frame {
+        for bound in [Some(&frame.start_bound), frame.end_bound.as_ref()] {
+            if let Some(WindowFrameBound::Preceding(offset) | WindowFrameBound::Following(offset)) =
+                bound
+            {
+                parts.extend(offset.as_deref());
+            }
+        }
+    }
+    parts
 }
 
 /// The line where `expr` starts. It goes down the left side itself, because
@@ -1336,6 +1525,11 @@ mod tests {
             "select true as t, false as f, 9223372036854775807 as big, ((a)) from orders",
             "select -9223372036854775808 as x, -(9223372036854775808) as y from orders",
             "select id from orders where \"current_user\" = 'x'",
+            "select id from orders where a>-1 and a<>-1 and a>=-1",
+            "select id from orders where a<-1 and a<=-1 and a=-1 and a>- 1 and a>-b",
+            "select a*-1 as x, a+-1 as y, a--1\n as z, a/-1 as w from orders",
+            "select id as isnull, o.isnull as b, \"isnull\" as c from orders o",
+            "select a notnull as x from orders where b notnull",
         ] {
             assert_eq!(problems(sql), [], "{sql}");
         }
@@ -1486,6 +1680,27 @@ mod tests {
             (
                 "select\na::numeric(3,1) as c from orders",
                 not("a cast to `NUMERIC(3,1)`"),
+            ),
+            (
+                "select id,\nflag isnull as missing from orders",
+                not("the operator `isnull`"),
+            ),
+            (
+                "select id from orders where\nflag ISNULL",
+                not("the operator `ISNULL`"),
+            ),
+            ("select id from orders where\nn>+1", not("the operator `+`")),
+            (
+                "select id from orders where\nn >+- 1",
+                not("the operator `+`"),
+            ),
+            (
+                "select id from orders where\nn >--m",
+                not("the operator `>--`"),
+            ),
+            (
+                "select id from orders where\na ~- 1",
+                not("the operator `~-`"),
             ),
             (
                 "select id from orders where\na == 1",
@@ -1644,6 +1859,161 @@ mod tests {
         for (sql, line, message) in rows {
             assert_eq!(problems(&sql), [(line, message)], "{sql:?}");
         }
+    }
+
+    /// Read as an alias, `isnull` would copy `flag` where the model says
+    /// `flag IS NULL`, and a column list would hide the alias.
+    #[test]
+    fn isnull_is_an_operator_and_never_an_alias() {
+        for sql in [
+            "with x(id, missing) as (select id,\nflag isnull from orders) select id, missing from x",
+            "select id, missing from (select id,\nflag isnull from orders) as x(id, missing)",
+            "select id,\nflag isnull from orders",
+        ] {
+            assert_eq!(
+                problems(sql),
+                [
+                    (
+                        2,
+                        "the operator `isnull` is not supported in a model".into()
+                    ),
+                    (
+                        2,
+                        "`flag IS NULL` needs a name: write `flag IS NULL AS <name>`".into()
+                    ),
+                ],
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn notnull_is_read_as_is_not_null() {
+        let model = read("select id from orders where a = b notnull");
+        let SetExpr::Select(select) = model.parsed.query.body.as_ref() else {
+            panic!("not a SELECT");
+        };
+        assert!(
+            matches!(&select.selection, Some(Expr::IsNotNull(inner)) if matches!(**inner, Expr::BinaryOp { .. })),
+            "{:?}",
+            select.selection
+        );
+    }
+
+    #[test]
+    fn what_a_refused_part_holds_is_checked_too() {
+        let not = |what: &str| format!("{what} is not supported in a model");
+        for (condition, refused) in [
+            (
+                "lower(a) like $1",
+                &[
+                    "the operator `LIKE`",
+                    "the function `lower`",
+                    "the query parameter `$1`",
+                ][..],
+            ),
+            (
+                "a ilike lower(a)",
+                &["the operator `ILIKE`", "the function `lower`"],
+            ),
+            (
+                "a similar to lower(a)",
+                &["the operator `SIMILAR TO`", "the function `lower`"],
+            ),
+            (
+                "now() at time zone lower(a) = a",
+                &[
+                    "the operator `AT TIME ZONE`",
+                    "the function `now`",
+                    "the function `lower`",
+                ],
+            ),
+            (
+                "lower(a) collate \"C\" = a",
+                &["COLLATE", "the function `lower`"],
+            ),
+            (
+                "trim(lower(a)) = a",
+                &["the function `trim`", "the function `lower`"],
+            ),
+            (
+                "trim(both lower(a) from upper(a)) = a",
+                &[
+                    "the function `trim`",
+                    "the function `lower`",
+                    "the function `upper`",
+                ],
+            ),
+            (
+                "substring(lower(a) from $1 for $2) = a",
+                &[
+                    "the function `substring`",
+                    "the function `lower`",
+                    "the query parameter `$1`",
+                    "the query parameter `$2`",
+                ],
+            ),
+            (
+                "position(lower(a) in upper(a)) = 1",
+                &[
+                    "the function `position`",
+                    "the function `lower`",
+                    "the function `upper`",
+                ],
+            ),
+            (
+                "overlay(lower(a) placing upper(a) from $1 for $2) = a",
+                &[
+                    "the function `overlay`",
+                    "the function `lower`",
+                    "the function `upper`",
+                    "the query parameter `$1`",
+                    "the query parameter `$2`",
+                ],
+            ),
+            (
+                "ceil(lower(a)) = floor(upper(a))",
+                &[
+                    "the function `ceil`",
+                    "the function `lower`",
+                    "the function `floor`",
+                    "the function `upper`",
+                ],
+            ),
+            (
+                "extract(year from now()) = 1",
+                &["the function `extract`", "the function `now`"],
+            ),
+        ] {
+            let mut found = problems(&format!("select id from orders where {condition}"));
+            let mut expected: Vec<_> = refused.iter().map(|what| (1, not(what))).collect();
+            found.sort();
+            expected.sort();
+            assert_eq!(found, expected, "{condition}");
+        }
+        assert_eq!(
+            problems("select distinct on (now())\nid from orders"),
+            [(1, not("DISTINCT")), (1, not("the function `now`"))]
+        );
+        let mut found = problems(
+            "select sum(a) over (partition by lower(a) order by upper(a)\n\
+             rows between $1 preceding and $2 following) as x from orders",
+        );
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                (1, not("the function `lower`")),
+                (1, not("the function `upper`")),
+                (1, not("the window function `sum`")),
+                (2, not("the query parameter `$1`")),
+                (2, not("the query parameter `$2`")),
+            ]
+        );
+        assert_eq!(
+            problems("select id from orders\nwindow w as (partition by now())"),
+            [(2, not("WINDOW")), (2, not("the function `now`"))]
+        );
     }
 
     #[test]
