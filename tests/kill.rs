@@ -1,15 +1,17 @@
-//! The kill test: a writer changes a table at random while slip-stream is
-//! killed with SIGKILL at random points and restarted; two of the kills come
-//! just after a run has confirmed a position to the slot. The change file
-//! must still replay to exactly the table, with every transaction in it
-//! once, in commit order. Prints its seed; `SLIP_STREAM_TEST_SEED` repeats a
-//! run.
+//! The kill tests: a writer changes a table that already holds rows, at
+//! random, while slip-stream is killed with SIGKILL and restarted: during the
+//! fill, as the fill ends, just after a run has confirmed a position to the
+//! slot, and at random points. The change file must still replay to exactly
+//! the table, with every transaction in it once, in commit order, and a
+//! Postgres copy must equal the table. Each runs with truncates, and without:
+//! a truncate takes the fill's rows with it, and whatever was wrong with
+//! them. Prints its seed; `SLIP_STREAM_TEST_SEED` repeats a run.
 
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write;
-use std::path::Path;
+use std::fmt::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -19,7 +21,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use slip_stream::position::Position;
 use support::assert_no_secrets;
-use support::copy::{copy_rows, source_rows, wait_phase, wait_rows};
+use support::copy::{copy_rows, progress, source_rows, wait_phase, wait_rows};
 use support::pg::PgServer;
 use support::stream::{
     Rng, Running, Slot, StreamFixture, complete_lines, replay, wait_for, wait_schema_unlocked,
@@ -28,31 +30,41 @@ use support::stream::{
 
 /// Transactions the writer runs before its last one.
 const TRANSACTIONS: usize = 600;
-/// Inserts, updates, and deletes pick ids in `1..=IDS`.
+/// The first of them that may truncate the table. The writer sends it only
+/// once the runs that end during the fill are over: a truncate leaves the
+/// fill nothing to copy, so it would finish at once.
+const FIRST_TRUNCATE: usize = 100;
+/// The rows the table holds before its slot is made, with the ids 1 to this.
+/// Enough that a fill is still going a moment after it starts.
+const SEED_ROWS: i64 = 40_000;
+/// Inserts, updates, and deletes pick one of this many ids, spread evenly
+/// over the seeded ones, so that every part of the fill has changes in it.
 const IDS: i64 = 300;
-const KILLS: usize = 8;
 /// The most any wait takes; a passing test is done long before.
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// Characters for text values: quotes and a backslash for the SQL and JSON
 /// escapes, a newline, and characters of two and three bytes.
 const CHARS: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 '\"\\\né€";
 
-/// The kills that come as soon as the run has moved the slot, by index:
-/// each restart after one finds the slot inside the file, and one that
-/// confirmed a position before its marker left the process's buffer finds
-/// the slot past the file. The other kills come 50–500 ms after the start.
-const AFTER_MOVE: [usize; 2] = [1, 5];
-/// The longest a run gets to move the slot.
-const MOVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// For pacing the writer: about how long a restart takes before it streams,
-/// and how long a run then takes to confirm a position to the slot, which
-/// it does once per status interval of 1 s.
+/// how long a fill takes, and how long a run then takes to confirm a position
+/// to the slot, which it does once per status interval of 1 s.
 const RESTART: Duration = Duration::from_millis(100);
+const FILL: Duration = Duration::from_millis(500);
 const CONFIRMS: Duration = Duration::from_millis(1100);
 
-/// When a run is killed.
+/// When a run ends, and how: by SIGKILL, except for `StopDuringFill`.
 enum Kill {
-    /// As soon as the slot's confirmed position is past where it was.
+    /// This long after the fill has started to read.
+    DuringFill(Duration),
+    /// The same, but by SIGTERM: the run records the rows it copied, so the
+    /// next one resumes after them.
+    StopDuringFill(Duration),
+    /// As soon as the fill's end is recorded.
+    AtFillEnd,
+    /// As soon as the slot's confirmed position is past where it was. A
+    /// restart then finds the slot inside the file, or past it if the run
+    /// confirmed a position before its marker left the process's buffer.
     AfterMove,
     /// This long after the start.
     After(Duration),
@@ -62,11 +74,79 @@ enum Kill {
 fn expected(kills: &[Kill]) -> Duration {
     kills
         .iter()
-        .map(|kill| match kill {
-            Kill::AfterMove => RESTART + CONFIRMS,
-            Kill::After(delay) => RESTART + *delay,
+        .map(|kill| {
+            RESTART
+                + match kill {
+                    Kill::DuringFill(delay) | Kill::StopDuringFill(delay) | Kill::After(delay) => {
+                        *delay
+                    }
+                    Kill::AtFillEnd => FILL,
+                    Kill::AfterMove => CONFIRMS,
+                }
         })
         .sum()
+}
+
+/// What the destination had recorded when a run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// The fill, with this many rows of it recorded.
+    Filling(u64),
+    CatchingUp,
+    /// The stream has passed the fill's end.
+    Current,
+}
+
+/// Where the changes go.
+enum Dest<'a> {
+    File(PathBuf),
+    /// A Postgres schema.
+    Copy {
+        server: &'a PgServer,
+        schema: String,
+    },
+}
+
+impl Dest<'_> {
+    fn phase(&self) -> Phase {
+        match self {
+            Dest::File(path) => file_phase(path),
+            Dest::Copy { server, schema } => match progress(server, schema) {
+                None => Phase::Filling(0),
+                Some(progress) => match progress.phase.as_str() {
+                    "filling" => Phase::Filling(progress.rows_copied as u64),
+                    "catching up" => Phase::CatchingUp,
+                    _ => Phase::Current,
+                },
+            },
+        }
+    }
+}
+
+fn file_phase(path: &Path) -> Phase {
+    let position = |line: &Value, field: &str| -> Option<Position> {
+        Some(line.get(field)?.as_str().unwrap().parse().unwrap())
+    };
+    let mut rows_copied = 0;
+    let mut fill_end = None;
+    for line in complete_lines(path) {
+        // a row, which is most lines, says nothing here
+        if line.starts_with(r#"{"table":"#) {
+            continue;
+        }
+        let line: Value = serde_json::from_str(&line).unwrap();
+        if let Some(rows) = line["rows_copied"].as_u64() {
+            rows_copied = rows;
+        } else if line["fill"] == "done" {
+            fill_end = position(&line, "end");
+        } else if position(&line, "commit").or(position(&line, "progress")) >= fill_end {
+            return Phase::Current;
+        }
+    }
+    match fill_end {
+        None => Phase::Filling(rows_copied),
+        Some(_) => Phase::CatchingUp,
+    }
 }
 
 /// The slot's confirmed position.
@@ -82,47 +162,72 @@ fn slot_position(admin: &mut postgres::Client, slot: &str) -> Position {
 }
 
 /// Polls until the slot's confirmed position is past `before`; panics,
-/// naming the seed, after `MOVE_TIMEOUT`. Polls often: a confirmed marker
-/// leaves the process's buffer within milliseconds under load.
+/// naming the seed, after `TIMEOUT`. Polls often: a confirmed marker leaves
+/// the process's buffer within milliseconds under load.
 fn wait_slot_past(admin: &mut postgres::Client, slot: &str, before: Position, seed: u64) {
-    let deadline = Instant::now() + MOVE_TIMEOUT;
+    let deadline = Instant::now() + TIMEOUT;
     while slot_position(admin, slot) <= before {
         assert!(
             Instant::now() < deadline,
-            "seed {seed}: slip-stream did not move the slot past {before} within {MOVE_TIMEOUT:?} of starting"
+            "seed {seed}: slip-stream did not move the slot past {before} within {TIMEOUT:?} of starting"
         );
         thread::sleep(Duration::from_millis(1));
     }
 }
 
-/// `KILLS` kills: those in `AFTER_MOVE` come when the slot moves, the others
-/// 50-500 ms after the start.
+/// Three runs that end during the fill, the second of them by a stop: the
+/// third resumes after the rows it recorded, and is killed with more rows
+/// written that it has not. Then a kill as the fill ends, and five more, two
+/// of them when the slot moves.
 fn random_kills(rng: &mut Rng) -> Vec<Kill> {
-    (0..KILLS)
-        .map(|i| {
-            if AFTER_MOVE.contains(&i) {
-                Kill::AfterMove
-            } else {
-                Kill::After(Duration::from_millis(rng.range(50, 500) as u64))
-            }
-        })
-        .collect()
+    let mut within = |low, high| Duration::from_millis(rng.range(low, high) as u64);
+    vec![
+        Kill::DuringFill(Duration::ZERO),
+        Kill::StopDuringFill(within(20, 100)),
+        Kill::DuringFill(within(20, 100)),
+        Kill::AtFillEnd,
+        Kill::AfterMove,
+        Kill::After(within(50, 500)),
+        Kill::After(within(50, 500)),
+        Kill::AfterMove,
+        Kill::After(within(50, 500)),
+    ]
 }
 
-/// Runs the writer's `sql` against the source while `f` is started and
-/// killed as `kills` say, with `slot` as its slot and `schema` as its
-/// destination schema, if it has one; then starts the last run, waits for the
-/// writer to finish, and returns that run, still going, with how many kills
-/// came after the slot moved with the writer still writing.
+/// How many runs ended in each phase, and how many of the kills that came
+/// when the slot moved came with the writer still writing.
+#[derive(Default)]
+struct Ended {
+    filling: usize,
+    catching_up: usize,
+    current: usize,
+    moved: usize,
+    moved_while_writing: usize,
+}
+
+impl fmt::Display for Ended {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} runs ended during the fill, {} during the catch-up, and {} after it; {} of {} after the slot moved with the writer still writing",
+            self.filling, self.catching_up, self.current, self.moved_while_writing, self.moved
+        )
+    }
+}
+
+/// Runs the writer's `sql` against the source while `f`, with slot `slot`, is
+/// started and ended as `kills` say; then starts the last run, waits for the
+/// writer to finish, and returns that run, still going, with how the others
+/// ended.
 fn kill_and_restart(
     f: &StreamFixture,
     server: &PgServer,
     slot: &str,
-    schema: Option<&str>,
+    dest: &Dest,
     sql: Vec<String>,
     kills: &[Kill],
     seed: u64,
-) -> (Running, usize) {
+) -> (Running, Ended) {
     // When the writer is to be done, in milliseconds after `start`: the end
     // of the kills, as far as the killer can tell. The writer spreads its
     // transactions up to it, so that every kill comes while changes stream
@@ -137,10 +242,18 @@ fn kill_and_restart(
     let transactions = sql.len();
     let mut client = server.admin();
     let (done, finished) = mpsc::channel();
+    // held while the runs that end during the fill go on
+    let (filling, fills_over) = mpsc::channel::<()>();
+    let mut filling = Some(filling);
+    let during_fill = |kill: &Kill| matches!(kill, Kill::DuringFill(_) | Kill::StopDuringFill(_));
     let writer = {
         let finish_by = finish_by.clone();
         thread::spawn(move || {
             for (i, sql) in sql.iter().enumerate() {
+                if i == FIRST_TRUNCATE {
+                    // returns once `filling` is dropped
+                    let _ = fills_over.recv();
+                }
                 let end = Duration::from_millis(finish_by.load(Ordering::Relaxed));
                 let due = start + end * i as u32 / transactions as u32;
                 if let Some(wait) = due.checked_duration_since(Instant::now()) {
@@ -155,61 +268,133 @@ fn kill_and_restart(
     };
 
     let mut admin = server.admin();
-    let mut in_flight = 0;
+    let mut ended = Ended::default();
+    let mut recorded = 0;
     for (i, kill) in kills.iter().enumerate() {
         finish_after(expected(&kills[i..]));
+        if !kills[i..].iter().any(during_fill) {
+            drop(filling.take());
+        }
         let before = slot_position(&mut admin, slot);
         let running = f.spawn();
+        let fill_starts =
+            || running.wait_stderr(|e| e.contains("info: copying the rows of"), TIMEOUT);
         match kill {
+            Kill::DuringFill(delay) | Kill::StopDuringFill(delay) => {
+                fill_starts();
+                thread::sleep(*delay);
+            }
+            Kill::AtFillEnd => {
+                running.wait_stderr(|e| e.contains("; the fill ended at "), TIMEOUT);
+            }
             Kill::AfterMove => {
                 wait_slot_past(&mut admin, slot, before, seed);
+                ended.moved += 1;
                 if !writer.is_finished() {
-                    in_flight += 1;
+                    ended.moved_while_writing += 1;
                 }
             }
             Kill::After(delay) => thread::sleep(*delay),
         }
-        running.kill();
+        if let Kill::StopDuringFill(_) = kill {
+            let out = running.stop();
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "seed {seed}: the run stopped during the fill did not exit cleanly; stderr:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        } else {
+            running.kill();
+        }
         wait_slot_inactive(server, slot);
-        if let Some(schema) = schema {
+        if let Dest::Copy { schema, .. } = dest {
             wait_schema_unlocked(server, schema);
+        }
+
+        let phase = dest.phase();
+        match phase {
+            Phase::Filling(_) => ended.filling += 1,
+            Phase::CatchingUp => ended.catching_up += 1,
+            Phase::Current => ended.current += 1,
+        }
+        match (kill, phase) {
+            (Kill::DuringFill(_), Phase::Filling(rows)) => assert!(
+                rows >= recorded,
+                "seed {seed}: the fill had recorded {recorded} rows, and then only {rows}"
+            ),
+            (Kill::StopDuringFill(_), Phase::Filling(rows)) => {
+                assert!(rows > 0, "seed {seed}: a stop recorded no rows of the fill");
+                recorded = rows;
+            }
+            (Kill::DuringFill(_) | Kill::StopDuringFill(_), _) => {
+                panic!("seed {seed}: the fill finished before run {i} was ended: raise SEED_ROWS")
+            }
+            (Kill::AtFillEnd, Phase::Filling(_)) => {
+                panic!("seed {seed}: the fill logged its end before recording it")
+            }
+            _ => {}
         }
     }
 
     let running = f.spawn();
+    // The runs before it may have written everything, and then the caller
+    // stops this one at once: a stop is clean only once the run listens for it.
+    running.wait_stderr(|e| e.contains("info: resuming after "), TIMEOUT);
     if let Err(RecvTimeoutError::Timeout) = finished.recv_timeout(TIMEOUT) {
         panic!("seed {seed}: the writer did not finish within {TIMEOUT:?}");
     }
     // on a panic, the channel closes and the writer's message is above
     assert!(writer.join().is_ok(), "seed {seed}: the writer failed");
-    (running, in_flight)
+    (running, ended)
 }
 
 /// Rows by key text, each value as `::text` gives it.
 type Rows = BTreeMap<String, Vec<Option<String>>>;
 
+/// The columns of a kill test's table.
+const COLUMNS: &str = "id, n, s, amount, flag";
+
+/// Makes `table` with its `SEED_ROWS` rows, then a publication and a slot of
+/// the same name, so that the slot knows nothing of the rows.
+fn seeded(server: &PgServer, table: &str) -> Slot {
+    server
+        .admin()
+        .batch_execute(&format!(
+            "create table {table} (id bigint primary key, n int, s text, amount numeric, flag bool);
+             alter table {table} replica identity full;
+             alter table {table} alter column s set storage external;
+             insert into {table} select g, g, 'seed ' || g, g / 100.0, g % 2 = 0
+               from generate_series(1, {SEED_ROWS}) g;
+             create publication {table} for table {table};"
+        ))
+        .unwrap();
+    Slot::logical(server, table)
+}
+
 #[test]
 fn kills_at_random_points_lose_and_repeat_nothing() {
+    kills_leave_a_complete_file("kill_t", true);
+}
+
+#[test]
+fn kills_lose_no_row_the_table_started_with() {
+    kills_leave_a_complete_file("kill_t_kept", false);
+}
+
+fn kills_leave_a_complete_file(name: &str, truncates: bool) {
     let started = Instant::now();
     let (mut rng, seed) = Rng::from_env();
     let _show_seed = ShowSeed(seed);
     let server = PgServer::shared();
-    server
-        .admin()
-        .batch_execute(
-            "create table kill_t (id bigint primary key, n int, s text, amount numeric, flag bool);
-             alter table kill_t replica identity full;
-             alter table kill_t alter column s set storage external;
-             create publication kill_t for table kill_t;",
-        )
-        .unwrap();
-    let _slot = Slot::logical(server, "kill_t");
-    let f = StreamFixture::new(server, "kill_t", "kill_t", "kill_t");
+    let _slot = seeded(server, name);
+    let f = StreamFixture::new(server, name, name, name);
 
-    let mut workload = Workload::generate(&mut rng, "kill_t");
+    let mut workload = Workload::generate(&mut rng, name, truncates);
     let kills = random_kills(&mut rng);
     let sql = std::mem::take(&mut workload.sql);
-    let (running, in_flight) = kill_and_restart(&f, server, "kill_t", None, sql, &kills, seed);
+    let dest = Dest::File(f.changes_path());
+    let (running, ended) = kill_and_restart(&f, server, name, &dest, sql, &kills, seed);
     wait_for(&f, has_last_transaction, TIMEOUT);
     let out = running.stop();
     assert_no_secrets(&out);
@@ -221,7 +406,7 @@ fn kills_at_random_points_lose_and_repeat_nothing() {
     );
 
     let path = f.changes_path();
-    let table = table_rows(server);
+    let table = source_rows(server, name, COLUMNS);
     let ids: BTreeSet<i64> = table.keys().map(|id| id.parse().unwrap()).collect();
     assert_eq!(
         ids, workload.ids,
@@ -241,6 +426,12 @@ fn kills_at_random_points_lose_and_repeat_nothing() {
             pair[0]
         );
     }
+    // the fill resumed exactly after the last row it recorded, each time
+    let copied = filled_ids(&path);
+    assert!(
+        copied.is_sorted_by(|a, b| a < b),
+        "seed {seed}: the fill's rows are not each there once, in key order"
+    );
     let found = transactions(&path);
     if found != workload.expected {
         let first = found
@@ -257,8 +448,8 @@ fn kills_at_random_points_lose_and_repeat_nothing() {
         );
     }
     eprintln!(
-        "seed {seed}: {KILLS} kills, {in_flight} of {} after the slot moved with the writer still writing; {} transactions, {} rows, in {:.2?}",
-        AFTER_MOVE.len(),
+        "seed {seed}: {ended}; {} rows copied, {} transactions, {} rows, in {:.2?}",
+        copied.len(),
         commits.len(),
         rows.len(),
         started.elapsed()
@@ -267,32 +458,34 @@ fn kills_at_random_points_lose_and_repeat_nothing() {
 
 #[test]
 fn kills_at_random_points_keep_a_postgres_copy_equal_to_the_table() {
+    kills_leave_an_equal_copy("kill_p", true);
+}
+
+#[test]
+fn kills_lose_no_row_a_postgres_copy_started_with() {
+    kills_leave_an_equal_copy("kill_p_kept", false);
+}
+
+fn kills_leave_an_equal_copy(name: &str, truncates: bool) {
     let started = Instant::now();
     let (mut rng, seed) = Rng::from_env();
     let _show_seed = ShowSeed(seed);
     let server = PgServer::shared();
-    server
-        .admin()
-        .batch_execute(
-            "create table kill_p (id bigint primary key, n int, s text, amount numeric, flag bool);
-             alter table kill_p replica identity full;
-             alter table kill_p alter column s set storage external;
-             create publication kill_p for table kill_p;",
-        )
-        .unwrap();
-    let _slot = Slot::logical(server, "kill_p");
-    let f = StreamFixture::postgres(server, "kill_p", "kill_p", "kill_p", "kill_p");
+    let _slot = seeded(server, name);
+    let f = StreamFixture::postgres(server, name, name, name, name);
 
-    let mut workload = Workload::generate(&mut rng, "kill_p");
+    let mut workload = Workload::generate(&mut rng, name, truncates);
     let kills = random_kills(&mut rng);
     let sql = std::mem::take(&mut workload.sql);
-    let (running, in_flight) =
-        kill_and_restart(&f, server, "kill_p", Some("kill_p"), sql, &kills, seed);
+    let dest = Dest::Copy {
+        server,
+        schema: name.to_string(),
+    };
+    let (running, ended) = kill_and_restart(&f, server, name, &dest, sql, &kills, seed);
 
-    wait_phase(server, "kill_p", "current", TIMEOUT);
-    let columns = "id, n, s, amount, flag";
-    let expected = source_rows(server, "kill_p", columns);
-    let read = || copy_rows(server, "slip_dest", "kill_p.kill_p", columns);
+    wait_phase(server, name, "current", TIMEOUT);
+    let expected = source_rows(server, name, COLUMNS);
+    let read = || copy_rows(server, "slip_dest", &format!("{name}.{name}"), COLUMNS);
     // the writer is done, so the table is final and includes id -1, the last
     // transaction; the copy catches up to it
     let copy = wait_rows(read, &expected, TIMEOUT);
@@ -310,8 +503,7 @@ fn kills_at_random_points_keep_a_postgres_copy_equal_to_the_table() {
         differences(&copy, &expected)
     );
     eprintln!(
-        "seed {seed}: {KILLS} kills, {in_flight} of {} after the slot moved with the writer still writing; {} rows, in {:.2?}",
-        AFTER_MOVE.len(),
+        "seed {seed}: {ended}; {} rows, in {:.2?}",
         copy.len(),
         started.elapsed()
     );
@@ -371,7 +563,7 @@ struct Workload {
     expected: Vec<Vec<String>>,
     /// The ids in the table as the workload goes, as Postgres has them.
     ids: BTreeSet<i64>,
-    /// The last id handed out above `IDS`.
+    /// The last id handed out above the seeded ones.
     fresh: i64,
     chars: Vec<char>,
     /// The table the transactions change.
@@ -381,17 +573,17 @@ struct Workload {
 impl Workload {
     /// `TRANSACTIONS` transactions of 1 to 20 statements, then one that
     /// inserts id -1, which the last run waits for.
-    fn generate(rng: &mut Rng, table: &str) -> Workload {
+    fn generate(rng: &mut Rng, table: &str, truncates: bool) -> Workload {
         let mut workload = Workload {
             sql: Vec::new(),
             expected: Vec::new(),
-            ids: BTreeSet::new(),
-            fresh: IDS,
+            ids: (1..=SEED_ROWS).collect(),
+            fresh: SEED_ROWS,
             chars: CHARS.chars().collect(),
             table: table.to_string(),
         };
-        for _ in 0..TRANSACTIONS {
-            workload.transaction(rng);
+        for i in 0..TRANSACTIONS {
+            workload.transaction(rng, truncates && i >= FIRST_TRUNCATE);
         }
         workload.sql.push(format!(
             "insert into {table} values (-1, 0, 'last', 0.00, true)"
@@ -401,13 +593,13 @@ impl Workload {
         workload
     }
 
-    /// Inserts, updates, and deletes; one time in a hundred a truncate; one
-    /// time in twenty rolled back.
-    fn transaction(&mut self, rng: &mut Rng) {
+    /// Inserts, updates, and deletes; one time in a hundred a truncate, if it
+    /// may; one time in twenty rolled back.
+    fn transaction(&mut self, rng: &mut Rng, may_truncate: bool) {
         let statements = rng.range(1, 20);
-        let truncate_at = rng.one_in(100).then(|| rng.range(1, statements));
+        let truncate_at = (may_truncate && rng.one_in(100)).then(|| rng.range(1, statements));
         let rolled_back = rng.one_in(20);
-        let before = self.ids.clone();
+        let before = rolled_back.then(|| self.ids.clone());
         let mut sql = String::from("begin;\n");
         let mut changes = Vec::new();
         for i in 1..=statements {
@@ -419,7 +611,7 @@ impl Workload {
                 self.statement(rng, &mut sql, &mut changes);
             }
         }
-        if rolled_back {
+        if let Some(before) = before {
             sql.push_str("rollback;");
             self.ids = before;
         } else {
@@ -436,7 +628,7 @@ impl Workload {
     /// id; else a delete. An update or a delete of an id not in the table
     /// changes nothing.
     fn statement(&mut self, rng: &mut Rng, sql: &mut String, changes: &mut Vec<String>) {
-        let id = rng.range(1, IDS);
+        let id = spread(rng.range(1, IDS));
         match rng.below(10) {
             0..5 => {
                 let (n, s, amount, flag) = (int(rng), self.text(rng), amount(rng), flag(rng));
@@ -496,10 +688,13 @@ impl Workload {
         }
     }
 
-    /// An id not in the table: one in `1..=IDS` while there is one, else a
-    /// new one above.
+    /// An id not in the table: one of the `IDS` while there is one, else a
+    /// new one above the seeded ones.
     fn unused_id(&mut self, rng: &mut Rng) -> i64 {
-        let unused: Vec<i64> = (1..=IDS).filter(|id| !self.ids.contains(id)).collect();
+        let unused: Vec<i64> = (1..=IDS)
+            .map(spread)
+            .filter(|id| !self.ids.contains(id))
+            .collect();
         if unused.is_empty() {
             self.fresh += 1;
             return self.fresh;
@@ -528,6 +723,11 @@ impl Workload {
         literal.push('\'');
         literal
     }
+}
+
+/// The `pick`th of the `IDS` ids the writer changes.
+fn spread(pick: i64) -> i64 {
+    pick * (SEED_ROWS / IDS)
 }
 
 /// An `int`, NULL one time in ten.
@@ -571,19 +771,18 @@ fn has_last_transaction(lines: &[Value]) -> bool {
         })
 }
 
-/// The table's rows, as `replay` gives the file's.
-fn table_rows(server: &PgServer) -> Rows {
-    let rows = server
-        .admin()
-        .query(
-            "select id::text, n::text, s, amount::text, flag::text from kill_t",
-            &[],
-        )
-        .unwrap();
-    rows.iter()
-        .map(|row| {
-            let values: Vec<Option<String>> = (0..row.len()).map(|i| row.get(i)).collect();
-            (values[0].clone().unwrap(), values)
+/// The ids of the rows the fill copied, in the file's order.
+fn filled_ids(path: &Path) -> Vec<i64> {
+    let lines = complete_lines(path);
+    let end = lines
+        .iter()
+        .rposition(|line| line.starts_with(r#"{"fill":"#))
+        .expect("the file has a fill marker");
+    lines[..end]
+        .iter()
+        .filter_map(|line| {
+            let line: Value = serde_json::from_str(line).unwrap();
+            line["key"]["id"].as_i64()
         })
         .collect()
 }
