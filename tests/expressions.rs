@@ -1081,6 +1081,8 @@ const LISTED: &[&str] = &[
     // never NULL.
     "((10 / n1 > 1) is distinct from true) is not null",
     "case when 10 / n1 is not null then 10 / n1 else 5 end is not null",
+    "case 10 / n1 is null when false then 10 / n1 else 5 end is not null",
+    "case 10 / n1 is not null when true then 10 / n1 else 5 end is not null",
     // The order in which operators bind.
     "not n1 = n2 is null",
     "n1 + 2 * n2",
@@ -1109,6 +1111,9 @@ const FILTERED: &[&str] = &[
     "(not n1 in (0, 5) and 10 / n2 > 1) or n1 not in (0, 5)",
     "(n1 in (0, 5) and 10 / n2 > 1) or n1 in (0, 5) or f1",
     "((n1 = 0 or n1 = 5) and 10 / n2 > 1) or n1 = 0 or n1 = 5",
+    "(f1 is distinct from true and 10 / n1 > 1) or true is distinct from f1",
+    "(true is distinct from f1 and 10 / n1 > 1) or f1 is distinct from true",
+    "(f1 is not distinct from false and 10 / n1 > 1) or false is not distinct from f1",
     "coalesce(10 / n1 > 1 and f1)",
     "(10 / n1 > 1 and f1)::boolean",
     "(10 / n1 > 1 and f1) = true",
@@ -1118,6 +1123,8 @@ const FILTERED: &[&str] = &[
     "not (10 / n1 is distinct from 10 / n1)",
     "f1 or 10 / n1 is not distinct from 10 / n1",
     "f1 or (10 / n1 is null) = (10 / n1 is null)",
+    "case 10 / n1 is null when false then 10 / n1 else 5 end \
+     = case 10 / n1 is null when false then 10 / n1 else 5 end",
     "true",
     "false",
     "nullif(true, true)",

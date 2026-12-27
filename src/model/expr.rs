@@ -25,8 +25,9 @@ pub enum Expr {
     Text(String),
     Null(ValueKind),
     /// Also a cast to the kind it already has, of a column or a text, because that
-    /// can change its declared type, and of an `IN` list's constants, which are
-    /// one part to Postgres.
+    /// can change its declared type. Around a condition it marks what Postgres
+    /// treats as a construct of its own: the constants of an `IN` list, `IS TRUE`
+    /// and `IS FALSE`, and what `COALESCE` tests.
     Cast(Box<Expr>, ValueKind),
     /// Both sides are of the result's kind.
     Arith(Arith, Box<Expr>, Box<Expr>),

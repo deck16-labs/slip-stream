@@ -698,21 +698,21 @@ impl<'a> Checker<'a> {
             }
             E::IsDistinctFrom(left, right) => {
                 let line = line_of(expr, scope.line);
-                self.distinction(line, Compare::Distinct, left, right, scope)
+                self.comparison(line, Compare::Distinct, left, right, scope)
             }
             E::IsNotDistinctFrom(left, right) => {
                 let line = line_of(expr, scope.line);
-                self.distinction(line, Compare::NotDistinct, left, right, scope)
+                self.comparison(line, Compare::NotDistinct, left, right, scope)
             }
             E::IsNull(inner) => self.null_test(inner, scope),
             E::IsNotNull(inner) => {
                 let test = self.null_test(inner, scope)?;
                 Some(Value::boolean(Expr::negated(test.expr), test.mentions))
             }
-            E::IsTrue(inner) => self.truth_test(inner, Compare::NotDistinct, true, scope),
-            E::IsNotTrue(inner) => self.truth_test(inner, Compare::Distinct, true, scope),
-            E::IsFalse(inner) => self.truth_test(inner, Compare::NotDistinct, false, scope),
-            E::IsNotFalse(inner) => self.truth_test(inner, Compare::Distinct, false, scope),
+            E::IsTrue(inner) => self.truth_test(inner, true, false, scope),
+            E::IsNotTrue(inner) => self.truth_test(inner, true, true, scope),
+            E::IsFalse(inner) => self.truth_test(inner, false, false, scope),
+            E::IsNotFalse(inner) => self.truth_test(inner, false, true, scope),
             E::IsUnknown(inner) => {
                 let value = self.boolean(inner, scope)?;
                 Some(Value::boolean(Expr::is_null(value.expr), value.mentions))
@@ -896,25 +896,6 @@ impl<'a> Checker<'a> {
         self.compare(line, op, (left, left_value?), (right, right_value?))
     }
 
-    /// `IS [NOT] DISTINCT FROM`. A boolean constant goes to the left: on the right
-    /// it would be `IS TRUE`, of which Postgres 19 knows that it is never NULL.
-    fn distinction(
-        &mut self,
-        line: usize,
-        op: Compare,
-        left: &ast::Expr,
-        right: &ast::Expr,
-        scope: &Scope<'a>,
-    ) -> Option<Value<'a>> {
-        let mut value = self.comparison(line, op, left, right, scope)?;
-        if let Expr::Compare(_, left, right) = &mut value.expr
-            && matches!(**right, Expr::Bool(_))
-        {
-            std::mem::swap(left, right);
-        }
-        Some(value)
-    }
-
     /// Compares two operands, each given as written and as read.
     fn compare(
         &mut self,
@@ -984,16 +965,19 @@ impl<'a> Checker<'a> {
         Some(Value::boolean(Expr::is_null(value.expr), value.mentions))
     }
 
-    /// `IS [NOT] TRUE` and `IS [NOT] FALSE`.
+    /// `x IS TRUE` is `x IS NOT DISTINCT FROM true`, and so for `FALSE`.
     fn truth_test(
         &mut self,
         expr: &ast::Expr,
-        op: Compare,
         truth: bool,
+        negated: bool,
         scope: &Scope<'a>,
     ) -> Option<Value<'a>> {
         let value = self.boolean(expr, scope)?;
-        let test = Expr::compare(op, value.expr, Expr::Bool(truth));
+        let test = Expr::compare(Compare::NotDistinct, value.expr, Expr::Bool(truth));
+        // The cast does nothing but tell the two apart, as Postgres does.
+        let test = Expr::cast(test, ValueKind::Boolean);
+        let test = if negated { Expr::negated(test) } else { test };
         Some(Value::boolean(test, value.mentions))
     }
 
@@ -1145,18 +1129,7 @@ impl<'a> Checker<'a> {
         }
         let last = otherwise.and_then(|_| results.exprs.pop());
         let results_of_arms = std::mem::take(&mut results.exprs);
-        let arms = conditions.into_iter().zip(results_of_arms);
-        let arms = arms.map(|(when, then)| {
-            // `COALESCE` is lowered to such arms, and Postgres 19 knows of it, but
-            // not of a `CASE`, that it is never NULL when `then` is not.
-            let when = if eval::is_not_null_test(&when, &then) {
-                Expr::compare(Compare::NotDistinct, when, Expr::Bool(true))
-            } else {
-                when
-            };
-            (when, then)
-        });
-        let arms = arms.collect();
+        let arms = conditions.into_iter().zip(results_of_arms).collect();
         results.mentions.add(mentions);
         Some(results.of_case(arms, last))
     }
@@ -1279,7 +1252,9 @@ impl<'a> Checker<'a> {
                 self.grow(line, values.iter().map(Expr::parts).sum())?;
                 let arms = values.into_iter().map(|value| {
                     let test = Expr::negated(Expr::is_null(value.clone()));
-                    (test, value)
+                    // The cast does nothing but tell it from a `CASE`, of which
+                    // Postgres 19 knows less.
+                    (Expr::cast(test, ValueKind::Boolean), value)
                 });
                 Some(results.of_case(arms.collect(), last))
             }
@@ -1680,6 +1655,11 @@ pub(super) mod tests {
             let either = Expr::Or(vec![compare(Eq, n(), int(1)), compare(Eq, n(), int(2))]);
             Expr::cast(either, ValueKind::Boolean)
         };
+        let is = |truth| {
+            let test = compare(NotDistinct, col("flag"), Expr::Bool(truth));
+            Expr::cast(test, ValueKind::Boolean)
+        };
+        let has_value = |value| Expr::cast(Expr::negated(Expr::is_null(value)), ValueKind::Boolean);
         for (written, lowered) in [
             ("-quantity", zero_minus(n())),
             (
@@ -1711,12 +1691,9 @@ pub(super) mod tests {
                 "coalesce(quantity, small, 1)",
                 Expr::Case(
                     vec![
-                        (Expr::negated(Expr::is_null(n())), n()),
+                        (has_value(n()), n()),
                         (
-                            Expr::negated(Expr::is_null(Expr::cast(
-                                col("small"),
-                                ValueKind::Int32,
-                            ))),
+                            has_value(Expr::cast(col("small"), ValueKind::Int32)),
                             Expr::cast(col("small"), ValueKind::Int32),
                         ),
                     ],
@@ -1731,21 +1708,24 @@ pub(super) mod tests {
                     Some(Box::new(n())),
                 ),
             ),
+            ("flag is true", is(true)),
+            ("flag is not true", Expr::negated(is(true))),
+            ("flag is false", is(false)),
+            ("flag is not false", Expr::negated(is(false))),
             (
-                "flag is true",
+                "flag is not distinct from true",
                 compare(NotDistinct, col("flag"), Expr::Bool(true)),
             ),
             (
-                "flag is not true",
-                compare(Distinct, col("flag"), Expr::Bool(true)),
+                "true is distinct from flag",
+                compare(Distinct, Expr::Bool(true), col("flag")),
             ),
             (
-                "flag is false",
-                compare(NotDistinct, col("flag"), Expr::Bool(false)),
-            ),
-            (
-                "flag is not false",
-                compare(Distinct, col("flag"), Expr::Bool(false)),
+                "case when quantity is not null then quantity end",
+                Expr::Case(
+                    vec![(Expr::negated(Expr::is_null(n())), n())],
+                    Some(Box::new(Expr::Null(ValueKind::Int32))),
+                ),
             ),
             ("flag is unknown", Expr::is_null(col("flag"))),
             (

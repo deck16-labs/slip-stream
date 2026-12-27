@@ -131,12 +131,13 @@ fn never_null(expr: &Expr) -> bool {
 }
 
 /// Whether `expr` is an `IS [NOT] NULL`, `TRUE`, `FALSE`, or `UNKNOWN`, and not
-/// `IS [NOT] DISTINCT FROM true`, which has its constant on the left.
+/// `IS [NOT] DISTINCT FROM true`, which has no cast around it.
 fn is_test(expr: &Expr) -> bool {
     match expr {
         Expr::IsNull(_) => true,
-        Expr::Compare(Compare::Distinct | Compare::NotDistinct, _, truth) => {
-            matches!(**truth, Expr::Bool(_))
+        Expr::Cast(test, ValueKind::Boolean) => {
+            matches!(&**test, Expr::Compare(Compare::NotDistinct, _, truth)
+                if matches!(**truth, Expr::Bool(_)))
         }
         Expr::Not(value) => is_test(value),
         _ => false,
@@ -144,9 +145,12 @@ fn is_test(expr: &Expr) -> bool {
 }
 
 /// Whether `test` and `value` are an arm of a `COALESCE`: `WHEN value IS NOT NULL
-/// THEN value`. An arm that a model writes so itself has `IS TRUE` behind it.
-pub(super) fn is_not_null_test(test: &Expr, value: &Expr) -> bool {
-    let Expr::Not(test) = test else {
+/// THEN value`. An arm that a model writes so itself has no cast around the test.
+fn is_not_null_test(test: &Expr, value: &Expr) -> bool {
+    let Expr::Cast(test, ValueKind::Boolean) = test else {
+        return false;
+    };
+    let Expr::Not(test) = &**test else {
         return false;
     };
     matches!(&**test, Expr::IsNull(tested) if **tested == *value)
@@ -1010,19 +1014,19 @@ mod tests {
             // they are not.
             (
                 "(flag is distinct from true) is null",
-                Expr::is_null(Expr::compare(Compare::Distinct, Expr::Bool(true), flag())),
+                Expr::is_null(Expr::compare(Compare::Distinct, flag(), Expr::Bool(true))),
             ),
             (
                 "case when n is not null then n else 5 end is null",
                 Expr::is_null(Expr::Case(
-                    vec![(
-                        Expr::compare(
-                            Compare::NotDistinct,
-                            Expr::negated(Expr::is_null(n())),
-                            Expr::Bool(true),
-                        ),
-                        n(),
-                    )],
+                    vec![(Expr::negated(Expr::is_null(n())), n())],
+                    Some(Box::new(int(5))),
+                )),
+            ),
+            (
+                "case n is null when false then n else 5 end is null",
+                Expr::is_null(Expr::Case(
+                    vec![(Expr::negated(Expr::is_null(n())), n())],
                     Some(Box::new(int(5))),
                 )),
             ),
@@ -1093,6 +1097,19 @@ mod tests {
             (
                 "(n in (1, 2) and b = 1) or n in (1, 2) or flag",
                 vec!["(n in (1, 2) and b = 1) or n in (1, 2) or flag"],
+            ),
+            // Two conditions to Postgres, though they mean the same.
+            (
+                "(flag is distinct from true and n = 1) or true is distinct from flag",
+                vec!["(flag is distinct from true and n = 1) or true is distinct from flag"],
+            ),
+            (
+                "(flag is distinct from true and n = 1) or flag is not true",
+                vec!["(flag is distinct from true and n = 1) or flag is not true"],
+            ),
+            (
+                "(not flag is true and n = 1) or flag is not true",
+                vec!["flag is not true"],
             ),
             ("(n is null) = (n is null) and flag", vec!["flag"]),
             ("(n is null) is not distinct from (n is null)", vec![]),
