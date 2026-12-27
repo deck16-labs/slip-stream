@@ -83,10 +83,21 @@ fn read(sql: &str) -> Result<Parsed, Vec<Found>> {
     }
 
     let rewritten = reader.spell_out_isnull();
+    // After a rewrite the parser's message could quote words the file does not
+    // hold, so the `isnull` already reported stands for it.
+    let respelled = rewritten.len() != tokens.len();
+    let failed = |reader: &mut Reader<'_>, found: Found| {
+        if respelled {
+            std::mem::take(&mut reader.problems)
+        } else {
+            vec![found]
+        }
+    };
     let mut parser = Parser::new(&dialect).with_tokens_with_locations(rewritten);
-    let statement = parser
-        .parse_statement()
-        .map_err(|error| vec![reader.syntax_error(error)])?;
+    let statement = parser.parse_statement().map_err(|error| {
+        let found = reader.syntax_error(error);
+        failed(&mut reader, found)
+    })?;
     let mut ended = false;
     while parser.consume_token(&Token::SemiColon) {
         ended = true;
@@ -96,7 +107,7 @@ fn read(sql: &str) -> Result<Parsed, Vec<Found>> {
         let line = next.span.start.line as usize;
         if !ended {
             let message = format!("syntax error: Expected: end of statement, found: {next}");
-            return Err(vec![(line, message)]);
+            return Err(failed(&mut reader, (line, message)));
         }
         reader.report(
             line,
@@ -319,16 +330,24 @@ impl<'a> Reader<'a> {
 
     /// The tokens to parse, with `IS NULL` for each `isnull` operator, which
     /// is refused. sqlparser would read it as an alias. Postgres reserves the
-    /// word, so unquoted it is the operator, except after `AS` or a `.`.
+    /// word, so unquoted it is the operator, except after `AS` or a `.`, and
+    /// before a `(`, where it is left to be refused as a function.
     fn spell_out_isnull(&mut self) -> Vec<TokenWithSpan> {
         let mut rewritten = Vec::with_capacity(self.tokens.len());
         let mut names_follow = false;
-        for token in self.tokens {
+        for (index, token) in self.tokens.iter().enumerate() {
+            let call = || {
+                let next = self.tokens[index + 1..]
+                    .iter()
+                    .find(|t| !matches!(t.token, Token::Whitespace(_)));
+                next.is_some_and(|t| t.token == Token::LParen)
+            };
             match &token.token {
                 Token::Word(word)
                     if !names_follow
                         && word.quote_style.is_none()
-                        && word.value.eq_ignore_ascii_case("isnull") =>
+                        && word.value.eq_ignore_ascii_case("isnull")
+                        && !call() =>
                 {
                     let line = token.span.start.line as usize;
                     self.unsupported(line, format_args!("the operator `{}`", word.value));
@@ -1885,6 +1904,51 @@ mod tests {
                 "{sql}"
             );
         }
+    }
+
+    #[test]
+    fn isnull_before_a_parenthesis_is_a_function() {
+        for sql in [
+            "select\nisnull(a, 0) as x from orders",
+            "select id from orders where\nisnull (a, 0) = 1",
+            "select\ncoalesce(isnull(a, 0), 1) as x from orders",
+        ] {
+            assert_eq!(
+                problems(sql),
+                [(
+                    2,
+                    "the function `isnull` is not supported in a model".into()
+                )],
+                "{sql}"
+            );
+        }
+    }
+
+    /// The parser read `IS NULL` there, so its message would quote words the
+    /// file does not hold.
+    #[test]
+    fn a_syntax_error_after_isnull_names_only_isnull() {
+        for sql in [
+            "select id from orders\nisnull",
+            "with\nisnull as (select id from orders) select id from isnull",
+            "select id from orders as\no where a = 1 group isnull",
+        ] {
+            let found = problems(sql);
+            assert!(!found.is_empty(), "{sql}");
+            for (_, message) in &found {
+                assert_eq!(
+                    message, "the operator `isnull` is not supported in a model",
+                    "{sql}"
+                );
+            }
+        }
+        assert_eq!(
+            problems("select id from orders\nisnull"),
+            [(
+                2,
+                "the operator `isnull` is not supported in a model".into()
+            )]
+        );
     }
 
     #[test]
