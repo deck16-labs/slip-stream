@@ -13,7 +13,9 @@ use std::{env, fs, thread};
 /// The superuser's password, used for TCP logins.
 pub const PG_PASSWORD: &str = "pw-pg-5e1d";
 
-const READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Long, because a server that restarts after a crash first syncs every file
+/// it has, which a busy disk can draw out.
+const READY_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Stops Postgres and deletes the folder once stdin closes. It ignores
 /// SIGINT, so a Ctrl-C of the test run, which reaches the whole process

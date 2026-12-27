@@ -2,6 +2,7 @@
 
 mod support;
 
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -159,6 +160,55 @@ async fn transaction_batches(
             other => panic!("expected changes or a commit, got {other:?}"),
         }
     }
+}
+
+/// Sends `signal` to the server process that streams slot `slot`.
+fn signal_sender(server: &PgServer, slot: &str, signal: &str) {
+    let pid: i32 = blocking(|| {
+        server
+            .admin()
+            .query_one(
+                "select active_pid from pg_replication_slots where slot_name = $1",
+                &[&slot],
+            )
+            .unwrap()
+            .get(0)
+    });
+    let sent = Command::new("kill")
+        .args([signal, &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+}
+
+/// A server whose disk stalls can hold up its sender for longer than
+/// `wal_sender_timeout`. It then ends the stream unless a reply is waiting,
+/// without asking for one first.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_stream_outlives_a_sender_that_was_held_up() {
+    let server = blocking(|| PgServer::start(&[], &[("wal_sender_timeout", "2s")]));
+    sql(
+        &server,
+        "create table src_stalled (id bigint primary key);
+         create publication src_stalled for table src_stalled;",
+    );
+    sql(
+        &server,
+        "select pg_create_logical_replication_slot('src_stalled', 'pgoutput')",
+    );
+    let mut source = connect(&server, "src_stalled").await;
+    source.start(None).await.unwrap();
+    // past the replies of the start
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    signal_sender(&server, "src_stalled", "-STOP");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    signal_sender(&server, "src_stalled", "-CONT");
+
+    sql(&server, "insert into src_stalled values (1)");
+    let (_, batches, _) = transaction_batches(&mut source).await;
+    assert_eq!(show_rows(&batches[0]), ["upsert 1"]);
+    source.shutdown().await;
+    blocking(|| drop(server));
 }
 
 /// Reads the whole table in batches of at most `limit` rows, each after the

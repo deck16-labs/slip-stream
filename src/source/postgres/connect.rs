@@ -9,6 +9,10 @@ use super::checks::CheckError;
 use crate::config::PostgresSourceConfig;
 use crate::pg::{APPLICATION_NAME, OPTIONS, tls_config};
 
+/// How often the server hears from slip-stream, with or without something new
+/// to confirm. The replies matter while nothing happens too: a server whose
+/// sender was held up for longer than its `wal_sender_timeout`, say by a slow
+/// disk, ends the stream at once if no reply is waiting for it.
 const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 
 pub use crate::pg::Endpoint;
@@ -54,6 +58,7 @@ pub fn replication_config(source: &PostgresSourceConfig) -> ReplicationConfig {
             .unwrap_or_else(|| APPLICATION_NAME.to_string()),
     );
     cfg.status_interval = STATUS_INTERVAL;
+    cfg.idle_wakeup_interval = STATUS_INTERVAL;
     cfg.start_lsn = Lsn::ZERO;
     cfg
 }
@@ -214,6 +219,7 @@ mod tests {
             )
         );
         assert_eq!(cfg.status_interval, Duration::from_secs(1));
+        assert_eq!(cfg.idle_wakeup_interval, Duration::from_secs(1));
         assert_eq!(cfg.start_lsn, Lsn::ZERO);
         assert_eq!(cfg.application_name.as_deref(), Some("slip-stream"));
         assert_eq!(
