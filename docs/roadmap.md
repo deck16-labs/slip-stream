@@ -32,6 +32,7 @@ Decided in the first design session:
 |---|---|
 | Shape | A pipeline, not a database. Results are pushed onward. There is no query serving. |
 | Transformation language | SQL. |
+| Which SQL | Postgres's, whatever the source. A model means the same everywhere, and one model can join tables from different kinds of source. Another kind of source translates its values into slip-stream's types. A model's table then equals what Postgres would return for the source's rows. (Added 2026-12-27.) |
 | How pipelines are defined | SQL files ("models") loaded at startup. Backfilling and adding new models must be supported. |
 | First source and destination | Postgres to Postgres. |
 | First transformations | Joins. Running totals and windows come later. |
