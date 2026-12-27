@@ -135,8 +135,6 @@ struct Column<'a> {
     line: usize,
     /// `None` when a problem was reported instead.
     value: Option<Value<'a>>,
-    /// Whether it is written as a column, not as an expression.
-    is_plain: bool,
 }
 
 /// An expression, and what Postgres knows about it.
@@ -403,7 +401,6 @@ impl<'a> Checker<'a> {
             name: column.spec.name.clone(),
             line: 0,
             value: Some(Value::column(column)),
-            is_plain: true,
         });
         Scope {
             path: vec![
@@ -469,7 +466,6 @@ impl<'a> Checker<'a> {
             name,
             line,
             value: self.value(expr, scope),
-            is_plain: written_name(expr).is_some(),
         }
     }
 
@@ -487,12 +483,7 @@ impl<'a> Checker<'a> {
                 None => lacking.push(format!("`{name}`")),
             }
         }
-        // A column that was not found may have been meant to be the key.
-        let unknown = relation
-            .columns
-            .iter()
-            .any(|output| output.is_plain && output.value.is_none());
-        if !lacking.is_empty() && !unknown {
+        if !lacking.is_empty() {
             let (columns, them) = match lacking.len() {
                 1 => ("column", "it as a plain column"),
                 _ => ("columns", "them as plain columns"),
@@ -1217,7 +1208,6 @@ fn star<'a>(options: &WildcardAdditionalOptions, scope: &Scope<'a>) -> Vec<Colum
             .value
             .clone()
             .map(|value| value.named(&column.name, line)),
-        is_plain: true,
     });
     columns.collect()
 }
@@ -1457,6 +1447,9 @@ pub(super) mod tests {
     fn int(value: i64) -> Expr {
         Expr::Int(value, ValueKind::Int32)
     }
+
+    const LACKS_ID: &str =
+        "the output lacks key column `id` of public.orders: select it as a plain column";
 
     #[test]
     fn outputs_have_postgres_types() {
@@ -2185,7 +2178,7 @@ pub(super) mod tests {
             [("y".into(), col("id")), ("b".into(), col("flag"))]
         );
         assert_eq!(
-            problems("select status from orders o(a, b)"),
+            problems("select a, status from orders o(a, b)"),
             [(1, "`o` has no column `status`".into())]
         );
     }
@@ -2257,14 +2250,43 @@ pub(super) mod tests {
             [
                 (1, "public.orders has no column `missing`".into()),
                 (2, "`flag + 1` needs integers, not boolean".into()),
+                (2, LACKS_ID.into()),
             ]
         );
     }
 
     #[test]
+    fn a_missing_key_is_told_with_every_other_problem() {
+        let numeric = "`total` is numeric(10,2); until slice 1.7 a model can only select it, \
+                       rename it, or test it for NULL";
+        for (sql, others) in [
+            (
+                "with s as (select total + 1 as x, status from orders) select x, status from s",
+                vec![numeric],
+            ),
+            (
+                "with s as (select * from orders), s2 as (select id, missing, absent from s)
+                 select status from s2",
+                vec![
+                    "`s` has no column `missing`",
+                    "`s` has no column `absent`",
+                    "`s2` has no column `status`",
+                ],
+            ),
+            // The key misspelled.
+            (
+                "select idd as id from orders",
+                vec!["public.orders has no column `idd` (did you mean `id`?)"],
+            ),
+        ] {
+            let mut found: Vec<String> = problems(sql).into_iter().map(|(_, m)| m).collect();
+            assert_eq!(found.pop().as_deref(), Some(LACKS_ID), "{sql}");
+            assert_eq!(found, others, "{sql}");
+        }
+    }
+
+    #[test]
     fn the_key_must_be_a_plain_column() {
-        let lacks =
-            "the output lacks key column `id` of public.orders: select it as a plain column";
         for sql in [
             "with s as (select * from orders)\nselect status from s",
             "select quantity\n, 1 as id from orders",
@@ -2274,7 +2296,7 @@ pub(super) mod tests {
             "select big as id from orders",
         ] {
             let line = 1 + usize::from(sql.starts_with("with"));
-            assert_eq!(problems(sql), [(line, lacks.into())], "{sql}");
+            assert_eq!(problems(sql), [(line, LACKS_ID.into())], "{sql}");
         }
         for (sql, key) in [
             ("select status, id as order_id from orders", 1),
@@ -2371,6 +2393,8 @@ pub(super) mod tests {
                 "/srv/a.sql line 3: `quantity` is integer, where a boolean is needed",
                 "/srv/c.sql line 1: public.customers has no column `emial` (did you mean \
                  `email`?)",
+                "/srv/c.sql line 1: the output lacks key column `id` of public.customers: \
+                 select it as a plain column",
                 "/srv/c.sql line 2: public.customers has no column `total`",
             ]
         );

@@ -305,10 +305,27 @@ fn difference(before: &RecordedTable, now: &RecordedTable) -> Option<String> {
             Some(_) => {}
         }
     }
-    now.columns
+    let new = now
+        .columns
         .iter()
-        .find(|(name, _)| before.columns.iter().all(|(column, _)| column != name))
-        .map(|(name, _)| format!("the models now read column `{name}`, which is new"))
+        .find(|(name, _)| before.columns.iter().all(|(column, _)| column != name));
+    if let Some((name, _)) = new {
+        return Some(format!("the models now read column `{name}`, which is new"));
+    }
+    // The same names and types, so only their order can differ. Postgres never
+    // reorders columns: two have swapped names, or one was dropped and added
+    // again, and the copy holds what they were.
+    let names = |table: &RecordedTable| -> String {
+        let names: Vec<&str> = table.columns.iter().map(|(name, _)| &**name).collect();
+        names.join(", ")
+    };
+    (before.columns != now.columns).then(|| {
+        format!(
+            "its columns were ({}) and are now ({})",
+            names(before),
+            names(now)
+        )
+    })
 }
 
 /// A model as a destination records it.
@@ -642,6 +659,22 @@ mod tests {
         assert_eq!(
             changed.difference,
             "the models now read column `status`, which is new"
+        );
+        // Two columns that swapped their names by renames, or one dropped and
+        // added again: Postgres has no other way to reorder them.
+        let changed = told(&|table| table.columns.swap(1, 2));
+        assert_eq!(
+            changed.difference,
+            "its columns were (id, quantity, status) and are now (id, status, quantity)"
+        );
+        // Another difference says more.
+        let changed = told(&|table| {
+            table.columns.swap(1, 2);
+            table.columns[2].1 = "integer".into();
+        });
+        assert_eq!(
+            changed.difference,
+            "column `status` was integer and is now text"
         );
     }
 }

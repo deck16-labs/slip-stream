@@ -83,10 +83,10 @@ fn read(sql: &str) -> Result<Parsed, Vec<Found>> {
         reader.unsupported(line, "the operator `==`");
     }
 
-    let rewritten = reader.spell_out_isnull();
+    let rewritten = reader.rewrite_misread_words();
     // After a rewrite the parser's message could quote words the file does not
-    // hold, so the `isnull` already reported stands for it.
-    let respelled = rewritten.len() != tokens.len();
+    // hold, so the words already reported stand for it.
+    let respelled = rewritten != tokens;
     let failed = |reader: &mut Reader<'_>, found: Found| {
         if respelled {
             std::mem::take(&mut reader.problems)
@@ -323,13 +323,18 @@ impl<'a> Reader<'a> {
         })
     }
 
-    /// The tokens to parse, with `IS NULL` for each `isnull` operator, which
-    /// is refused. sqlparser would read it as an alias. Postgres reserves the
-    /// word, so unquoted it is the operator, except after `AS` or a `.`, and
-    /// before a `(`, where it is left to be refused as a function.
-    fn spell_out_isnull(&mut self) -> Vec<TokenWithSpan> {
+    /// The tokens to parse, without the words that Postgres reserves and
+    /// sqlparser would read as names. They are refused here:
+    /// - `isnull` becomes `IS NULL`. Unquoted it is the operator, except after
+    ///   `AS` or a `.`, and before a `(`, where it is left to be refused as a
+    ///   function.
+    /// - `symmetric` or `asymmetric` after `BETWEEN` is left out. In
+    ///   `between symmetric -3 and 1` it would be a column, minus 3.
+    fn rewrite_misread_words(&mut self) -> Vec<TokenWithSpan> {
         let mut rewritten = Vec::with_capacity(self.tokens.len());
         let mut names_follow = false;
+        // The line of a `BETWEEN` that nothing has followed yet.
+        let mut between = None;
         for (index, token) in self.tokens.iter().enumerate() {
             let call = || {
                 let next = self.tokens[index + 1..]
@@ -351,8 +356,24 @@ impl<'a> Reader<'a> {
                         rewritten.push(TokenWithSpan::new(word, token.span));
                     }
                 }
+                Token::Word(word)
+                    if word.quote_style.is_none()
+                        && ["symmetric", "asymmetric"]
+                            .contains(&word.value.to_ascii_lowercase().as_str())
+                        && let Some(line) = between =>
+                {
+                    let word = word.value.to_ascii_uppercase();
+                    self.unsupported(line, format_args!("BETWEEN {word}"));
+                }
                 _ => rewritten.push(token.clone()),
             }
+            between = match &token.token {
+                Token::Whitespace(_) => between,
+                Token::Word(word) if word.keyword == Keyword::BETWEEN => {
+                    Some(token.span.start.line as usize)
+                }
+                _ => None,
+            };
             names_follow = match &token.token {
                 Token::Whitespace(_) => names_follow,
                 Token::Word(word) => word.keyword == Keyword::AS,
@@ -1571,6 +1592,7 @@ mod tests {
             "select a*-1 as x, a+-1 as y, a--1\n as z, a/-1 as w from orders",
             "select id as isnull, o.isnull as b, \"isnull\" as c from orders o",
             "select a notnull as x from orders where b notnull",
+            "select id from orders where a between \"symmetric\" -3 and \"asymmetric\"",
         ] {
             assert_eq!(problems(sql), [], "{sql}");
         }
@@ -1626,6 +1648,27 @@ mod tests {
             (
                 "select id from orders\ntablesample bernoulli (1)",
                 not("TABLESAMPLE"),
+            ),
+            (
+                "select id from orders where a\nbetween symmetric -3 and 1",
+                not("BETWEEN SYMMETRIC"),
+            ),
+            (
+                "select id from orders where a not\nBetween /* c */\nSymmetric 3 and 1",
+                not("BETWEEN SYMMETRIC"),
+            ),
+            (
+                "select id from orders where a\nbetween asymmetric 1 and 3",
+                not("BETWEEN ASYMMETRIC"),
+            ),
+            (
+                "select id from orders where a\nnot between asymmetric -b and 3",
+                not("BETWEEN ASYMMETRIC"),
+            ),
+            // Postgres reserves the word, so it is no column here either.
+            (
+                "select id from orders where a\nbetween symmetric and 3",
+                not("BETWEEN SYMMETRIC"),
             ),
             (
                 "select id from orders where id =\n(select 1 as x)",
@@ -1900,6 +1943,27 @@ mod tests {
         for (sql, line, message) in rows {
             assert_eq!(problems(&sql), [(line, message)], "{sql:?}");
         }
+    }
+
+    #[test]
+    fn what_stands_beside_a_refused_symmetric_is_checked_too() {
+        // One word is spelled out and one left out, and neither the rest of
+        // the text nor its syntax error is lost or misquoted.
+        let refused = [
+            (
+                1,
+                "the operator `isnull` is not supported in a model".into(),
+            ),
+            (2, "BETWEEN SYMMETRIC is not supported in a model".into()),
+        ];
+        let sql = "select id from orders where a isnull and b\nbetween symmetric 3 and";
+        assert_eq!(problems(&format!("{sql} group")), refused);
+        let mut found = problems(&format!("{sql}\nnow()"));
+        assert_eq!(
+            found.pop(),
+            Some((3, "the function `now` is not supported in a model".into()))
+        );
+        assert_eq!(found, refused);
     }
 
     /// Read as an alias, `isnull` would copy `flag` where the model says
