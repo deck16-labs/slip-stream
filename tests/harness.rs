@@ -2,8 +2,13 @@
 
 mod support;
 
+use std::collections::BTreeSet;
+
 use support::compare::{self, Table, compare};
+use support::copy::source_rows;
 use support::pg::PgServer;
+use support::stream::Rng;
+use support::workload::{Batch, COLUMNS, Change, Kind, Workload};
 
 fn table(columns: &[&str], rows: &[&[Option<&str>]]) -> Table {
     Table {
@@ -137,4 +142,97 @@ fn a_query_is_read_as_text_by_its_own_column_names() {
             text("2026-12-27 08:00:00+00")
         ]]
     );
+}
+
+/// The ids the harness's own tests change.
+const IDS: i64 = 3000;
+
+#[test]
+fn a_seed_repeats_the_workload() {
+    let run = || {
+        let mut rng = Rng::new(7);
+        let mut workload = Workload::half_full(&mut rng, "t", IDS);
+        let setup = workload.setup_sql();
+        let batch = workload.batch(&mut rng, 200, true);
+        (setup, batch.sql, batch.changes, rng.next_u64())
+    };
+    assert!(run() == run(), "the same seed gave two workloads");
+}
+
+#[test]
+fn changed_once_leaves_out_repeated_ids_and_key_changes() {
+    use Change::*;
+    let batch = Batch {
+        sql: Vec::new(),
+        changes: vec![
+            vec![
+                Insert(1),
+                Update(2),
+                Delete(3),
+                Insert(4),
+                Rekey { from: 5, to: 6 },
+            ],
+            vec![Delete(4), Update(6), Insert(7), Update(8), Update(8)],
+            vec![Rekey { from: 9, to: 3 }, Delete(10)],
+        ],
+    };
+    assert_eq!(batch.changed_once(Kind::Insert), [1, 7]);
+    assert_eq!(batch.changed_once(Kind::Update), [2]);
+    assert_eq!(batch.changed_once(Kind::Delete), [10]);
+}
+
+#[test]
+fn the_workloads_account_matches_the_table() {
+    let (mut rng, seed) = Rng::from_env();
+    let server = PgServer::shared();
+    let mut admin = server.admin();
+    let mut workload = Workload::half_full(&mut rng, "account", IDS);
+    admin.batch_execute(&workload.setup_sql()).unwrap();
+    let before = source_rows(server, "account", COLUMNS);
+    assert!(
+        (1300..=1700).contains(&before.len()),
+        "seed {seed}: {} rows",
+        before.len()
+    );
+
+    let batch = workload.batch(&mut rng, 60, false);
+    for sql in &batch.sql {
+        admin.batch_execute(sql).unwrap();
+    }
+    let after = source_rows(server, "account", COLUMNS);
+    let stamp = |row: &Vec<Option<String>>| row[5].clone().unwrap();
+    for kind in [Kind::Insert, Kind::Update, Kind::Delete] {
+        let ids = batch.changed_once(kind);
+        assert!(
+            !ids.is_empty(),
+            "seed {seed}: no id changed once by {kind:?}"
+        );
+        for id in ids {
+            let id = id.to_string();
+            let (old, new) = (before.get(&id), after.get(&id));
+            let right = match kind {
+                Kind::Insert => old.is_none() && new.is_some(),
+                Kind::Update => old.is_some_and(|o| new.is_some_and(|n| stamp(o) != stamp(n))),
+                Kind::Delete => old.is_some() && new.is_none(),
+            };
+            assert!(
+                right,
+                "seed {seed}: {kind:?} of id {id}: {old:?} became {new:?}"
+            );
+        }
+    }
+    let written: Vec<String> = after.values().map(stamp).filter(|s| s != "0").collect();
+    let distinct: BTreeSet<&String> = written.iter().collect();
+    assert_eq!(
+        distinct.len(),
+        written.len(),
+        "seed {seed}: two rows share a stamp"
+    );
+
+    for sql in &workload.batch(&mut rng, 200, true).sql {
+        admin.batch_execute(sql).unwrap();
+    }
+    let after = source_rows(server, "account", "id");
+    let ids: BTreeSet<i64> = after.keys().map(|id| id.parse().unwrap()).collect();
+    assert_eq!(&ids, workload.ids(), "seed {seed}");
 }

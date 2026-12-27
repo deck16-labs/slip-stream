@@ -5,6 +5,7 @@ pub mod compare;
 pub mod copy;
 pub mod pg;
 pub mod stream;
+pub mod workload;
 
 pub use slip_stream::config::*;
 

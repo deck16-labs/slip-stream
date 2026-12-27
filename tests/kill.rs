@@ -10,7 +10,7 @@
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::{self, Write};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,6 +27,7 @@ use support::stream::{
     Rng, Running, Slot, StreamFixture, complete_lines, replay, wait_for, wait_schema_unlocked,
     wait_slot_inactive,
 };
+use support::workload::{Batch, COLUMNS, Change, MARKER_ID, Workload};
 
 /// Transactions the writer runs before its last one.
 const TRANSACTIONS: usize = 600;
@@ -44,9 +45,6 @@ const SEED_ROWS: i64 = 40_000;
 const IDS: i64 = 3000;
 /// The most any wait takes; a passing test is done long before.
 const TIMEOUT: Duration = Duration::from_secs(30);
-/// Characters for text values: quotes and a backslash for the SQL and JSON
-/// escapes, a newline, and characters of two and three bytes.
-const CHARS: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 '\"\\\né€";
 
 /// For pacing the writer: about how long a restart takes before it streams,
 /// how long a fill takes, and how long a run then takes to confirm a position
@@ -354,24 +352,34 @@ fn kill_and_restart(
 /// Rows by key text, each value as `::text` gives it.
 type Rows = BTreeMap<String, Vec<Option<String>>>;
 
-/// The columns of a kill test's table.
-const COLUMNS: &str = "id, n, s, amount, flag";
+/// A new table `name` with its `SEED_ROWS` rows and a publication, then a slot
+/// of the same name, so that the slot knows nothing of the rows.
+fn seeded(server: &PgServer, name: &str) -> (Workload, Slot) {
+    let workload = Workload::full(name, SEED_ROWS, IDS);
+    server.admin().batch_execute(&workload.setup_sql()).unwrap();
+    (workload, Slot::logical(server, name))
+}
 
-/// Makes `table` with its `SEED_ROWS` rows, then a publication and a slot of
-/// the same name, so that the slot knows nothing of the rows.
-fn seeded(server: &PgServer, table: &str) -> Slot {
-    server
-        .admin()
-        .batch_execute(&format!(
-            "create table {table} (id bigint primary key, n int, s text, amount numeric, flag bool);
-             alter table {table} replica identity full;
-             alter table {table} alter column s set storage external;
-             insert into {table} select g, g, 'seed ' || g, g / 100.0, g % 2 = 0
-               from generate_series(1, {SEED_ROWS}) g;
-             create publication {table} for table {table};"
-        ))
-        .unwrap();
-    Slot::logical(server, table)
+/// The writer's `TRANSACTIONS` transactions. With `truncates`, those from
+/// `FIRST_TRUNCATE` on may truncate the table.
+fn writes(workload: &mut Workload, rng: &mut Rng, truncates: bool) -> Batch {
+    let mut batch = workload.batch(rng, FIRST_TRUNCATE, false);
+    let rest = workload.batch(rng, TRANSACTIONS - FIRST_TRUNCATE, truncates);
+    batch.sql.extend(rest.sql);
+    batch.changes.extend(rest.changes);
+    batch
+}
+
+/// The change lines the file should get from a transaction that makes
+/// `changes`: `upsert 5`, `delete 5`, or `truncate`.
+fn change_lines(changes: &[Change]) -> Vec<String> {
+    let lines = changes.iter().flat_map(|change| match change {
+        Change::Insert(id) | Change::Update(id) => vec![format!("upsert {id}")],
+        Change::Delete(id) => vec![format!("delete {id}")],
+        Change::Rekey { from, to } => vec![format!("delete {from}"), format!("upsert {to}")],
+        Change::Truncate => vec!["truncate".to_string()],
+    });
+    lines.collect()
 }
 
 #[test]
@@ -389,12 +397,15 @@ fn kills_leave_a_complete_file(name: &str, truncates: bool) {
     let (mut rng, seed) = Rng::from_env();
     let _show_seed = ShowSeed(seed);
     let server = PgServer::shared();
-    let _slot = seeded(server, name);
+    let (mut workload, _slot) = seeded(server, name);
     let f = StreamFixture::new(server, name, name, name);
 
-    let mut workload = Workload::generate(&mut rng, name, truncates);
+    let Batch { mut sql, changes } = writes(&mut workload, &mut rng, truncates);
+    // the last transaction inserts id -1, which the last run waits for
+    sql.push(workload.marker().ensure);
+    let mut expected: Vec<Vec<String>> = changes.iter().map(|c| change_lines(c)).collect();
+    expected.push(vec![format!("upsert {MARKER_ID}")]);
     let kills = random_kills(&mut rng);
-    let sql = std::mem::take(&mut workload.sql);
     let dest = Dest::File(f.changes_path());
     let (running, ended) = kill_and_restart(&f, server, name, &dest, sql, &kills, seed);
     wait_for(&f, has_last_transaction, TIMEOUT);
@@ -409,9 +420,11 @@ fn kills_leave_a_complete_file(name: &str, truncates: bool) {
 
     let path = f.changes_path();
     let table = source_rows(server, name, COLUMNS);
-    let ids: BTreeSet<i64> = table.keys().map(|id| id.parse().unwrap()).collect();
+    let mut ids: BTreeSet<i64> = table.keys().map(|id| id.parse().unwrap()).collect();
+    assert!(ids.remove(&MARKER_ID), "seed {seed}: the last row is gone");
     assert_eq!(
-        ids, workload.ids,
+        &ids,
+        workload.ids(),
         "seed {seed}: the workload's own account of the table's ids is wrong"
     );
     let (rows, commits) = replay(&path);
@@ -435,18 +448,18 @@ fn kills_leave_a_complete_file(name: &str, truncates: bool) {
         "seed {seed}: the fill's rows are not each there once, in key order"
     );
     let found = transactions(&path);
-    if found != workload.expected {
+    if found != expected {
         let first = found
             .iter()
-            .zip(&workload.expected)
+            .zip(&expected)
             .position(|(found, expected)| found != expected)
-            .unwrap_or(found.len().min(workload.expected.len()));
+            .unwrap_or(found.len().min(expected.len()));
         panic!(
             "seed {seed}: the file has {} transactions that change the table, the writer committed {}; they first differ at transaction {first}: the file has {:?}, the writer committed {:?}",
             found.len(),
-            workload.expected.len(),
+            expected.len(),
             found.get(first),
-            workload.expected.get(first)
+            expected.get(first)
         );
     }
     eprintln!(
@@ -473,12 +486,11 @@ fn kills_leave_an_equal_copy(name: &str, truncates: bool) {
     let (mut rng, seed) = Rng::from_env();
     let _show_seed = ShowSeed(seed);
     let server = PgServer::shared();
-    let _slot = seeded(server, name);
+    let (mut workload, _slot) = seeded(server, name);
     let f = StreamFixture::postgres(server, name, name, name, name);
 
-    let mut workload = Workload::generate(&mut rng, name, truncates);
+    let sql = writes(&mut workload, &mut rng, truncates).sql;
     let kills = random_kills(&mut rng);
-    let sql = std::mem::take(&mut workload.sql);
     let dest = Dest::Copy {
         server,
         schema: name.to_string(),
@@ -488,8 +500,7 @@ fn kills_leave_an_equal_copy(name: &str, truncates: bool) {
     wait_phase(server, name, "current", TIMEOUT);
     let expected = source_rows(server, name, COLUMNS);
     let read = || copy_rows(server, "slip_dest", &format!("{name}.{name}"), COLUMNS);
-    // the writer is done, so the table is final and includes id -1, the last
-    // transaction; the copy catches up to it
+    // the writer is done, so the table is final; the copy catches up to it
     let copy = wait_rows(read, &expected, TIMEOUT);
     let out = running.stop();
     assert_no_secrets(&out);
@@ -552,212 +563,6 @@ fn replay_keeps_only_complete_transactions() {
     );
     let commits: Vec<String> = commits.iter().map(ToString::to_string).collect();
     assert_eq!(commits, ["0/10", "0/20"]);
-}
-
-/// The writer's transactions, made up front from the seed, and what each
-/// should give the file.
-struct Workload {
-    /// Each transaction's SQL, sent in one round trip.
-    sql: Vec<String>,
-    /// The change lines the file should get from each committed transaction
-    /// that changes the table, in commit order: `upsert 5`, `delete 5`,
-    /// `truncate`.
-    expected: Vec<Vec<String>>,
-    /// The ids in the table as the workload goes, as Postgres has them.
-    ids: BTreeSet<i64>,
-    /// The last id handed out above the seeded ones.
-    fresh: i64,
-    chars: Vec<char>,
-    /// The table the transactions change.
-    table: String,
-}
-
-impl Workload {
-    /// `TRANSACTIONS` transactions of 1 to 20 statements, then one that
-    /// inserts id -1, which the last run waits for.
-    fn generate(rng: &mut Rng, table: &str, truncates: bool) -> Workload {
-        let mut workload = Workload {
-            sql: Vec::new(),
-            expected: Vec::new(),
-            ids: (1..=SEED_ROWS).collect(),
-            fresh: SEED_ROWS,
-            chars: CHARS.chars().collect(),
-            table: table.to_string(),
-        };
-        for i in 0..TRANSACTIONS {
-            workload.transaction(rng, truncates && i >= FIRST_TRUNCATE);
-        }
-        workload.sql.push(format!(
-            "insert into {table} values (-1, 0, 'last', 0.00, true)"
-        ));
-        workload.ids.insert(-1);
-        workload.expected.push(vec!["upsert -1".to_string()]);
-        workload
-    }
-
-    /// Inserts, updates, and deletes; one time in a hundred a truncate, if it
-    /// may; one time in twenty rolled back.
-    fn transaction(&mut self, rng: &mut Rng, may_truncate: bool) {
-        let statements = rng.range(1, 20);
-        let truncate_at = (may_truncate && rng.one_in(100)).then(|| rng.range(1, statements));
-        let rolled_back = rng.one_in(20);
-        let before = rolled_back.then(|| self.ids.clone());
-        let mut sql = String::from("begin;\n");
-        let mut changes = Vec::new();
-        for i in 1..=statements {
-            if Some(i) == truncate_at {
-                writeln!(sql, "truncate {};", self.table).unwrap();
-                self.ids.clear();
-                changes.push("truncate".to_string());
-            } else {
-                self.statement(rng, &mut sql, &mut changes);
-            }
-        }
-        if let Some(before) = before {
-            sql.push_str("rollback;");
-            self.ids = before;
-        } else {
-            sql.push_str("commit;");
-            if !changes.is_empty() {
-                self.expected.push(changes);
-            }
-        }
-        self.sql.push(sql);
-    }
-
-    /// An insert half the time, which updates an existing row; an update
-    /// three times in ten, one in ten of them changing the key to an unused
-    /// id; else a delete. An update or a delete of an id not in the table
-    /// changes nothing.
-    fn statement(&mut self, rng: &mut Rng, sql: &mut String, changes: &mut Vec<String>) {
-        let id = spread(rng.range(1, IDS));
-        match rng.below(10) {
-            0..5 => {
-                let (n, s, amount, flag) = (int(rng), self.text(rng), amount(rng), flag(rng));
-                writeln!(
-                    sql,
-                    "insert into {} values ({id}, {n}, {s}, {amount}, {flag}) on conflict (id) do update set n = excluded.n, s = excluded.s, amount = excluded.amount, flag = excluded.flag;",
-                    self.table
-                )
-                .unwrap();
-                self.ids.insert(id);
-                changes.push(format!("upsert {id}"));
-            }
-            5..8 => {
-                let new_id = rng.one_in(10).then(|| self.unused_id(rng));
-                let mut sets: Vec<String> =
-                    new_id.iter().map(|new| format!("id = {new}")).collect();
-                if rng.one_in(2) {
-                    sets.push(format!("n = {}", int(rng)));
-                }
-                if rng.one_in(2) {
-                    sets.push(format!("s = {}", self.text(rng)));
-                }
-                if rng.one_in(2) {
-                    sets.push(format!("amount = {}", amount(rng)));
-                }
-                if rng.one_in(2) {
-                    sets.push(format!("flag = {}", flag(rng)));
-                }
-                if sets.is_empty() {
-                    sets.push(format!("n = {}", int(rng)));
-                }
-                writeln!(
-                    sql,
-                    "update {} set {} where id = {id};",
-                    self.table,
-                    sets.join(", ")
-                )
-                .unwrap();
-                if self.ids.contains(&id) {
-                    match new_id {
-                        Some(new_id) => {
-                            self.ids.remove(&id);
-                            self.ids.insert(new_id);
-                            changes.push(format!("delete {id}"));
-                            changes.push(format!("upsert {new_id}"));
-                        }
-                        None => changes.push(format!("upsert {id}")),
-                    }
-                }
-            }
-            _ => {
-                writeln!(sql, "delete from {} where id = {id};", self.table).unwrap();
-                if self.ids.remove(&id) {
-                    changes.push(format!("delete {id}"));
-                }
-            }
-        }
-    }
-
-    /// An id not in the table: one of the `IDS` while there is one, else a
-    /// new one above the seeded ones.
-    fn unused_id(&mut self, rng: &mut Rng) -> i64 {
-        let unused: Vec<i64> = (1..=IDS)
-            .map(spread)
-            .filter(|id| !self.ids.contains(id))
-            .collect();
-        if unused.is_empty() {
-            self.fresh += 1;
-            return self.fresh;
-        }
-        unused[rng.below(unused.len() as u64) as usize]
-    }
-
-    /// A `text` literal: one time in ten 3000 to 6000 characters, which is
-    /// stored out of line; else NULL one time in ten; else up to 20
-    /// characters.
-    fn text(&self, rng: &mut Rng) -> String {
-        let len = if rng.one_in(10) {
-            rng.range(3000, 6000)
-        } else if rng.one_in(10) {
-            return "null".to_string();
-        } else {
-            rng.range(0, 20)
-        };
-        let mut literal = String::from("'");
-        for _ in 0..len {
-            match self.chars[rng.below(self.chars.len() as u64) as usize] {
-                '\'' => literal.push_str("''"),
-                c => literal.push(c),
-            }
-        }
-        literal.push('\'');
-        literal
-    }
-}
-
-/// The `pick`th of the `IDS` ids the writer changes.
-fn spread(pick: i64) -> i64 {
-    pick * (SEED_ROWS / IDS)
-}
-
-/// An `int`, NULL one time in ten.
-fn int(rng: &mut Rng) -> String {
-    if rng.one_in(10) {
-        return "null".to_string();
-    }
-    rng.range(-1_000_000, 1_000_000).to_string()
-}
-
-/// A `numeric` with two decimals, NULL one time in ten.
-fn amount(rng: &mut Rng) -> String {
-    if rng.one_in(10) {
-        return "null".to_string();
-    }
-    format!("{}.{:02}", rng.range(-100_000, 100_000), rng.below(100))
-}
-
-/// A `bool`, NULL one time in ten.
-fn flag(rng: &mut Rng) -> String {
-    let flag = if rng.one_in(10) {
-        "null"
-    } else if rng.one_in(2) {
-        "true"
-    } else {
-        "false"
-    };
-    flag.to_string()
 }
 
 /// Whether the last transaction, the insert of id -1, is in the file with
