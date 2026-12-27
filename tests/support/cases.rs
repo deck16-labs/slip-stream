@@ -383,6 +383,16 @@ pub fn cases() -> Vec<Case> {
             expect: "model file {dir}/models/blank.sql is empty",
         },
         Case {
+            name: "model with a join",
+            setup: |f| {
+                f.write(
+                    "models/orders.sql",
+                    "select id from orders\njoin customers on true",
+                )
+            },
+            expect: "{dir}/models/orders.sql line 2: a model reads one table; joins are not supported yet",
+        },
+        Case {
             name: "no models",
             setup: |f| {
                 f.remove("models/customers.sql");

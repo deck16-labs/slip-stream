@@ -8,14 +8,7 @@ use std::path::{Path, PathBuf};
 
 use super::doc::Ctx;
 use super::names::{NAME_RULE, is_valid_name};
-
-/// One model: a `.sql` file directly inside `models_dir`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Model {
-    pub name: String,
-    pub path: PathBuf,
-    pub sql: String,
-}
+use crate::model::Model;
 
 /// Finds the models in `dir`, sorted by name. Folder problems are reported
 /// at `key_span` (the `models_dir` value); file problems have no line.
@@ -96,11 +89,13 @@ fn read_model(ctx: &mut Ctx<'_>, file_name: &OsString, path: PathBuf) -> Option<
         ctx.report_general(format!("model file {shown} is empty"));
         return None;
     }
-    Some(Model {
-        name: name.to_string(),
-        path: path.clone(),
-        sql,
-    })
+    Model::parse(name, &path, &sql)
+        .map_err(|problems| {
+            for problem in problems {
+                ctx.report_general(problem.to_string());
+            }
+        })
+        .ok()
 }
 
 #[cfg(test)]
@@ -124,13 +119,13 @@ mod tests {
     fn finds_sql_files_sorted_by_name_and_ignores_everything_else() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        fs::write(dir.join("orders.sql"), "select 1").unwrap();
-        fs::write(dir.join("customers.sql"), "select 2").unwrap();
-        fs::write(dir.join(".hidden.sql"), "select 3").unwrap();
+        fs::write(dir.join("orders.sql"), "select id from t").unwrap();
+        fs::write(dir.join("customers.sql"), "select id from t").unwrap();
+        fs::write(dir.join(".hidden.sql"), "select id from t").unwrap();
         fs::write(dir.join("notes.md"), "notes").unwrap();
-        fs::write(dir.join("LOUD.SQL"), "select 4").unwrap();
+        fs::write(dir.join("LOUD.SQL"), "select id from t").unwrap();
         fs::create_dir(dir.join("sub")).unwrap();
-        fs::write(dir.join("sub/inner.sql"), "select 5").unwrap();
+        fs::write(dir.join("sub/inner.sql"), "select id from t").unwrap();
         fs::create_dir(dir.join("folder.sql")).unwrap();
 
         let (models, problems) = discover(dir);
@@ -141,11 +136,7 @@ mod tests {
         );
         assert_eq!(
             models[1],
-            Model {
-                name: "orders".into(),
-                path: dir.join("orders.sql"),
-                sql: "select 1".into()
-            }
+            Model::parse("orders", &dir.join("orders.sql"), "select id from t").unwrap()
         );
     }
 
@@ -154,10 +145,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let d = dir.display();
-        fs::write(dir.join("Orders.sql"), "select 1").unwrap();
+        fs::write(dir.join("Orders.sql"), "select id from t").unwrap();
         fs::write(dir.join("bad.sql"), b"\xff").unwrap();
         fs::write(dir.join("blank.sql"), " \n").unwrap();
-        fs::write(dir.join("ok.sql"), "select 1").unwrap();
+        fs::write(dir.join("ok.sql"), "select id from t").unwrap();
+        fs::write(dir.join("two.sql"), "select distinct id from t\nlimit 1").unwrap();
 
         let (models, problems) = discover(dir);
         assert_eq!(
@@ -170,6 +162,8 @@ mod tests {
                 format!("model file {d}/Orders.sql has an invalid name: {NAME_RULE}"),
                 format!("model file {d}/bad.sql is not valid UTF-8"),
                 format!("model file {d}/blank.sql is empty"),
+                format!("{d}/two.sql line 1: DISTINCT is not supported in a model"),
+                format!("{d}/two.sql line 2: LIMIT is not supported in a model"),
             ]
         );
     }
@@ -203,7 +197,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let d = tmp.path().display();
         let file = tmp.path().join("orders.sql");
-        fs::write(&file, "select 1").unwrap();
+        fs::write(&file, "select id from t").unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
         if fs::read(&file).is_ok() {
             return; // permissions are not enforced, as for root
@@ -222,7 +216,7 @@ mod tests {
     fn a_dangling_model_symlink_is_reported_not_skipped() {
         let tmp = tempfile::tempdir().unwrap();
         let d = tmp.path().display();
-        fs::write(tmp.path().join("orders.sql"), "select 1").unwrap();
+        fs::write(tmp.path().join("orders.sql"), "select id from t").unwrap();
         std::os::unix::fs::symlink(
             tmp.path().join("gone.txt"),
             tmp.path().join("customers.sql"),

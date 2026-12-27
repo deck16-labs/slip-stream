@@ -42,7 +42,9 @@ fn run_prints_the_pipeline_it_loaded() {
             "  destination  search  postgres  search@/no-such-place:5432/search  from $SEARCH_DATABASE_URL       sslmode require  schema search\n",
             "  table        public.orders  publication slip_stream  slot slip_stream_app\n",
             "  state dir    {dir}/state\n",
-            "  models       2 in {dir}/models: customers, orders\n",
+            "  models       2 in {dir}/models\n",
+            "    customers  from public.customers\n",
+            "    orders     from public.orders\n",
         ))
     );
     let stderr = String::from_utf8(out.stderr.clone()).unwrap();

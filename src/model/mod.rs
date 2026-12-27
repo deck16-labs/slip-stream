@@ -1,0 +1,57 @@
+//! Models: the SQL files that say what the destination holds.
+
+mod parse;
+
+use std::path::{Path, PathBuf};
+
+use crate::config::TableName;
+
+pub use parse::Parsed;
+
+/// One model: a `.sql` file, parsed and found to hold nothing a model cannot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Model {
+    pub name: String,
+    pub path: PathBuf,
+    pub sql: String,
+    pub parsed: Parsed,
+}
+
+impl Model {
+    /// Reads `sql`, the text of the file at `path`. Every problem comes back,
+    /// in line order.
+    pub fn parse(name: &str, path: &Path, sql: &str) -> Result<Model, Vec<ModelProblem>> {
+        let parsed = parse::parse(path, sql)?;
+        Ok(Model {
+            name: name.to_string(),
+            path: path.to_path_buf(),
+            sql: sql.to_string(),
+            parsed,
+        })
+    }
+
+    /// The one table the model reads.
+    pub fn table(&self) -> &TableName {
+        &self.parsed.table
+    }
+}
+
+/// Something wrong with a model, at a line of its file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelProblem {
+    pub path: PathBuf,
+    pub line: usize,
+    pub message: String,
+}
+
+impl std::fmt::Display for ModelProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} line {}: {}",
+            self.path.display(),
+            self.line,
+            self.message
+        )
+    }
+}

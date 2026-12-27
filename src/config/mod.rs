@@ -15,7 +15,7 @@ use names::{NAME_RULE, OWN_PREFIX, is_valid_name, is_valid_schema_name, is_valid
 use postgres::parse_postgres;
 use problem::suggest;
 
-pub use models::Model;
+pub use crate::model::Model;
 pub use names::TableName;
 pub use postgres::{PostgresConn, RootCert, SecretFrom, SslMode, Tls};
 pub use problem::{LoadError, Problem};

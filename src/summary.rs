@@ -62,14 +62,21 @@ pub fn render(pipeline: &Pipeline) -> String {
         "state dir",
         pipeline.state_dir.display()
     ));
-    let names: Vec<&str> = pipeline.models.iter().map(|m| m.name.as_str()).collect();
+    let widest = pipeline.models.iter().map(|m| m.name.chars().count()).max();
+    let width = widest.unwrap_or(0) + GAP;
     out.push_str(&format!(
-        "  {:<LABEL_WIDTH$}{} in {}: {}\n",
+        "  {:<LABEL_WIDTH$}{} in {}\n",
         "models",
-        names.len(),
-        pipeline.models_dir.display(),
-        names.join(", ")
+        pipeline.models.len(),
+        pipeline.models_dir.display()
     ));
+    for model in &pipeline.models {
+        out.push_str(&format!(
+            "    {:<width$}from {}\n",
+            model.name,
+            model.table()
+        ));
+    }
     out
 }
 
@@ -100,10 +107,9 @@ mod tests {
     };
 
     fn sample(destination: Destination, source_secret: SecretFrom) -> Pipeline {
-        let model = |name: &str| Model {
-            name: name.into(),
-            path: format!("/srv/slip/models/{name}.sql").into(),
-            sql: "select 1".into(),
+        let model = |name: &str| {
+            let path = format!("/srv/slip/models/{name}.sql");
+            Model::parse(name, path.as_ref(), &format!("select id from {name}")).unwrap()
         };
         Pipeline {
             config_path: "/srv/slip/pipeline.toml".into(),
@@ -167,7 +173,10 @@ mod tests {
                 "  destination  search  postgres  search@pg.example.com:5432/search  from $SEARCH_DATABASE_URL       sslmode require  schema search\n",
                 "  table        public.orders  publication slip_stream  slot slip_stream_app\n",
                 "  state dir    /srv/slip/state\n",
-                "  models       3 in /srv/slip/models: customers, order_lines, orders\n",
+                "  models       3 in /srv/slip/models\n",
+                "    customers    from public.customers\n",
+                "    order_lines  from public.order_lines\n",
+                "    orders       from public.orders\n",
             )
         );
     }
