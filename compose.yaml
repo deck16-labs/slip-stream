@@ -8,6 +8,12 @@
 # so later runs only recompile what changed. `docker compose down -v` drops
 # them.
 
+# Each test binary links DataFusion, which takes about 2 GB a linker, and cargo
+# would run one for every CPU. Docker often has 8 GB, where three fit. With more
+# memory, `docker compose run --rm -e CARGO_BUILD_JOBS=8 pg18` is faster.
+x-env: &env
+  CARGO_BUILD_JOBS: 3
+
 x-test: &test
   build:
     context: docker
@@ -24,22 +30,22 @@ x-test: &test
 services:
   pg14:
     <<: *test
-    environment: { SLIP_STREAM_PG_BIN: /usr/lib/postgresql/14/bin }
+    environment: { <<: *env, SLIP_STREAM_PG_BIN: /usr/lib/postgresql/14/bin }
   pg15:
     <<: *test
-    environment: { SLIP_STREAM_PG_BIN: /usr/lib/postgresql/15/bin }
+    environment: { <<: *env, SLIP_STREAM_PG_BIN: /usr/lib/postgresql/15/bin }
   pg16:
     <<: *test
-    environment: { SLIP_STREAM_PG_BIN: /usr/lib/postgresql/16/bin }
+    environment: { <<: *env, SLIP_STREAM_PG_BIN: /usr/lib/postgresql/16/bin }
   pg17:
     <<: *test
-    environment: { SLIP_STREAM_PG_BIN: /usr/lib/postgresql/17/bin }
+    environment: { <<: *env, SLIP_STREAM_PG_BIN: /usr/lib/postgresql/17/bin }
   pg18:
     <<: *test
-    environment: { SLIP_STREAM_PG_BIN: /usr/lib/postgresql/18/bin }
+    environment: { <<: *env, SLIP_STREAM_PG_BIN: /usr/lib/postgresql/18/bin }
   pg19:
     <<: *test
-    environment: { SLIP_STREAM_PG_BIN: /usr/lib/postgresql/19/bin }
+    environment: { <<: *env, SLIP_STREAM_PG_BIN: /usr/lib/postgresql/19/bin }
 
 volumes:
   cargo-home:
