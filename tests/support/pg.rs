@@ -123,6 +123,45 @@ impl PgServer {
         server
     }
 
+    /// Writes WAL until its last record ends where a page does, and waits
+    /// until all of it is flushed. Only on a server nothing else writes to.
+    pub fn end_wal_at_a_page_boundary(&self) {
+        let mut admin = self.admin();
+        // a message's record is about 56 bytes longer than its text; the
+        // tries differ by a byte, and a record is padded to 8
+        admin
+            .batch_execute(
+                "do $$ declare used bigint; begin
+                   for i in 0..400 loop
+                     used := (pg_current_wal_insert_lsn() - '0/0'::pg_lsn)::bigint % 8192;
+                     exit when used = 24;
+                     perform pg_logical_emit_message(false, '',
+                       repeat('x', case when used < 8000 then 8192 - used::int - 60 + i % 9 else 4000 end));
+                   end loop;
+                 end $$",
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let past_flushed: i64 = admin
+                .query_one(
+                    "select (pg_current_wal_insert_lsn() - pg_current_wal_flush_lsn())::bigint",
+                    &[],
+                )
+                .unwrap()
+                .get(0);
+            // the header of the page the next record goes to
+            if past_flushed == 24 {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the WAL did not end at a page boundary: {past_flushed} bytes are not flushed"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Stops the server in immediate mode (SIGQUIT, as in a crash), then
     /// starts it again on the same port with the same arguments, as this
     /// test's own child, and waits until it accepts connections.

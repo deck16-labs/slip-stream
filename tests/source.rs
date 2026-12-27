@@ -178,12 +178,12 @@ async fn read_all(source: &mut PostgresSource, limit: usize) -> Vec<ChangeBatch>
     panic!("the reads never ran out of rows");
 }
 
-/// The source's WAL insert position now.
-fn wal_insert_lsn(server: &PgServer) -> Position {
+/// The WAL's `insert` or `flush` position.
+fn wal_lsn(server: &PgServer, which: &str) -> Position {
     let text: String = blocking(|| {
         server
             .admin()
-            .query_one("select pg_current_wal_insert_lsn()::text", &[])
+            .query_one(&format!("select pg_current_wal_{which}_lsn()::text"), &[])
             .unwrap()
             .get(0)
     });
@@ -527,15 +527,39 @@ async fn the_fill_end_is_at_or_past_every_commit_a_read_saw() {
     let mut source = connect(server, "src_fill_end").await;
 
     sql(server, "insert into src_fill_end values (1)");
-    let before = wal_insert_lsn(server);
+    // the insert's commit is flushed by now, and ends at or before this
+    let before = wal_lsn(server, "flush");
     let read = source.read_rows(None).await.unwrap().unwrap();
     assert_eq!(show_rows(&read), ["upsert 1"]);
     let end = source.fill_end().await.unwrap();
-    let after = wal_insert_lsn(server);
+    let after = wal_lsn(server, "insert");
     assert!(
         before <= end && end <= after,
         "the fill end {end} is not between {before} and {after}"
     );
+}
+
+/// The insert position skips the next page's header when the last record ends
+/// at a page boundary. The stream of a source nobody writes to stops at the
+/// record's end, so a fill end past it would never be reached.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_fill_end_is_never_past_the_last_record() {
+    let server = blocking(|| PgServer::start(&[], &[]));
+    sql(
+        &server,
+        "create table src_boundary (id bigint primary key);
+         create publication src_boundary for table src_boundary;",
+    );
+    sql(
+        &server,
+        "select pg_create_logical_replication_slot('src_boundary', 'pgoutput')",
+    );
+    let mut source = connect(&server, "src_boundary").await;
+    blocking(|| server.end_wal_at_a_page_boundary());
+    let flushed = wal_lsn(&server, "flush");
+    assert_eq!(source.fill_end().await.unwrap(), flushed);
+    drop(source);
+    blocking(|| drop(server));
 }
 
 /// Both sessions sit idle for long stretches during a fill: the replication

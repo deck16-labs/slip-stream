@@ -76,11 +76,32 @@ where
     }
 }
 
-/// Where the fill ends: the replay position on a standby, else the end of
-/// the WAL written so far.
+/// Where the fill ends: the replay position on a standby, else where the next
+/// WAL record would start. Then the sizes of a WAL page and of a segment.
 const FILL_END_SQL: &str = "select (case when pg_catalog.pg_is_in_recovery() \
      then pg_catalog.pg_last_wal_replay_lsn() \
-     else pg_catalog.pg_current_wal_insert_lsn() end)::text";
+     else pg_catalog.pg_current_wal_insert_lsn() end)::text, \
+     (select setting from pg_catalog.pg_settings where name = 'wal_block_size'), \
+     (select setting from pg_catalog.pg_settings where name = 'wal_segment_size')";
+
+/// Where the last WAL record ends, from `insert`, where the next one would
+/// start. They differ only at a page boundary, where the insert position is
+/// already past the new page's header. The stream reports the record's end, so
+/// on a source nobody writes to it would never reach the insert position.
+fn last_record_end(insert: Position, page_size: u64, segment_size: u64) -> Position {
+    let page = insert.0 - insert.0 % page_size;
+    // a segment's first page has a longer header
+    let header = if page.is_multiple_of(segment_size) {
+        40
+    } else {
+        24
+    };
+    if insert.0 - page == header {
+        Position(page)
+    } else {
+        insert
+    }
+}
 
 /// The slot's WAL and its limits on a server of `version_num`: its status,
 /// its room, the WAL it holds (from the replay position on a standby), why
@@ -289,16 +310,25 @@ impl Reader {
             SimpleQueryMessage::Row(row) => Some(row),
             _ => None,
         });
-        let text = match row.map(|row| row.try_get(0)).transpose() {
-            Ok(text) => text.flatten(),
-            Err(error) => return Err(self.failed(reason(&error))),
+        let column = |i: usize| match row.map(|row| row.try_get(i)).transpose() {
+            Ok(text) => Ok(text.flatten()),
+            Err(error) => Err(self.failed(reason(&error))),
         };
-        let text = text.ok_or_else(|| self.failed("the server gave no WAL position".into()))?;
-        text.parse().map_err(|_| {
+        let text =
+            column(0)?.ok_or_else(|| self.failed("the server gave no WAL position".into()))?;
+        let position: Position = text.parse().map_err(|_| {
             self.failed(format!(
                 "the server gave {text:?} as its WAL position, which is not one"
             ))
-        })
+        })?;
+        let size = |i: usize, what: &str| {
+            column(i)?
+                .and_then(|text| text.parse::<u64>().ok())
+                .filter(|size| *size > 0)
+                .ok_or_else(|| self.failed(format!("the server gave no {what}")))
+        };
+        let (page, segment) = (size(1, "wal_block_size")?, size(2, "wal_segment_size")?);
+        Ok(last_record_end(position, page, segment))
     }
 
     /// The slot's WAL and its limits on a server of `version_num`; `None`
@@ -358,6 +388,22 @@ mod tests {
                 source_type: None,
             })
             .collect()
+    }
+
+    #[test]
+    fn the_last_record_ends_before_the_next_pages_header() {
+        const PAGE: u64 = 8192;
+        const SEGMENT: u64 = 16 << 20;
+        let end = |insert| last_record_end(Position(insert), PAGE, SEGMENT).0;
+        let page = 5 * SEGMENT + 3 * PAGE;
+        assert_eq!(end(page + 24), page);
+        assert_eq!(end(5 * SEGMENT + 40), 5 * SEGMENT);
+        // a record that ends early in its last page
+        assert_eq!(end(page + 40), page + 40);
+        assert_eq!(end(page + 32), page + 32);
+        assert_eq!(end(page), page);
+        assert_eq!(end(page + 4096), page + 4096);
+        assert_eq!(end(0), 0);
     }
 
     #[test]
