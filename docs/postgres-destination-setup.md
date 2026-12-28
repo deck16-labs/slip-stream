@@ -329,6 +329,10 @@ made by an earlier slip-stream. The error message says so. Then:
    ALTER PUBLICATION slip_stream ADD TABLE public.items;
    ```
 
+   If the table has a generated column, read "Generated columns" in the source
+   guide before you run it. On Postgres 18 and later, it can make the
+   application's own updates and deletes fail.
+
 2. Stop slip-stream if it runs, and start it once with the old copies still
    there. It checks the models, the tables, the publication, the slot, and the
    grants before it looks at the copies. Fix what it reports and start it again,

@@ -232,21 +232,38 @@ arrays, and `numeric`. Only the columns your models read count, in the select
 list or in `WHERE`, and the key's columns. A table whose models read only
 integers and dates, for example, needs nothing here.
 
-On Postgres 15 and later, first check whether another program already publishes
-the table. No rows is fine:
+On Postgres 15 and later, first check whether a publication has a column list
+for the table. Once the table is `FULL`, such a publication makes Postgres
+reject every `UPDATE` and `DELETE` on it, including the application's own, even
+when the list names every column. This finds them. No rows is fine, and any row
+is a publication that does this:
 
 ```sql
-SELECT pubname, tablename, attnames, rowfilter FROM pg_publication_tables
-WHERE schemaname = 'public' AND tablename IN ('customers', 'orders');
+SELECT p.pubname, r.prrelid::regclass AS table_name
+FROM pg_publication_rel r JOIN pg_publication p ON p.oid = r.prpubid
+WHERE r.prattrs IS NOT NULL AND (p.pubupdate OR p.pubdelete)
+  AND r.prrelid IN ('public.customers'::regclass, 'public.orders'::regclass);
 ```
 
-Look for a column of the table that `attnames` leaves out. Once the table is
-`FULL`, Postgres rejects every `UPDATE` and `DELETE` on it, including the
-application's own, if any publication that has it lists only some of its
-columns, or from Postgres 18 leaves out one of its generated columns (see step
-5). Before 18, a generated column can be missing there without harm. A
-`rowfilter` does no harm to a `FULL` table. When slip-stream asks for `FULL` at
-startup, it looks for all this and says what to do.
+From Postgres 18, a publication does the same when it leaves out one of the
+table's generated columns (see step 5), also a publication of all tables or of a
+schema. This finds those columns, and no rows is fine again:
+
+```sql
+SELECT t.pubname, t.tablename, a.attname
+FROM pg_publication_tables t
+JOIN pg_publication p ON p.pubname = t.pubname
+JOIN pg_attribute a ON a.attrelid = format('%I.%I', t.schemaname, t.tablename)::regclass
+WHERE t.schemaname = 'public' AND t.tablename IN ('customers', 'orders')
+  AND (p.pubupdate OR p.pubdelete)
+  AND a.attgenerated <> '' AND a.attname <> ALL (t.attnames);
+```
+
+Before 18, a generated column can be left out without harm, and you do not need
+the second query. A row filter does no harm to a `FULL` table, and neither does a
+publication that sends no updates and no deletes: both queries leave these out.
+When slip-stream asks for `FULL` at startup, it looks for all this and says what
+to do.
 
 Both tables of the example need it: `customers` for `name` and `email`, and
 `orders` for `total`:
@@ -303,12 +320,17 @@ them, including the application's own, on a table
 - that has no replica identity (see step 3),
 - whose row filter or column list does not fit its replica identity: the filter
   may use only the identity's columns, and the list must have them all (Postgres
-  15 and later), or
-- that is `REPLICA IDENTITY FULL` with a generated column left out (18 and
-  later, see below).
+  15 and later),
+- that is `REPLICA IDENTITY FULL` and has a column list, even one that names
+  every column (15 and later), or
+- whose replica identity has a generated column that the publication leaves out
+  (18 and later, see below). The identity is the key, or every column when the
+  table is `REPLICA IDENTITY FULL`.
 
-A publication of slip-stream's own, for the tables your models read, touches no
-other table.
+Other programs that read the publication will also get what it did not publish
+before. A truncate, for example, then empties their tables too. A publication of
+slip-stream's own, for the tables your models read, touches no other table and no
+other program.
 
 ### Generated columns
 
@@ -325,20 +347,27 @@ Do this before you make the slot. The changes a slot already holds lack the
 column, and slip-stream stops at the first of them. Postgres 14 to 17 never
 publish generated columns, and no version publishes virtual ones.
 
-From Postgres 18, a generated column also matters when no model reads it. Once
-its table is `REPLICA IDENTITY FULL` (step 4) and in a publication that leaves
-the column out, Postgres rejects every `UPDATE` and `DELETE` on the table,
-including the application's own. For a stored column, create the publication
-with the setting:
+From Postgres 18, a publication that leaves a generated column out can also stop
+the application's writes. Postgres rejects every `UPDATE` and `DELETE` on a
+published table when the column left out
+
+- is in the table's key, or
+- is any column of a table that is `REPLICA IDENTITY FULL` (step 4), also one
+  that no model reads.
+
+For a stored column, create the publication with the setting:
 
 ```sql
 CREATE PUBLICATION slip_stream FOR TABLE public.customers, public.orders
     WITH (publish_generated_columns = stored);
 ```
 
-For a virtual column no setting helps. Do not publish a table that has one while
-it is `FULL`. slip-stream can then follow the table only if its key and the
-columns its models read cannot hold large values.
+If the publication exists already, set it with the `ALTER PUBLICATION` above
+before you add the table.
+
+A virtual column cannot be in a key, but no setting publishes it. Do not publish
+a table that has one while it is `FULL`. slip-stream can then follow the table
+only if its key and the columns its models read cannot hold large values.
 
 ## 6. Create the slot, last
 
