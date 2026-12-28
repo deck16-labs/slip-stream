@@ -559,6 +559,97 @@ fn s9_does_not_ask_for_full_where_that_would_stop_the_tables_changes() {
     }
 }
 
+/// A table can be `REPLICA IDENTITY FULL` long before anything publishes it. From
+/// 18 on it takes no updates and deletes once it is published, if it has a
+/// generated column that the publication leaves out.
+#[test]
+fn the_steps_that_publish_a_full_table_keep_its_changes_going() {
+    let server = PgServer::shared();
+    let refuses = server.version_num >= 180000;
+    // `more` makes the publication, if there is one
+    let table = |t: &str, generated: &str, columns: &str, more: &str| {
+        setup(
+            server,
+            &format!(
+                "create table {t} (id bigint primary key, n int, note text, g int generated always as (n * 2) {generated});
+                 alter table {t} replica identity full;
+                 insert into {t} values (1, 1, 'a'), (2, 2, 'b');
+                 create table {t}_other (id int primary key); {}",
+                more.replace("{t}", t)
+            ),
+        );
+        let mut f = StreamFixture::new(server, t, t, t);
+        f.with_models(&[("m", &format!("select {columns} from {t}"))]);
+        f
+    };
+    let other = "create publication {t} for table {t}_other";
+    let add = |t: &str| format!("  ALTER PUBLICATION {t} ADD TABLE public.{t};\n");
+    let identity = |t: &str| format!("  ALTER TABLE public.{t} REPLICA IDENTITY DEFAULT;\n");
+    let s12 = |t: &str, steps: &str| {
+        format!("error: publication {t} does not include public.{t}\n{steps}")
+    };
+
+    // a stored one: the publication can send it
+    let t = "s12_stored";
+    let f = table(t, "stored", "id, note", other);
+    let steps = match refuses {
+        true => {
+            format!("  ALTER PUBLICATION {t} SET (publish_generated_columns = stored);\n")
+                + &add(t)
+                + "  Keep this order: the table is REPLICA IDENTITY FULL, and Postgres refuses every UPDATE and DELETE on it while a publication that has it leaves out a generated column (g).\n"
+        }
+        false => add(t),
+    };
+    assert_eq!(follow_the_steps(server, &f, t), [s12(t, &steps)]);
+    if !refuses {
+        return;
+    }
+    let t = "s12_stored_sent";
+    let sent = format!("{other} with (publish_generated_columns = stored)");
+    let f = table(t, "stored", "id, note", &sent);
+    assert_eq!(follow_the_steps(server, &f, t), [s12(t, &add(t))]);
+
+    // a virtual one, on a table that needs no `FULL`
+    let t = "s12_virtual";
+    let f = table(t, "virtual", "id, n", other);
+    let steps = identity(t)
+        + &add(t)
+        + "  Keep this order: the table is REPLICA IDENTITY FULL, and no publication can publish its virtual generated column g, so Postgres would refuse every UPDATE and DELETE on it.\n";
+    assert_eq!(follow_the_steps(server, &f, t), [s12(t, &steps)]);
+
+    let t = "s10_virtual";
+    let f = table(t, "virtual", "id, n", "");
+    assert_eq!(
+        follow_the_steps(server, &f, t),
+        [format!(
+            "error: publication {t} does not exist\n{}  CREATE PUBLICATION {t} FOR TABLE public.{t};\n  Keep this order: Postgres would refuse every UPDATE and DELETE on these tables, which are REPLICA IDENTITY FULL and have virtual generated columns, once they are published: public.{t}.\n  If slot {t} already exists, drop and recreate it after creating the publication.\n",
+            identity(t)
+        )]
+    );
+
+    // and on one that does: no step helps
+    for (t, more) in [("s12_never", other), ("s10_never", "")] {
+        let mut f = table(t, "virtual", "id, note", more);
+        assert_eq!(
+            failed(&f.run_binary(TIMEOUT)),
+            format!(
+                "error: public.{t} has columns that can hold large values (note); until slip-stream keeps its own copy of tables, such a table needs REPLICA IDENTITY FULL. It has that now, and must not be published with it: no publication can publish its virtual generated column g, so Postgres would then refuse every UPDATE and DELETE on it.\n  Leave note out of the models that read this table.\n"
+            )
+        );
+        f.with_models(&[("m", &format!("select id, n from {t}"))]);
+        assert_eq!(follow_the_steps(server, &f, t).len(), 1);
+    }
+
+    // what a refused model reads is not known, so its own problem comes first
+    let t = "s12_unknown";
+    let mut f = table(t, "virtual", "id, nothing", other);
+    let stderr = failed(&f.run_binary(TIMEOUT));
+    assert!(stderr.contains("`nothing`"), "{stderr}");
+    assert!(!stderr.contains("PUBLICATION"), "{stderr}");
+    f.with_models(&[("m", &format!("select id from {t}"))]);
+    assert_eq!(follow_the_steps(server, &f, t).len(), 1);
+}
+
 /// Postgres makes only some indexes a primary key. For the others S9 asks for a
 /// new one over the same columns.
 #[test]

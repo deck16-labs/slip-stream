@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 use pgwire_replication::{Lsn, PgWireError, ReplicationClient};
 
 use checks::{
-    CheckError, SERVER, TableInfo, Tables, catalog, check_large_values, check_publication,
-    check_readable, check_slot, check_version, read_tables, read_tables_again, server_instance,
+    CheckError, SERVER, TableInfo, Tables, catalog, check_large_values, check_left_out,
+    check_publication, check_readable, check_slot, check_version, read_tables, read_tables_again,
+    server_instance,
 };
 use connect::{Endpoint, classify_connect, replication_config, sqlstate};
 use describe::describe;
@@ -418,7 +419,7 @@ async fn check_plan(
         mut problems,
     } = read_tables(client, &names).await?;
     let (publication, slot) = (&config.publication, &config.slot);
-    let mut published = check_publication(client, publication, &found, slot, version_num).await?;
+    let mut published = check_publication(client, publication, &found, version_num).await?;
     problems.append(&mut published.problems);
     let catalog = catalog(
         &found,
@@ -435,6 +436,15 @@ async fn check_plan(
         let info = found.iter().find(|info| info.table == shape.table);
         tables.push(info.expect("a plan's table is in the catalog").clone());
     }
+    let (left_out, no_publication) = check_left_out(
+        &found,
+        &plan.tables,
+        publication,
+        &published,
+        slot,
+        version_num,
+    );
+    problems.extend(left_out);
     let large = check_large_values(
         client,
         &tables,
@@ -446,7 +456,7 @@ async fn check_plan(
     );
     problems.append(&mut large.await?);
     CheckError::from_problems(refused, problems)?;
-    match published.fault {
+    match no_publication.or(published.fault) {
         Some(fault) => Err(fault),
         None => Ok((plan, tables)),
     }

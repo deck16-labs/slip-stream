@@ -189,6 +189,17 @@ pub enum Unfit {
     SomeColumns { publication: String },
 }
 
+/// What must happen before a table is published that is `REPLICA IDENTITY FULL`
+/// already, so that it goes on taking updates and deletes.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BeforePublishing {
+    Nothing,
+    /// The publication must send these stored generated columns.
+    SendGenerated(Vec<String>),
+    /// It must not be `FULL` any more, because of this virtual generated column.
+    DefaultIdentity(String),
+}
+
 /// A problem the startup checks found. Each message names what to fix and
 /// never holds a secret.
 #[derive(Debug)]
@@ -229,6 +240,8 @@ pub enum CheckError {
         /// Those of `columns` that are in its key.
         key: Vec<String>,
         why: Box<Unfit>,
+        /// Whether it is that already, and only not published yet.
+        full: bool,
     },
     /// S10
     NoPublication {
@@ -237,6 +250,9 @@ pub enum CheckError {
         /// Those of `tables` that are `REPLICA IDENTITY FULL` and have generated
         /// columns that it can publish.
         generated: Vec<TableName>,
+        /// Those that are `REPLICA IDENTITY FULL` and have virtual ones, which it
+        /// cannot.
+        with_virtual: Vec<TableName>,
         slot: String,
     },
     /// S11
@@ -248,6 +264,7 @@ pub enum CheckError {
     NotPublished {
         publication: String,
         table: TableName,
+        first: BeforePublishing,
     },
     /// S13
     Filtered {
@@ -434,6 +451,7 @@ impl fmt::Display for CheckError {
                 columns,
                 key,
                 why,
+                full,
             } => {
                 f.write_str(&needs_full(table, columns))?;
                 let (why, or) = match &**why {
@@ -448,9 +466,13 @@ impl fmt::Display for CheckError {
                         )),
                     ),
                 };
+                let has_it = match full {
+                    true => "It has that now, and must not be published with it",
+                    false => "This one cannot have that",
+                };
                 write!(
                     f,
-                    ". This one cannot have that: {why}, so Postgres would then refuse every UPDATE and DELETE on it.\n  "
+                    ". {has_it}: {why}, so Postgres would then refuse every UPDATE and DELETE on it.\n  "
                 )?;
                 match (key.is_empty(), or) {
                     (true, None) => write!(
@@ -479,24 +501,34 @@ impl fmt::Display for CheckError {
                 publication,
                 tables,
                 generated,
+                with_virtual,
                 slot,
             } => {
                 let tables: Vec<String> = tables.iter().map(TableName::sql).collect();
+                write!(f, "publication {publication} does not exist")?;
+                for table in with_virtual {
+                    write!(f, "{}", default_identity(table))?;
+                }
                 write!(
                     f,
-                    "publication {publication} does not exist\n  CREATE PUBLICATION {} FOR TABLE {}",
+                    "\n  CREATE PUBLICATION {} FOR TABLE {}",
                     quote_ident(publication),
                     tables.join(", ")
                 )?;
                 if generated.is_empty() {
                     f.write_str(";")?;
                 } else {
-                    let generated: Vec<String> =
-                        generated.iter().map(TableName::to_string).collect();
                     write!(
                         f,
                         " WITH ({PUBLISH_GENERATED});\n  Without that setting, Postgres would refuse every UPDATE and DELETE on these tables, which are REPLICA IDENTITY FULL and have generated columns: {}.",
-                        generated.join(", ")
+                        listed(generated)
+                    )?;
+                }
+                if !with_virtual.is_empty() {
+                    write!(
+                        f,
+                        "\n  Keep this order: Postgres would refuse every UPDATE and DELETE on these tables, which are REPLICA IDENTITY FULL and have virtual generated columns, once they are published: {}.",
+                        listed(with_virtual)
                     )?;
                 }
                 write!(
@@ -513,12 +545,36 @@ impl fmt::Display for CheckError {
                 missing.join(", "),
                 quote_ident(publication)
             ),
-            CheckError::NotPublished { publication, table } => write!(
-                f,
-                "publication {publication} does not include {table}\n  ALTER PUBLICATION {} ADD TABLE {};",
-                quote_ident(publication),
-                table.sql()
-            ),
+            CheckError::NotPublished {
+                publication,
+                table,
+                first,
+            } => {
+                let name = quote_ident(publication);
+                write!(f, "publication {publication} does not include {table}")?;
+                match first {
+                    BeforePublishing::Nothing => {}
+                    BeforePublishing::SendGenerated(_) => {
+                        write!(f, "\n  ALTER PUBLICATION {name} SET ({PUBLISH_GENERATED});")?;
+                    }
+                    BeforePublishing::DefaultIdentity(_) => {
+                        f.write_str(&default_identity(table))?;
+                    }
+                }
+                write!(f, "\n  ALTER PUBLICATION {name} ADD TABLE {};", table.sql())?;
+                match first {
+                    BeforePublishing::Nothing => Ok(()),
+                    BeforePublishing::SendGenerated(columns) => write!(
+                        f,
+                        "\n  Keep this order: the table is REPLICA IDENTITY FULL, and Postgres refuses every UPDATE and DELETE on it while a publication that has it leaves out a generated column ({}).",
+                        columns.join(", ")
+                    ),
+                    BeforePublishing::DefaultIdentity(column) => write!(
+                        f,
+                        "\n  Keep this order: the table is REPLICA IDENTITY FULL, and no publication can publish its virtual generated column {column}, so Postgres would refuse every UPDATE and DELETE on it."
+                    ),
+                }
+            }
             CheckError::Filtered {
                 publication,
                 table,
@@ -708,6 +764,17 @@ impl CheckError {
             _ => None,
         }
     }
+}
+
+/// The step that ends `REPLICA IDENTITY FULL`. The table has a primary key: with
+/// `FULL`, its key comes from there.
+fn default_identity(table: &TableName) -> String {
+    format!("\n  ALTER TABLE {} REPLICA IDENTITY DEFAULT;", table.sql())
+}
+
+fn listed(tables: &[TableName]) -> String {
+    let tables: Vec<String> = tables.iter().map(TableName::to_string).collect();
+    tables.join(", ")
 }
 
 /// How S9 starts, whether or not the table can have what it needs.
@@ -1277,25 +1344,36 @@ async fn near_table(
     Ok(suggest(&table.name, &names).map(|near| format!("{}.{near}", table.schema)))
 }
 
+impl TableInfo {
+    /// The names of its generated columns of this kind.
+    fn generated(&self, kind: Generated) -> impl Iterator<Item = String> + '_ {
+        let columns = self.columns.iter();
+        let columns = columns.filter(move |column| column.generated == kind);
+        columns.map(|column| column.name.clone())
+    }
+}
+
 /// What the publication checks found.
 pub struct Published {
-    /// S10 or S11.
+    /// S11.
     pub fault: Option<CheckError>,
-    /// S12 and S13.
+    /// S13.
     pub problems: Vec<CheckError>,
+    /// The tables it does not include: all, when there is no such publication.
+    /// `check_left_out` says what to do.
+    pub left_out: Vec<TableName>,
     /// Whether it publishes stored generated columns; `None` when there is no
     /// such publication.
     pub stored_generated: Option<bool>,
 }
 
-/// S10 to S13: the publication exists, publishes every kind of change, and
-/// includes the whole of each table. Row and column filters exist from Postgres
-/// 15.
+/// S11 and S13, and what S10 and S12 need: whether the publication exists,
+/// publishes every kind of change, and includes the whole of each table. Row and
+/// column filters exist from Postgres 15.
 pub async fn check_publication(
     client: &mut ReplicationClient,
     publication: &str,
     tables: &[TableInfo],
-    slot: &str,
     version_num: u32,
 ) -> Result<Published, CheckError> {
     let name = sql_literal(publication);
@@ -1314,20 +1392,10 @@ pub async fn check_publication(
     )
     .await?;
     let Some(row) = rows.first() else {
-        let stored = |info: &&TableInfo| {
-            let mut columns = info.columns.iter();
-            columns.any(|column| column.generated == Generated::Stored)
-        };
-        let full = tables.iter().filter(|info| info.full);
-        let full = full.filter(|_| version_num >= PUBLISHES_GENERATED);
         return Ok(Published {
-            fault: Some(CheckError::NoPublication {
-                publication: publication.to_string(),
-                tables: tables.iter().map(|table| table.table.clone()).collect(),
-                generated: full.filter(stored).map(|info| info.table.clone()).collect(),
-                slot: slot.to_string(),
-            }),
+            fault: None,
             problems: Vec::new(),
+            left_out: tables.iter().map(|info| info.table.clone()).collect(),
             stored_generated: None,
         });
     };
@@ -1347,6 +1415,7 @@ pub async fn check_publication(
             missing,
         }),
         problems: Vec::new(),
+        left_out: Vec::new(),
         stored_generated: Some(row.flag(4)?),
     };
     if tables.is_empty() {
@@ -1381,10 +1450,7 @@ pub async fn check_publication(
             None => false,
         };
         if !included {
-            published.problems.push(CheckError::NotPublished {
-                publication: publication.to_string(),
-                table: table.clone(),
-            });
+            published.left_out.push(table.clone());
             continue;
         }
         // a publication of all tables or of a schema has no row here
@@ -1404,6 +1470,69 @@ pub async fn check_publication(
         });
     }
     Ok(published)
+}
+
+/// S12 for each of `tables` that the publication leaves out, or S10 for all of
+/// them, which is given apart. `shapes` holds what the models read of a table,
+/// unless each of its models is refused.
+///
+/// From Postgres 18 on, a table that is `REPLICA IDENTITY FULL` already takes no
+/// `UPDATE` and no `DELETE` once a publication has it that leaves out one of its
+/// generated columns. The steps must not lead there.
+pub fn check_left_out(
+    tables: &[TableInfo],
+    shapes: &[TableShape],
+    publication: &str,
+    published: &Published,
+    slot: &str,
+    version_num: u32,
+) -> (Vec<CheckError>, Option<CheckError>) {
+    let mut problems = Vec::new();
+    let (mut generated, mut with_virtual) = (Vec::new(), Vec::new());
+    let left_out = |info: &&TableInfo| published.left_out.contains(&info.table);
+    for info in tables.iter().filter(left_out) {
+        let full = info.full && version_num >= PUBLISHES_GENERATED;
+        let hidden = info.generated(Generated::Virtual).next();
+        let stored: Vec<String> = info.generated(Generated::Stored).collect();
+        let first = match hidden {
+            Some(column) if full => {
+                // What its models read decides. Where that is not known, the
+                // table's or its models' own problem is reported, and this one
+                // at the start after that.
+                let Some(shape) = shapes.iter().find(|shape| shape.table == info.table) else {
+                    continue;
+                };
+                let large = large_columns(info, shape);
+                if !large.is_empty() {
+                    problems.push(never_full(info, large, Unfit::Virtual(column)));
+                    continue;
+                }
+                with_virtual.push(info.table.clone());
+                BeforePublishing::DefaultIdentity(column)
+            }
+            None if full && !stored.is_empty() && published.stored_generated != Some(true) => {
+                generated.push(info.table.clone());
+                BeforePublishing::SendGenerated(stored)
+            }
+            _ => BeforePublishing::Nothing,
+        };
+        if published.stored_generated.is_some() {
+            problems.push(CheckError::NotPublished {
+                publication: publication.to_string(),
+                table: info.table.clone(),
+                first,
+            });
+        }
+    }
+    let missing = published.stored_generated.is_none();
+    let missing = missing.then(|| CheckError::NoPublication {
+        publication: publication.to_string(),
+        tables: tables.iter().map(|info| info.table.clone()).collect(),
+        generated,
+        with_virtual,
+        slot: slot.to_string(),
+    });
+    (problems, missing)
 }
 
 /// S12's query: for each of the tables `oids`, which are ordinary tables and
@@ -1525,9 +1654,7 @@ pub async fn check_large_values(
     version_num: u32,
 ) -> Result<Vec<CheckError>, CheckError> {
     let large = |(info, shape): (&TableInfo, &TableShape)| {
-        let read = |column: &&CatalogColumn| shape.columns.iter().any(|c| c.name == column.name);
-        let large = info.columns.iter().filter(|column| column.large);
-        let columns: Vec<String> = large.filter(read).map(|c| c.name.clone()).collect();
+        let columns = large_columns(info, shape);
         (!info.full && !columns.is_empty()).then(|| (info.clone(), columns))
     };
     let (tables, columns): (Vec<TableInfo>, Vec<_>) =
@@ -1542,14 +1669,13 @@ pub async fn check_large_values(
 
     let mut problems = Vec::with_capacity(tables.len());
     for (info, columns) in tables.into_iter().zip(columns) {
-        let generated = |kind: Generated| {
-            let columns = info.columns.iter().filter(move |c| c.generated == kind);
-            columns.map(|column| column.name.clone())
-        };
-        let mut unfit = generated(Generated::Virtual).next().map(Unfit::Virtual);
+        let mut unfit = info
+            .generated(Generated::Virtual)
+            .next()
+            .map(Unfit::Virtual);
         let mut unsent = Vec::new();
         if version_num >= PUBLISHES_GENERATED {
-            unsent.extend(generated(Generated::Stored));
+            unsent.extend(info.generated(Generated::Stored));
         }
         let mut other = Vec::new();
         for row in &others {
@@ -1565,17 +1691,7 @@ pub async fn check_large_values(
             }
         }
         if let Some(why) = unfit {
-            problems.push(CheckError::NeverFull {
-                key: info
-                    .key
-                    .iter()
-                    .filter(|k| columns.contains(k))
-                    .cloned()
-                    .collect(),
-                table: info.table,
-                columns,
-                why: Box::new(why),
-            });
+            problems.push(never_full(&info, columns, why));
             continue;
         }
         // without a publication there is S10, which makes one that sends them
@@ -1600,6 +1716,25 @@ pub async fn check_large_values(
         });
     }
     Ok(problems)
+}
+
+/// The columns its models read of a table that can hold large values.
+fn large_columns(info: &TableInfo, shape: &TableShape) -> Vec<String> {
+    let read = |column: &&CatalogColumn| shape.columns.iter().any(|c| c.name == column.name);
+    let large = info.columns.iter().filter(|column| column.large);
+    large.filter(read).map(|c| c.name.clone()).collect()
+}
+
+/// S9 for a table that must not be published with the `FULL` its `columns` need.
+fn never_full(info: &TableInfo, columns: Vec<String>, why: Unfit) -> CheckError {
+    let key = info.key.iter().filter(|name| columns.contains(name));
+    CheckError::NeverFull {
+        table: info.table.clone(),
+        key: key.cloned().collect(),
+        columns,
+        why: Box::new(why),
+        full: info.full,
+    }
 }
 
 /// For each of the tables `oids` whose replica identity names an index: its oid,
@@ -2176,6 +2311,7 @@ mod tests {
                     why: Box::new(Unfit::SomeColumns {
                         publication: "cdc".into(),
                     }),
+                    full: false,
                 },
                 "public.orders has columns that can hold large values (code, note); until slip-stream keeps its own copy of tables, such a table needs REPLICA IDENTITY FULL. This one cannot have that: publication cdc publishes only some of its columns, so Postgres would then refuse every UPDATE and DELETE on it.\n  Its key has code, which a model cannot leave out. To follow this table, have publication cdc publish the whole table.",
             ),
@@ -2184,15 +2320,17 @@ mod tests {
                     publication: "p".into(),
                     tables: vec![spaced.clone(), orders.clone()],
                     generated: vec![spaced.clone()],
+                    with_virtual: vec![spaced.clone(), orders.clone()],
                     slot: "s".into(),
                 },
-                "publication p does not exist\n  CREATE PUBLICATION p FOR TABLE \"Sales\".\"Order Lines\", public.orders WITH (publish_generated_columns = stored);\n  Without that setting, Postgres would refuse every UPDATE and DELETE on these tables, which are REPLICA IDENTITY FULL and have generated columns: Sales.Order Lines.\n  If slot s already exists, drop and recreate it after creating the publication.",
+                "publication p does not exist\n  ALTER TABLE \"Sales\".\"Order Lines\" REPLICA IDENTITY DEFAULT;\n  ALTER TABLE public.orders REPLICA IDENTITY DEFAULT;\n  CREATE PUBLICATION p FOR TABLE \"Sales\".\"Order Lines\", public.orders WITH (publish_generated_columns = stored);\n  Without that setting, Postgres would refuse every UPDATE and DELETE on these tables, which are REPLICA IDENTITY FULL and have generated columns: Sales.Order Lines.\n  Keep this order: Postgres would refuse every UPDATE and DELETE on these tables, which are REPLICA IDENTITY FULL and have virtual generated columns, once they are published: Sales.Order Lines, public.orders.\n  If slot s already exists, drop and recreate it after creating the publication.",
             ),
             (
                 CheckError::NoPublication {
                     publication: "p".into(),
                     tables: vec![spaced.clone(), orders.clone()],
                     generated: Vec::new(),
+                    with_virtual: Vec::new(),
                     slot: "s".into(),
                 },
                 "publication p does not exist\n  CREATE PUBLICATION p FOR TABLE \"Sales\".\"Order Lines\", public.orders;\n  If slot s already exists, drop and recreate it after creating the publication.",
@@ -2208,6 +2346,7 @@ mod tests {
                 CheckError::NotPublished {
                     publication: "p".into(),
                     table: orders.clone(),
+                    first: BeforePublishing::Nothing,
                 },
                 "publication p does not include public.orders\n  ALTER PUBLICATION p ADD TABLE public.orders;",
             ),
@@ -2223,8 +2362,25 @@ mod tests {
                 CheckError::NotPublished {
                     publication: "user".into(),
                     table: orders.clone(),
+                    first: BeforePublishing::Nothing,
                 },
                 "publication user does not include public.orders\n  ALTER PUBLICATION \"user\" ADD TABLE public.orders;",
+            ),
+            (
+                CheckError::NotPublished {
+                    publication: "user".into(),
+                    table: spaced.clone(),
+                    first: BeforePublishing::SendGenerated(vec!["g".into(), "h".into()]),
+                },
+                "publication user does not include Sales.Order Lines\n  ALTER PUBLICATION \"user\" SET (publish_generated_columns = stored);\n  ALTER PUBLICATION \"user\" ADD TABLE \"Sales\".\"Order Lines\";\n  Keep this order: the table is REPLICA IDENTITY FULL, and Postgres refuses every UPDATE and DELETE on it while a publication that has it leaves out a generated column (g, h).",
+            ),
+            (
+                CheckError::NotPublished {
+                    publication: "p".into(),
+                    table: spaced.clone(),
+                    first: BeforePublishing::DefaultIdentity("v".into()),
+                },
+                "publication p does not include Sales.Order Lines\n  ALTER TABLE \"Sales\".\"Order Lines\" REPLICA IDENTITY DEFAULT;\n  ALTER PUBLICATION p ADD TABLE \"Sales\".\"Order Lines\";\n  Keep this order: the table is REPLICA IDENTITY FULL, and no publication can publish its virtual generated column v, so Postgres would refuse every UPDATE and DELETE on it.",
             ),
             (
                 CheckError::NoSlot { slot: "s".into() },
@@ -2294,6 +2450,7 @@ mod tests {
         let not_published = |table| CheckError::NotPublished {
             publication: "p".into(),
             table,
+            first: BeforePublishing::Nothing,
         };
         let problem = |file: &str, line| ModelProblem {
             path: format!("/m/{file}.sql").into(),
