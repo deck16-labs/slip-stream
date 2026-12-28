@@ -760,7 +760,7 @@ fn a_table_whose_name_needs_quoting_streams() {
     );
     let header: Value = serde_json::from_str(&header_line(&f)).unwrap();
     assert_eq!(header["table"], "public.Order Lines");
-    // the records name the table as SQL writes it
+    // the records quote a name that is not plain
     assert_eq!(header["tables"][0]["table"], r#"public."Order Lines""#);
     assert_eq!(header["models"][0]["model"], "Order Lines");
     assert_eq!(header["models"][0]["table"], r#"public."Order Lines""#);

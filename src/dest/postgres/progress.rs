@@ -281,7 +281,7 @@ impl PostgresDest {
         plan.tables
             .iter()
             .map(|shape| {
-                let table = shape.table.sql();
+                let table = shape.table.recorded();
                 let unreadable = |detail| tables_unreadable(detail, start_over);
                 let mut rows = rows.iter();
                 let row = rows

@@ -318,7 +318,7 @@ impl JsonlFile {
     /// returns: recovery relies on it.
     fn sync(&mut self) -> Result<(), FileError> {
         if let Some(read) = self.pending_fill.take() {
-            let table = self.plan().tables[read.table].table.sql();
+            let table = self.plan().tables[read.table].table.recorded();
             self.line.clear();
             write_fill_rows(
                 &table,
@@ -354,9 +354,9 @@ const NOTHING_FILLED: Opened = Opened::Filling {
 };
 
 /// Where the fill stands after `mark`, a fill marker's, if it is one that was
-/// written for `plan`'s tables.
+/// written for `plan`'s tables. `mark` is not one of a fill that ended.
 fn filling(mark: FillMark, plan: &Plan) -> Option<Opened> {
-    let index = |name: &str| plan.tables.iter().position(|t| t.table.sql() == name);
+    let index = |name: &str| plan.tables.iter().position(|t| t.table.recorded() == name);
     Some(match mark {
         FillMark::Rows {
             table,
@@ -379,7 +379,8 @@ fn filling(mark: FillMark, plan: &Plan) -> Option<Opened> {
             rows_read,
             table_rows: 0,
         },
-        FillMark::None | FillMark::Done(_) | FillMark::Ended => NOTHING_FILLED,
+        FillMark::None => NOTHING_FILLED,
+        FillMark::Done(_) | FillMark::Ended => unreachable!("`open` handles a fill that ended"),
     })
 }
 
@@ -534,7 +535,7 @@ impl Destination for JsonlFile {
         if self.pending_fill.is_some() {
             self.sync()?;
         }
-        let table = self.plan().tables[table].table.sql();
+        let table = self.plan().tables[table].table.recorded();
         self.line.clear();
         write_fill_table(&table, self.rows_read, &mut self.line);
         self.append()?;
@@ -1335,6 +1336,24 @@ mod tests {
             refused(&written_for_plan(), &path, &changed).await,
             format!(
                 "the models are not the ones {} was made from:\n  edited: orders\n  added: more\n  Put the model files back as they were, or start over. {}",
+                path.display(),
+                steps(&path)
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_table_the_header_has_no_record_of_is_f10() {
+        let dir = dir();
+        let path = dir.path().join("changes.jsonl");
+        let written = written_for_plan();
+        let start = written.find("\"tables\":[").unwrap();
+        let end = written.find(",\"models\":").unwrap();
+        let written = format!("{}\"tables\":[]{}", &written[..start], &written[end..]);
+        assert_eq!(
+            refused(&written, &path, &plan()).await,
+            format!(
+                "public.orders changed on the source since the copies were made: the copies have no record of it. {} may hold rows that no longer match. {}",
                 path.display(),
                 steps(&path)
             )

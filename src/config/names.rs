@@ -46,6 +46,28 @@ impl TableName {
     pub fn sql(&self) -> String {
         format!("{}.{}", quote_ident(&self.schema), quote_ident(&self.name))
     }
+
+    /// The name as destinations record it, and compare it with their records:
+    /// a plain lowercase part as it is, any other quoted. Recorded data depends
+    /// on this form, so it must not change, and it does not ask which words are
+    /// keywords as `sql` does.
+    pub fn recorded(&self) -> String {
+        let part = |part: &str| {
+            let bytes = part.as_bytes();
+            let plain = bytes
+                .first()
+                .is_some_and(|&b| b.is_ascii_lowercase() || b == b'_')
+                && bytes
+                    .iter()
+                    .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+            if plain {
+                part.to_string()
+            } else {
+                format!("\"{}\"", part.replace('"', "\"\""))
+            }
+        };
+        format!("{}.{}", part(&self.schema), part(&self.name))
+    }
 }
 
 impl std::fmt::Display for TableName {
@@ -286,6 +308,29 @@ mod tests {
             TableName::parse("Sales.Order \"Lines\"").unwrap().sql(),
             "\"Sales\".\"Order \"\"Lines\"\"\""
         );
+    }
+
+    #[test]
+    fn a_recorded_name_quotes_by_its_characters_alone() {
+        let recorded = |schema: &str, name: &str| {
+            let table = TableName {
+                schema: schema.into(),
+                name: name.into(),
+            };
+            table.recorded()
+        };
+        assert_eq!(recorded("public", "orders"), "public.orders");
+        assert_eq!(recorded("_s1", "t_2"), "_s1.t_2");
+        // keywords, which `sql` quotes
+        assert_eq!(recorded("public", "order"), "public.order");
+        assert_eq!(recorded("user", "select"), "user.select");
+        assert_eq!(recorded("public", "Orders"), "public.\"Orders\"");
+        assert_eq!(recorded("a.b", "c"), "\"a.b\".c");
+        assert_eq!(recorded("a", "b.c"), "a.\"b.c\"");
+        assert_eq!(recorded("public", "a\"b"), "public.\"a\"\"b\"");
+        assert_eq!(recorded("public", "1st"), "public.\"1st\"");
+        assert_eq!(recorded("public", "né"), "public.\"né\"");
+        assert_eq!(recorded("public", "Order Lines"), "public.\"Order Lines\"");
     }
 
     #[test]

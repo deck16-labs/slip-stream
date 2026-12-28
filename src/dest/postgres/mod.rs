@@ -993,7 +993,7 @@ impl PostgresDest {
         let Some(read) = write.pending_fill.take() else {
             return Ok(());
         };
-        let table = write.plan.tables[read.table].table.sql();
+        let table = write.plan.tables[read.table].table.recorded();
         let rows_read = i64::try_from(read.rows_read).unwrap_or(i64::MAX);
         self.client
             .execute(
@@ -1135,7 +1135,7 @@ impl Destination for PostgresDest {
         self.begin(DURING).await?;
         self.record_fill(DURING).await?;
         let tables = self.write_mut().plan.tables.iter().skip(table).take(2);
-        let names: Vec<String> = tables.map(|shape| shape.table.sql()).collect();
+        let names: Vec<String> = tables.map(|shape| shape.table.recorded()).collect();
         self.client
             .execute(
                 &format!(

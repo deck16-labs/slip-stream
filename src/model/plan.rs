@@ -183,7 +183,7 @@ impl Plan {
             .iter()
             .map(|model| RecordedModel {
                 name: model.name.clone(),
-                table: model.table.sql(),
+                table: model.table.recorded(),
                 sql: model.sql.clone(),
             })
             .collect()
@@ -202,7 +202,7 @@ impl Plan {
                     .iter()
                     .filter(|column| shape.columns.iter().any(|c| c.name == column.spec.name));
                 RecordedTable {
-                    table: shape.table.sql(),
+                    table: shape.table.recorded(),
                     id: source.id,
                     key: shape.key_names(),
                     columns: read
@@ -258,10 +258,11 @@ impl Plan {
     /// found to be the recorded ones: those read the same tables.
     pub fn compare_tables(&self, recorded: &[RecordedTable]) -> Result<(), TableChanged> {
         for now in self.recorded_tables() {
-            let Some(before) = recorded.iter().find(|r| r.table == now.table) else {
-                continue;
+            let difference = match recorded.iter().find(|r| r.table == now.table) {
+                Some(before) => difference(before, &now),
+                None => Some("the copies have no record of it".to_string()),
             };
-            if let Some(difference) = difference(before, &now) {
+            if let Some(difference) = difference {
                 return Err(TableChanged {
                     table: now.table,
                     difference,
@@ -346,8 +347,8 @@ fn difference(before: &RecordedTable, now: &RecordedTable) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedModel {
     pub name: String,
-    /// The table's name as SQL writes it (`TableName::sql`), so that no two
-    /// tables share one.
+    /// The table's name, as `TableName::recorded` writes it, so that no
+    /// two tables share one.
     pub table: String,
     pub sql: String,
 }
@@ -355,7 +356,7 @@ pub struct RecordedModel {
 /// A source table as a destination records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedTable {
-    /// The table's name as SQL writes it (`TableName::sql`).
+    /// The table's name, as `TableName::recorded` writes it.
     pub table: String,
     /// `SourceTable::id`.
     pub id: i64,
@@ -868,6 +869,20 @@ pub(super) mod tests {
         assert_eq!(read(&json).unwrap(), columns);
         assert_eq!(read(r#"[{"name":"id","type":"bigint"}]"#), None);
         assert_eq!(read("{}"), None);
+    }
+
+    #[test]
+    fn a_table_without_a_record_is_a_change() {
+        let plan = plan_of_two();
+        let mut recorded = plan.recorded_tables();
+        recorded.remove(1);
+        assert_eq!(
+            plan.compare_tables(&recorded),
+            Err(TableChanged {
+                table: "public.orders".into(),
+                difference: "the copies have no record of it".into(),
+            })
+        );
     }
 
     /// Without their quotes, `"a.b".c` and `a."b.c"` would share a name.
