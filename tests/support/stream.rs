@@ -256,16 +256,18 @@ impl Running {
         Some(status)
     }
 
-    /// Kills the process with SIGKILL, as a crash would, and reaps it.
-    /// Panics, showing its stderr, if it had already exited by itself.
-    pub fn kill(mut self) {
+    /// Kills the process with SIGKILL, as a crash would, reaps it, and returns
+    /// what it wrote. Panics, showing its stderr, if it had already exited by
+    /// itself.
+    pub fn kill(mut self) -> Output {
         if let Some(status) = self.child.try_wait().unwrap() {
             panic!(
                 "slip-stream (pid {}) exited by itself, {status}, before it was killed",
                 self.child.id()
             );
         }
-        // dropping it kills and reaps it
+        self.child.kill().unwrap();
+        self.finish()
     }
 
     /// Sends SIGTERM and waits for the process to exit.
@@ -757,6 +759,18 @@ pub fn complete_lines(path: &Path) -> Vec<String> {
     lines
 }
 
+/// Whether a line of the change file is a change to `model`'s rows. Told by
+/// how slip-stream starts it, as `complete_lines` tells a marker.
+pub fn is_change_of(line: &str, model: &str) -> bool {
+    line.strip_prefix(r#"{"model":""#)
+        .and_then(|rest| rest.strip_prefix(model))
+        .is_some_and(|rest| rest.starts_with('"'))
+}
+
+fn is_change(line: &str) -> bool {
+    line.starts_with(r#"{"model":"#)
+}
+
 /// Replays `model`'s copied rows and complete transactions in the change file
 /// onto an empty table.
 /// Returns the rows by key, and the commit markers' positions in file order.
@@ -765,7 +779,8 @@ pub fn complete_lines(path: &Path) -> Vec<String> {
 pub fn replay(path: &Path, model: &str) -> (BTreeMap<String, Vec<Option<String>>>, Vec<Position>) {
     let mut rows = BTreeMap::new();
     let mut commits = Vec::new();
-    for line in complete_lines(path) {
+    let other = |line: &String| is_change(line) && !is_change_of(line, model);
+    for line in complete_lines(path).into_iter().filter(|line| !other(line)) {
         let value: Value = serde_json::from_str(&line).unwrap_or_else(|error| {
             panic!(
                 "{} has a line that is not JSON ({error}): {line}",
@@ -782,10 +797,7 @@ pub fn replay(path: &Path, model: &str) -> (BTreeMap<String, Vec<Option<String>>
         if value.get("progress").is_some() || value.get("fill").is_some() {
             continue;
         }
-        let named = value["model"].as_str();
-        if named.unwrap_or_else(|| panic!("a change line without its model: {line}")) != model {
-            continue;
-        }
+        assert!(is_change(&line), "a change line without its model: {line}");
         let fields = members(&line);
         let field = |name: &str| {
             fields
