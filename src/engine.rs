@@ -15,7 +15,7 @@ use tokio::time::{Instant, sleep_until};
 use crate::dest::Destination;
 use crate::fill::{FillReport, FillStage};
 use crate::position::Position;
-use crate::source::{Source, SourceEvent};
+use crate::source::{ANSWER_LIMIT, Source, SourceEvent};
 
 use models::Models;
 
@@ -39,6 +39,10 @@ pub struct Timings {
     /// How often the fill and the catch-up check the source and log how far
     /// they have come.
     pub report_every: Duration,
+    /// How long the source goes on asking for what it must know before it gives
+    /// another event. Its own to keep: the engine drops what it asks whenever
+    /// another of these comes due.
+    pub answer_limit: Duration,
 }
 
 impl Default for Timings {
@@ -49,6 +53,7 @@ impl Default for Timings {
             confirm_every: Duration::from_secs(1),
             fill_flush_every: Duration::from_secs(1),
             report_every: Duration::from_secs(10),
+            answer_limit: ANSWER_LIMIT,
         }
     }
 }

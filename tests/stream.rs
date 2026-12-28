@@ -8,6 +8,7 @@ use std::fs;
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Output;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -1314,4 +1315,190 @@ fn a_change_file_from_slice_1_2_is_f8() {
         "{stderr}"
     );
     assert_eq!(fs::read_to_string(f.changes_path()).unwrap(), written);
+}
+
+/// A server of its own, with table `name (id bigint primary key, n int)`, its
+/// publication, and its slot, and a fixture for them.
+fn own_server(name: &str) -> (PgServer, StreamFixture) {
+    let server = PgServer::start(&[], &[]);
+    sql(
+        &server,
+        &format!(
+            "create table {name} (id bigint primary key, n int);
+             create publication {name} for table {name};"
+        ),
+    );
+    sql(
+        &server,
+        &format!("select pg_create_logical_replication_slot('{name}', 'pgoutput')"),
+    );
+    let f = StreamFixture::new(&server, name, name, name);
+    (server, f)
+}
+
+/// Runs `text` in a session of its own; what it returns gets a message once the
+/// commit is through.
+fn committing(server: &PgServer, text: &str) -> mpsc::Receiver<()> {
+    let (done, through) = mpsc::channel();
+    let (mut session, text) = (server.admin(), text.to_string());
+    std::thread::spawn(move || {
+        // the test may be over, and the server gone, before the commit is through
+        if session.batch_execute(&text).is_ok() {
+            let _ = done.send(());
+        }
+    });
+    through
+}
+
+/// With `*`, a commit on the source waits until slip-stream has confirmed it. So
+/// slip-stream must not wait for the commit in turn, before it passes its changes
+/// on: not even for the first ones after a start.
+#[test]
+fn slip_stream_as_a_synchronous_standby_does_not_hold_up_commits() {
+    let (server, f) = own_server("e2e_sync");
+    server.commits_wait_for("*");
+    for (start, changes) in [
+        ["insert into e2e_sync values (1, 10)", "truncate e2e_sync"],
+        ["truncate e2e_sync", "insert into e2e_sync values (2, 20)"],
+        ["update e2e_sync set n = 21", "delete from e2e_sync"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let running = f.spawn();
+        wait_for(&f, is_filled, TIMEOUT);
+        for (i, change) in changes.into_iter().enumerate() {
+            committing(&server, change)
+                .recv_timeout(TIMEOUT)
+                .unwrap_or_else(|_| panic!("the commit still waits: {change}"));
+            wait_for(&f, |lines| commits(lines) > 2 * start + i, TIMEOUT);
+        }
+        clean_exit(&running.stop());
+        wait_slot_inactive(&server, "e2e_sync");
+    }
+    assert_eq!(
+        lines(&f),
+        [
+            r#"{"model":"e2e_sync","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
+            "commit",
+            r#"{"model":"e2e_sync","op":"truncate"}"#,
+            "commit",
+            r#"{"model":"e2e_sync","op":"truncate"}"#,
+            "commit",
+            r#"{"model":"e2e_sync","op":"upsert","key":{"id":2},"row":{"id":2,"n":20}}"#,
+            "commit",
+            r#"{"model":"e2e_sync","op":"upsert","key":{"id":2},"row":{"id":2,"n":21}}"#,
+            "commit",
+            r#"{"model":"e2e_sync","op":"delete","key":{"id":2}}"#,
+            "commit",
+        ]
+    );
+}
+
+/// Asserts that `error` ended a run because a transaction that locked `table` and
+/// wrote to it did not finish within 2 s.
+fn assert_unfinished(error: Option<String>, server: &PgServer, table: &str) {
+    let error = error.expect("the run ended");
+    let (_, rest) = error.split_once("transaction ").unwrap_or_default();
+    let xid = rest.split(' ').next().unwrap_or_default();
+    assert!(xid.parse::<u32>().is_ok(), "{error}");
+    assert_eq!(
+        error,
+        format!(
+            "public.{table}: transaction {xid} on the source postgres@127.0.0.1:{}/slip locked this table, as ALTER TABLE and TRUNCATE do, and wrote rows to it. The stream has them, but after 2 s the transaction is still not finished there. Until it is, slip-stream cannot tell whether the table's columns are the same ones, and it does not go on without knowing. A commit waits like this for a synchronous standby. If synchronous_standby_names covers slip-stream's own connection (application_name slip-stream), as '*' does, the commit waits for slip-stream while slip-stream waits for the commit. Leave slip-stream out of that setting on the source:\n  SHOW synchronous_standby_names;\n  ALTER SYSTEM SET synchronous_standby_names = '<the standbys, without slip-stream>';\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings.",
+            server.port
+        )
+    );
+}
+
+/// Runs `f`'s pipeline in this process with `timings`, for as long as `limit`;
+/// gives the error that ends it. `meanwhile` runs beside it.
+fn error_within(
+    f: &StreamFixture,
+    timings: Timings,
+    limit: Duration,
+    meanwhile: impl FnOnce(),
+) -> Option<String> {
+    let pipeline = f.load().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let run = runtime.spawn(async move {
+        let run = run_pipeline(&pipeline, timings, std::future::pending());
+        tokio::time::timeout(limit, run).await
+    });
+    meanwhile();
+    let ended = runtime.block_on(run).unwrap().ok()?;
+    Some(ended.unwrap_err().to_string())
+}
+
+/// The columns may be other ones after such a transaction, and nobody can see
+/// them before it has finished, which here takes slip-stream's confirmation.
+#[test]
+fn an_altered_table_under_a_synchronous_slip_stream_ends_the_run() {
+    let (server, f) = own_server("e2e_sync_ddl");
+    server.commits_wait_for("*");
+    let timings = Timings {
+        answer_limit: Duration::from_secs(2),
+        ..Timings::default()
+    };
+    let error = error_within(&f, timings, TIMEOUT, || {
+        wait_for(&f, is_filled, TIMEOUT);
+        committing(
+            &server,
+            "alter table e2e_sync_ddl add x int; insert into e2e_sync_ddl values (1, 10, 5)",
+        );
+    });
+    server.commits_wait_no_more();
+    assert_unfinished(error, &server, "e2e_sync_ddl");
+    assert_eq!(lines(&f), Vec::<String>::new());
+}
+
+/// While it catches up, the engine reports every so often, and drops what it
+/// asked the source for each time.
+#[test]
+fn the_limit_holds_while_the_catch_up_reports() {
+    let (server, mut f) = own_server("e2e_limit");
+    sql(
+        &server,
+        "create table e2e_limit_z (id bigint primary key);
+         alter publication e2e_limit add table e2e_limit_z;",
+    );
+    f.with_models(&[
+        ("first", "select id from e2e_limit"),
+        ("last", "select id from e2e_limit_z"),
+    ]);
+    // for every session but the one that is to wait
+    sql(
+        &server,
+        "alter role postgres set synchronous_commit = local",
+    );
+    server.commits_wait_for("nobody");
+    let timings = Timings {
+        answer_limit: Duration::from_secs(2),
+        report_every: Duration::from_millis(300),
+        ..Timings::default()
+    };
+    // the first table is filled, and the second is not: what commits now is
+    // before the fill's end
+    let held = HeldReads::of(&server, "public.e2e_limit_z");
+    let error = error_within(&f, timings, Duration::from_secs(12), || {
+        held.wait_for_the_fill(TIMEOUT);
+        committing(
+            &server,
+            "set synchronous_commit = on; alter table e2e_limit add x int; insert into e2e_limit values (1, 10, 5)",
+        );
+        let deadline = Instant::now() + TIMEOUT;
+        let waiting = "select exists (select 1 from pg_stat_activity where wait_event = 'SyncRep')";
+        while !server
+            .admin()
+            .query_one(waiting, &[])
+            .unwrap()
+            .get::<_, bool>(0)
+        {
+            assert!(Instant::now() < deadline, "the commit did not wait");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        held.release();
+    });
+    server.commits_wait_no_more();
+    assert_unfinished(error, &server, "e2e_limit");
 }

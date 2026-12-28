@@ -3,13 +3,17 @@
 pub mod postgres;
 
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::change::{ChangeBatch, ColumnSpec};
 use crate::config::TableName;
 use crate::fill::{FillReport, FillStage, RowKey};
 use crate::model::Plan;
 use crate::position::Position;
+
+/// How long a source goes on asking for what it must know before it gives another
+/// event, unless it is told otherwise. Then its stream ends with an error.
+pub const ANSWER_LIMIT: Duration = Duration::from_secs(30);
 
 /// What a change stream belongs to: the names that identify it, the server's
 /// timeline, and the position the source has confirmed. A change file records

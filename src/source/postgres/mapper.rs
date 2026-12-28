@@ -26,10 +26,20 @@ struct Tracked {
     shape: TableShape,
     /// `None` until the table's first Relation message.
     form: Option<Form>,
-    /// Whether that message still has to be compared with the catalog.
-    unchecked: bool,
+    /// Whether its columns still have to be compared with the catalog's.
+    check: Check,
     /// Rows not yet sent as `Changes`.
     builder: ChangeBatchBuilder,
+}
+
+/// Where the comparison of a table's columns with the catalog's stands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Check {
+    /// Before its next row: a Relation message came.
+    AtItsNextRow,
+    /// Now: a row came after that message.
+    Now,
+    Done,
 }
 
 /// How a table's rows arrive, as its last Relation message gave it.
@@ -56,8 +66,8 @@ pub struct Unchecked<'a> {
     pub table: &'a TableName,
     /// Its relation id.
     pub oid: u32,
-    /// The transaction being read, which may have changed the table itself: the
-    /// catalog must be read as it left it.
+    /// The transaction being read, which may have altered the table itself: the
+    /// catalog must be read as that left it.
     pub xid: Option<u32>,
 }
 
@@ -81,7 +91,7 @@ impl ChangeMapper {
                 table,
                 shape,
                 form: None,
-                unchecked: false,
+                check: Check::Done,
             })
             .collect();
         ChangeMapper {
@@ -92,14 +102,14 @@ impl ChangeMapper {
     }
 
     /// A followed table whose columns must be compared with the catalog's, with
-    /// `check`, before another event is mapped. Every Relation message of a
-    /// followed table asks for it. Such a message holds names and types only, so
-    /// it can look like the one before it although a column was dropped and
-    /// another took its name. Postgres sends one when it first streams a table
-    /// and after it forgot what it knew of it, as after an `ALTER TABLE`, and so
-    /// not often.
+    /// `check`, before what was mapped goes out. The first row after every
+    /// Relation message of a followed table asks for it. Such a message holds
+    /// names and types only, so it can look like the one before it although a
+    /// column was dropped and another took its name. Postgres sends one when it
+    /// first streams a table and after it forgot what it knew of it, as after an
+    /// `ALTER TABLE`, and so not often.
     pub fn unchecked(&self) -> Option<Unchecked<'_>> {
-        let table = self.tables.iter().find(|table| table.unchecked)?;
+        let table = self.tables.iter().find(|table| table.check == Check::Now)?;
         Some(Unchecked {
             table: &table.shape.table,
             oid: table.table.oid,
@@ -127,7 +137,7 @@ impl ChangeMapper {
                 });
             }
         }
-        table.unchecked = false;
+        table.check = Check::Done;
         Ok(())
     }
 
@@ -349,7 +359,7 @@ impl Tracked {
             width: relation.columns.len(),
             places,
         });
-        self.unchecked = true;
+        self.check = Check::AtItsNextRow;
         Ok(())
     }
 
@@ -414,6 +424,9 @@ impl Tracked {
 
     /// Adds a row. A full batch goes out as `Changes`.
     fn push(&mut self, op: Op, row: &[ValueRef], out: &mut VecDeque<SourceEvent>) {
+        if self.check == Check::AtItsNextRow {
+            self.check = Check::Now;
+        }
         self.builder.push(op, row);
         if self.builder.len() >= BATCH_ROWS {
             self.flush(out);
@@ -1356,10 +1369,11 @@ mod tests {
         columns.map(|c| (c.name.clone(), c.number)).collect()
     }
 
-    /// Names and types cannot say that a column is another one now, so every
-    /// Relation message of a followed table asks for its columns' numbers.
+    /// Names and types cannot say that a column is another one now, so the first
+    /// row after every Relation message of a followed table asks for its columns'
+    /// numbers.
     #[test]
-    fn a_relation_message_asks_for_the_columns_numbers() {
+    fn the_first_row_after_a_relation_message_asks_for_the_columns_numbers() {
         let (t, u) = (table(), second_table());
         let followed = vec![(t.clone(), shape_of(&t)), (u.clone(), shape_of(&u))];
         let mut mapper = ChangeMapper::new(followed, "slot_a".to_string());
@@ -1382,13 +1396,23 @@ mod tests {
         // the first message, and one that says the same again
         for _ in 0..2 {
             feed(&mut mapper, relation());
+            // a truncate has no columns: it empties the copies whatever they are
+            feed(&mut mapper, xlog(enc::truncate(&[OID])));
+            assert_eq!(mapper.unchecked(), None);
+            feed(&mut mapper, insert(&[Some("1"), None, None]));
+            assert_eq!(mapper.unchecked(), asks(&t.table, OID));
+            feed(&mut mapper, insert(&[Some("2"), None, None]));
             assert_eq!(mapper.unchecked(), asks(&t.table, OID));
             mapper.check(OID, &numbers(&t)).unwrap();
             assert_eq!(mapper.unchecked(), None);
-            feed(&mut mapper, insert(&[Some("1"), None, None]));
+            feed(&mut mapper, insert(&[Some("3"), None, None]));
             assert_eq!(mapper.unchecked(), None);
         }
         feed(&mut mapper, relation_for(OTHER, COLUMNS));
+        feed(
+            &mut mapper,
+            xlog(enc::delete(OTHER, b'K', &[Some("1"), None, None])),
+        );
         assert_eq!(mapper.unchecked(), asks(&u.table, OTHER));
     }
 
@@ -1399,7 +1423,9 @@ mod tests {
             let followed = vec![(table.clone(), reading(&table, read))];
             let mut mapper = ChangeMapper::new(followed, "slot_a".to_string());
             let mut out = VecDeque::new();
-            mapper.on_event(relation(), &mut out).unwrap();
+            for event in [begin(0x10), relation(), insert(&[Some("1"), None, None])] {
+                mapper.on_event(event, &mut out).unwrap();
+            }
             let now: Vec<(String, i16)> = now.iter().map(|(n, i)| (n.to_string(), *i)).collect();
             let checked = mapper.check(OID, &now);
             assert_eq!(mapper.unchecked().is_none(), checked.is_ok());

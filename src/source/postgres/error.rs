@@ -3,6 +3,7 @@
 //! are customer data.
 
 use std::fmt;
+use std::time::Duration;
 
 use super::checks::CheckError;
 use super::slot::{SlotLoss, limit_bytes, size, start_over_steps};
@@ -46,6 +47,18 @@ pub enum StreamError {
         table: TableName,
         at: String,
         reason: String,
+    },
+    /// The transaction a table's rows came in locked the table, and so may have
+    /// altered it, and what it did cannot be seen yet.
+    TransactionUnfinished {
+        table: TableName,
+        at: String,
+        /// slip-stream's `application_name`, which can make it a synchronous
+        /// standby.
+        application_name: String,
+        xid: u32,
+        /// How long it was waited for.
+        limit: Duration,
     },
     /// A read of a table failed.
     Read {
@@ -132,6 +145,17 @@ impl fmt::Display for StreamError {
             StreamError::ColumnsUnchecked { table, at, reason } => write!(
                 f,
                 "{table} may have changed, and slip-stream cannot read its columns from {at}: {reason}. It does not go on unchecked, because a column it copies could be another one of that name by now. The next start resumes the copy."
+            ),
+            StreamError::TransactionUnfinished {
+                table,
+                at,
+                application_name,
+                xid,
+                limit,
+            } => write!(
+                f,
+                "{table}: transaction {xid} on the source {at} locked this table, as ALTER TABLE and TRUNCATE do, and wrote rows to it. The stream has them, but after {} s the transaction is still not finished there. Until it is, slip-stream cannot tell whether the table's columns are the same ones, and it does not go on without knowing. A commit waits like this for a synchronous standby. If synchronous_standby_names covers slip-stream's own connection (application_name {application_name}), as '*' does, the commit waits for slip-stream while slip-stream waits for the commit. Leave slip-stream out of that setting on the source:\n  SHOW synchronous_standby_names;\n  ALTER SYSTEM SET synchronous_standby_names = '<the standbys, without slip-stream>';\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings.",
+                limit.as_secs()
             ),
             StreamError::Read { table, at, reason } => {
                 write!(f, "a read of {table} from {at} failed: {reason}")
@@ -255,6 +279,16 @@ mod tests {
                     reason: "connection closed".into(),
                 },
                 "public.orders may have changed, and slip-stream cannot read its columns from rep@db:5432/app: connection closed. It does not go on unchecked, because a column it copies could be another one of that name by now. The next start resumes the copy.",
+            ),
+            (
+                StreamError::TransactionUnfinished {
+                    table: orders(),
+                    at: "rep@db:5432/app".into(),
+                    application_name: "slip-stream".into(),
+                    xid: 742,
+                    limit: Duration::from_secs(30),
+                },
+                "public.orders: transaction 742 on the source rep@db:5432/app locked this table, as ALTER TABLE and TRUNCATE do, and wrote rows to it. The stream has them, but after 30 s the transaction is still not finished there. Until it is, slip-stream cannot tell whether the table's columns are the same ones, and it does not go on without knowing. A commit waits like this for a synchronous standby. If synchronous_standby_names covers slip-stream's own connection (application_name slip-stream), as '*' does, the commit waits for slip-stream while slip-stream waits for the commit. Leave slip-stream out of that setting on the source:\n  SHOW synchronous_standby_names;\n  ALTER SYSTEM SET synchronous_standby_names = '<the standbys, without slip-stream>';\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings.",
             ),
             (
                 StreamError::Read {

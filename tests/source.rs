@@ -171,6 +171,15 @@ async fn transaction_batches(
     }
 }
 
+/// Sends `signal` to process `pid`.
+fn signal(pid: i32, signal: &str) {
+    let sent = Command::new("kill")
+        .args([signal, &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+}
+
 /// Sends `signal` to the server process that streams slot `slot`.
 fn signal_sender(server: &PgServer, slot: &str, signal: &str) {
     let pid: i32 = blocking(|| {
@@ -183,11 +192,7 @@ fn signal_sender(server: &PgServer, slot: &str, signal: &str) {
             .unwrap()
             .get(0)
     });
-    let sent = Command::new("kill")
-        .args([signal, &pid.to_string()])
-        .status()
-        .unwrap();
-    assert!(sent.success());
+    self::signal(pid, signal);
 }
 
 /// A server whose disk stalls can hold up its sender for longer than
@@ -884,39 +889,21 @@ async fn the_catalog_is_read_once_the_streamed_transaction_shows_in_it() {
     let (_, batches, _) = transaction_batches(&mut source).await;
     assert_eq!(show_rows(&batches[0]), ["insert 1 5"]);
 
-    sql(
-        &server,
-        "alter system set synchronous_standby_names = 'nobody'",
-    );
-    sql(&server, "select pg_reload_conf()");
+    blocking(|| server.commits_wait_for("nobody"));
     let deadline = Instant::now() + TIMEOUT;
-    let wait_for_waiting = |commits: i64| {
-        let waiting = "select count(*) from pg_stat_activity where wait_event = 'SyncRep'";
-        while query::<i64>(&server, waiting) < commits {
-            assert!(Instant::now() < deadline, "{commits} commits never waited");
-            thread::sleep(Duration::from_millis(10));
-        }
-    };
-    let in_thread = |text: &'static str, times: usize| {
-        let mut session = blocking(|| server.admin());
-        thread::spawn(move || {
-            for _ in 0..times {
-                session.batch_execute(text).unwrap();
-            }
-        })
-    };
-    // the setting takes a moment to hold: until one of these commits waits
-    let probe = in_thread(
-        "select pg_logical_emit_message(true, '', ''), pg_sleep(0.01)",
-        300,
-    );
-    wait_for_waiting(1);
-    let writer = in_thread(
-        "alter table src_unseen rename a to spare; alter table src_unseen rename b to a;
-         alter table src_unseen rename spare to b; insert into src_unseen values (2, 60, 6)",
-        1,
-    );
-    wait_for_waiting(2);
+    let mut session = blocking(|| server.admin());
+    let writer = thread::spawn(move || {
+        let swapped = session.batch_execute(
+            "alter table src_unseen rename a to spare; alter table src_unseen rename b to a;
+             alter table src_unseen rename spare to b; insert into src_unseen values (2, 60, 6)",
+        );
+        swapped.unwrap();
+    });
+    let waiting = "select exists (select 1 from pg_stat_activity where wait_event = 'SyncRep')";
+    while !query::<bool>(&server, waiting) {
+        assert!(Instant::now() < deadline, "the commit did not wait");
+        thread::sleep(Duration::from_millis(10));
+    }
     // What `next` gives meanwhile, dropped each time as the engine drops it, and
     // what it gives after. Looked at only once the server is gone: it waits for
     // the source to let go of it.
@@ -932,8 +919,7 @@ async fn the_catalog_is_read_once_the_streamed_transaction_shows_in_it() {
         &server,
         "select attname::text from pg_attribute where attrelid = 'src_unseen'::regclass and attnum = 2",
     );
-    sql(&server, "alter system reset synchronous_standby_names");
-    sql(&server, "select pg_reload_conf()");
+    blocking(|| server.commits_wait_no_more());
     let mut late = String::new();
     while late.is_empty() && Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_secs(5), source.next()).await {
@@ -942,7 +928,6 @@ async fn the_catalog_is_read_once_the_streamed_transaction_shows_in_it() {
         }
     }
     writer.join().unwrap();
-    probe.join().unwrap();
     source.shutdown().await;
     blocking(|| drop(server));
     assert_eq!(second, "a", "the commit showed at once");
@@ -975,7 +960,9 @@ async fn a_reader_whose_session_ended_is_opened_again() {
         );
         assert_eq!(query::<i64>(server, &gone), 1);
         assert!(query::<bool>(server, &end));
+        let deadline = Instant::now() + TIMEOUT;
         while query::<i64>(server, &gone) > 0 {
+            assert!(Instant::now() < deadline, "the reader of {name} goes on");
             thread::sleep(Duration::from_millis(10));
         }
     };
@@ -1010,4 +997,102 @@ async fn a_reader_whose_session_ended_is_opened_again() {
             );
         }
     }
+}
+
+/// Calls `next` and drops it every 500 ms, as the engine does whenever a timer
+/// of its own comes due, until it ends the stream or `limit` has passed.
+async fn error_between_timers(source: &mut PostgresSource, limit: Duration) -> Option<StreamError> {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(500), source.next()).await {
+            Err(_) | Ok(Ok(Some(SourceEvent::Progress { .. }))) => {}
+            Ok(Err(error)) => return Some(error),
+            Ok(other) => panic!("expected the stream to stop, got {other:?}"),
+        }
+    }
+    None
+}
+
+/// The reader's process and the one that takes new sessions both hang, while the
+/// one that streams goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_stops_answering_ends_the_run_at_the_limit() {
+    let server = blocking(|| PgServer::start(&[], &[]));
+    sql(
+        &server,
+        "create table src_hung (id bigint primary key);
+         create publication src_hung for table src_hung;",
+    );
+    sql(
+        &server,
+        "select pg_create_logical_replication_slot('src_hung', 'pgoutput')",
+    );
+    let mut source = connect(&server, "src_hung")
+        .await
+        .answer_within(Duration::from_secs(2));
+    source.start(None).await.unwrap();
+    let reader: i32 = query(
+        &server,
+        "select pid from pg_stat_activity where application_name = 'slip-stream' and backend_type = 'client backend'",
+    );
+    let parent = std::fs::read_to_string(server.dir.join("data/postmaster.pid")).unwrap();
+    let parent: i32 = parent.lines().next().unwrap().trim().parse().unwrap();
+    sql(&server, "insert into src_hung values (1)");
+    for pid in [reader, parent] {
+        signal(pid, "-STOP");
+    }
+    let started = Instant::now();
+    let next = error_between_timers(&mut source, Duration::from_secs(10)).await;
+    let took = started.elapsed();
+    // what the engine asks at a progress line of the catch-up
+    let check = source.check_fill(FillStage::CatchingUp);
+    let check = tokio::time::timeout(Duration::from_secs(10), check).await;
+    for pid in [parent, reader] {
+        signal(pid, "-CONT");
+    }
+    source.shutdown().await;
+    let at = format!("postgres@127.0.0.1:{}/slip", server.port);
+    blocking(|| drop(server));
+
+    let next = next.expect("`next` gave up").to_string();
+    assert_eq!(
+        next,
+        format!(
+            "public.src_hung may have changed, and slip-stream cannot read its columns from {at}: no answer within 2 s. It does not go on unchecked, because a column it copies could be another one of that name by now. The next start resumes the copy."
+        )
+    );
+    assert!(took < Duration::from_secs(5), "took {took:?}");
+    let check = check
+        .expect("`check_fill` gave up")
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        check,
+        "cannot check the replication slot: no answer within 2 s"
+    );
+}
+
+/// Only the streamed transaction can hide what the check looks for. A later one
+/// that locks the table is no reason to hold the stream, however long it takes.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_transactions_lock_does_not_hold_the_stream() {
+    let server = blocking(PgServer::shared);
+    sql(
+        server,
+        "create table src_locked (id bigint primary key);
+         create publication src_locked for table src_locked;",
+    );
+    let _slot = Slot::logical(server, "src_locked");
+    let mut source = connect(server, "src_locked").await;
+    source.start(None).await.unwrap();
+    sql(server, "insert into src_locked values (1)");
+    let mut other = blocking(|| server.admin());
+    blocking(|| {
+        let altered = other.batch_execute("begin; alter table src_locked add later int");
+        altered.unwrap();
+    });
+    let read = tokio::time::timeout(Duration::from_secs(5), transaction_batches(&mut source)).await;
+    blocking(move || drop(other));
+    let (_, batches, _) = read.expect("the row arrived while the table was locked");
+    assert_eq!(show_rows(&batches[0]), ["insert 1"]);
 }

@@ -17,9 +17,11 @@ use crate::change::{ChangeBatch, ChangeBatchBuilder, ColumnSpec, Op, ValueRef};
 use crate::config::names::quote_ident;
 use crate::config::{PostgresConn, TableName};
 use crate::fill::{KeyValue, RowKey};
-use crate::pg::{Endpoint, OPTIONS, SessionError, no_answer, open_session, reason};
+use crate::pg::{
+    APPLICATION_NAME, Endpoint, OPTIONS, SessionError, no_answer, open_session, reason,
+};
 use crate::position::Position;
-use crate::source::TableShape;
+use crate::source::{ANSWER_LIMIT, TableShape};
 
 /// What the reader's session adds to the settings both sides pin. With row
 /// security off, a policy that would hide rows makes a read fail instead,
@@ -35,17 +37,8 @@ pub const CONFLICT_WAITS: [Duration; 4] = [
     Duration::from_secs(8),
 ];
 
-/// How long the session may take to answer about a table's columns before a new
-/// one is asked instead, and how long that one may take, its login included.
-/// The session may have sat idle for days by then, and a firewall that forgot
-/// it lets no answer through.
-const ANSWER_LIMIT: Duration = Duration::from_secs(5);
-const REOPEN_LIMIT: Duration = Duration::from_secs(30);
-
-/// How long a transaction that was streamed may take to become visible, and how
-/// often that is looked at.
-const VISIBLE_LIMIT: Duration = Duration::from_secs(30);
-const VISIBLE_POLL: Duration = Duration::from_millis(20);
+/// How often to look whether a transaction is over.
+const FINISHED_POLL: Duration = Duration::from_millis(20);
 
 /// Whether an error is a standby cancelling a read because it held up WAL
 /// replay: SQLSTATE 40001 or 40P01 with "conflict with recovery" in the
@@ -213,6 +206,10 @@ pub struct Reader {
     at: Endpoint,
     /// The source's slot, for the start-over steps in messages.
     slot: String,
+    /// How long to ask for what the stream must know before it goes on.
+    pub limit: Duration,
+    /// Since when `column_numbers` has asked without an answer.
+    asked: Option<Asked>,
 }
 
 impl Reader {
@@ -236,6 +233,8 @@ impl Reader {
             conn: conn.clone(),
             at,
             slot: slot.to_string(),
+            limit: ANSWER_LIMIT,
+            asked: None,
         })
     }
 
@@ -352,16 +351,19 @@ impl Reader {
         slot: &str,
         version_num: u32,
     ) -> Result<Option<SlotState>, StreamError> {
-        let failed = |error: tokio_postgres::Error| {
+        let gave_up = |reason: String| {
             StreamError::Check(CheckError::Query {
                 purpose: SLOT,
-                reason: reason(&error),
+                reason,
             })
         };
-        let row = self
-            .client
-            .query_opt(&slot_state_sql(version_num), &[&slot])
+        let failed = |error: tokio_postgres::Error| gave_up(reason(&error));
+        let sql = slot_state_sql(version_num);
+        // The engine asks this between its calls of `next`, whose own limit could
+        // not end the run while this waited for a server that no longer answers.
+        let row = tokio::time::timeout(self.limit, self.client.query_opt(&sql, &[&slot]))
             .await
+            .map_err(|_| gave_up(no_answer(self.limit)))?
             .map_err(failed)?;
         let Some(row) = row else {
             return Ok(None);
@@ -379,52 +381,94 @@ impl Reader {
     }
 
     /// The names and numbers of the columns a table has now; none if it was
-    /// dropped. Postgres can stream a transaction a moment before others see
-    /// what it did, and for as long as its commit waits for a synchronous
-    /// standby, so this asks until the transaction is visible. Dropping this
-    /// loses nothing: it can be called again.
+    /// dropped. Postgres can stream a transaction before others see what it did,
+    /// and for as long as its commit waits for a synchronous standby. If it may
+    /// have altered the table, this waits until it is over.
+    ///
+    /// The engine drops this whenever a timer of its own comes due, and asks
+    /// again, so what has to outlast that is in `asked`: `limit` counts from the
+    /// first time it asked, until it had an answer.
     pub async fn column_numbers(
         &mut self,
         Unchecked { table, oid, xid }: Unchecked<'_>,
     ) -> Result<Vec<(String, i16)>, StreamError> {
-        let started = Instant::now();
-        let failed = |at: &Endpoint, reason| StreamError::ColumnsUnchecked {
-            table: table.clone(),
-            at: at.to_string(),
-            reason,
-        };
-        loop {
-            let asked = self.ask_columns(oid).await;
-            let (snapshot, columns) = asked.map_err(|reason| failed(&self.at, reason))?;
-            let Some(xid) = xid.filter(|&xid| !sees(&snapshot, xid)) else {
-                return Ok(columns);
-            };
-            if started.elapsed() >= VISIBLE_LIMIT {
-                return Err(failed(&self.at, not_visible(xid)));
+        let since = self.asked.get_or_insert_with(Asked::now).since;
+        let answer = loop {
+            match self.ask_columns(oid, xid).await {
+                Ok(Columns::Are(columns)) => break Ok(columns),
+                Ok(Columns::Unfinished(_)) if since.elapsed() < self.limit => {
+                    tokio::time::sleep(FINISHED_POLL).await;
+                }
+                Ok(Columns::Unfinished(xid)) => {
+                    let name = &self.conn.application_name;
+                    break Err(StreamError::TransactionUnfinished {
+                        table: table.clone(),
+                        at: self.at.to_string(),
+                        application_name: name.as_deref().unwrap_or(APPLICATION_NAME).to_string(),
+                        xid,
+                        limit: self.limit,
+                    });
+                }
+                Err(reason) => {
+                    break Err(StreamError::ColumnsUnchecked {
+                        table: table.clone(),
+                        at: self.at.to_string(),
+                        reason,
+                    });
+                }
             }
-            tokio::time::sleep(VISIBLE_POLL).await;
-        }
+        };
+        self.asked = None;
+        answer
     }
 
-    /// Asks for a table's columns once. A session that has ended, or does not
-    /// answer, is opened again, once. The error is the reason.
-    async fn ask_columns(&mut self, oid: u32) -> Result<Columns, String> {
-        if !self.client.is_closed()
-            && let Ok(Ok(columns)) =
-                tokio::time::timeout(ANSWER_LIMIT, read_columns(&self.client, oid)).await
-        {
-            return Ok(columns);
+    /// Asks for a table's columns once. A session that has ended, or that does
+    /// not answer within a sixth of the limit, is replaced by a new one: it may
+    /// have sat idle for days, and a firewall that forgot it lets no answer
+    /// through. The error is the reason.
+    async fn ask_columns(&mut self, oid: u32, xid: Option<u32>) -> Result<Columns, String> {
+        let asked = self.asked.get_or_insert_with(Asked::now);
+        let soon = self.limit / 6;
+        if !asked.replace && !self.client.is_closed() {
+            let answer = tokio::time::timeout(soon, read_columns(&self.client, oid, xid)).await;
+            if let Ok(Ok(columns)) = answer {
+                return Ok(columns);
+            }
+            asked.replace = true;
         }
+        // However late it is by now, one try long enough to be answered: between
+        // two of these the engine may have been busy with something else.
+        let left = self.limit.saturating_sub(asked.since.elapsed()).max(soon);
         let again = async {
-            self.client = open_client(&self.conn).await.map_err(|error| match error {
+            let client = open_client(&self.conn).await.map_err(|error| match error {
                 SessionError::CannotConnect(reason) => format!("cannot connect: {reason}"),
                 SessionError::LoginRejected(reason) => format!("it rejected the login: {reason}"),
             })?;
-            let columns = read_columns(&self.client, oid).await;
-            columns.map_err(|error| reason(&error))
+            let columns = read_columns(&client, oid, xid).await;
+            let columns = columns.map_err(|error| reason(&error))?;
+            Ok((client, columns))
         };
-        let answer = tokio::time::timeout(REOPEN_LIMIT, again).await;
-        answer.unwrap_or_else(|_| Err(no_answer(REOPEN_LIMIT)))
+        let answer = tokio::time::timeout(left, again).await;
+        let (client, columns) = answer.unwrap_or_else(|_| Err(no_answer(self.limit)))?;
+        self.client = client;
+        asked.replace = false;
+        Ok(columns)
+    }
+}
+
+/// A question about a table's columns that has no answer yet.
+struct Asked {
+    since: Instant,
+    /// Whether the session did not answer it, so that only a new one may.
+    replace: bool,
+}
+
+impl Asked {
+    fn now() -> Asked {
+        Asked {
+            since: Instant::now(),
+            replace: false,
+        }
     }
 }
 
@@ -433,52 +477,55 @@ async fn open_client(conn: &PostgresConn) -> Result<Client, SessionError> {
     open_session(conn, &format!("{OPTIONS} {READER_OPTIONS}")).await
 }
 
-/// A snapshot, as `pg_current_snapshot()` writes it, and the names and numbers
-/// of a table's columns in it.
-type Columns = (String, Vec<(String, i16)>);
+/// What the catalog says of a table's columns.
+enum Columns {
+    /// Their names and numbers.
+    Are(Vec<(String, i16)>),
+    /// This transaction may have altered them, and is not over.
+    Unfinished(u32),
+}
 
-async fn read_columns(client: &Client, oid: u32) -> Result<Columns, tokio_postgres::Error> {
-    // a row for a table without columns too, so that there is a snapshot
+/// Whether transaction `$2` holds the lock on table `$1` that adding, dropping,
+/// and renaming a column take. Postgres lets go of it only once others see what
+/// the transaction did. A transaction also holds a lock on its own id, and that
+/// tells it from any other: one that alters the table later hides nothing, and
+/// may take long.
+const ALTERING_SQL: &str = "select exists (select 1 from pg_catalog.pg_locks \
+     where granted and (locktype = 'relation' and relation = $1 and mode = 'AccessExclusiveLock' \
+     or locktype = 'transactionid' and transactionid::text = $2 and mode = 'ExclusiveLock') \
+     group by virtualtransaction having count(distinct locktype) = 2)";
+
+/// The columns of the table with this oid, as the transaction `xid` left them.
+/// The order matters. Had the columns come first, the transaction could end
+/// between the two queries: its lock would be gone, and the columns old.
+///
+/// Only a transaction that may have altered the table is waited for. An ordinary
+/// one must never be: its commit may be waiting for slip-stream, if that is a
+/// synchronous standby of the source.
+async fn read_columns(
+    client: &Client,
+    oid: u32,
+    xid: Option<u32>,
+) -> Result<Columns, tokio_postgres::Error> {
+    if let Some(xid) = xid {
+        let row = client
+            .query_one(ALTERING_SQL, &[&oid, &xid.to_string()])
+            .await?;
+        if row.try_get(0)? {
+            return Ok(Columns::Unfinished(xid));
+        }
+    }
     let rows = client
         .query(
-            "select pg_catalog.pg_current_snapshot()::text, a.attname::text, a.attnum \
-             from (values (1)) one \
-             left join pg_catalog.pg_attribute a \
-             on a.attrelid = $1 and a.attnum > 0 and not a.attisdropped",
+            "select attname::text, attnum from pg_catalog.pg_attribute \
+             where attrelid = $1 and attnum > 0 and not attisdropped",
             &[&oid],
         )
         .await?;
-    let mut columns = Vec::with_capacity(rows.len());
-    let mut snapshot = String::new();
-    for row in &rows {
-        snapshot = row.try_get(0)?;
-        if let Some(name) = row.try_get(1)? {
-            columns.push((name, row.try_get(2)?));
-        }
-    }
-    Ok((snapshot, columns))
-}
-
-/// Why the wait for a transaction to become visible gave up.
-fn not_visible(xid: u32) -> String {
-    format!(
-        "what transaction {xid} did is in the stream and does not show there after {} s, as when its commit waits for a synchronous standby",
-        VISIBLE_LIMIT.as_secs()
-    )
-}
-
-/// Whether what transaction `xid` did shows in `snapshot`, written as
-/// `xmin:xmax:` and the ids between them that still run, separated by commas:
-/// it is before `xmax` and not among those. The ids have 64 bits there, and
-/// `xid` is the lower half of one.
-fn sees(snapshot: &str, xid: u32) -> bool {
-    let low = |id: &str| id.parse::<u64>().ok().map(|id| id as u32);
-    let mut parts = snapshot.split(':').skip(1);
-    let xmax = parts.next().and_then(low);
-    // halves wrap around, and Postgres keeps ids within 2^31 of each other
-    let ended = xmax.is_some_and(|xmax| xid.wrapping_sub(xmax) > u32::MAX / 2);
-    let mut running = parts.next().unwrap_or_default().split(',');
-    ended && !running.any(|id| low(id) == Some(xid))
+    let columns = rows
+        .iter()
+        .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)));
+    Ok(Columns::Are(columns.collect::<Result<_, _>>()?))
 }
 
 #[cfg(test)]
@@ -612,45 +659,6 @@ mod tests {
         assert_eq!(
             row_values(&shape, &[Some("1"), Some("secret"), None]).unwrap_err(),
             "the value of column flag is not a boolean (t or f)"
-        );
-    }
-
-    #[test]
-    fn a_snapshot_sees_what_ended_before_it() {
-        for (snapshot, xid, seen) in [
-            ("10:10:", 9, true),
-            // the next id, and one after it
-            ("10:10:", 10, false),
-            ("10:10:", 11, false),
-            ("10:20:10,14", 9, true),
-            ("10:20:10,14", 10, false),
-            ("10:20:10,14", 12, true),
-            ("10:20:10,14", 14, false),
-            ("10:20:10,14", 20, false),
-            // 2^32 ids later, and around where the lower half starts over
-            ("4294967306:4294967316:4294967310", 11, true),
-            ("4294967306:4294967316:4294967310", 14, false),
-            ("4294967306:4294967316:4294967310", 20, false),
-            (
-                "4294967290:4294967300:4294967295,4294967297",
-                u32::MAX,
-                false,
-            ),
-            (
-                "4294967290:4294967300:4294967295,4294967297",
-                u32::MAX - 1,
-                true,
-            ),
-            ("4294967290:4294967300:4294967295,4294967297", 1, false),
-            ("4294967290:4294967300:4294967295,4294967297", 2, true),
-            // never taken for visible
-            ("", 5, false),
-        ] {
-            assert_eq!(sees(snapshot, xid), seen, "{xid} in {snapshot}");
-        }
-        assert_eq!(
-            not_visible(742),
-            "what transaction 742 did is in the stream and does not show there after 30 s, as when its commit waits for a synchronous standby"
         );
     }
 

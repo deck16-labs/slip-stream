@@ -7,6 +7,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
@@ -204,6 +205,51 @@ impl PgServer {
             );
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Makes commits wait for the standbys `names`, written as
+    /// `synchronous_standby_names` takes them, and returns once they do. A
+    /// session with `synchronous_commit = local` never waits.
+    pub fn commits_wait_for(&self, names: &str) {
+        self.set_synchronous_standbys(&format!("set synchronous_standby_names = '{names}'"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let waited = AtomicBool::new(false);
+        thread::scope(|scope| {
+            // the setting takes a moment to hold: until one of these waits
+            let trying = scope.spawn(|| {
+                let mut session = self.admin();
+                session
+                    .batch_execute("set synchronous_commit = on")
+                    .unwrap();
+                while !waited.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    session
+                        .batch_execute("select pg_logical_emit_message(true, '', '')")
+                        .unwrap();
+                }
+            });
+            let mut admin = self.admin();
+            let cancel = "select pg_cancel_backend(pid) from pg_stat_activity \
+                          where wait_event = 'SyncRep'";
+            // it may wait once more after the first
+            while !trying.is_finished() {
+                if admin.execute(cancel, &[]).unwrap() > 0 {
+                    waited.store(true, Ordering::Relaxed);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        assert!(waited.into_inner(), "commits do not wait");
+    }
+
+    /// Ends every wait `commits_wait_for` made, and makes no more.
+    pub fn commits_wait_no_more(&self) {
+        self.set_synchronous_standbys("reset synchronous_standby_names");
+    }
+
+    fn set_synchronous_standbys(&self, how: &str) {
+        let mut admin = self.admin();
+        admin.batch_execute(&format!("alter system {how}")).unwrap();
+        admin.batch_execute("select pg_reload_conf()").unwrap();
     }
 
     /// Stops the server in immediate mode (SIGQUIT, as in a crash), then

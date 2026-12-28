@@ -98,6 +98,13 @@ impl PostgresSource {
         connect_within(config, models, CONNECT_LIMIT).await
     }
 
+    /// Sets how long to ask the server about the tables' columns while the stream
+    /// runs, in place of `ANSWER_LIMIT`.
+    pub fn answer_within(mut self, limit: Duration) -> PostgresSource {
+        self.reader.limit = limit;
+        self
+    }
+
     /// `connect` without its time limit.
     async fn connect_and_check(
         config: &PostgresSourceConfig,
@@ -510,20 +517,20 @@ impl Source for PostgresSource {
 
     async fn next(&mut self) -> Result<Option<SourceEvent>, StreamError> {
         loop {
+            // First, so that no row goes out before its table's columns are
+            // known to be the ones the plan reads.
+            self.check_columns().await?;
             if let Some(event) = self.queue.pop_front() {
                 return Ok(Some(event));
             }
-            // `next` is cancel-safe. What the mapper wants compared with the
-            // catalog it goes on asking for, and no event is taken before that
-            // is done. Then the client's channel keeps an event until `recv`
-            // returns it, and the mapper and the queue keep everything after
-            // that.
+            // `next` is cancel-safe: the client's channel keeps an event until
+            // `recv` returns it, the mapper and the queue keep everything after
+            // that, and what the mapper wants compared it goes on asking for.
             // One gap: once the worker has ended, `recv` takes its handle and
             // awaits its result. If that await is cancelled, the worker's
             // real error is lost, and the next `recv` says only "replication
             // worker already joined". Closing it needs a change in
             // pgwire-replication.
-            self.check_columns().await?;
             let event = match self.client.recv().await {
                 Ok(Some(event)) => event,
                 Ok(None) => {

@@ -55,7 +55,7 @@ pub async fn run_pipeline(
         DestinationKind::Jsonl { path } => {
             let dest =
                 JsonlFile::lock(path).map_err(|error| RunError::Destination(Box::new(error)))?;
-            let Some(source) = connect_source(pipeline, &mut stop).await? else {
+            let Some(source) = connect_source(pipeline, timings, &mut stop).await? else {
                 return Ok(());
             };
             run_with(source, dest, timings, stop).await
@@ -78,7 +78,7 @@ pub async fn run_pipeline(
                 "info: destination checks passed for schema {}",
                 dest.schema()
             );
-            let Some(source) = connect_source(pipeline, &mut stop).await? else {
+            let Some(source) = connect_source(pipeline, timings, &mut stop).await? else {
                 return Ok(());
             };
             compare_servers(source.instance(), dest.instance(), dest.endpoint())
@@ -93,6 +93,7 @@ pub async fn run_pipeline(
 /// kind; a new kind adds an arm.
 async fn connect_source(
     pipeline: &Pipeline,
+    timings: Timings,
     stop: &mut (impl Future<Output = ()> + Unpin),
 ) -> Result<Option<PostgresSource>, RunError> {
     match &pipeline.source.kind {
@@ -119,7 +120,7 @@ async fn connect_source(
                 config.publication,
                 config.slot
             );
-            Ok(Some(source))
+            Ok(Some(source.answer_within(timings.answer_limit)))
         }
     }
 }
