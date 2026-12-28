@@ -1,6 +1,6 @@
 # Slice 1.8: Restart and crash recovery
 
-Status: design, 2026-12-28. Not yet approved. Written by Claude. The project owner
+Status: design, approved by the project owner on 2026-12-28. Written by Claude. The owner
 decided three things: a lost state folder means starting over, the state stays on local
 disk for now, and everything the engine needs to resume moves into the state file. In
 review they also objected to a destination that knows how its rows were made, which led to
