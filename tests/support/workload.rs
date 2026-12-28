@@ -169,7 +169,7 @@ impl Workload {
     }
 
     /// The next `transactions` transactions, of 1 to 20 statements each. With
-    /// `truncates`, one in a hundred truncates the table.
+    /// `truncates`, one in a hundred truncates one of the tables.
     pub fn batch(&mut self, rng: &mut Rng, transactions: usize, truncates: bool) -> Batch {
         self.started = true;
         let mut batch = Batch {

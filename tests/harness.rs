@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use support::compare::{self, Difference, Table, compare};
 use support::copy::{copy_rows, source_rows};
-use support::harness::{Failure, Harness, Side, Sides, TIMEOUT};
+use support::harness::{Failure, Harness, Sides, TIMEOUT, model_files, models};
 use support::pg::PgServer;
 use support::stream::{Rng, Slot, StreamFixture};
 use support::workload::{Batch, COLUMNS, Change, Kind, MARKER_ID, Workload};
@@ -264,41 +264,6 @@ fn the_workloads_account_matches_the_table() {
     }
 }
 
-/// The models of the tables `t` and `{t}_b`: a whole table, a filter beside it
-/// on the same table, one reshaped, and one as dbt compiles it.
-fn models(t: &str) -> Vec<Side> {
-    let side = |model: String, sql: String, key: &str| Side {
-        model,
-        sql,
-        key: vec![key.to_string()],
-    };
-    vec![
-        side(t.to_string(), format!("select * from {t}"), "id"),
-        side(
-            format!("{t}_kept"),
-            format!("select id, n, flag from {t} where flag and n > 0"),
-            "id",
-        ),
-        side(
-            format!("{t}_shaped"),
-            format!(
-                "select n * 2 as doubled, id as order_id, coalesce(n, 0) % 7 as bucket, \
-                 case when flag then s else 'none' end as label, amount from {t}_b"
-            ),
-            "order_id",
-        ),
-        side(
-            format!("{t}_dbt"),
-            format!(
-                "with source as (select * from \"slip\".\"public\".\"{t}_b\"), \
-                 renamed as (select id as key, s as note, flag from source where n is not null) \
-                 select * from renamed where note is distinct from 'x'"
-            ),
-            "key",
-        ),
-    ]
-}
-
 /// New tables `name` and `{name}_b` with their workload, a slot, and a harness
 /// over their models. Bind them in this order: the harness must be dropped, and
 /// slip-stream with it, before the slot.
@@ -309,51 +274,62 @@ fn harness(name: &str, rng: &mut Rng, seed: u64, checkpoints: usize) -> (Workloa
     let slot = Slot::logical(server, name);
     let mut fixture = StreamFixture::postgres(server, name, name, name, name);
     let models = models(name);
-    let files: Vec<(&str, &str)> = models
-        .iter()
-        .map(|side| (side.model.as_str(), side.sql.as_str()))
-        .collect();
-    fixture.with_models(&files);
+    fixture.with_models(&model_files(&models));
     let sides = Sides::new(server, name, models);
     let harness = Harness::new(fixture, sides, workload.marker(), seed, checkpoints);
     (workload, slot, harness)
 }
 
-/// Records in `{name}_moves` each row of the source's table `name` that enters
-/// or leaves the filter of `{name}_kept`. The table is not published. Rows a
-/// truncate removes are not seen.
-fn count_moves(server: &PgServer, name: &str) {
+/// A model's filter, as SQL about one row of its table.
+type Filter = fn(&str) -> String;
+
+/// The filter of `{t}_kept`, of the row `row` of table `t`.
+fn kept_filter(row: &str) -> String {
+    format!("coalesce({row}.flag and {row}.n > 0, false)")
+}
+
+/// The filter of `{t}_dbt`, of the row `row` of table `{t}_b`.
+fn dbt_filter(row: &str) -> String {
+    format!("{row}.n is not null and {row}.s is distinct from 'x'")
+}
+
+/// Records in `{table}_moves` each row of the source's table `table` that
+/// enters or leaves `filter`. That table is not published. Rows a truncate
+/// removes are not seen.
+fn count_moves(server: &PgServer, table: &str, filter: Filter) {
+    let (old, new) = (filter("old"), filter("new"));
     server
         .admin()
         .batch_execute(&format!(
-            "create table {name}_moves (op text not null, entered bool not null);
-             create function {name}_moves() returns trigger language plpgsql as $$
+            "create table {table}_moves (op text not null, entered bool not null);
+             create function {table}_moves() returns trigger language plpgsql as $$
              declare
                was_kept bool := false;
                now_kept bool := false;
              begin
-               if tg_op <> 'INSERT' then was_kept := coalesce(old.flag and old.n > 0, false); end if;
-               if tg_op <> 'DELETE' then now_kept := coalesce(new.flag and new.n > 0, false); end if;
+               if tg_op <> 'INSERT' then was_kept := {old}; end if;
+               if tg_op <> 'DELETE' then now_kept := {new}; end if;
                if was_kept <> now_kept then
-                 insert into {name}_moves values (tg_op, now_kept);
+                 insert into {table}_moves values (tg_op, now_kept);
                end if;
                return null;
              end $$;
-             create trigger moves after insert or update or delete on {name}
-               for each row execute function {name}_moves();"
+             create trigger moves after insert or update or delete on {table}
+               for each row execute function {table}_moves();"
         ))
         .unwrap();
 }
 
-/// How many rows updates moved into the filter, and out of it: an insert or a
-/// delete alone would not test what slip-stream does with a row that moves.
-fn moves(server: &PgServer, name: &str) -> (i64, i64) {
+/// How many rows of `table` updates moved into its filter, and out of it: an
+/// insert or a delete alone would not test what slip-stream does with a row
+/// that moves.
+fn moves(server: &PgServer, table: &str) -> (i64, i64) {
     let row = server
         .admin()
         .query_one(
             &format!(
                 "select count(*) filter (where entered), count(*) filter (where not entered) \
-                 from {name}_moves where op = 'UPDATE'"
+                 from {table}_moves where op = 'UPDATE'"
             ),
             &[],
         )
@@ -361,15 +337,40 @@ fn moves(server: &PgServer, name: &str) -> (i64, i64) {
     (row.get(0), row.get(1))
 }
 
+/// One update that moves a row of `table` into `{table}_kept`, and one that
+/// moves a row out of it.
+fn move_across_the_filter(table: &str) -> [String; 2] {
+    let kept = kept_filter(table);
+    [
+        format!(
+            "update {table} set flag = true, n = 1 where id = \
+             (select min(id) from {table} where id > 0 and not {kept})"
+        ),
+        format!(
+            "update {table} set flag = false where id = \
+             (select min(id) from {table} where id > 0 and {kept})"
+        ),
+    ]
+}
+
 fn a_whole_copy_passes(name: &str, checkpoints: usize, transactions: usize, truncates: bool) {
     let started = Instant::now();
     let (mut rng, seed) = Rng::from_env();
     let (mut workload, _slot, mut harness) = harness(name, &mut rng, seed, checkpoints);
     let server = PgServer::shared();
-    count_moves(server, name);
+    let name_b = format!("{name}_b");
+    // the tables whose rows a filter must see move; a run of single
+    // transactions is too short for the other table's to be certain
+    let mut filtered: Vec<(&str, Filter)> = vec![(name, kept_filter)];
+    if transactions > 1 {
+        filtered.push((&name_b, dbt_filter));
+    }
+    for &(table, filter) in &filtered {
+        count_moves(server, table, filter);
+    }
     let (mut changes, mut rows) = (0, 0);
-    for _ in 0..checkpoints {
-        let batch = workload.batch(&mut rng, transactions, truncates);
+    for checkpoint in 1..=checkpoints {
+        let mut batch = workload.batch(&mut rng, transactions, truncates);
         let changed: usize = batch.changes.iter().map(Vec::len).sum();
         // one transaction alone may be rolled back, or find no rows
         assert!(
@@ -377,6 +378,10 @@ fn a_whole_copy_passes(name: &str, checkpoints: usize, transactions: usize, trun
             "seed {seed}: a batch changed nothing"
         );
         changes += changed;
+        // chance alone may give so short a run no row that moves
+        if transactions == 1 && checkpoint == checkpoints {
+            batch.sql.extend(move_across_the_filter(name));
+        }
         rows += harness
             .checkpoint(&batch.sql)
             .unwrap_or_else(|failed| panic!("{failed}"));
@@ -397,14 +402,18 @@ fn a_whole_copy_passes(name: &str, checkpoints: usize, transactions: usize, trun
             "seed {seed}: the workload's account of {table_name} is wrong"
         );
     }
-    let (entered, left) = moves(server, name);
-    assert!(
-        entered > 0 && left > 0,
-        "seed {seed}: {entered} rows were updated into the filter and {left} out of it"
-    );
+    let mut moved = String::new();
+    for (table, _) in filtered {
+        let (entered, left) = moves(server, table);
+        assert!(
+            entered > 0 && left > 0,
+            "seed {seed}: {entered} rows of {table} were updated into its filter and {left} out of it"
+        );
+        moved += &format!("{entered} rows of {table} into its filter and {left} out, ");
+    }
     harness.stop();
     eprintln!(
-        "seed {seed}: {checkpoints} checkpoints, {} transactions, {changes} changes, {entered} rows into the filter and {left} out, {rows} rows compared, in {:.2?}",
+        "seed {seed}: {checkpoints} checkpoints, {} transactions, {changes} changes, {moved}{rows} rows compared, in {:.2?}",
         checkpoints * transactions,
         started.elapsed()
     );

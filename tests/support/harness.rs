@@ -32,6 +32,49 @@ pub struct Side {
     pub key: Vec<String>,
 }
 
+/// The models of the tables `t` and `{t}_b`: a whole table, a filter beside it
+/// on the same table, one reshaped, and one as dbt compiles it.
+pub fn models(t: &str) -> Vec<Side> {
+    let side = |model: String, sql: String, key: &str| Side {
+        model,
+        sql,
+        key: vec![key.to_string()],
+    };
+    vec![
+        side(t.to_string(), format!("select * from {t}"), "id"),
+        side(
+            format!("{t}_kept"),
+            format!("select id, n, flag from {t} where flag and n > 0"),
+            "id",
+        ),
+        side(
+            format!("{t}_shaped"),
+            format!(
+                "select n * 2 as doubled, id as order_id, coalesce(n, 0) % 7 as bucket, \
+                 case when flag then s else 'none' end as label, amount from {t}_b"
+            ),
+            "order_id",
+        ),
+        side(
+            format!("{t}_dbt"),
+            format!(
+                "with source as (select * from \"slip\".\"public\".\"{t}_b\"), \
+                 renamed as (select id as key, s as note, flag from source where n is not null) \
+                 select * from renamed where note is distinct from 'x'"
+            ),
+            "key",
+        ),
+    ]
+}
+
+/// The models' names and SQL, for `StreamFixture::with_models`.
+pub fn model_files(models: &[Side]) -> Vec<(&str, &str)> {
+    models
+        .iter()
+        .map(|side| (side.model.as_str(), side.sql.as_str()))
+        .collect()
+}
+
 /// The models and their copies, with a session on each side.
 pub struct Sides {
     source: postgres::Client,
