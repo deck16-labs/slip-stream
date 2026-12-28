@@ -347,6 +347,10 @@ Do this before you make the slot. The changes a slot already holds lack the
 column, and slip-stream stops at the first of them. Postgres 14 to 17 never
 publish generated columns, and no version publishes virtual ones.
 
+If other programs read the publication, check first that they can take the
+generated columns of all its tables. A Postgres subscription, for example, stops
+when its own table generates the same column.
+
 From Postgres 18, a publication that leaves a generated column out can also stop
 the application's writes. Postgres rejects every `UPDATE` and `DELETE` on a
 published table when the column left out
@@ -924,9 +928,13 @@ type at any time. A model with `*` reads every column.
   column's own, nondeterministic one. The first copy can then miss rows. Most of
   these tables are refused anyway, because step 4 asks them for a primary key.
   One whose key column has `plain` storage is not.
-- **The publication is checked only at startup.** If it is changed while
-  slip-stream runs, and leaves out a table, some rows, or a kind of change, the
-  destination misses those changes without an error. Start over after that.
+- **The publication is checked only at startup.** If it leaves out a table, a
+  kind of change, or, with a row filter, some rows, the destination misses those
+  changes without an error. It does not matter whether slip-stream runs or is
+  stopped at that time. A start refuses a publication that is still wrong, and
+  notices nothing once it is put right. A column list can leave out a column that a
+  model reads: slip-stream then stops at the first change made with it. Start over
+  after any of these.
 
 ## Retiring a pipeline
 

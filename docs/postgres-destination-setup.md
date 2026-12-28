@@ -323,15 +323,14 @@ made by an earlier slip-stream. The error message says so. Then:
 1. Make your changes first, while readers still have the old copies. Edit the
    models. If they now read another table or column, do steps 2 to 5 of the
    source guide for it. The role and the publication are there already, so a new
-   table needs only the grants of step 2, and in step 5 this:
+   table needs only the grants of step 2, and in step 5 the statement below. If
+   the table has a generated column, read "Generated columns" in the source guide
+   before you run it: on Postgres 18 and later, it can make the application's own
+   updates and deletes fail.
 
    ```sql
    ALTER PUBLICATION slip_stream ADD TABLE public.items;
    ```
-
-   If the table has a generated column, read "Generated columns" in the source
-   guide before you run it. On Postgres 18 and later, it can make the
-   application's own updates and deletes fail.
 
 2. Stop slip-stream if it runs, and start it once with the old copies still
    there. It checks the models, the tables, the publication, the slot, and the

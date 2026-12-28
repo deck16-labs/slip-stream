@@ -55,10 +55,11 @@ pipeline must start over with a new slot and a new file. slip-stream detects
 both cases and refuses to continue, rather than skip changes.
 
 Known limit until slice 4.7: the publication is checked only at startup. If it
-is changed while slip-stream runs, so that it leaves out the table, a kind of
-change, or some rows, Postgres stops sending those changes and the destination
-misses them without an error. A restart refuses only a publication that is
-still wrong. The fix is to start over.
+is changed, while slip-stream runs or is stopped, so that it leaves out the
+table, a kind of change, or, with a row filter, some rows, Postgres does not send
+those changes and the destination misses them without an error. A column list that
+leaves out a column a model reads stops slip-stream at the next change instead. A
+restart refuses only a publication that is still wrong. The fix is to start over.
 
 Known limits from slice 1.3, the Postgres destination:
 
