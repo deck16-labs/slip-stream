@@ -557,6 +557,11 @@ fn a_kill_in_the_second_tables_fill_does_not_read_the_first_again() {
         let mut held = HeldReads::of(pipe.server, &format!("public.{}_b", pipe.name));
         let running = pipe.f.spawn();
         held.wait_for_the_fill(TIMEOUT);
+        // The end of the first table was the last flush. After a second, a read
+        // is followed by one, so the kill finds the second table's record.
+        thread::sleep(Duration::from_secs(1));
+        let mut held = held.release_one_read();
+        held.wait_for_the_fill(TIMEOUT);
         running.kill();
         held.release();
         wait_slot_inactive(pipe.server, &pipe.name);
@@ -581,6 +586,16 @@ fn a_kill_in_the_second_tables_fill_does_not_read_the_first_again() {
             "{to:?}: {stderr}"
         );
         assert!(!stderr.contains("table 1 of 2"), "{to:?}: {stderr}");
+        // recorded: the first table's 3000 rows and one read of 1024 of the
+        // second's, which leaves 3000 - 1024 to copy
+        assert!(
+            stderr.contains("info: resuming the fill after 4024 rows\n"),
+            "{to:?}: {stderr}"
+        );
+        assert!(
+            stderr.contains("info: copied 1976 rows in "),
+            "{to:?}: {stderr}"
+        );
     }
 }
 

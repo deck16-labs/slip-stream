@@ -75,7 +75,7 @@ enum Kill {
     /// restart then finds the slot inside the file, or past it if the run
     /// confirmed a position before its marker left the process's buffer.
     AfterMove,
-    /// This long after the start.
+    /// This long after the run has started to stream.
     After(Duration),
 }
 
@@ -353,7 +353,11 @@ fn kill_and_restart(
                     ended.moved_while_writing += 1;
                 }
             }
-            Kill::After(delay) => thread::sleep(*delay),
+            Kill::After(delay) => {
+                // starting takes longer than some of the delays
+                running.wait_stderr(|e| e.contains("info: resuming after "), TIMEOUT);
+                thread::sleep(*delay);
+            }
         }
         let out = if let Kill::StopDuringFill(_) = kill {
             let out = running.stop();
@@ -415,7 +419,7 @@ fn kill_and_restart(
     }
     // a run whose kills all came too late would have proved nothing
     assert!(
-        ended.first_fill > 0 && ended.second_fill > 0 && ended.catching_up + ended.current > 0,
+        ended.first_fill > 0 && ended.second_fill > 0 && ended.moved_while_writing > 0,
         "seed {seed}: {ended}"
     );
 
