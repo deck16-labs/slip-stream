@@ -472,6 +472,7 @@ async fn check_plan(
         &plan.tables,
         publication,
         &published,
+        &problems,
         slot,
         version_num,
     );
