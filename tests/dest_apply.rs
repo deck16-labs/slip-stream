@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1447,6 +1448,7 @@ async fn one_transaction_reaches_every_copy_at_once() {
     let schema = "apply_together";
     let mut dest = three_live(server, schema).await;
     let done = Arc::new(AtomicBool::new(false));
+    let (looked, first_look) = mpsc::channel();
     let watcher = {
         let done = done.clone();
         thread::spawn(move || {
@@ -1461,6 +1463,8 @@ async fn one_transaction_reaches_every_copy_at_once() {
                 let last = done.load(Ordering::SeqCst);
                 let row = client.query_one(&counts, &[]).unwrap();
                 seen.insert([0, 1, 2].map(|i| row.get::<_, i64>(i)));
+                // only the first is waited for
+                let _ = looked.send(());
                 if last {
                     return seen;
                 }
@@ -1482,6 +1486,8 @@ async fn one_transaction_reaches_every_copy_at_once() {
     }
     dest.commit(pos("0/3000"), SystemTime::now()).await.unwrap();
     assert_eq!(three_contents(server, schema, true), FILLED);
+    // so that the watcher has seen the copies as they were
+    blocking(|| first_look.recv().unwrap());
     dest.flush(true).await.unwrap();
     done.store(true, Ordering::SeqCst);
     let seen = blocking(|| watcher.join().unwrap());
