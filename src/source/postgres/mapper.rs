@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pgwire_replication::ReplicationEvent;
 
-use super::checks::{CatalogColumn, TableInfo, TableNow};
-use super::error::StreamError;
+use super::checks::{CatalogColumn, KeyNow, TableInfo, TableNow};
+use super::error::{NewKey, StreamError};
 use super::pgoutput::{self, Datum, Message, OldTuple, Relation};
 use crate::change::{BATCH_ROWS, ChangeBatchBuilder, Op, ValueKind, ValueRef};
 use crate::config::TableName;
@@ -141,10 +141,11 @@ impl ChangeMapper {
                 slot,
             });
         }
-        if let Some(column) = changed_key_column(info, now) {
-            return Err(StreamError::KeyChanged {
+        if let Some(now) = changed_key(info, now.key.as_ref()) {
+            return Err(StreamError::KeyReplaced {
                 table,
-                column,
+                before: info.key.clone(),
+                now,
                 slot,
             });
         }
@@ -333,24 +334,24 @@ impl ChangeMapper {
     }
 }
 
-/// The first column of a table's key that is not the one it was. It is the key's
-/// old column in that place, or the new one where the key only grew.
-fn changed_key_column(info: &TableInfo, now: &TableNow) -> Option<String> {
+/// What a table's key has become, unless it is the one it was.
+fn changed_key(info: &TableInfo, now: Option<&KeyNow>) -> Option<NewKey> {
+    let Some(now) = now else {
+        return Some(NewKey::Gone);
+    };
     let number = |name: &String| {
         let column = info.columns.iter().find(|column| column.name == *name);
         column.map(|column| column.number)
     };
-    let before: Vec<i16> = info.key.iter().filter_map(number).collect();
-    let mut places = 0..before.len().max(now.key.len());
-    let place = places.find(|&i| before.get(i) != now.key.get(i))?;
-    let grown = now.key.get(place).and_then(|number| {
-        let mut columns = now.columns.iter();
-        columns.find(|(_, id)| id.number == *number)
-    });
-    let known = info.key.get(place).or(grown.map(|(name, _)| name));
-    // The columns and the key are read one after the other, so a new column of
-    // the key can be missing from them.
-    known.or(info.key.first()).cloned()
+    if !info
+        .key
+        .iter()
+        .map(number)
+        .eq(now.numbers.iter().copied().map(Some))
+    {
+        return Some(NewKey::Columns(now.names.clone()));
+    }
+    now.deferrable.then_some(NewKey::Deferrable)
 }
 
 /// The followed table with relation id `oid`.
@@ -1429,19 +1430,29 @@ mod tests {
         assert_eq!(error.to_string(), r6("amount"));
     }
 
-    /// What the catalog has for `table` when nothing changed.
-    fn unchanged(table: &TableInfo) -> TableNow {
-        let number = |name: &String| {
+    /// The key of `table` when it has these columns.
+    fn key_of(table: &TableInfo, names: &[&str]) -> KeyNow {
+        let number = |name: &&str| {
             let mut columns = table.columns.iter();
             columns.find(|c| c.name == *name).unwrap().number
         };
+        KeyNow {
+            numbers: names.iter().map(number).collect(),
+            names: names.iter().map(|name| name.to_string()).collect(),
+            deferrable: false,
+        }
+    }
+
+    /// What the catalog has for `table` when nothing changed.
+    fn unchanged(table: &TableInfo) -> TableNow {
+        let key: Vec<&str> = table.key.iter().map(String::as_str).collect();
         TableNow {
             columns: table
                 .columns
                 .iter()
                 .map(|c| (c.name.clone(), c.id()))
                 .collect(),
-            key: table.key.iter().map(number).collect(),
+            key: Some(key_of(table, &key)),
         }
     }
 
@@ -1531,7 +1542,7 @@ mod tests {
             });
             let now = TableNow {
                 columns: columns.collect(),
-                key: vec![1],
+                key: Some(key_of(&table, &["id"])),
             };
             checked(&table, reading(&table, read), Some(&now))
         };
@@ -1572,32 +1583,38 @@ mod tests {
     /// nothing of the key with `FULL`, which flags them all, and never which
     /// order they have.
     #[test]
-    fn another_key_in_the_catalog_is_r4() {
+    fn another_key_in_the_catalog_is_r4_with_both_keys() {
         let table = table_with(&[("a", 23), ("b", 23), ("n", 23), ("m", 23)], &["a", "b"]);
         // the model reads the key and `n`
-        let check = |key: &[i16]| {
+        let check = |key: Option<KeyNow>| {
             let now = TableNow {
-                key: key.to_vec(),
+                key,
                 ..unchanged(&table)
             };
             checked(&table, reading(&table, &["a", "b", "n"]), Some(&now))
         };
-        assert_eq!(check(&[1, 2]), Ok(()));
-        for (key, column) in [
-            (&[3][..], "a"),
-            (&[1], "b"),
-            (&[1, 3], "b"),
-            (&[2, 1], "a"),
-            // it lost none of its columns: the one that came is named, whether
-            // a model reads it or not
-            (&[1, 2, 3], "n"),
-            (&[1, 2, 4], "m"),
-            // there is none any more
-            (&[], "a"),
-            // a column that came after the columns were read
-            (&[1, 2, 9], "a"),
+        let key = |names: &[&str]| key_of(&table, names);
+        let deferrable = |names: &[&str]| KeyNow {
+            deferrable: true,
+            ..key(names)
+        };
+        assert_eq!(check(Some(key(&["a", "b"]))), Ok(()));
+        for (now, says) in [
+            (Some(key(&["n"])), "(n)"),
+            (Some(key(&["a"])), "(a)"),
+            (Some(key(&["a", "n"])), "(a, n)"),
+            (Some(key(&["b", "a"])), "(b, a)"),
+            // whether a model reads the column that came or not
+            (Some(key(&["a", "b", "n"])), "(a, b, n)"),
+            (Some(key(&["a", "b", "m"])), "(a, b, m)"),
+            (None, "gone"),
+            (Some(deferrable(&["a", "b"])), "a deferrable primary key"),
+            (Some(deferrable(&["b"])), "(b)"),
         ] {
-            assert_eq!(check(key), Err(r4(column)), "{key:?}");
+            let error = format!(
+                "public.t: its key was (a, b) and is now {says}, and slot slot_a holds changes from before and after that. slip-stream cannot follow a change of a table's key.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination."
+            );
+            assert_eq!(check(now), Err(error));
         }
     }
 

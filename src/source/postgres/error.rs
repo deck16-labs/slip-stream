@@ -24,10 +24,19 @@ pub enum StreamError {
     },
     /// R3
     Decode { position: Position, detail: String },
-    /// R4
+    /// R4, as a Relation message shows it: a column of the key is not as it was,
+    /// or not in the replica identity any more.
     KeyChanged {
         table: TableName,
         column: String,
+        slot: String,
+    },
+    /// R4, as the catalog shows it: the table has another key.
+    KeyReplaced {
+        table: TableName,
+        /// The columns of the key it had at startup.
+        before: Vec<String>,
+        now: NewKey,
         slot: String,
     },
     /// R6: a column a model reads, in a change the slot holds, is not as it
@@ -105,6 +114,26 @@ pub enum StreamError {
     Check(CheckError),
 }
 
+/// What became of a table's key.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NewKey {
+    /// It has these columns now.
+    Columns(Vec<String>),
+    /// It has the same columns, and is a deferrable primary key.
+    Deferrable,
+    Gone,
+}
+
+impl fmt::Display for NewKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NewKey::Columns(columns) => write!(f, "({})", columns.join(", ")),
+            NewKey::Deferrable => f.write_str("a deferrable primary key"),
+            NewKey::Gone => f.write_str("gone"),
+        }
+    }
+}
+
 impl fmt::Display for StreamError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -130,6 +159,17 @@ impl fmt::Display for StreamError {
             } => write!(
                 f,
                 "{table}: key column {column} was dropped, renamed, given another type, or left out of the table's replica identity, and slot {slot} holds changes from before and after that. slip-stream cannot follow a change of a table's key.{}",
+                start_over_steps(slot)
+            ),
+            StreamError::KeyReplaced {
+                table,
+                before,
+                now,
+                slot,
+            } => write!(
+                f,
+                "{table}: its key was ({}) and is now {now}, and slot {slot} holds changes from before and after that. slip-stream cannot follow a change of a table's key.{}",
+                before.join(", "),
                 start_over_steps(slot)
             ),
             StreamError::ColumnChanged {
@@ -264,6 +304,15 @@ mod tests {
                     slot: "slot_a".into(),
                 },
                 "public.orders: key column id was dropped, renamed, given another type, or left out of the table's replica identity, and slot slot_a holds changes from before and after that. slip-stream cannot follow a change of a table's key.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.",
+            ),
+            (
+                StreamError::KeyReplaced {
+                    table: orders(),
+                    before: vec!["id".into(), "region".into()],
+                    now: NewKey::Columns(vec!["region".into(), "id".into()]),
+                    slot: "slot_a".into(),
+                },
+                "public.orders: its key was (id, region) and is now (region, id), and slot slot_a holds changes from before and after that. slip-stream cannot follow a change of a table's key.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.",
             ),
             (
                 StreamError::ColumnChanged {

@@ -1097,13 +1097,20 @@ async fn another_transactions_lock_does_not_hold_the_stream() {
     assert_eq!(show_rows(&batches[0]), ["insert 1"]);
 }
 
+/// R4 for table `public.{name}`, whose key was `keys`, such as `(a) and is now (b)`.
+fn r4(name: &str, keys: &str) -> String {
+    format!(
+        "public.{name}: its key was {keys}, and slot {name} holds changes from before and after that. slip-stream cannot follow a change of a table's key.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('{name}');\n    SELECT pg_create_logical_replication_slot('{name}', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination."
+    )
+}
+
 /// What the startup checks call the table's key has to stay that, whatever the
 /// index is called and however often it is made again. No row changes here, so
 /// the stream would say nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_key_changed_before_the_stream_starts_is_r4() {
     let server = blocking(PgServer::shared);
-    // what the table has at first, what is run then, and the column R4 names
+    // what the table has at first, what is run then, and what R4 says of its key
     let by_ref = "alter table {t} replica identity using index {t}_ref";
     let full = "alter table {t} replica identity full";
     let cases = [
@@ -1111,39 +1118,55 @@ async fn a_key_changed_before_the_stream_starts_is_r4() {
         (
             full,
             "drop constraint {t}_pkey, add primary key (a, b, c)",
-            Some("c"),
+            Some("(a, b) and is now (a, b, c)"),
         ),
         (
             full,
             "drop constraint {t}_pkey, add primary key (a)",
-            Some("b"),
+            Some("(a, b) and is now (a)"),
         ),
         (
             full,
             "drop constraint {t}_pkey, add primary key (a, c)",
-            Some("b"),
+            Some("(a, b) and is now (a, c)"),
         ),
         (
             full,
             "drop constraint {t}_pkey, add primary key (b, a)",
-            Some("a"),
+            Some("(a, b) and is now (b, a)"),
         ),
         (
             "",
             "drop constraint {t}_pkey, add primary key (b, a)",
-            Some("a"),
+            Some("(a, b) and is now (b, a)"),
         ),
         // none any more, or one that lets two rows share a key for a while
-        (full, "drop constraint {t}_pkey", Some("a")),
+        (
+            full,
+            "drop constraint {t}_pkey",
+            Some("(a, b) and is now gone"),
+        ),
         (
             full,
             "drop constraint {t}_pkey, add primary key (a, b) deferrable",
-            Some("a"),
+            Some("(a, b) and is now a deferrable primary key"),
         ),
-        ("", "replica identity nothing", Some("a")),
+        (
+            "",
+            "replica identity nothing",
+            Some("(a, b) and is now gone"),
+        ),
         // the replica identity's index is the key, not the primary key
-        ("", "replica identity using index {t}_ref", Some("a")),
-        (by_ref, "replica identity full", Some("c")),
+        (
+            "",
+            "replica identity using index {t}_ref",
+            Some("(a, b) and is now (c)"),
+        ),
+        (
+            by_ref,
+            "replica identity full",
+            Some("(c) and is now (a, b)"),
+        ),
         (by_ref, "drop constraint {t}_pkey", None),
         // the same key
         ("", "replica identity full", None),
@@ -1159,7 +1182,7 @@ async fn a_key_changed_before_the_stream_starts_is_r4() {
         "" => {}
         _ => sql(server, &text.replace("{t}", name)),
     };
-    for (i, (setup, alter, column)) in cases.into_iter().enumerate() {
+    for (i, (setup, alter, keys)) in cases.into_iter().enumerate() {
         let name = format!("src_key_{i}");
         change(
             &name,
@@ -1175,11 +1198,7 @@ async fn a_key_changed_before_the_stream_starts_is_r4() {
         let started = source.start(None).await;
         source.shutdown().await;
         let error = started.err().map(|error| error.to_string());
-        let expected = column.map(|column| {
-            format!(
-                "public.{name}: key column {column} was dropped, renamed, given another type, or left out of the table's replica identity, and slot {name} holds changes from before and after that. slip-stream cannot follow a change of a table's key.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('{name}');\n    SELECT pg_create_logical_replication_slot('{name}', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination."
-            )
-        });
+        let expected = keys.map(|keys| r4(&name, keys));
         assert_eq!(error, expected, "{setup:?}, then {alter:?}");
     }
 
@@ -1196,8 +1215,5 @@ async fn a_key_changed_before_the_stream_starts_is_r4() {
     change(name, "drop index {t}_ref");
     let error = source.start(None).await.unwrap_err();
     source.shutdown().await;
-    assert!(
-        matches!(&error, StreamError::KeyChanged { column, .. } if column == "c"),
-        "{error:?}"
-    );
+    assert_eq!(error.to_string(), r4(name, "(c) and is now gone"));
 }

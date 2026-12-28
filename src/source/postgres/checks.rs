@@ -678,7 +678,8 @@ pub async fn read_tables(
         let table = info.table.clone();
         match key_index(&identity, info.oid, &indexes) {
             Ok(index) => {
-                info.key = index.column_names(info)?;
+                let known = info.columns.iter().map(|c| (c.number, &c.name));
+                info.key = index.column_names(&info.table, known)?;
                 if !index.immediate {
                     // Postgres names a constraint and its index alike
                     tables.problems.push(CheckError::DeferrableKey {
@@ -713,14 +714,23 @@ pub async fn read_tables(
 pub struct TableNow {
     /// Its columns by name; none when the table was dropped.
     pub columns: Vec<(String, ColumnId)>,
-    /// The numbers of its key's columns, in key order; none when it has no key
-    /// that the startup checks would take.
-    pub key: Vec<i16>,
+    /// `None` when its replica identity is `NOTHING`, or the index that gave the
+    /// key is gone.
+    pub key: Option<KeyNow>,
 }
 
-/// The queries `tables_now` reads the answers to, in either order: both compare
-/// with what the startup checks read, and not with each other. There is at least
-/// one table.
+/// A table's key, as the catalog has it now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyNow {
+    /// Its columns' numbers, in key order.
+    pub numbers: Vec<i16>,
+    /// Their names.
+    pub names: Vec<String>,
+    /// Whether it is a deferrable primary key, which the startup checks refuse.
+    pub deferrable: bool,
+}
+
+/// The queries `tables_now` reads the answers to. There is at least one table.
 pub fn tables_now_sql(tables: &[TableInfo]) -> [String; 2] {
     let oids = oids(tables);
     let names: Vec<String> = tables
@@ -745,7 +755,8 @@ pub fn tables_now_sql(tables: &[TableInfo]) -> [String; 2] {
 
 /// What became of `tables` since `read_tables` read them, in their order, from
 /// the answers to `tables_now_sql`. `None` is for a table that no longer has its
-/// name, or whose name another one has.
+/// name, or whose name another one has. It fails when a key has a column that
+/// came between the two queries. Asking again then answers.
 pub fn tables_now(
     tables: &[TableInfo],
     [columns, indexes]: &[Vec<QueryRow>; 2],
@@ -776,11 +787,20 @@ pub fn tables_now(
                 own_columns.push((name.to_string(), id));
             }
         }
-        let index = key_index(identity, info.oid, &indexes).ok();
-        let index = index.filter(|index| index.immediate);
+        let key = match key_index(identity, info.oid, &indexes) {
+            Ok(index) => {
+                let known = own_columns.iter().map(|(name, id)| (id.number, name));
+                Some(KeyNow {
+                    numbers: index.columns.clone(),
+                    names: index.column_names(&info.table, known)?,
+                    deferrable: !index.immediate,
+                })
+            }
+            Err(_) => None,
+        };
         Ok(Some(TableNow {
             columns: own_columns,
-            key: index.map(|index| index.columns.clone()).unwrap_or_default(),
+            key,
         }))
     };
     tables.iter().map(now).collect()
@@ -960,19 +980,22 @@ struct KeyIndex {
 }
 
 impl KeyIndex {
-    /// Its columns' names, from those of its table.
-    fn column_names(&self, info: &TableInfo) -> Result<Vec<String>, CheckError> {
+    /// Its columns' names, from `known`, the numbers and names of `table`'s.
+    fn column_names<'c>(
+        &self,
+        table: &TableName,
+        known: impl Iterator<Item = (i16, &'c String)> + Clone,
+    ) -> Result<Vec<String>, CheckError> {
         let name = |number: &i16| {
-            let mut known = info.columns.iter();
-            let column = known.find(|column| column.number == *number);
-            let column = column.ok_or_else(|| CheckError::Query {
+            let column = known.clone().find(|(known, _)| known == number);
+            let (_, name) = column.ok_or_else(|| CheckError::Query {
                 purpose: TABLES,
                 reason: format!(
-                    "index {} names column number {number}, which {} does not have",
-                    self.name, info.table
+                    "index {} names column number {number}, which {table} does not have",
+                    self.name
                 ),
             })?;
-            Ok(column.name.clone())
+            Ok(name.clone())
         };
         self.columns.iter().map(name).collect()
     }

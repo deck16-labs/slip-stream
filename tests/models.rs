@@ -1176,11 +1176,11 @@ fn an_unread_column_replaced_while_running_does_nothing() {
     }
 }
 
-/// R4 for key column `column` of the pipeline's table.
-fn r4(pipe: &Pipe, column: &str) -> String {
+/// R4 for the pipeline's table, whose key was `(id)` and is now `now`.
+fn r4(pipe: &Pipe, now: &str) -> String {
     let name = &pipe.name;
     format!(
-        "error: public.{name}: key column {column} was dropped, renamed, given another type, or left out of the table's replica identity, and slot {name} holds changes from before and after that. slip-stream cannot follow a change of a table's key.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('{name}');\n    SELECT pg_create_logical_replication_slot('{name}', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.\n"
+        "error: public.{name}: its key was (id) and is now {now}, and slot {name} holds changes from before and after that. slip-stream cannot follow a change of a table's key.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('{name}');\n    SELECT pg_create_logical_replication_slot('{name}', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.\n"
     )
 }
 
@@ -1211,7 +1211,11 @@ fn another_primary_key_while_running_is_r4() {
                 "alter table {t} drop constraint {t}_pkey, add primary key (id, region);
                  insert into {t} values (2, 2, 21)",
             );
-            assert_eq!(pipe.error(running), r4(&pipe, "region"), "{to:?} {name}");
+            assert_eq!(
+                pipe.error(running),
+                r4(&pipe, "(id, region)"),
+                "{to:?} {name}"
+            );
             let after = pipe.rows("m", "id, region, n");
             assert_eq!(after, before, "{to:?} {name}");
 
@@ -1337,7 +1341,7 @@ fn what_is_replaced_during_the_fill_stops_it_before_the_copies_go_live() {
         (
             "mdl_fill_key",
             "alter table {t} drop constraint {t}_pkey, add primary key (id, a)",
-            |pipe| r4(pipe, "a"),
+            |pipe| r4(pipe, "(id, a)"),
             "its key was (id) and is now (id, a)",
         ),
         (
