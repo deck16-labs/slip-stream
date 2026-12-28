@@ -1,0 +1,910 @@
+//! Models end to end: runs of the binary with several models over several
+//! tables, into a change file and into a Postgres destination. Each test has its
+//! own tables, publications, slots, and schemas on the shared server.
+
+mod support;
+
+use std::process::Output;
+use std::time::Duration;
+
+use serde_json::Value;
+use support::copy::{Rows, copy_rows, hidden, model_status, source_rows, wait_phase, wait_rows};
+use support::pg::PgServer;
+use support::stream::{
+    HeldReads, Running, Slot, StreamFixture, complete_lines, replay, wait_for, wait_slot_inactive,
+};
+use support::*;
+
+/// The most any wait takes; a passing test is done long before.
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+fn sql(server: &PgServer, text: &str) {
+    server.admin().batch_execute(text).unwrap();
+}
+
+/// Where a pipeline writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum To {
+    File,
+    Postgres,
+}
+
+const BOTH: [To; 2] = [To::File, To::Postgres];
+
+/// A pipeline over tables of its own.
+struct Pipe {
+    server: &'static PgServer,
+    to: To,
+    /// Its publication's and slot's name, and its schema's in `slip_dest`. In
+    /// the SQL a test gives, `{t}` stands for it, so that a test can run once for
+    /// each destination.
+    name: String,
+    f: StreamFixture,
+    _slot: Slot,
+}
+
+impl Pipe {
+    /// Runs `setup`, then publishes `tables` and makes the slot.
+    fn new(to: To, name: &str, setup: &str, tables: &str, models: &[(&str, &str)]) -> Pipe {
+        let server = PgServer::shared();
+        let name = match to {
+            To::File => format!("{name}_f"),
+            To::Postgres => format!("{name}_p"),
+        };
+        let fill_in = |text: &str| text.replace("{t}", &name);
+        sql(server, &fill_in(setup));
+        sql(
+            server,
+            &fill_in(&format!("create publication {{t}} for table {tables}")),
+        );
+        let slot = Slot::logical(server, &name);
+        let mut f = match to {
+            To::File => StreamFixture::new(server, &name, &name, &name),
+            To::Postgres => StreamFixture::postgres(server, &name, &name, &name, &name),
+        };
+        let models: Vec<(&str, String)> = models.iter().map(|(m, s)| (*m, fill_in(s))).collect();
+        let models: Vec<(&str, &str)> = models.iter().map(|(m, s)| (*m, s.as_str())).collect();
+        f.with_models(&models);
+        Pipe {
+            server,
+            to,
+            name,
+            f,
+            _slot: slot,
+        }
+    }
+
+    /// Replaces the model files.
+    fn with_models(&mut self, models: &[(&str, &str)]) {
+        let models: Vec<(&str, String)> = models
+            .iter()
+            .map(|(model, sql)| (*model, sql.replace("{t}", &self.name)))
+            .collect();
+        let models: Vec<(&str, &str)> = models.iter().map(|(m, s)| (*m, s.as_str())).collect();
+        self.f.with_models(&models);
+    }
+
+    /// Runs `text` on the source, as one transaction.
+    fn sql(&self, text: &str) {
+        sql(self.server, &text.replace("{t}", &self.name));
+    }
+
+    /// Starts slip-stream and waits until the stream has taken over.
+    fn live(&self) -> Running {
+        let running = self.f.spawn();
+        self.wait_live();
+        running
+    }
+
+    fn wait_live(&self) {
+        match self.to {
+            To::File => {
+                let filled = |lines: &[Value]| lines.iter().any(|line| line["fill"] == "done");
+                wait_for(&self.f, filled, TIMEOUT);
+            }
+            To::Postgres => {
+                wait_phase(self.server, &self.name, "current", TIMEOUT);
+            }
+        }
+    }
+
+    /// What the destination holds of `model`, whose columns are `columns`, by
+    /// the first one, which must be its key.
+    fn rows(&self, model: &str, columns: &str) -> Rows {
+        match self.to {
+            To::File => replay(&self.f.changes_path(), model).0,
+            To::Postgres => {
+                let copy = format!("{}.{model}", self.name);
+                copy_rows(self.server, "slip_dest", &copy, columns)
+            }
+        }
+    }
+
+    /// What `query` gives on the source.
+    fn source(&self, query: &str, columns: &str) -> Rows {
+        let query = query.replace("{t}", &self.name);
+        source_rows(self.server, &format!("({query}) q"), columns)
+    }
+
+    /// Waits until the destination holds of `model` what `query` gives on the
+    /// source.
+    fn wait_equal(&self, model: &str, query: &str, columns: &str) -> Rows {
+        let expected = self.source(query, columns);
+        wait_rows(|| self.rows(model, columns), &expected, TIMEOUT)
+    }
+
+    /// Stops a run that is meant to be going on still.
+    fn stop(&self, running: Running) -> String {
+        let out = running.stop();
+        assert_no_secrets(&out);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+        assert!(!stderr.contains("error:"), "{stderr}");
+        wait_slot_inactive(self.server, &self.name);
+        stderr
+    }
+
+    /// Waits for a run to end with an error, and gives that, from `error: ` on.
+    fn error(&self, running: Running) -> String {
+        let error = error_of(&running.wait(TIMEOUT));
+        wait_slot_inactive(self.server, &self.name);
+        error
+    }
+
+    /// How a message ends that says to start over, for a copy of `models`: from
+    /// the sentence that says so.
+    fn start_over(&self, models: &[&str]) -> String {
+        let Pipe { name, to, .. } = self;
+        if *to == To::File {
+            return format!(
+                "Start over with a new slot and a new change file: recreate slot {name} on the source, then move {} aside.\n",
+                self.f.changes_path().display()
+            );
+        }
+        let copies = models
+            .iter()
+            .map(|model| format!("{name}.{model}, {}, ", hidden(name, model)));
+        format!(
+            "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS {}{name}._slip_stream_progress, {name}._slip_stream_tables, {name}._slip_stream_models, {name}._slip_stream_confirmed;\n  and on the source:\n    SELECT pg_drop_replication_slot('{name}');\n    SELECT pg_create_logical_replication_slot('{name}', 'pgoutput');\n",
+            copies.collect::<String>()
+        )
+    }
+}
+
+/// Asserts exit code 1 and no secrets; returns stderr from `error: ` on.
+fn error_of(out: &Output) -> String {
+    assert_no_secrets(out);
+    let stderr = String::from_utf8(out.stderr.clone()).unwrap();
+    assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
+    let at = stderr.find("error: ").unwrap_or_else(|| panic!("{stderr}"));
+    stderr[at..].to_string()
+}
+
+/// The change file's lines after the fill's, one list for each commit marker.
+fn transactions(f: &StreamFixture) -> Vec<Vec<String>> {
+    let lines = complete_lines(&f.changes_path());
+    let done = lines
+        .iter()
+        .position(|l| l.starts_with(r#"{"fill":"done""#));
+    let mut found = Vec::new();
+    let mut open = Vec::new();
+    for line in &lines[done.expect("the fill is done") + 1..] {
+        if line.starts_with(r#"{"commit":"#) {
+            found.push(std::mem::take(&mut open));
+        } else if !line.starts_with(r#"{"progress":"#) {
+            open.push(line.clone());
+        }
+    }
+    found
+}
+
+#[test]
+fn rows_move_into_and_out_of_a_filter() {
+    let pipe = Pipe::new(
+        To::File,
+        "mdl_filter",
+        "create table {t} (id bigint primary key, n int)",
+        "{t}",
+        &[("kept", "select id, n * 2 as doubled from {t} where n > 0")],
+    );
+    let running = pipe.live();
+    for change in [
+        "insert into {t} values (1, -5)",
+        "update {t} set n = 5 where id = 1",
+        "update {t} set n = -1 where id = 1",
+        "update {t} set n = -2 where id = 1",
+        "insert into {t} values (2, 3)",
+        "update {t} set id = 3 where id = 2",
+        "delete from {t} where id = 3",
+    ] {
+        pipe.sql(change);
+    }
+    let commits = |lines: &[Value]| lines.iter().filter(|l| l.get("commit").is_some()).count();
+    wait_for(&pipe.f, |lines| commits(lines) == 7, TIMEOUT);
+    pipe.stop(running);
+
+    let upsert = |id: i64, doubled: i64| {
+        format!(
+            r#"{{"model":"kept","op":"upsert","key":{{"id":{id}}},"row":{{"id":{id},"doubled":{doubled}}}}}"#
+        )
+    };
+    let delete = |id: i64| format!(r#"{{"model":"kept","op":"delete","key":{{"id":{id}}}}}"#);
+    assert_eq!(
+        transactions(&pipe.f),
+        [
+            vec![],
+            vec![upsert(1, 10)],
+            vec![delete(1)],
+            vec![delete(1)],
+            vec![upsert(2, 6)],
+            vec![delete(2), upsert(3, 6)],
+            vec![delete(3)],
+        ]
+    );
+}
+
+#[test]
+fn several_models_over_two_tables_reach_postgres() {
+    // each with its columns, the key first
+    const MODELS: [(&str, &str, &str); 5] = [
+        ("whole", "select * from {t}", "id, n, flag, note"),
+        (
+            "kept",
+            "select id, note from {t} where flag and n > 0",
+            "id, note",
+        ),
+        (
+            "shaped",
+            "select n * 2 as doubled, id as order_id, coalesce(n, 0) % 7 as bucket, \
+             case when flag then note else 'none' end as label from {t}_b",
+            "order_id, doubled, bucket, label",
+        ),
+        (
+            "dbt",
+            "with source as (select * from \"slip\".\"public\".\"{t}_b\"), \
+             renamed as (select id as key, note, flag from source where n is not null) \
+             select * from renamed where note is distinct from 'x'",
+            "key, note, flag",
+        ),
+        ("nobody", "select id from {t}_b where false", "id"),
+    ];
+    let models = MODELS.map(|(name, sql, _)| (name, sql));
+    let pipe = Pipe::new(
+        To::Postgres,
+        "mdl_several",
+        "create table {t} (id bigint primary key, n int, flag boolean, note text);
+         create table {t}_b (id bigint primary key, n int, flag boolean, note text);
+         alter table {t} replica identity full;
+         alter table {t}_b replica identity full;
+         insert into {t} select g, g % 5 - 2, g % 3 = 0, 'a' || g from generate_series(1, 1500) g;
+         insert into {t}_b select g, nullif(g % 9, 0), g % 2 = 0, nullif('x', repeat('x', g % 3))
+           from generate_series(1, 20) g",
+        "{t}, {t}_b",
+        &models,
+    );
+    let equal = || {
+        for (model, query, columns) in MODELS {
+            pipe.wait_equal(model, query, columns);
+        }
+    };
+    let running = pipe.live();
+    equal();
+    let live = |model: &str, rows| (model.to_string(), "current".to_string(), rows);
+    assert_eq!(
+        model_status(pipe.server, &pipe.name),
+        [
+            live("dbt", 20),
+            live("kept", 1500),
+            live("nobody", 20),
+            live("shaped", 20),
+            live("whole", 1500)
+        ]
+    );
+    for change in [
+        "update {t} set n = -n, flag = not flag where id < 40",
+        "insert into {t}_b values (100, 5, true, 'x'), (101, null, null, null)",
+        // both tables in one transaction, with keys that change
+        "update {t} set id = id + 5000 where id < 10; update {t}_b set note = 'y' where note = 'x';
+         delete from {t} where id between 100 and 200; update {t}_b set id = -id where id > 15",
+        // one table is emptied while the other has changes pending
+        "insert into {t} values (9000, 1, true, 'before'); insert into {t}_b values (9000, 1, true, 'gone');
+         truncate {t}_b; insert into {t} values (9001, 1, true, 'after'); insert into {t}_b values (9001, 2, true, 'z')",
+    ] {
+        pipe.sql(change);
+        equal();
+    }
+    let stderr = pipe.stop(running);
+    assert!(
+        stderr.contains(
+            "\ninfo: source checks passed for public.mdl_several_p, public.mdl_several_p_b, publication mdl_several_p, slot mdl_several_p\n"
+        ),
+        "{stderr}"
+    );
+
+    // the recorded source names no table
+    let recorded = copy_rows(
+        pipe.server,
+        "slip_dest",
+        "mdl_several_p._slip_stream_progress, jsonb_object_keys(source) name",
+        "name",
+    );
+    let names: Vec<&String> = recorded.keys().collect();
+    assert_eq!(names, ["database", "slot", "system_id"]);
+}
+
+/// The change file has one stream of lines, so a truncate there must not reach
+/// another model's rows either.
+#[test]
+fn a_truncate_empties_the_models_of_its_table_only() {
+    for to in BOTH {
+        let pipe = Pipe::new(
+            to,
+            "mdl_truncate",
+            "create table {t} (id bigint primary key);
+             create table {t}_b (id bigint primary key);
+             insert into {t} values (1); insert into {t}_b values (1)",
+            "{t}, {t}_b",
+            &[
+                ("a", "select id from {t}"),
+                ("b", "select id from {t}_b"),
+                ("b_too", "select id from {t}_b"),
+            ],
+        );
+        let running = pipe.live();
+        pipe.sql(
+            "insert into {t} values (2); insert into {t}_b values (2); truncate {t}_b;
+             insert into {t} values (3); insert into {t}_b values (3)",
+        );
+        assert_eq!(pipe.wait_equal("a", "select id from {t}", "id").len(), 3);
+        for model in ["b", "b_too"] {
+            let rows = pipe.wait_equal(model, "select id from {t}_b", "id");
+            assert_eq!(rows.len(), 1, "{to:?} {model}");
+        }
+        pipe.stop(running);
+    }
+}
+
+#[test]
+fn tables_of_one_name_in_two_schemas_stay_apart() {
+    for to in BOTH {
+        let pipe = Pipe::new(
+            to,
+            "mdl_o",
+            // the same ids, with other values, and the columns the other way round
+            "create schema {t}2;
+             create table {t} (id bigint primary key, n int);
+             create table {t}2.{t} (n int, id bigint primary key);
+             insert into {t} values (1, 10), (2, 20);
+             insert into {t}2.{t} values (-1, 1), (-3, 3)",
+            "{t}, {t}2.{t}",
+            &[
+                ("here", "select id, n from {t}"),
+                ("there", "select id, n from {t}2.{t}"),
+            ],
+        );
+        let equal = |rows: [usize; 2]| {
+            let here = pipe.wait_equal("here", "select id, n from {t}", "id, n");
+            let there = pipe.wait_equal("there", "select id, n from {t}2.{t}", "id, n");
+            assert_eq!([here.len(), there.len()], rows, "{to:?}");
+        };
+        let running = pipe.live();
+        equal([2, 2]);
+        pipe.sql(
+            "insert into {t} values (3, 30), (4, 40); insert into {t}2.{t} values (-4, 4);
+             update {t} set n = 11 where id = 1; delete from {t}2.{t} where id = 1",
+        );
+        equal([4, 2]);
+        pipe.sql("truncate {t}2.{t}");
+        equal([4, 0]);
+        pipe.stop(running);
+    }
+}
+
+#[test]
+fn a_filter_that_keeps_nothing_still_fills_resumes_and_goes_live() {
+    let pipe = Pipe::new(
+        To::Postgres,
+        "mdl_nothing",
+        "create table {t} (id bigint primary key, n int);
+         insert into {t} select g, g from generate_series(1, 5000) g",
+        "{t}",
+        &[("nothing", "select id from {t} where n < 0")],
+    );
+    let status = || model_status(pipe.server, &pipe.name);
+    let table = format!("public.{}", pipe.name);
+    let held = HeldReads::of(pipe.server, &table);
+    let running = pipe.f.spawn();
+    held.wait_for_the_fill(TIMEOUT);
+    let held = held.release_one_read();
+    held.wait_for_the_fill(TIMEOUT);
+    let stderr = pipe.stop(running);
+    assert!(
+        stderr.ends_with(
+            "\ninfo: stopped during the fill after 1024 rows; the next start resumes it\n"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(status(), [("nothing".into(), "filling".into(), 1024)]);
+    held.release();
+
+    let running = pipe.live();
+    assert_eq!(status(), [("nothing".into(), "current".into(), 5000)]);
+    assert!(pipe.rows("nothing", "id").is_empty());
+    // and the first row it keeps arrives
+    pipe.sql("update {t} set n = -1 where id = 7");
+    let rows = pipe.wait_equal("nothing", "select id from {t} where n < 0", "id");
+    assert_eq!(rows.len(), 1);
+    let stderr = pipe.stop(running);
+    assert!(
+        stderr.contains("\ninfo: resuming the fill after 1024 rows\n"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_generated_column_nothing_publishes_is_refused() {
+    let mut pipe = Pipe::new(
+        To::File,
+        "mdl_generated",
+        "create table {t} (id bigint primary key, n int,
+           twice int generated always as (n * 2) stored);
+         insert into {t} (id, n) values (1, 5)",
+        "{t}",
+        &[
+            ("by_name", "select id,\n  twice + 1 as more\nfrom {t}"),
+            ("by_star", "select id, n from {t} where\ntwice > 0"),
+            ("star", "select\n*\nfrom {t}"),
+        ],
+    );
+    let version = pipe.server.version_num;
+    let models = pipe.f.path("models").display().to_string();
+    let mut why = "`twice` is a generated column that publication mdl_generated_f does not publish; leave it out"
+        .to_string();
+    let mut leave_out = why.clone();
+    if version >= 180000 {
+        why += ", or publish it: ALTER PUBLICATION mdl_generated_f SET (publish_generated_columns = stored)";
+    }
+    assert_eq!(
+        error_of(&pipe.f.run_binary(TIMEOUT)),
+        format!(
+            "error: 3 models have problems\n  {models}/by_name.sql line 2: {why}\n  {models}/by_star.sql line 2: {why}\n  {models}/star.sql line 2: {why}\n"
+        )
+    );
+
+    // it is in the CTE's `*`, and nothing takes it from there
+    let unused = "with s as (select * from {t}) select id, n from s where n > 0";
+    pipe.with_models(&[("unused", unused)]);
+    let running = pipe.live();
+    pipe.sql("insert into {t} (id, n) values (2, 6), (3, -6)");
+    assert_eq!(pipe.wait_equal("unused", unused, "id, n").len(), 2);
+    pipe.stop(running);
+
+    // The step publishes it, on servers that can.
+    if version >= 180000 {
+        pipe.sql("alter publication {t} set (publish_generated_columns = stored)");
+        pipe.sql("alter table {t} add never int generated always as (n * 3) virtual");
+        pipe.with_models(&[("all_of_it", "select * from {t}")]);
+        leave_out = leave_out.replace("twice", "never");
+        assert_eq!(
+            error_of(&pipe.f.run_binary(TIMEOUT)),
+            format!("error: 1 model has problems\n  {models}/all_of_it.sql line 1: {leave_out}\n")
+        );
+    }
+}
+
+/// From Postgres 18 a publication can publish stored generated columns, and a
+/// model then computes with one like any other.
+#[test]
+fn a_published_generated_column_is_followed() {
+    let pipe_setup = "create table {t} (id bigint primary key, n int,
+           twice int generated always as (n * 2) stored);
+         insert into {t} (id, n) values (1, 5), (2, -5)";
+    if PgServer::shared().version_num < 180000 {
+        return;
+    }
+    let query = "select id, twice + 1 as more from {t} where twice > 0";
+    let pipe = Pipe::new(
+        To::Postgres,
+        "mdl_published",
+        pipe_setup,
+        "{t} with (publish_generated_columns = stored)",
+        &[("m", query)],
+    );
+    let running = pipe.live();
+    assert_eq!(pipe.wait_equal("m", query, "id, more").len(), 1);
+    pipe.sql("update {t} set n = -n; insert into {t} (id, n) values (3, 1)");
+    assert_eq!(pipe.wait_equal("m", query, "id, more").len(), 2);
+    pipe.stop(running);
+}
+
+#[test]
+fn a_restart_with_other_models_is_refused_and_names_them() {
+    for to in BOTH {
+        let made = [
+            ("edited", "select id, n from {t} where n > 0"),
+            ("gone", "select id from {t}"),
+            ("same", "select id, n + 1 as more from {t}"),
+        ];
+        let mut pipe = Pipe::new(
+            to,
+            "mdl_restart",
+            "create table {t} (id bigint primary key, n int); insert into {t} values (1, 5)",
+            "{t}",
+            &made,
+        );
+        let running = pipe.live();
+        pipe.stop(running);
+
+        pipe.with_models(&[
+            ("edited", "select id, n from {t} where n >= 0"),
+            ("new", "select id from {t}"),
+            ("same", "select id, n + 1 as more from {t}"),
+        ]);
+        let of = match to {
+            To::File => pipe.f.changes_path().display().to_string(),
+            To::Postgres => format!("the copies in schema {} were", pipe.name),
+        };
+        let of = match to {
+            To::File => format!("{of} was"),
+            To::Postgres => of,
+        };
+        assert_eq!(
+            pipe.error(pipe.f.spawn()),
+            format!(
+                "error: the models are not the ones {of} made from:\n  edited: edited\n  added: new\n  removed: gone\n  Put the model files back as they were, or start over.{}{}",
+                if to == To::File { " " } else { "" },
+                pipe.start_over(&["edited", "gone", "same"])
+            ),
+            "{to:?}"
+        );
+
+        // the same models, written another way
+        pipe.with_models(&[
+            (
+                "edited",
+                "-- what is in stock\nSELECT ID,\n  N\nFROM {t} /* all of it */\nWHERE N > 0;\n",
+            ),
+            ("gone", "select id from public.{t}"),
+            ("same", "select {t}.id, (n + 1) AS more from {t}"),
+        ]);
+        let running = pipe.f.spawn();
+        pipe.sql("insert into {t} values (2, 6), (3, -6)");
+        for ((model, query), columns) in made.into_iter().zip(["id, n", "id", "id, more"]) {
+            pipe.wait_equal(model, query, columns);
+        }
+        let stderr = pipe.stop(running);
+        assert!(stderr.contains("\ninfo: resuming after "), "{stderr}");
+    }
+}
+
+/// The copy has no trace of a column its model only filters by, so what it holds
+/// looks as it did.
+#[test]
+fn a_filter_column_retyped_while_stopped_is_refused() {
+    for to in BOTH {
+        let pipe = Pipe::new(
+            to,
+            "mdl_retyped",
+            "create table {t} (id bigint primary key, n int); insert into {t} values (1, 5), (2, -5)",
+            "{t}",
+            &[("kept", "select id from {t} where n > 0")],
+        );
+        let running = pipe.live();
+        pipe.stop(running);
+        pipe.sql("alter table {t} alter column n type bigint using -n");
+        let holds = match to {
+            To::File => format!("{} ", pipe.f.changes_path().display()),
+            To::Postgres => "The copies ".to_string(),
+        };
+        let space = if to == To::File { " " } else { "" };
+        assert_eq!(
+            pipe.error(pipe.f.spawn()),
+            format!(
+                "error: public.{} changed on the source since the copies were made: column `n` was integer and is now bigint. {holds}may hold rows that no longer match.{space}{}",
+                pipe.name,
+                pipe.start_over(&["kept"])
+            ),
+            "{to:?}"
+        );
+    }
+}
+
+#[test]
+fn a_guarded_division_keeps_running() {
+    for to in BOTH {
+        let models = [
+            ("filter", "select id, 10 / n as x from {t} where n <> 0"),
+            ("after", "select id from {t} where 10 / n > 1 and n <> 0"),
+            ("inside", "select id, 10 / nullif(n, 0) as x from {t}"),
+        ];
+        let pipe = Pipe::new(
+            to,
+            "mdl_guarded",
+            "create table {t} (id bigint primary key, n int);
+             insert into {t} values (1, 5), (2, 0), (3, null)",
+            "{t}",
+            &models,
+        );
+        let running = pipe.live();
+        pipe.sql("insert into {t} values (77123, 0), (4, 3); update {t} set n = 0 where id = 1");
+        pipe.sql("update {t} set n = 2 where id = 2");
+        for ((model, query), columns) in models.into_iter().zip(["id, x", "id", "id, x"]) {
+            // slip-stream's reading of the second one, which Postgres plans
+            // its own way
+            let query = query.replace("10 / n > 1 and n <> 0", "10 / nullif(n, 0) > 1");
+            pipe.wait_equal(model, &query, columns);
+        }
+        pipe.stop(running);
+    }
+}
+
+#[test]
+fn an_unguarded_one_stops_without_the_value() {
+    for to in BOTH {
+        let pipe = Pipe::new(
+            to,
+            "mdl_unguarded",
+            "create table {t} (id bigint primary key, n int); insert into {t} values (1, 5)",
+            "{t}",
+            &[
+                ("fine", "select id, n from {t}"),
+                ("tenths", "select id, 10 / n as x from {t}"),
+            ],
+        );
+        let running = pipe.live();
+        pipe.sql("insert into {t} values (2, 2)");
+        let before = pipe.wait_equal("tenths", "select id, 10 / n as x from {t}", "id, x");
+        let fine = pipe.wait_equal("fine", "select * from {t}", "id, n");
+        // more than a batch before the row, so that some of it goes to the
+        // destination before the commit
+        pipe.sql(
+            "insert into {t} select g, 1 from generate_series(10, 2000) g;
+             insert into {t} values (77123, 0); insert into {t} values (3, 1)",
+        );
+        let stderr = pipe.error(running);
+        let end = stderr
+            .split_once("in the transaction that ends at ")
+            .and_then(|(_, rest)| rest.split_once(". "))
+            .unwrap_or_else(|| panic!("{stderr}"))
+            .0;
+        let start_over = pipe.start_over(&["fine", "tenths"]);
+        let then = match to {
+            To::File => start_over.replacen("Start over", " Then start over", 1),
+            To::Postgres => format!(" Then start over.{start_over}"),
+        };
+        let expected = format!(
+            "error: model tenths cannot compute `x` for a row of public.{}: division by zero, in the transaction that ends at {end}. A restart meets the same row again. Make the model guard against it, for example with a / nullif(b, 0), or fix the row on the source.{then}",
+            pipe.name
+        );
+        assert_eq!(stderr, expected, "{to:?}");
+        assert!(!stderr.contains("77123"), "{stderr}");
+
+        // a second start stops the same way, and nothing of the transaction is
+        // there after either
+        let holds = || {
+            assert_eq!(pipe.rows("tenths", "id, x"), before, "{to:?}");
+            assert_eq!(pipe.rows("fine", "id, n"), fine, "{to:?}");
+        };
+        holds();
+        assert_eq!(pipe.error(pipe.f.spawn()), expected, "{to:?}");
+        holds();
+    }
+}
+
+/// Nobody could read the version with 0 on the source.
+#[test]
+fn a_row_fixed_in_its_transaction_keeps_running() {
+    let query = "select id, 10 / n as x from {t}";
+    let pipe = Pipe::new(
+        To::File,
+        "mdl_fixed",
+        "create table {t} (id bigint primary key, n int)",
+        "{t}",
+        &[("tenths", query)],
+    );
+    let running = pipe.live();
+    pipe.sql("insert into {t} values (1, 0); update {t} set n = 5 where id = 1");
+    let rows = pipe.wait_equal("tenths", query, "id, x");
+    assert_eq!(rows["1"], [Some("1".to_string()), Some("2".to_string())]);
+    pipe.stop(running);
+    assert_eq!(
+        transactions(&pipe.f),
+        [[r#"{"model":"tenths","op":"upsert","key":{"id":1},"row":{"id":1,"x":2}}"#]]
+    );
+}
+
+/// The old row of `REPLICA IDENTITY FULL` has every column, and the plan reads
+/// only some, with one it does not read between them.
+#[test]
+fn a_full_old_row_fills_in_large_values_for_a_narrower_model() {
+    let query = "select id, note, n from {t}";
+    for to in BOTH {
+        let pipe = Pipe::new(
+            to,
+            "mdl_narrow",
+            "create table {t} (id bigint primary key, unread text, note text, other text, n int);
+             alter table {t} replica identity full;
+             alter table {t} alter unread set storage external, alter note set storage external;
+             insert into {t} values (1, repeat('u', 5000), repeat('n', 5000), 'o', 1)",
+            "{t}",
+            &[("m", query)],
+        );
+        let running = pipe.live();
+        for change in [
+            // both large values are left out of the new row
+            "update {t} set n = 2",
+            // only the unread one
+            "update {t} set note = repeat('m', 5000)",
+            // with a new key
+            "update {t} set id = 2, n = 3",
+            "update {t} set unread = 'short', other = null",
+        ] {
+            pipe.sql(change);
+            assert_eq!(pipe.wait_equal("m", query, "id, note, n").len(), 1);
+        }
+        pipe.stop(running);
+    }
+}
+
+#[test]
+fn keys_from_an_index_and_of_several_columns_are_followed_as_they_change() {
+    let pipe = Pipe::new(
+        To::Postgres,
+        "mdl_keys",
+        // the index's column is not the table's primary key, and the pair's
+        // order is not the table's
+        "create table {t} (id int primary key, n int, ref int not null);
+         create unique index {t}_ref on {t} (ref);
+         alter table {t} replica identity using index {t}_ref;
+         create table {t}_b (n int, code int, region int, primary key (region, code));
+         insert into {t} values (1, 10, 101), (2, 20, 102), (3, 30, 103);
+         insert into {t}_b values (1, 1, 1), (2, 2, 1), (3, 1, 2), (4, 11, 1), (5, 1, 11)",
+        "{t}, {t}_b",
+        &[
+            ("by_index", "select ref, n from {t}"),
+            ("by_pair", "select code, n, region from {t}_b"),
+        ],
+    );
+    let equal = || {
+        pipe.wait_equal("by_index", "select ref, n from {t}", "ref, n");
+        // rows are told apart by their first column, so it holds the whole key
+        let columns = "region || '/' || code, region, code, n";
+        pipe.wait_equal("by_pair", "select * from {t}_b", columns);
+    };
+    let running = pipe.live();
+    equal();
+    for change in [
+        "insert into {t} values (4, 40, 104); insert into {t}_b values (6, 2, 2)",
+        "update {t} set n = n + 1; update {t}_b set n = n + 1",
+        // the key changes, and in the first the primary key too
+        "update {t} set ref = ref + 100, id = id + 10 where ref < 103",
+        "update {t} set id = id + 100",
+        "update {t}_b set code = code + 100 where region = 1; update {t}_b set region = 7 where region = 2",
+        "delete from {t} where ref = 201; delete from {t}_b where region = 1 and code = 101",
+    ] {
+        pipe.sql(change);
+        equal();
+    }
+    pipe.stop(running);
+}
+
+/// R6 for column `a` of the pipeline's table.
+fn r6(pipe: &Pipe) -> String {
+    let name = &pipe.name;
+    format!(
+        "error: public.{name}: column a, which a model reads, was added, dropped, renamed, or given another type, and slot {name} holds changes from before and after that. slip-stream follows column changes from slice 4.7.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('{name}');\n    SELECT pg_create_logical_replication_slot('{name}', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.\n"
+    )
+}
+
+/// A migration to a new column that takes the old one's name. The stream names
+/// columns and their types, and both stay as they were.
+#[test]
+fn a_read_column_replaced_while_running_is_r6() {
+    let query = "select id, a from {t}";
+    for to in BOTH {
+        let pipe = Pipe::new(
+            to,
+            "mdl_replaced",
+            "create table {t} (id bigint primary key, a int, z int); insert into {t} values (1, 5)",
+            "{t}",
+            &[("m", query)],
+        );
+        let running = pipe.live();
+        // another column nobody reads is no reason to stop
+        pipe.sql("alter table {t} add a_new int");
+        pipe.sql("update {t} set a_new = -a");
+        pipe.sql("insert into {t} values (2, 6, 0, -6)");
+        let before = pipe.wait_equal("m", query, "id, a");
+        assert_eq!(before.len(), 2);
+
+        pipe.sql("alter table {t} drop a");
+        pipe.sql("alter table {t} rename a_new to a");
+        pipe.sql("insert into {t} values (3, 0, -7)");
+        assert_eq!(pipe.error(running), r6(&pipe), "{to:?}");
+        assert_eq!(pipe.rows("m", "id, a"), before, "{to:?}");
+    }
+}
+
+/// The same with nothing written in between, and the column the table's last:
+/// then Postgres describes the table after it exactly as it did before.
+#[test]
+fn a_read_column_replaced_by_one_that_looks_the_same_is_r6() {
+    let query = "select id, a from {t}";
+    for to in BOTH {
+        let pipe = Pipe::new(
+            to,
+            "mdl_alike",
+            "create table {t} (id bigint primary key, a int); insert into {t} values (1, 5)",
+            "{t}",
+            &[("m", query)],
+        );
+        let running = pipe.live();
+        pipe.sql("insert into {t} values (2, 6)");
+        let before = pipe.wait_equal("m", query, "id, a");
+        pipe.sql(
+            "alter table {t} add a_new int default 7; alter table {t} drop a;
+             alter table {t} rename a_new to a",
+        );
+        pipe.sql("insert into {t} values (3, 8)");
+        assert_eq!(pipe.error(running), r6(&pipe), "{to:?}");
+        assert_eq!(pipe.rows("m", "id, a"), before, "{to:?}");
+    }
+}
+
+#[test]
+fn a_read_and_an_unread_column_that_swap_names_while_running_are_r6() {
+    let query = "select id, a from {t}";
+    for to in BOTH {
+        let pipe = Pipe::new(
+            to,
+            "mdl_swapped",
+            "create table {t} (id bigint primary key, a int, b int); insert into {t} values (1, 5, 50)",
+            "{t}",
+            &[("m", query)],
+        );
+        let running = pipe.live();
+        pipe.sql("insert into {t} values (2, 6, 60)");
+        let before = pipe.wait_equal("m", query, "id, a");
+        pipe.sql(
+            "alter table {t} rename a to spare; alter table {t} rename b to a;
+             alter table {t} rename spare to b; insert into {t} values (3, 70, 7)",
+        );
+        assert_eq!(pipe.error(running), r6(&pipe), "{to:?}");
+        assert_eq!(pipe.rows("m", "id, a"), before, "{to:?}");
+    }
+}
+
+#[test]
+fn an_unread_column_replaced_while_running_does_nothing() {
+    let query = "select id, n from {t}";
+    for to in BOTH {
+        let pipe = Pipe::new(
+            to,
+            "mdl_unread",
+            "create table {t} (id bigint primary key, a int, n int, b int);
+             insert into {t} values (1, 5, 10, 50)",
+            "{t}",
+            &[("m", query)],
+        );
+        let running = pipe.live();
+        for change in [
+            "alter table {t} add a_new int",
+            "update {t} set a_new = -a, n = 11",
+            "alter table {t} drop a; alter table {t} rename a_new to a",
+            "insert into {t} (id, a, n) values (2, 1, 20)",
+            "alter table {t} rename a to spare; alter table {t} rename b to a;
+             alter table {t} rename spare to b; insert into {t} (id, a, n) values (3, 1, 30)",
+        ] {
+            pipe.sql(change);
+            pipe.wait_equal("m", query, "id, n");
+        }
+        assert_eq!(pipe.rows("m", "id, n").len(), 3);
+        pipe.stop(running);
+
+        // nor does it matter to the next start
+        let running = pipe.f.spawn();
+        pipe.sql("delete from {t} where id = 1");
+        pipe.wait_equal("m", query, "id, n");
+        pipe.stop(running);
+    }
+}

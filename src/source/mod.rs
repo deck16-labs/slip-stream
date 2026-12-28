@@ -16,8 +16,8 @@ use crate::position::Position;
 /// it, so a file is never continued from a different stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamIdentity {
-    /// For Postgres: `system_id`, `database`, `table`, and `slot`, in that
-    /// order.
+    /// For Postgres: `system_id`, `database`, and `slot`, in that order. The
+    /// tables are the models' matter, and recorded with them.
     pub names: Vec<(&'static str, String)>,
     pub timeline: u32,
     /// For Postgres, the slot's `confirmed_flush_lsn`.

@@ -1,5 +1,5 @@
 //! What can go wrong once the source is checked: the stream and the reads of
-//! the table. Messages never hold a value read from the table, because values
+//! the tables. Messages never hold a value read from a table, because values
 //! are customer data.
 
 use std::fmt;
@@ -9,8 +9,8 @@ use super::slot::{SlotLoss, limit_bytes, size, start_over_steps};
 use crate::config::TableName;
 use crate::position::Position;
 
-/// A problem with the stream or with a read of the table. Messages never
-/// hold a value read from the table.
+/// A problem with the stream or with a read of a table. Messages never
+/// hold a value read from one.
 #[derive(Debug)]
 pub enum StreamError {
     /// R1
@@ -40,19 +40,37 @@ pub enum StreamError {
     /// was dropped, or the slot was created before it. Postgres 14 to 17
     /// fail so; 18 and later skip such changes with a warning.
     PublicationMissing { slot: String, publication: String },
-    /// A read of the table failed.
-    Read { at: String, reason: String },
+    /// The columns a model reads could not be compared with the catalog's
+    /// after a Relation message.
+    ColumnsUnchecked {
+        table: TableName,
+        at: String,
+        reason: String,
+    },
+    /// A read of a table failed.
+    Read {
+        table: TableName,
+        at: String,
+        reason: String,
+    },
+    /// Where the fill ends could not be read.
+    FillEnd { at: String, reason: String },
     /// The source refused the last key copied as a value of the table's key
     /// (an SQLSTATE of class 22). The server's message is left out, because
     /// it quotes the key's value.
     KeyRejected {
+        table: TableName,
         at: String,
         code: String,
         slot: String,
     },
     /// S22: every try of a read was cancelled because it held up WAL replay
     /// on a standby.
-    RecoveryConflicts { at: String, tries: usize },
+    RecoveryConflicts {
+        table: TableName,
+        at: String,
+        tries: usize,
+    },
     /// S20: the slot's confirmed position moved past the one read at
     /// startup, so another program reads from it.
     SlotMoved {
@@ -111,17 +129,29 @@ impl fmt::Display for StreamError {
                 f,
                 "publication {publication} does not exist for a change in slot {slot}: the publication was dropped, or the slot was created before it. Postgres cannot read the slot past that change. Create the publication if it is missing, then recreate the slot:\n  SELECT pg_drop_replication_slot('{slot}');\n  SELECT pg_create_logical_replication_slot('{slot}', 'pgoutput');\n  If the change file already has changes, start a new file too."
             ),
-            StreamError::Read { at, reason } => {
-                write!(f, "a read of the table from {at} failed: {reason}")
-            }
-            StreamError::KeyRejected { at, code, slot } => write!(
+            StreamError::ColumnsUnchecked { table, at, reason } => write!(
                 f,
-                "the source {at} rejected the last key copied as a value of the table's key (SQLSTATE {code}): the key column's type, or an enum label in it, changed while the table was being copied, so the copy cannot resume after that key.{}",
+                "{table} may have changed, and slip-stream cannot read its columns from {at}: {reason}. It does not go on unchecked, because a column it copies could be another one of that name by now. The next start resumes the copy."
+            ),
+            StreamError::Read { table, at, reason } => {
+                write!(f, "a read of {table} from {at} failed: {reason}")
+            }
+            StreamError::FillEnd { at, reason } => {
+                write!(f, "cannot read where the WAL of {at} ends: {reason}")
+            }
+            StreamError::KeyRejected {
+                table,
+                at,
+                code,
+                slot,
+            } => write!(
+                f,
+                "the source {at} rejected the last key copied as a value of the key of {table} (SQLSTATE {code}): the key column's type, or an enum label in it, changed while the table was being copied, so the copy cannot resume after that key.{}",
                 start_over_steps(slot)
             ),
-            StreamError::RecoveryConflicts { at, tries } => write!(
+            StreamError::RecoveryConflicts { table, at, tries } => write!(
                 f,
-                "the standby {at} cancelled a read of the table {tries} times in a row, because the read held up WAL replay. On the standby, have the primary keep the rows that queries there still need:\n  ALTER SYSTEM SET hot_standby_feedback = on;\n  SELECT pg_reload_conf();\n  or, if that is on already or a lock on the table is the cause, let replay wait longer before it cancels them:\n  ALTER SYSTEM SET max_standby_streaming_delay = '5min';\n  SELECT pg_reload_conf();\n  Managed Postgres services set these in their parameter settings. The next start resumes the copy."
+                "the standby {at} cancelled a read of {table} {tries} times in a row, because the read held up WAL replay. On the standby, have the primary keep the rows that queries there still need:\n  ALTER SYSTEM SET hot_standby_feedback = on;\n  SELECT pg_reload_conf();\n  or, if that is on already or a lock on the table is the cause, let replay wait longer before it cancels them:\n  ALTER SYSTEM SET max_standby_streaming_delay = '5min';\n  SELECT pg_reload_conf();\n  Managed Postgres services set these in their parameter settings. The next start resumes the copy."
             ),
             StreamError::SlotMoved { slot, startup, now } => write!(
                 f,
@@ -166,9 +196,12 @@ impl std::error::Error for StreamError {}
 mod tests {
     use super::*;
 
+    fn orders() -> TableName {
+        TableName::parse("public.orders").unwrap()
+    }
+
     #[test]
     fn stream_errors_say_what_happened_and_what_to_do() {
-        let table = TableName::parse("public.orders").unwrap();
         let cases = [
             (
                 StreamError::Lost {
@@ -179,7 +212,7 @@ mod tests {
             ),
             (
                 StreamError::MissingValue {
-                    table: table.clone(),
+                    table: orders(),
                     column: "note".into(),
                     position: Position(0x16B3748),
                 },
@@ -194,7 +227,7 @@ mod tests {
             ),
             (
                 StreamError::KeyChanged {
-                    table,
+                    table: orders(),
                     column: "id".into(),
                     slot: "slot_a".into(),
                 },
@@ -202,7 +235,7 @@ mod tests {
             ),
             (
                 StreamError::ColumnChanged {
-                    table: TableName::parse("public.orders").unwrap(),
+                    table: orders(),
                     column: "total".into(),
                     slot: "slot_a".into(),
                 },
@@ -216,11 +249,27 @@ mod tests {
                 "publication pub_a does not exist for a change in slot slot_a: the publication was dropped, or the slot was created before it. Postgres cannot read the slot past that change. Create the publication if it is missing, then recreate the slot:\n  SELECT pg_drop_replication_slot('slot_a');\n  SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  If the change file already has changes, start a new file too.",
             ),
             (
-                StreamError::Read {
+                StreamError::ColumnsUnchecked {
+                    table: orders(),
                     at: "rep@db:5432/app".into(),
                     reason: "connection closed".into(),
                 },
-                "a read of the table from rep@db:5432/app failed: connection closed",
+                "public.orders may have changed, and slip-stream cannot read its columns from rep@db:5432/app: connection closed. It does not go on unchecked, because a column it copies could be another one of that name by now. The next start resumes the copy.",
+            ),
+            (
+                StreamError::Read {
+                    table: orders(),
+                    at: "rep@db:5432/app".into(),
+                    reason: "connection closed".into(),
+                },
+                "a read of public.orders from rep@db:5432/app failed: connection closed",
+            ),
+            (
+                StreamError::FillEnd {
+                    at: "rep@db:5432/app".into(),
+                    reason: "connection closed".into(),
+                },
+                "cannot read where the WAL of rep@db:5432/app ends: connection closed",
             ),
             (
                 StreamError::Check(CheckError::NoSlot {
@@ -234,6 +283,7 @@ mod tests {
         }
 
         let rejected = StreamError::KeyRejected {
+            table: orders(),
             at: "rep@db:5432/app".into(),
             code: "22P02".into(),
             slot: "slot_a".into(),
@@ -241,7 +291,7 @@ mod tests {
         assert_eq!(
             rejected.to_string(),
             format!(
-                "the source rep@db:5432/app rejected the last key copied as a value of the table's key (SQLSTATE 22P02): the key column's type, or an enum label in it, changed while the table was being copied, so the copy cannot resume after that key.{STEPS}"
+                "the source rep@db:5432/app rejected the last key copied as a value of the key of public.orders (SQLSTATE 22P02): the key column's type, or an enum label in it, changed while the table was being copied, so the copy cannot resume after that key.{STEPS}"
             )
         );
     }
@@ -302,12 +352,13 @@ mod tests {
     #[test]
     fn s22_reads_as_specified() {
         let error = StreamError::RecoveryConflicts {
+            table: orders(),
             at: "rep@standby:5432/app".into(),
             tries: 5,
         };
         assert_eq!(
             error.to_string(),
-            "the standby rep@standby:5432/app cancelled a read of the table 5 times in a row, because the read held up WAL replay. On the standby, have the primary keep the rows that queries there still need:\n  ALTER SYSTEM SET hot_standby_feedback = on;\n  SELECT pg_reload_conf();\n  or, if that is on already or a lock on the table is the cause, let replay wait longer before it cancels them:\n  ALTER SYSTEM SET max_standby_streaming_delay = '5min';\n  SELECT pg_reload_conf();\n  Managed Postgres services set these in their parameter settings. The next start resumes the copy."
+            "the standby rep@standby:5432/app cancelled a read of public.orders 5 times in a row, because the read held up WAL replay. On the standby, have the primary keep the rows that queries there still need:\n  ALTER SYSTEM SET hot_standby_feedback = on;\n  SELECT pg_reload_conf();\n  or, if that is on already or a lock on the table is the cause, let replay wait longer before it cancels them:\n  ALTER SYSTEM SET max_standby_streaming_delay = '5min';\n  SELECT pg_reload_conf();\n  Managed Postgres services set these in their parameter settings. The next start resumes the copy."
         );
     }
 }

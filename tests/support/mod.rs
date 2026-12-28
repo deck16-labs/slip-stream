@@ -34,7 +34,6 @@ port         = 5432
 database     = "app"
 user         = "replicator"
 password_env = "APP_PG_PASSWORD"
-table        = "public.orders"
 publication  = "slip_stream"
 slot         = "slip_stream_app"
 
@@ -44,7 +43,7 @@ url_env = "SEARCH_DATABASE_URL"
 schema  = "search"
 "#;
 
-/// Lines 4 to 14 of `VALID_CONFIG`.
+/// Lines 4 to 13 of `VALID_CONFIG`.
 pub const SOURCE_BLOCK: &str = r#"[source.app]
 kind         = "postgres"
 host         = "db.internal"
@@ -52,13 +51,12 @@ port         = 5432
 database     = "app"
 user         = "replicator"
 password_env = "APP_PG_PASSWORD"
-table        = "public.orders"
 publication  = "slip_stream"
 slot         = "slip_stream_app"
 
 "#;
 
-/// Lines 15 to 18 of `VALID_CONFIG`.
+/// Lines 14 to 17 of `VALID_CONFIG`.
 pub const DESTINATION_BLOCK: &str = r#"[destination.search]
 kind    = "postgres"
 url_env = "SEARCH_DATABASE_URL"

@@ -679,6 +679,7 @@ fn a_table_made_again_while_stopped_is_d21() {
     );
 }
 
+/// The model is `select *`, which has the new column from the next start on.
 #[test]
 fn a_new_column_is_ignored_while_running() {
     let server = PgServer::shared();
@@ -715,6 +716,16 @@ fn a_new_column_is_ignored_while_running() {
         .map(|row| row.get(0))
         .collect();
     assert_eq!(columns, ["id", "note"]);
+
+    wait_slot_inactive(server, "new_column");
+    let stderr = error_of(&failed(&f.run_binary(TIMEOUT)));
+    assert_eq!(
+        stderr,
+        format!(
+            "error: public.new_column changed on the source since the copies were made: the models now read column `extra`, which is new. The copies may hold rows that no longer match.{}",
+            start_over("new_column", "new_column")
+        )
+    );
 }
 
 #[test]

@@ -13,9 +13,6 @@ pub fn is_valid_name(name: &str) -> bool {
             .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-/// The prefix of the tables slip-stream keeps in a postgres destination.
-pub const OWN_PREFIX: &str = "_slip_stream";
-
 /// A destination schema: a valid name that does not start with `pg_`.
 pub fn is_valid_schema_name(name: &str) -> bool {
     is_valid_name(name) && !name.starts_with("pg_")

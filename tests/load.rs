@@ -33,10 +33,6 @@ fn the_valid_fixture_loads() {
                     application_name: None,
                     secret_from: SecretFrom::PasswordEnv("APP_PG_PASSWORD".into()),
                 },
-                table: TableName {
-                    schema: "public".into(),
-                    name: "orders".into(),
-                },
                 publication: "slip_stream".into(),
                 slot: "slip_stream_app".into(),
             })
@@ -71,12 +67,12 @@ fn the_valid_fixture_loads() {
 }
 
 #[test]
-fn a_slip_stream_table_name_is_fine_with_a_jsonl_destination() {
-    let mut f = Fixture::valid();
-    f.replace("\"public.orders\"", "\"public._slip_stream_orders\"");
-    f.replace(
-        "kind    = \"postgres\"\nurl_env = \"SEARCH_DATABASE_URL\"\nschema  = \"search\"\n",
-        "kind    = \"jsonl\"\npath    = \"out.jsonl\"\n",
+fn a_model_may_read_a_table_named_like_slip_streams_own() {
+    let f = Fixture::valid();
+    // its copy is named after the model
+    f.write(
+        "models/orders.sql",
+        "select id from public._slip_stream_orders",
     );
     assert!(f.load().is_ok());
 }
@@ -150,7 +146,7 @@ fn inline_and_dotted_sections_load_like_headers() {
     let mut f = Fixture::valid();
     f.set_config(concat!(
         "state_dir = \"./state\"\nmodels_dir = \"./models\"\n",
-        "source = { app = { kind = \"postgres\", host = \"db.internal\", port = 5432, database = \"app\", user = \"replicator\", password_env = \"APP_PG_PASSWORD\", table = \"public.orders\", publication = \"slip_stream\", slot = \"slip_stream_app\" } }\n",
+        "source = { app = { kind = \"postgres\", host = \"db.internal\", port = 5432, database = \"app\", user = \"replicator\", password_env = \"APP_PG_PASSWORD\", publication = \"slip_stream\", slot = \"slip_stream_app\" } }\n",
         "destination.search.kind = \"postgres\"\ndestination.search.url_env = \"SEARCH_DATABASE_URL\"\ndestination.search.schema = \"search\"\n",
     ));
     let expected = Fixture::valid().load().unwrap();

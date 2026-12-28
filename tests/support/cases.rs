@@ -17,17 +17,17 @@ pub fn cases() -> Vec<Case> {
         Case {
             name: "invalid schema",
             setup: |f| f.replace("schema  = \"search\"", "schema  = \"Search\""),
-            expect: "line 18: `schema` in [destination.search] is not a valid schema name: use a lowercase letter, then lowercase letters, digits, or underscores, at most 63 characters, not starting with `pg_`",
+            expect: "line 17: `schema` in [destination.search] is not a valid schema name: use a lowercase letter, then lowercase letters, digits, or underscores, at most 63 characters, not starting with `pg_`",
         },
         Case {
             name: "pg_ schema",
             setup: |f| f.replace("schema  = \"search\"", "schema  = \"pg_search\""),
-            expect: "line 18: `schema` in [destination.search] is not a valid schema name: use a lowercase letter, then lowercase letters, digits, or underscores, at most 63 characters, not starting with `pg_`",
+            expect: "line 17: `schema` in [destination.search] is not a valid schema name: use a lowercase letter, then lowercase letters, digits, or underscores, at most 63 characters, not starting with `pg_`",
         },
         Case {
             name: "missing schema",
             setup: |f| f.replace("schema  = \"search\"\n", ""),
-            expect: "line 15: [destination.search] is missing required key `schema`",
+            expect: "line 14: [destination.search] is missing required key `schema`",
         },
         Case {
             name: "schema on a jsonl destination",
@@ -37,12 +37,7 @@ pub fn cases() -> Vec<Case> {
                     "kind    = \"jsonl\"\npath    = \"out.jsonl\"\n",
                 )
             },
-            expect: "line 18: unknown key `schema` in [destination.search]",
-        },
-        Case {
-            name: "source table named like slip-stream's own",
-            setup: |f| f.replace("\"public.orders\"", "\"public._slip_stream_orders\""),
-            expect: "line 11: `table` in [source.app] is a table named _slip_stream_orders; names starting with `_slip_stream` are kept for slip-stream's own tables in a postgres destination",
+            expect: "line 17: unknown key `schema` in [destination.search]",
         },
         Case {
             name: "syntax error",
@@ -92,17 +87,27 @@ pub fn cases() -> Vec<Case> {
         Case {
             name: "invalid slot name",
             setup: |f| f.replace("\"slip_stream_app\"", "\"my-slot\""),
-            expect: "line 13: `slot` in [source.app] is not a valid slot name: use lowercase letters, digits, or underscores, at most 63 characters",
+            expect: "line 12: `slot` in [source.app] is not a valid slot name: use lowercase letters, digits, or underscores, at most 63 characters",
         },
         Case {
             name: "invalid publication name",
             setup: |f| f.replace("\"slip_stream\"\n", "\"Slip\"\n"),
-            expect: "line 12: `publication` in [source.app] is not a valid publication name: use lowercase letters, digits, or underscores, at most 63 characters",
+            expect: "line 11: `publication` in [source.app] is not a valid publication name: use lowercase letters, digits, or underscores, at most 63 characters",
         },
         Case {
-            name: "invalid table",
-            setup: |f| f.replace("\"public.orders\"", "\"a.b.c\""),
-            expect: "line 11: `table` in [source.app] must be `table` or `schema.table`, each part at most 63 bytes",
+            name: "the old table setting",
+            setup: |f| {
+                f.replace(
+                    "publication  = ",
+                    "table        = \"public.orders\"\npublication  = ",
+                )
+            },
+            expect: "line 11: `table` in [source.app] is no longer a setting: each model names its table in FROM",
+        },
+        Case {
+            name: "a key close to the old table setting",
+            setup: |f| f.replace("publication  = ", "tables = [\"orders\"]\npublication  = "),
+            expect: "line 11: unknown key `tables` in [source.app]",
         },
         Case {
             name: "missing slot",
@@ -117,7 +122,7 @@ pub fn cases() -> Vec<Case> {
                     "url_env = \"SEARCH_DATABASE_URL\"\ntable = \"t\"\n",
                 )
             },
-            expect: "line 18: unknown key `table` in [destination.search]",
+            expect: "line 17: unknown key `table` in [destination.search]",
         },
         Case {
             name: "no source",
@@ -132,12 +137,12 @@ pub fn cases() -> Vec<Case> {
                     &format!("{DESTINATION_BLOCK}\n[source.billing]\nkind = \"postgres\"\n"),
                 )
             },
-            expect: "line 20: only one source is allowed; found 2: [source.app], [source.billing]",
+            expect: "line 19: only one source is allowed; found 2: [source.app], [source.billing]",
         },
         Case {
             name: "entry is not a table",
             setup: |f| f.replace(DESTINATION_BLOCK, "[destination]\nsearch = \"pg\"\n"),
-            expect: "line 16: [destination.search] must be a table",
+            expect: "line 15: [destination.search] must be a table",
         },
         Case {
             name: "unnamed source section",
@@ -152,7 +157,7 @@ pub fn cases() -> Vec<Case> {
                     "[destination]\nkind = \"jsonl\"\npath = \"./out.jsonl\"\n",
                 )
             },
-            expect: "line 15: [destination] needs a name: write it as [destination.<name>]",
+            expect: "line 14: [destination] needs a name: write it as [destination.<name>]",
         },
         Case {
             name: "invalid source name",
@@ -162,7 +167,7 @@ pub fn cases() -> Vec<Case> {
         Case {
             name: "unknown kind",
             setup: |f| f.replace("kind    = \"postgres\"", "kind    = \"postgress\""),
-            expect: "line 16: unknown kind `postgress` in [destination.search] (did you mean `postgres`?); valid kinds: jsonl, postgres",
+            expect: "line 15: unknown kind `postgress` in [destination.search] (did you mean `postgres`?); valid kinds: jsonl, postgres",
         },
         Case {
             name: "mixed connection settings",
@@ -172,12 +177,12 @@ pub fn cases() -> Vec<Case> {
                     "url_env = \"SEARCH_DATABASE_URL\"\nhost = \"pg\"",
                 )
             },
-            expect: "line 15: [destination.search] mixes connection settings: use `url_env` alone, or `url`, or `host`, `database`, and `user`",
+            expect: "line 14: [destination.search] mixes connection settings: use `url_env` alone, or `url`, or `host`, `database`, and `user`",
         },
         Case {
             name: "no connection settings",
             setup: |f| f.replace("url_env = \"SEARCH_DATABASE_URL\"\n", ""),
-            expect: "line 15: [destination.search] has no connection settings: set `url_env`, or `url`, or `host`, `database`, and `user`",
+            expect: "line 14: [destination.search] has no connection settings: set `url_env`, or `url`, or `host`, `database`, and `user`",
         },
         Case {
             name: "password key",
@@ -197,7 +202,7 @@ pub fn cases() -> Vec<Case> {
                     "url = \"postgres://search:hunter2@pg.example.com/search\"",
                 )
             },
-            expect: "line 17: the `url` in [destination.search] contains a password: put the password in an environment variable and name it with `password_env`",
+            expect: "line 16: the `url` in [destination.search] contains a password: put the password in an environment variable and name it with `password_env`",
         },
         Case {
             name: "invalid env var name",
@@ -232,7 +237,7 @@ pub fn cases() -> Vec<Case> {
                     "mysql://search:pw-dst-91c2@pg.example.com/search",
                 )
             },
-            expect: "line 17: SEARCH_DATABASE_URL (named by `url_env` in [destination.search]) is not a valid postgres:// URL",
+            expect: "line 16: SEARCH_DATABASE_URL (named by `url_env` in [destination.search]) is not a valid postgres:// URL",
         },
         Case {
             name: "url_env without database",
@@ -242,7 +247,7 @@ pub fn cases() -> Vec<Case> {
                     "postgres://search:pw-dst-91c2@pg.example.com",
                 )
             },
-            expect: "line 17: SEARCH_DATABASE_URL (named by `url_env` in [destination.search]) does not name a database",
+            expect: "line 16: SEARCH_DATABASE_URL (named by `url_env` in [destination.search]) does not name a database",
         },
         Case {
             name: "sslmode key with a URL",
@@ -252,7 +257,7 @@ pub fn cases() -> Vec<Case> {
                     "url_env = \"SEARCH_DATABASE_URL\"\nsslmode = \"require\"\n",
                 )
             },
-            expect: "line 18: `sslmode` in [destination.search] only works with `host`, `database`, and `user`: with a URL, use its `sslmode` parameter",
+            expect: "line 17: `sslmode` in [destination.search] only works with `host`, `database`, and `user`: with a URL, use its `sslmode` parameter",
         },
         Case {
             name: "sslrootcert key with a URL",
@@ -262,7 +267,7 @@ pub fn cases() -> Vec<Case> {
                     "url_env = \"SEARCH_DATABASE_URL\"\nsslrootcert = \"system\"\n",
                 )
             },
-            expect: "line 18: `sslrootcert` in [destination.search] only works with `host`, `database`, and `user`: with a URL, use its `sslrootcert` parameter",
+            expect: "line 17: `sslrootcert` in [destination.search] only works with `host`, `database`, and `user`: with a URL, use its `sslrootcert` parameter",
         },
         Case {
             name: "unsupported URL parameter",
@@ -272,7 +277,7 @@ pub fn cases() -> Vec<Case> {
                     "postgres://search:pw-dst-91c2@pg.example.com/search?sslpassword=hunter2",
                 )
             },
-            expect: "line 17: SEARCH_DATABASE_URL (named by `url_env` in [destination.search]) has parameter `sslpassword`, which slip-stream does not support",
+            expect: "line 16: SEARCH_DATABASE_URL (named by `url_env` in [destination.search]) has parameter `sslpassword`, which slip-stream does not support",
         },
         Case {
             name: "invalid sslmode in a URL",
@@ -282,7 +287,7 @@ pub fn cases() -> Vec<Case> {
                     "postgres://search:pw-dst-91c2@pg.example.com/search?sslmode=bogus",
                 )
             },
-            expect: "line 17: SEARCH_DATABASE_URL (named by `url_env` in [destination.search]) has an sslmode that is not one of: disable, prefer, require, verify-ca, verify-full",
+            expect: "line 16: SEARCH_DATABASE_URL (named by `url_env` in [destination.search]) has an sslmode that is not one of: disable, prefer, require, verify-ca, verify-full",
         },
         Case {
             name: "unreadable sslrootcert in a URL",
@@ -292,7 +297,7 @@ pub fn cases() -> Vec<Case> {
                     "postgres://search:pw-dst-91c2@pg.example.com/search?sslmode=require&sslrootcert=nope.pem",
                 )
             },
-            expect: "line 17: SEARCH_DATABASE_URL (named by `url_env` in [destination.search]) names an `sslrootcert` file that cannot be read",
+            expect: "line 16: SEARCH_DATABASE_URL (named by `url_env` in [destination.search]) names an `sslrootcert` file that cannot be read",
         },
         Case {
             name: "invalid sslmode",
@@ -302,7 +307,7 @@ pub fn cases() -> Vec<Case> {
                     "slot         = \"slip_stream_app\"\nsslmode      = \"verify_full\"\n",
                 )
             },
-            expect: "line 14: [source.app] has an sslmode that is not one of: disable, prefer, require, verify-ca, verify-full",
+            expect: "line 13: [source.app] has an sslmode that is not one of: disable, prefer, require, verify-ca, verify-full",
         },
         Case {
             name: "verify-ca without sslrootcert",
@@ -312,7 +317,7 @@ pub fn cases() -> Vec<Case> {
                     "slot         = \"slip_stream_app\"\nsslmode      = \"verify-ca\"\n",
                 )
             },
-            expect: "line 14: [source.app] sets sslmode verify-ca, which needs `sslrootcert`: a PEM file of trusted root certificates, or `system`",
+            expect: "line 13: [source.app] sets sslmode verify-ca, which needs `sslrootcert`: a PEM file of trusted root certificates, or `system`",
         },
         Case {
             name: "system sslrootcert without verify-full",
@@ -322,7 +327,7 @@ pub fn cases() -> Vec<Case> {
                     "slot         = \"slip_stream_app\"\nsslrootcert  = \"system\"\nsslmode      = \"require\"\n",
                 )
             },
-            expect: "line 14: [source.app] sets sslrootcert system, which needs sslmode verify-full",
+            expect: "line 13: [source.app] sets sslrootcert system, which needs sslmode verify-full",
         },
         Case {
             name: "sslrootcert with prefer",
@@ -332,7 +337,7 @@ pub fn cases() -> Vec<Case> {
                     "slot         = \"slip_stream_app\"\nsslrootcert  = \"ca.pem\"\nsslmode      = \"prefer\"\n",
                 )
             },
-            expect: "line 14: [source.app] sets `sslrootcert` with sslmode prefer, where it has no effect: use require, verify-ca, or verify-full",
+            expect: "line 13: [source.app] sets `sslrootcert` with sslmode prefer, where it has no effect: use require, verify-ca, or verify-full",
         },
         Case {
             name: "unreadable sslrootcert",
@@ -342,7 +347,7 @@ pub fn cases() -> Vec<Case> {
                     "slot         = \"slip_stream_app\"\nsslrootcert  = \"missing.pem\"\nsslmode      = \"require\"\n",
                 )
             },
-            expect: "line 14: `sslrootcert` {dir}/missing.pem in [source.app] cannot be read: No such file or directory (os error 2)",
+            expect: "line 13: `sslrootcert` {dir}/missing.pem in [source.app] cannot be read: No such file or directory (os error 2)",
         },
         Case {
             name: "state_dir is a file",
@@ -409,7 +414,7 @@ pub fn cases() -> Vec<Case> {
                     "[destination.out]\nkind = \"jsonl\"\npath = \"./missing/changes.jsonl\"\n",
                 )
             },
-            expect: "line 17: `path` {dir}/missing/changes.jsonl in [destination.out] is in a folder that does not exist",
+            expect: "line 16: `path` {dir}/missing/changes.jsonl in [destination.out] is in a folder that does not exist",
         },
         Case {
             name: "jsonl path is a folder",
@@ -419,7 +424,7 @@ pub fn cases() -> Vec<Case> {
                     "[destination.out]\nkind = \"jsonl\"\npath = \"./models\"\n",
                 )
             },
-            expect: "line 17: `path` {dir}/models in [destination.out] is a folder",
+            expect: "line 16: `path` {dir}/models in [destination.out] is a folder",
         },
     ]
 }

@@ -18,8 +18,8 @@ use serde_json::Value;
 use slip_stream::dest::postgres::checks::lock_key;
 use slip_stream::position::Position;
 
-use super::Fixture;
 use super::pg::{PG_PASSWORD, PgServer};
+use super::{Fixture, TableName, names::is_valid_name};
 
 /// A destination URL for `user` (with the test password) in `database` on
 /// `server`, over TCP without TLS.
@@ -37,13 +37,24 @@ const TERM_GRACE: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(20);
 
 /// A `Fixture` whose source is `server` and whose destination is
-/// `changes.jsonl` in the fixture's folder. The source lines read
-/// `key = value`, so tests can `replace` one.
+/// `changes.jsonl` in the fixture's folder. Its one model copies a whole table,
+/// until `with_models` replaces it. The source lines read `key = value`, so
+/// tests can `replace` one.
 pub struct StreamFixture {
     fixture: Fixture,
 }
 
+/// The name of the model that copies `table`: the table's, or `changes` when
+/// that is no model name.
+fn model_name(table: &TableName) -> &str {
+    match is_valid_name(&table.name) {
+        true => &table.name,
+        false => "changes",
+    }
+}
+
 impl StreamFixture {
+    /// `table` is `table` or `schema.table`, as they are and without quotes.
     pub fn new(server: &PgServer, table: &str, publication: &str, slot: &str) -> StreamFixture {
         let tmp = tempfile::tempdir().unwrap();
         let dir = fs::canonicalize(tmp.path()).unwrap();
@@ -65,7 +76,6 @@ database = "slip"
 user = "postgres"
 password_env = "SLIP_TEST_PG_PASSWORD"
 sslmode = "disable"
-table = "{table}"
 publication = "{publication}"
 slot = "{slot}"
 
@@ -77,8 +87,18 @@ path = "{changes}"
             changes = fixture.path("changes.jsonl").display(),
         );
         fixture.set_config(&config);
-        fixture.write("models/changes.sql", "select * from changes");
+        let table = TableName::parse(table).unwrap();
+        let sql = format!("select * from {}", table.sql());
+        fixture.write(&format!("models/{}.sql", model_name(&table)), sql);
         StreamFixture { fixture }
+    }
+
+    /// Replaces the model files with `models`, each a name and its SQL.
+    pub fn with_models(&mut self, models: &[(&str, &str)]) {
+        fs::remove_dir_all(self.path("models")).unwrap();
+        for (name, sql) in models {
+            self.write(&format!("models/{name}.sql"), sql);
+        }
     }
 
     /// Like `new`, but the destination is a Postgres schema `schema` in
@@ -469,6 +489,30 @@ impl<'a> HeldReads<'a> {
             );
             thread::sleep(POLL);
         }
+    }
+
+    /// Lets the read that waits go on, once `wait_for_the_fill` has seen it, and
+    /// holds the one after it: a fill then has read one batch.
+    pub fn release_one_read(self) -> HeldReads<'a> {
+        let (server, table) = (self.server, self.table.clone());
+        thread::scope(|scope| {
+            // Postgres gives a lock in the order it was asked for: after the read
+            // that waits now, and before any read to come.
+            let next = scope.spawn(|| HeldReads::of(server, &table));
+            let mut admin = server.admin();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let asked = "select exists (select 1 from pg_locks where not granted \
+                         and relation = $1::text::regclass and mode = 'AccessExclusiveLock')";
+            while !admin.query_one(asked, &[&table]).unwrap().get::<_, bool>(0) {
+                assert!(
+                    Instant::now() < deadline,
+                    "the lock on {table} was not asked for"
+                );
+                thread::sleep(POLL);
+            }
+            self.release();
+            next.join().unwrap()
+        })
     }
 
     pub fn release(mut self) {

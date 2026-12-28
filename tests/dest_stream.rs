@@ -29,7 +29,7 @@ fn sql(server: &PgServer, text: &str) {
 
 /// Runs `setup` (which creates table `table`), then makes publication `name`
 /// for it and slot `name`; returns the slot and a fixture whose destination is
-/// schema `name` in `slip_dest`.
+/// schema `name` in `slip_dest`, with one model that copies the whole table.
 fn stream_of(server: &PgServer, name: &str, table: &str, setup: &str) -> (Slot, StreamFixture) {
     sql(server, setup);
     sql(
@@ -247,7 +247,7 @@ fn a_multi_batch_transaction_is_never_partly_visible() {
 #[test]
 fn a_generated_column_is_left_out_of_the_copy() {
     let server = PgServer::shared();
-    let (_slot, f) = stream_of(
+    let (_slot, mut f) = stream_of(
         server,
         "generated",
         "generated",
@@ -256,6 +256,7 @@ fn a_generated_column_is_left_out_of_the_copy() {
          alter table public.generated replica identity full;
          insert into generated (id, n) values (1, 5), (2, 6)",
     );
+    f.with_models(&[("generated", "select id, n from generated")]);
     let run = f.spawn();
     let filled = wait_equal(server, "generated", "id, n");
     assert_eq!(filled.len(), 2);
@@ -377,13 +378,14 @@ fn a_table_whose_names_need_quoting_reaches_its_copy() {
         r#"create publication quoting for table public."Order Lines""#,
     );
     let _slot = Slot::logical(server, "quoting");
-    let f = StreamFixture::postgres(
+    let mut f = StreamFixture::postgres(
         server,
         "public.Order Lines",
         "quoting",
         "quoting",
         "quoting",
     );
+    f.with_models(&[("order", r#"select * from "Order Lines""#)]);
     sql(
         server,
         r#"insert into public."Order Lines" values ('it''s', 1, 2, 10), (null, 3, 4, 20)"#,
@@ -394,7 +396,7 @@ fn a_table_whose_names_need_quoting_reaches_its_copy() {
     wait_for_copy(server, "quoting");
     let expected = source_rows(server, from, columns);
     wait_rows(
-        || copy_rows(server, "slip_dest", r#"quoting."Order Lines""#, columns),
+        || copy_rows(server, "slip_dest", r#"quoting."order""#, columns),
         &expected,
         TIMEOUT,
     );
@@ -404,7 +406,7 @@ fn a_table_whose_names_need_quoting_reaches_its_copy() {
     );
     let expected = source_rows(server, from, columns);
     wait_rows(
-        || copy_rows(server, "slip_dest", r#"quoting."Order Lines""#, columns),
+        || copy_rows(server, "slip_dest", r#"quoting."order""#, columns),
         &expected,
         TIMEOUT,
     );
@@ -636,40 +638,6 @@ fn an_empty_table_goes_live_at_once() {
     assert!(wait_equal(server, "empty", "id, note").is_empty());
     sql(server, "insert into empty values (1, 'a')");
     assert_eq!(wait_equal(server, "empty", "id, note").len(), 1);
-    clean_exit(&run.stop());
-}
-
-#[test]
-fn rows_of_inheriting_tables_stay_out_of_the_copy() {
-    let server = PgServer::shared();
-    let (_slot, f) = stream_of(
-        server,
-        "parent",
-        "parent",
-        "create table public.parent (id bigint primary key, note text);
-         create table public.child (primary key (id)) inherits (public.parent);
-         alter table public.parent replica identity full;
-         alter table public.child replica identity full;
-         insert into parent values (1, 'parent'), (2, 'parent');
-         insert into child values (2, 'child'), (3, 'child')",
-    );
-    let run = f.spawn();
-    let equal = |rows: usize| {
-        wait_for_copy(server, "parent");
-        let expected = source_rows(server, "only public.parent", "id, note");
-        assert_eq!(expected.len(), rows);
-        wait_rows(
-            || copy_rows(server, "slip_dest", "parent.parent", "id, note"),
-            &expected,
-            TIMEOUT,
-        );
-    };
-    equal(2);
-    sql(
-        server,
-        "insert into child values (4, 'child'); insert into parent values (5, 'parent')",
-    );
-    equal(3);
     clean_exit(&run.stop());
 }
 

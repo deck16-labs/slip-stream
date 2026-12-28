@@ -475,7 +475,6 @@ mod tests {
             names: vec![
                 ("system_id", "7381234567890123456".to_string()),
                 ("database", "app".to_string()),
-                ("table", "public.orders".to_string()),
                 ("slot", "slip_stream_app".to_string()),
             ],
             timeline: 1,
@@ -486,7 +485,7 @@ mod tests {
         let line = text(|o| write_header(&identity, &plan, o));
         assert_eq!(
             line,
-            "{\"slip_stream\":\"changes\",\"version\":3,\"system_id\":\"7381234567890123456\",\"timeline\":1,\"database\":\"app\",\"table\":\"public.orders\",\"slot\":\"slip_stream_app\",\"slot_start\":\"0/16B0000\",\"tables\":[{\"table\":\"public.orders\",\"id\":1,\"key\":[\"id\"],\"columns\":[{\"name\":\"id\",\"type\":\"bigint\",\"id\":1}]}],\"models\":[{\"model\":\"paid_orders\",\"table\":\"public.orders\",\"sql\":\"select id from orders\"}]}\n"
+            "{\"slip_stream\":\"changes\",\"version\":3,\"system_id\":\"7381234567890123456\",\"timeline\":1,\"database\":\"app\",\"slot\":\"slip_stream_app\",\"slot_start\":\"0/16B0000\",\"tables\":[{\"table\":\"public.orders\",\"id\":1,\"key\":[\"id\"],\"columns\":[{\"name\":\"id\",\"type\":\"bigint\",\"id\":1}]}],\"models\":[{\"model\":\"paid_orders\",\"table\":\"public.orders\",\"sql\":\"select id from orders\"}]}\n"
         );
         let header = parse_header(line.as_bytes()).unwrap();
         assert_eq!(header.version, 3);
@@ -613,7 +612,10 @@ mod tests {
         assert_eq!(parse_line(line.as_bytes()), Some(Line::Change));
 
         let identity = StreamIdentity {
-            names: vec![("system_id", "1".to_string()), ("table", name.to_string())],
+            names: vec![
+                ("system_id", "1".to_string()),
+                ("database", name.to_string()),
+            ],
             timeline: 1,
             confirmed: Position(0),
             head: Position(0),
@@ -625,7 +627,7 @@ mod tests {
         assert_eq!(header.matches('\n').count(), 1);
         assert!(!header.contains('\r'), "{header}");
         let parsed = parse_header(header.as_bytes()).unwrap();
-        assert_eq!(parsed.names[1], ("table".to_string(), name.to_string()));
+        assert_eq!(parsed.names[1], ("database".to_string(), name.to_string()));
         assert_eq!(parsed.models[0].sql, sql);
     }
 

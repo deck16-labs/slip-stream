@@ -18,7 +18,6 @@ port         = 5432
 database     = "app"
 user         = "replicator"
 password_env = "APP_PG_PASSWORD"
-table        = "public.orders"
 publication  = "slip_stream"
 slot         = "slip_stream_app"
 

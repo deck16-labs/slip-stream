@@ -98,7 +98,9 @@ fn connect(f: &StreamFixture) -> PostgresSource {
     let pipeline = f.load().unwrap();
     let SourceKind::Postgres(config) = &pipeline.source.kind;
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    runtime.block_on(PostgresSource::connect(config)).unwrap()
+    runtime
+        .block_on(PostgresSource::connect(config, &pipeline.models))
+        .unwrap()
 }
 
 /// The slot's `confirmed_flush_lsn`.
@@ -178,12 +180,13 @@ fn missing_table_is_s6_with_a_near_name() {
     let server = PgServer::shared();
     setup(server, "create table orders (id bigint primary key)");
     let f = StreamFixture::new(server, "public.ordrs", "s6", "s6");
-    let stderr = failed(&f.run_binary(TIMEOUT));
-    assert!(
-        stderr.contains(
-            "table public.ordrs does not exist in database slip (did you mean public.orders?)"
-        ),
-        "{stderr}"
+    // S10 would come too, but its step names a table that is not there
+    assert_eq!(
+        failed(&f.run_binary(TIMEOUT)),
+        format!(
+            "error: 1 model has problems\n  {} line 1: table public.ordrs does not exist in database slip (did you mean public.orders?)\n",
+            f.path("models/ordrs.sql").display()
+        )
     );
 }
 
@@ -300,6 +303,36 @@ fn large_values_without_full_is_s9() {
 }
 
 #[test]
+fn large_values_nobody_reads_are_fine() {
+    let server = PgServer::shared();
+    setup(
+        server,
+        "create table s9_read (id bigint primary key, n int, note text, body text)",
+    );
+    let mut f = StreamFixture::new(server, "s9_read", "s9_read", "s9_read");
+    // a column that is only filtered by is read too
+    f.with_models(&[("m", "select id, n from s9_read where body is null")]);
+    assert_eq!(
+        failed(&f.run_binary(TIMEOUT)),
+        "error: public.s9_read has columns that can hold large values (body); until slip-stream keeps its own copy of tables, such a table needs REPLICA IDENTITY FULL\n  ALTER TABLE public.s9_read REPLICA IDENTITY FULL;\n  If slot s9_read already exists, drop and recreate it after this change.\n"
+    );
+
+    // past S9, to S10
+    f.with_models(&[
+        ("m", "select id, n from s9_read"),
+        (
+            "through_a_star",
+            "with s as (select * from s9_read) select id from s",
+        ),
+    ]);
+    let stderr = failed(&f.run_binary(TIMEOUT));
+    assert!(
+        stderr.starts_with("error: publication s9_read does not exist\n"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn large_values_on_an_index_identity_asks_for_a_primary_key() {
     let server = PgServer::shared();
     setup(
@@ -344,21 +377,18 @@ fn missing_publication_is_s10() {
     setup(
         server,
         "create table s10 (id bigint primary key, note text);
-         alter table s10 replica identity full;",
+         alter table s10 replica identity full;
+         create table \"S10 b\" (id bigint primary key);",
     );
-    let f = StreamFixture::new(server, "s10", "s10_pub", "s10_slot");
-    let stderr = failed(&f.run_binary(TIMEOUT));
-    assert!(
-        stderr.contains("publication s10_pub does not exist"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("CREATE PUBLICATION s10_pub FOR TABLE public.s10;"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("If slot s10_slot already exists, drop and recreate it"),
-        "{stderr}"
+    let mut f = StreamFixture::new(server, "s10", "s10_pub", "s10_slot");
+    f.with_models(&[
+        ("a", "select id, note from s10"),
+        ("b", "select id from \"S10 b\""),
+        ("c", "select id from s10"),
+    ]);
+    assert_eq!(
+        failed(&f.run_binary(TIMEOUT)),
+        "error: publication s10_pub does not exist\n  CREATE PUBLICATION s10_pub FOR TABLE public.\"S10 b\", public.s10;\n  If slot s10_slot already exists, drop and recreate it after creating the publication.\n"
     );
 }
 
@@ -624,7 +654,9 @@ fn passing_checks_give_the_key_and_the_stream_identity() {
     let _slot = Slot::logical(server, "s_ident");
     let source = connect(&StreamFixture::new(server, "s_ident", "s_ident", "s_ident"));
 
-    let table = source.table();
+    let [table] = source.tables() else {
+        panic!("{:?}", source.tables());
+    };
     let oid: u32 = server
         .admin()
         .query_one("select 's_ident'::regclass::oid", &[])
@@ -653,7 +685,6 @@ fn passing_checks_give_the_key_and_the_stream_identity() {
         [
             ("system_id", system_id.as_str()),
             ("database", "slip"),
-            ("table", "public.s_ident"),
             ("slot", "s_ident"),
         ]
     );
@@ -681,10 +712,11 @@ fn passing_checks_give_the_key_and_the_stream_identity() {
     assert_eq!(shape.key, [0, 1]);
 }
 
-/// Generated columns are in the shape only when the publication publishes
-/// them (Postgres 18 and later), and a type outside `pg_catalog` is not built in.
+/// A model without the generated column gives a shape without it, and `*` has it
+/// when the publication publishes it (Postgres 18 and later). A type outside
+/// `pg_catalog` is not built in.
 #[test]
-fn generated_columns_are_left_out_unless_published_and_other_types_are_not_builtin() {
+fn generated_columns_are_read_when_published_and_other_types_are_not_builtin() {
     let server = PgServer::shared();
     setup(
         server,
@@ -694,7 +726,9 @@ fn generated_columns_are_left_out_unless_published_and_other_types_are_not_built
          create publication s_gen for table s_gen;",
     );
     let _slot = Slot::logical(server, "s_gen");
-    let source = connect(&StreamFixture::new(server, "s_gen", "s_gen", "s_gen"));
+    let mut f = StreamFixture::new(server, "s_gen", "s_gen", "s_gen");
+    f.with_models(&[("s_gen", "select id, m from s_gen")]);
+    let source = connect(&f);
     let shape = &source.plan().tables[0];
     let names: Vec<&str> = shape.columns.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["id", "m"]);
@@ -740,8 +774,7 @@ fn a_table_name_with_a_backslash_is_found_without_standard_conforming_strings() 
                create table "back\slash" (id bigint primary key, n int);"#
         ),
     );
-    // a TOML string, so the backslash is escaped
-    let mut f = StreamFixture::new(server, r"back\\slash", "s_backslash", "s_backslash");
+    let mut f = StreamFixture::new(server, r"back\slash", "s_backslash", "s_backslash");
     f.replace("user = \"postgres\"", "user = \"scs_off\"");
     let stderr = failed(&f.run_binary(TIMEOUT));
     // past the table checks, at the publication
@@ -769,7 +802,7 @@ fn include_columns_are_not_part_of_the_key() {
     for (table, key) in [("s_cover_pk", "id"), ("s_cover_ri", "a")] {
         let _slot = Slot::logical(server, table);
         let source = connect(&StreamFixture::new(server, table, table, table));
-        assert_eq!(source.table().key, [key], "{table}");
+        assert_eq!(source.tables()[0].key, [key], "{table}");
     }
 }
 
@@ -883,4 +916,269 @@ fn s18_comes_after_the_slot_checks() {
         "{stderr}"
     );
     assert!(!stderr.contains("cannot read"), "{stderr}");
+}
+
+/// The SQL in a message's steps: its lines that end with `;`.
+fn steps(stderr: &str) -> String {
+    let lines = stderr.lines().filter(|line| line.ends_with(';'));
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// Rows of a table that inherits from the one a model reads are in what the
+/// model gives on the source, and slip-stream would leave them out.
+#[test]
+fn a_table_others_inherit_from_is_s23() {
+    let server = PgServer::shared();
+    setup(
+        server,
+        "create schema \"S 23\";
+         create table s23 (id bigint primary key, n int);
+         create table s23_old (primary key (id)) inherits (s23);
+         create table \"S 23\".\"Older\" () inherits (s23);
+         create table s23_grandchild () inherits (s23_old);
+         insert into s23 values (1, 10);
+         insert into s23_old values (2, 20);
+         create publication s23 for table only s23;",
+    );
+    let f = StreamFixture::new(server, "s23", "s23", "s23");
+    let stderr = failed(&f.run_binary(TIMEOUT));
+    assert_eq!(
+        stderr,
+        "error: public.s23 has tables that inherit from it (\"S 23\".\"Older\", public.s23_old). In Postgres a model over it includes their rows, and slip-stream follows only the table itself\n  ALTER TABLE \"S 23\".\"Older\" NO INHERIT public.s23;\n  ALTER TABLE public.s23_old NO INHERIT public.s23;\n"
+    );
+
+    // the steps get past it, to S14
+    setup(server, &steps(&stderr));
+    let stderr = failed(&f.run_binary(TIMEOUT));
+    assert!(
+        stderr.starts_with("error: replication slot s23 does not exist\n"),
+        "{stderr}"
+    );
+    // a table that inherits from another is an ordinary one itself
+    setup(
+        server,
+        "create publication s23_child for table only s23_grandchild;
+         alter table s23_grandchild add primary key (id);",
+    );
+    let f = StreamFixture::new(server, "s23_grandchild", "s23_child", "s23_child");
+    let stderr = failed(&f.run_binary(TIMEOUT));
+    assert!(
+        stderr.starts_with("error: replication slot s23_child does not exist\n"),
+        "{stderr}"
+    );
+}
+
+/// With `FULL`, `set id = id + 1` over neighbours sends each row's old and new
+/// key, and following them one at a time loses rows. With the default identity
+/// Postgres does not use such a key at all, and refuses updates.
+#[test]
+fn a_deferrable_primary_key_is_s24() {
+    let server = PgServer::shared();
+    for (table, identity, deferrable) in [
+        ("s24_full", "full", "deferrable"),
+        ("s24_default", "default", "deferrable initially deferred"),
+    ] {
+        setup(
+            server,
+            &format!(
+                "create table {table} (id int, \"Line No\" int, n int,
+                   constraint \"{table} Key\" primary key (id, \"Line No\") {deferrable});
+                 alter table {table} replica identity {identity};
+                 create publication {table} for table {table};"
+            ),
+        );
+        let f = StreamFixture::new(server, table, table, table);
+        let stderr = failed(&f.run_binary(TIMEOUT));
+        assert_eq!(
+            stderr,
+            format!(
+                "error: public.{table} has a deferrable primary key, which slip-stream cannot follow: within one statement two rows can have the same key, and the changes no longer say which one is left\n  ALTER TABLE public.{table} DROP CONSTRAINT \"{table} Key\", ADD PRIMARY KEY (id, \"Line No\");\n"
+            )
+        );
+
+        // the step gets past it, to S14
+        setup(server, &steps(&stderr));
+        let stderr = failed(&f.run_binary(TIMEOUT));
+        assert!(
+            stderr.starts_with(&format!("error: replication slot {table} does not exist\n")),
+            "{stderr}"
+        );
+    }
+
+    // a deferrable key that is not the one followed
+    setup(
+        server,
+        "create table s24_index (id int primary key deferrable, ref int not null);
+         create unique index s24_index_ref on s24_index (ref);
+         alter table s24_index replica identity using index s24_index_ref;
+         create publication s24_index for table s24_index;",
+    );
+    let f = StreamFixture::new(server, "s24_index", "s24_index", "s24_index");
+    let stderr = failed(&f.run_binary(TIMEOUT));
+    assert!(
+        stderr.starts_with("error: replication slot s24_index does not exist\n"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn problems_of_every_model_and_table_are_reported_together() {
+    let server = PgServer::shared();
+    setup(
+        server,
+        "create schema many;
+         create table many.customers (id bigint primary key, email varchar(20), n int);
+         alter table many.customers replica identity full;
+         create table many.lines (id bigint primary key, n int, note text);
+         create table many.events (id bigint, n int);
+         create publication many for table many.customers, many.events;",
+    );
+    let mut f = StreamFixture::new(server, "many.customers", "many", "many");
+    f.with_models(&[
+        // two problems in one model, over a table that has none
+        (
+            "customers",
+            "select id, emial\nfrom many.customers\nwhere email > 'a'",
+        ),
+        ("events", "select id from many.events"),
+        ("fine", "select id, email from many.customers"),
+        ("lines", "select id, note from many.lines"),
+        ("orders", "select id\nfrom many.orders"),
+    ]);
+    let models = f.path("models").display().to_string();
+    assert_eq!(
+        failed(&f.run_binary(TIMEOUT)),
+        format!(
+            "error: 2 models have problems
+  {models}/customers.sql line 1: many.customers has no column `emial` (did you mean `email`?)
+  {models}/customers.sql line 3: `email` is text; until slice 1.7 a model can only compare text with =, <>, IN, and IS [NOT] DISTINCT FROM
+  {models}/orders.sql line 2: table many.orders does not exist in database slip
+2 tables have problems
+  many.events has no key: it needs a primary key, or a replica identity that names a unique index
+    ALTER TABLE many.events ADD PRIMARY KEY (<columns>);
+    or: ALTER TABLE many.events REPLICA IDENTITY USING INDEX <unique index>;
+  publication many does not include many.lines
+    ALTER PUBLICATION many ADD TABLE many.lines;
+  many.lines has columns that can hold large values (note); until slip-stream keeps its own copy of tables, such a table needs REPLICA IDENTITY FULL
+    ALTER TABLE many.lines REPLICA IDENTITY FULL;
+    If slot many already exists, drop and recreate it after this change.
+"
+        )
+    );
+}
+
+/// The table it names may well exist here too, with problems of its own.
+#[test]
+fn a_model_over_another_database_is_only_that() {
+    let server = PgServer::shared();
+    setup(server, "create table s_elsewhere (id bigint)");
+    let mut f = StreamFixture::new(server, "s_elsewhere", "s_elsewhere", "s_elsewhere");
+    f.with_models(&[("m", "select id from elsewhere.public.s_elsewhere")]);
+    assert_eq!(
+        failed(&f.run_binary(TIMEOUT)),
+        format!(
+            "error: 1 model has problems\n  {} line 1: public.s_elsewhere is in database elsewhere, but the source reads database slip\n",
+            f.path("models/m.sql").display()
+        )
+    );
+}
+
+#[test]
+fn s18_and_s19_are_reported_for_every_table() {
+    let server = PgServer::shared();
+    replication_role(server, "s18_both");
+    setup(
+        server,
+        "create table s18_both_a (id bigint primary key);
+         create table s18_both_b (id bigint primary key);
+         create table s18_both_c (id bigint primary key);
+         grant select on s18_both_b, s18_both_c to s18_both;
+         alter table s18_both_b enable row level security;
+         create publication s18_both for table s18_both_a, s18_both_b, s18_both_c;",
+    );
+    let _slot = Slot::logical(server, "s18_both");
+    let mut f = StreamFixture::new(server, "s18_both_a", "s18_both", "s18_both");
+    f.with_models(&[
+        ("a", "select id from s18_both_a"),
+        ("b", "select id from s18_both_b"),
+        ("c", "select id from s18_both_c"),
+    ]);
+    f.replace("user = \"postgres\"", "user = \"s18_both\"");
+    assert_eq!(
+        failed(&f.run_binary(TIMEOUT)),
+        "error: 2 tables have problems
+  role s18_both cannot read public.s18_both_a, and slip-stream copies the table's rows before it streams changes: it lacks SELECT on the table
+    GRANT SELECT ON TABLE public.s18_both_a TO s18_both;
+  public.s18_both_b has row-level security that applies to role s18_both, so copying its rows would miss the rows its policies hide. A superuser can let the role bypass it:
+    ALTER ROLE s18_both BYPASSRLS;
+    Managed Postgres services grant this their own way: see docs/postgres-source-setup.md
+"
+    );
+}
+
+/// What the catalog says of each column decides what a model may do with it.
+#[test]
+fn columns_can_do_what_their_declared_types_allow() {
+    let server = PgServer::shared();
+    setup(
+        server,
+        "create type s_uses_pair as (a int, b int);
+         create domain s_uses_pair_d as s_uses_pair;
+         create domain s_uses_int as int;
+         create domain s_uses_int2 as s_uses_int check (value > 0);
+         create domain s_uses_text as text;
+         create collation s_uses_nd (provider = icu, locale = 'und', deterministic = false);
+         create table s_uses (id bigint primary key, t text, v varchar(5), c char(3), n name,
+           di s_uses_int2, dt s_uses_text, p s_uses_pair, dp s_uses_pair_d,
+           nd text collate s_uses_nd, tc text collate \"C\", ia int[]);
+         alter table s_uses replica identity full;
+         create publication s_uses for table s_uses;",
+    );
+    let _slot = Slot::logical(server, "s_uses");
+    let mut f = StreamFixture::new(server, "s_uses", "s_uses", "s_uses");
+    // the whole table, each text compared, and each other type tested for NULL
+    f.with_models(&[
+        ("whole", "select * from s_uses"),
+        (
+            "used",
+            "select id from s_uses where t = 'a' and v = 'b' and tc = 'c' and c is null \
+             and n is null and di is null and dt is null and nd is null and ia is null",
+        ),
+    ]);
+    let source = connect(&f);
+    let columns = &source.tables()[0].columns;
+    let column = |name: &str| columns.iter().find(|c| c.name == name).unwrap();
+    let base = |name: &str| (column(name).base_type_oid, column(name).composite);
+    // a domain over a domain, and one over text
+    assert_eq!(base("di"), (23, false));
+    assert_eq!(base("dt"), (25, false));
+    assert_ne!(column("di").type_oid, 23);
+    let pair = column("p").type_oid;
+    assert_eq!((base("p"), base("dp")), ((pair, true), (pair, true)));
+    let large: Vec<&str> = columns
+        .iter()
+        .filter(|column| column.large)
+        .map(|column| column.name.as_str())
+        .collect();
+    assert_eq!(large, ["t", "v", "c", "dt", "p", "dp", "nd", "tc", "ia"]);
+    drop(source);
+    wait_slot_inactive(server, "s_uses");
+
+    let refused = ["p is null", "dp is null", "nd = 'a'", "c = 'a'", "di = 1"];
+    let sql: Vec<(String, String)> = (1..)
+        .zip(refused)
+        .map(|(i, filter)| {
+            (
+                format!("m{i}"),
+                format!("select id from s_uses where {filter}"),
+            )
+        })
+        .collect();
+    let models: Vec<(&str, &str)> = sql.iter().map(|(n, s)| (n.as_str(), s.as_str())).collect();
+    f.with_models(&models);
+    let stderr = failed(&f.run_binary(TIMEOUT));
+    assert!(
+        stderr.starts_with("error: 5 models have problems\n"),
+        "{stderr}"
+    );
 }

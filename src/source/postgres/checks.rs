@@ -1,6 +1,8 @@
 //! The startup checks on a Postgres source, and what each problem says.
 
+use std::collections::BTreeSet;
 use std::fmt;
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use pgwire_replication::{QueryRow, ReplicationClient};
@@ -11,6 +13,9 @@ use crate::change::{ColumnSpec, SourceType};
 use crate::config::TableName;
 use crate::config::names::quote_ident;
 use crate::config::problem::suggest;
+use crate::model::{
+    Catalog, Collation, MissingTable, ModelProblem, SourceColumn, SourceTable, Uses,
+};
 use crate::pg::ServerInstance;
 use crate::position::Position;
 use crate::source::TableShape;
@@ -18,8 +23,14 @@ use crate::source::TableShape;
 /// The oldest server slip-stream reads: Postgres 14.
 const MIN_VERSION_NUM: u32 = 140000;
 
+/// The first server whose publications can publish stored generated columns.
+const PUBLISHES_GENERATED: u32 = 180000;
+
+/// The oid of the collation a text has unless something says otherwise.
+const DEFAULT_COLLATION: u32 = 100;
+
 /// What each group of catalog queries checks, for `CheckError::Query`.
-pub(super) const TABLE: &str = "the table";
+const TABLES: &str = "the tables";
 const PUBLICATION: &str = "the publication";
 pub(super) const SLOT: &str = "the replication slot";
 pub(super) const SERVER: &str = "the server";
@@ -39,6 +50,15 @@ pub struct CatalogColumn {
     /// Whether the type ships with Postgres: a base, range, or multirange type
     /// in `pg_catalog`, or an array of one.
     pub builtin: bool,
+    /// Whether it can hold a value so large that Postgres stores it apart from
+    /// its row, and leaves it out of a change that did not touch it.
+    pub large: bool,
+    /// The type under the domains its type is made of; its own if it is none.
+    pub base_type_oid: u32,
+    /// Whether that type is composite.
+    pub composite: bool,
+    /// `None` when its type has none.
+    pub collation: Option<Collation>,
     pub generated: Generated,
 }
 
@@ -59,56 +79,50 @@ impl CatalogColumn {
             builtin: self.builtin,
         }
     }
+
+    /// How a change batch carries it.
+    pub fn spec(&self) -> ColumnSpec {
+        ColumnSpec {
+            name: self.name.clone(),
+            kind: kind(self.type_oid),
+            source_type: Some(self.source_type()),
+        }
+    }
+
+    /// What a model may do with it. Its declared type decides, so a domain is
+    /// not its base type: only whether that is composite matters, since the text
+    /// of a composite value does not show whether it is NULL.
+    fn uses(&self) -> Uses {
+        match (self.type_oid, self.collation) {
+            // boolean, bigint, smallint, integer
+            (16 | 20 | 21 | 23, _) => Uses::All,
+            // text, character varying
+            (25 | 1043, Some(collation)) => Uses::Text(collation),
+            _ if self.composite => Uses::Nothing,
+            _ => Uses::NullTest,
+        }
+    }
 }
 
-/// A table that passed the checks.
+/// An ordinary table, as the catalog has it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableInfo {
     pub table: TableName,
     pub oid: u32,
     /// In column order, without dropped columns.
     pub columns: Vec<CatalogColumn>,
-    /// The key's column names, in key order.
+    /// The key's column names, in key order. Empty when it has no key, which
+    /// is S8.
     pub key: Vec<String>,
+    /// The index the key comes from, unless the table has a primary key.
+    pub identity_index: Option<String>,
     /// Whether the table is `REPLICA IDENTITY FULL`.
     pub full: bool,
+    /// The tables that inherit from it, named as SQL names them.
+    pub children: Vec<String>,
     /// The planner's estimate of the table's rows (`reltuples`), rounded;
     /// `None` until the table is first vacuumed or analyzed.
     pub estimated_rows: Option<u64>,
-}
-
-impl TableInfo {
-    /// The columns the table's changes carry, given whether the publication
-    /// publishes stored generated columns. A generated column the publication
-    /// does not publish is left out; a virtual one never is published.
-    pub fn shape(&self, stored_generated: bool) -> TableShape {
-        let columns: Vec<&CatalogColumn> = self
-            .columns
-            .iter()
-            .filter(|column| match column.generated {
-                Generated::No => true,
-                Generated::Stored => stored_generated,
-                Generated::Virtual => false,
-            })
-            .collect();
-        let key = self
-            .key
-            .iter()
-            .filter_map(|name| columns.iter().position(|column| column.name == *name))
-            .collect();
-        TableShape {
-            table: self.table.clone(),
-            columns: columns
-                .into_iter()
-                .map(|column| ColumnSpec {
-                    name: column.name.clone(),
-                    kind: kind(column.type_oid),
-                    source_type: Some(column.source_type()),
-                })
-                .collect(),
-            key,
-        }
-    }
 }
 
 /// A problem the startup checks found. Each message names what to fix and
@@ -125,12 +139,6 @@ pub enum CheckError {
     ServerTooOld { at: Endpoint, version: String },
     /// S5
     WalLevel { at: Endpoint, value: String },
-    /// S6
-    NoTable {
-        table: TableName,
-        database: String,
-        near: Option<String>,
-    },
     /// S7
     NotATable {
         table: TableName,
@@ -153,7 +161,7 @@ pub enum CheckError {
     /// S10
     NoPublication {
         publication: String,
-        table: TableName,
+        tables: Vec<TableName>,
         slot: String,
     },
     /// S11
@@ -193,6 +201,23 @@ pub enum CheckError {
     },
     /// S19
     RowSecurity { table: TableName, user: String },
+    /// S23: `children` are named as SQL names them.
+    Inherited {
+        table: TableName,
+        children: Vec<String>,
+    },
+    /// S24: the table's key is its primary key, which is deferrable.
+    DeferrableKey {
+        table: TableName,
+        constraint: String,
+        columns: Vec<String>,
+    },
+    /// Everything wrong with the models and with the tables they read, each
+    /// table's problems together.
+    Problems {
+        models: Vec<ModelProblem>,
+        tables: Vec<CheckError>,
+    },
     /// A check's query failed.
     Query {
         purpose: &'static str,
@@ -224,17 +249,6 @@ impl fmt::Display for CheckError {
                 f,
                 "{at} has wal_level = {value}; slip-stream needs wal_level = logical, which takes a server restart"
             ),
-            CheckError::NoTable {
-                table,
-                database,
-                near,
-            } => {
-                write!(f, "table {table} does not exist in database {database}")?;
-                match near {
-                    Some(near) => write!(f, " (did you mean {near}?)"),
-                    None => Ok(()),
-                }
-            }
             CheckError::NotATable { table, kind } => write!(
                 f,
                 "{table} is a {kind}; slip-stream follows ordinary tables only"
@@ -288,14 +302,17 @@ impl fmt::Display for CheckError {
             }
             CheckError::NoPublication {
                 publication,
-                table,
+                tables,
                 slot,
-            } => write!(
-                f,
-                "publication {publication} does not exist\n  CREATE PUBLICATION {} FOR TABLE {};\n  If slot {slot} already exists, drop and recreate it after creating the publication.",
-                quote_ident(publication),
-                table.sql()
-            ),
+            } => {
+                let tables: Vec<String> = tables.iter().map(TableName::sql).collect();
+                write!(
+                    f,
+                    "publication {publication} does not exist\n  CREATE PUBLICATION {} FOR TABLE {};\n  If slot {slot} already exists, drop and recreate it after creating the publication.",
+                    quote_ident(publication),
+                    tables.join(", ")
+                )
+            }
             CheckError::PublishOps {
                 publication,
                 missing,
@@ -379,6 +396,53 @@ impl fmt::Display for CheckError {
                 "{table} has row-level security that applies to role {user}, so copying its rows would miss the rows its policies hide. A superuser can let the role bypass it:\n  ALTER ROLE {} BYPASSRLS;\n  Managed Postgres services grant this their own way: see docs/postgres-source-setup.md",
                 quote_ident(user)
             ),
+            CheckError::Inherited { table, children } => {
+                write!(
+                    f,
+                    "{table} has tables that inherit from it ({}). In Postgres a model over it includes their rows, and slip-stream follows only the table itself",
+                    children.join(", ")
+                )?;
+                for child in children {
+                    write!(f, "\n  ALTER TABLE {child} NO INHERIT {};", table.sql())?;
+                }
+                Ok(())
+            }
+            CheckError::DeferrableKey {
+                table,
+                constraint,
+                columns,
+            } => {
+                let columns: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
+                write!(
+                    f,
+                    "{table} has a deferrable primary key, which slip-stream cannot follow: within one statement two rows can have the same key, and the changes no longer say which one is left\n  ALTER TABLE {} DROP CONSTRAINT {}, ADD PRIMARY KEY ({});",
+                    table.sql(),
+                    quote_ident(constraint),
+                    columns.join(", ")
+                )
+            }
+            CheckError::Problems { models, tables } => {
+                if let ([], [only]) = (&models[..], &tables[..]) {
+                    return only.fmt(f);
+                }
+                let mut heading = "";
+                if !models.is_empty() {
+                    let paths: BTreeSet<&PathBuf> = models.iter().map(|m| &m.path).collect();
+                    write!(f, "{} problems", have(paths.len(), "model"))?;
+                    for problem in models {
+                        write!(f, "\n  {problem}")?;
+                    }
+                    heading = "\n";
+                }
+                if !tables.is_empty() {
+                    let names: BTreeSet<_> = tables.iter().map(CheckError::table_order).collect();
+                    write!(f, "{heading}{} problems", have(names.len(), "table"))?;
+                    for error in tables {
+                        write!(f, "\n  {}", error.to_string().replace('\n', "\n  "))?;
+                    }
+                }
+                Ok(())
+            }
             CheckError::Query { purpose, reason } => {
                 write!(f, "cannot check {purpose}: {reason}")
             }
@@ -386,7 +450,50 @@ impl fmt::Display for CheckError {
     }
 }
 
+/// `1 model has`, `2 models have`.
+fn have(count: usize, what: &str) -> String {
+    match count {
+        1 => format!("1 {what} has"),
+        _ => format!("{count} {what}s have"),
+    }
+}
+
 impl std::error::Error for CheckError {}
+
+impl CheckError {
+    /// What the checks found wrong with the models and their tables, or `Ok`
+    /// when that is nothing. The tables come in name order.
+    pub fn from_problems(
+        models: Vec<ModelProblem>,
+        mut tables: Vec<CheckError>,
+    ) -> Result<(), CheckError> {
+        if models.is_empty() && tables.is_empty() {
+            return Ok(());
+        }
+        // stable, so that each table keeps the order of the checks
+        tables.sort_by(|a, b| a.table_order().cmp(&b.table_order()));
+        Err(CheckError::Problems { models, tables })
+    }
+
+    /// Its table's schema and name, to order a list by and to count tables; none
+    /// when it is not about one table.
+    fn table_order(&self) -> Option<(&str, &str)> {
+        match self {
+            CheckError::NotATable { table, .. }
+            | CheckError::NoKey { table }
+            | CheckError::IdentityNothing { table }
+            | CheckError::IdentityIndexGone { table, .. }
+            | CheckError::LargeValues { table, .. }
+            | CheckError::NotPublished { table, .. }
+            | CheckError::Filtered { table, .. }
+            | CheckError::CannotRead { table, .. }
+            | CheckError::RowSecurity { table, .. }
+            | CheckError::Inherited { table, .. }
+            | CheckError::DeferrableKey { table, .. } => Some((&table.schema, &table.name)),
+            _ => None,
+        }
+    }
+}
 
 /// `text` as an SQL string literal that means `text` whether
 /// `standard_conforming_strings` is on or off: `'…'` with each `'` doubled,
@@ -411,192 +518,335 @@ pub fn check_version(version_num: u32, at: &Endpoint, version: &str) -> Result<(
     Ok(())
 }
 
-/// S6 to S9: the table exists, is an ordinary table, has a key, and is
-/// `REPLICA IDENTITY FULL` if any column can hold large values. `database`
-/// and `slot` only go into messages.
-pub async fn check_table(
+/// The tables the models name, as the catalog has them.
+pub struct Tables {
+    /// The ordinary ones, in name order.
+    pub found: Vec<TableInfo>,
+    /// S6, which is a problem of the models that name them.
+    pub missing: Vec<MissingTable>,
+    /// S7, S8, S23, and S24.
+    pub problems: Vec<CheckError>,
+}
+
+/// Looks up `names`, which are in order and each there once: S6 to S8, S23, and
+/// S24. One query asks about all of them, so that many tables on a far server
+/// take no longer than one.
+pub async fn read_tables(
     client: &mut ReplicationClient,
-    table: &TableName,
-    database: &str,
-    slot: &str,
-) -> Result<TableInfo, CheckError> {
-    let schema = sql_literal(&table.schema);
+    names: &[TableName],
+) -> Result<Tables, CheckError> {
+    let mut tables = Tables {
+        found: Vec::new(),
+        missing: Vec::new(),
+        problems: Vec::new(),
+    };
+    if names.is_empty() {
+        return Ok(tables);
+    }
+    let literals: Vec<String> = names
+        .iter()
+        .map(|table| {
+            format!(
+                "({}, {})",
+                sql_literal(&table.schema),
+                sql_literal(&table.name)
+            )
+        })
+        .collect();
     let rows = select(
         client,
-        TABLE,
+        TABLES,
         &format!(
-            "select c.oid, c.relkind, c.relispartition, c.relreplident, c.reltuples \
+            "select n.nspname, c.relname, c.oid, c.relkind, c.relispartition, c.relreplident, \
+             c.reltuples \
              from pg_catalog.pg_class c \
              join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
-             where n.nspname = {schema} and c.relname = {}",
-            sql_literal(&table.name)
+             where (n.nspname, c.relname) in ({})",
+            literals.join(", ")
         ),
     )
     .await?;
-    let Some(row) = rows.first() else {
-        return Err(CheckError::NoTable {
-            table: table.clone(),
-            database: database.to_string(),
-            near: near_table(client, table).await?,
+    // each table's replica identity, in the order of `found`
+    let mut identities = Vec::new();
+    for table in names {
+        let table = table.clone();
+        let mut rows = rows.iter().map(|row| Row::new(row, TABLES));
+        let row = rows.find(|row| {
+            matches!((row.text(0), row.text(1)), (Ok(schema), Ok(name))
+                if schema == table.schema && name == table.name)
         });
-    };
-    let row = Row::new(row, TABLE);
-    let oid: u32 = row.parse(0)?;
-    let identity = row.text(3)?;
-    // -1 means never vacuumed or analyzed
-    let reltuples: f64 = row.parse(4)?;
-    let estimated_rows = (reltuples >= 0.0).then(|| reltuples.round() as u64);
-
-    let kind = match (row.text(1)?, row.flag(2)?) {
-        ("r", false) => None,
-        ("r", true) => Some("partition"),
-        ("p", _) => Some("partitioned table"),
-        ("v", _) => Some("view"),
-        ("m", _) => Some("materialized view"),
-        ("f", _) => Some("foreign table"),
-        _ => Some("relation of another kind"),
-    };
-    if let Some(kind) = kind {
-        return Err(CheckError::NotATable {
-            table: table.clone(),
-            kind,
+        let Some(row) = row else {
+            let near = near_table(client, &table).await?;
+            tables.missing.push(MissingTable { name: table, near });
+            continue;
+        };
+        let kind = match (row.text(3)?, row.flag(4)?) {
+            ("r", false) => None,
+            ("r", true) => Some("partition"),
+            ("p", _) => Some("partitioned table"),
+            ("v", _) => Some("view"),
+            ("m", _) => Some("materialized view"),
+            ("f", _) => Some("foreign table"),
+            _ => Some("relation of another kind"),
+        };
+        if let Some(kind) = kind {
+            tables.problems.push(CheckError::NotATable { table, kind });
+            continue;
+        }
+        let identity = row.text(5)?.to_string();
+        // -1 means never vacuumed or analyzed
+        let reltuples: f64 = row.parse(6)?;
+        tables.found.push(TableInfo {
+            table,
+            oid: row.parse(2)?,
+            columns: Vec::new(),
+            key: Vec::new(),
+            identity_index: None,
+            full: identity == "f",
+            children: Vec::new(),
+            estimated_rows: (reltuples >= 0.0).then(|| reltuples.round() as u64),
         });
+        identities.push(identity);
+    }
+    if tables.found.is_empty() {
+        return Ok(tables);
     }
 
-    // each column, and whether it can hold large values
+    let oids = oids(&tables.found);
+    read_columns(client, &oids, &mut tables.found).await?;
+    let indexes = read_indexes(client, &oids, &tables.found).await?;
+    read_children(client, &oids, &mut tables.found).await?;
+    for (info, identity) in tables.found.iter_mut().zip(identities) {
+        let mut own = indexes.iter().filter(|index| index.table == info.oid);
+        let primary = own.clone().find(|index| index.primary);
+        let replident = own.find(|index| index.identity);
+        let table = info.table.clone();
+        match (identity.as_str(), replident) {
+            ("n", _) => tables.problems.push(CheckError::IdentityNothing { table }),
+            // always an immediate one: Postgres refuses any other
+            ("i", Some(index)) => info.key = index.columns.clone(),
+            // the index was dropped; the identity still says "index"
+            ("i", None) => tables.problems.push(CheckError::IdentityIndexGone {
+                table,
+                primary: primary.is_some(),
+            }),
+            _ => match primary {
+                None => tables.problems.push(CheckError::NoKey { table }),
+                Some(index) => {
+                    info.key = index.columns.clone();
+                    if !index.immediate {
+                        // Postgres names a constraint and its index alike
+                        tables.problems.push(CheckError::DeferrableKey {
+                            table,
+                            constraint: index.name.clone(),
+                            columns: index.columns.clone(),
+                        });
+                    }
+                }
+            },
+        }
+        if primary.is_none() {
+            info.identity_index = replident.map(|index| index.name.clone());
+        }
+        if !info.children.is_empty() {
+            tables.problems.push(CheckError::Inherited {
+                table: info.table.clone(),
+                children: info.children.clone(),
+            });
+        }
+    }
+    Ok(tables)
+}
+
+/// The tables' oids as an SQL list. There is at least one.
+fn oids(tables: &[TableInfo]) -> String {
+    let oids: Vec<String> = tables.iter().map(|table| table.oid.to_string()).collect();
+    oids.join(", ")
+}
+
+/// The one of `tables` a row is about, whose column 0 is the table's oid.
+fn of_table<'t>(
+    tables: &'t mut [TableInfo],
+    row: &Row<'_>,
+) -> Result<Option<&'t mut TableInfo>, CheckError> {
+    let oid: u32 = row.parse(0)?;
+    Ok(tables.iter_mut().find(|table| table.oid == oid))
+}
+
+/// Fills in the columns of `tables`, whose oids are `oids`.
+async fn read_columns(
+    client: &mut ReplicationClient,
+    oids: &str,
+    tables: &mut [TableInfo],
+) -> Result<(), CheckError> {
     let rows = select(
         client,
-        TABLE,
+        TABLES,
         &format!(
-            "select a.attnum, a.attname, a.atttypid, a.attlen = -1 and a.attstorage <> 'p', \
-                    a.atttypmod, pg_catalog.format_type(a.atttypid, a.atttypmod), a.attgenerated, \
+            "select a.attrelid, a.attnum, a.attname, a.atttypid, a.atttypmod, \
+                    pg_catalog.format_type(a.atttypid, a.atttypmod), a.attgenerated, \
                     t.typnamespace = 'pg_catalog'::pg_catalog.regnamespace \
-                      and coalesce(e.typtype, t.typtype) in ('b', 'r', 'm') \
+                      and coalesce(e.typtype, t.typtype) in ('b', 'r', 'm'), \
+                    a.attlen = -1 and a.attstorage <> 'p', \
+                    base.oid, base.typtype = 'c', a.attcollation, l.collisdeterministic \
              from pg_catalog.pg_attribute a \
              join pg_catalog.pg_type t on t.oid = a.atttypid \
              left join pg_catalog.pg_type e on e.oid = t.typelem and t.typcategory = 'A' \
-             where a.attrelid = {oid} and a.attnum > 0 and not a.attisdropped \
-             order by a.attnum"
+             left join pg_catalog.pg_collation l on l.oid = a.attcollation \
+             cross join lateral ( \
+               with recursive under (oid, typtype, typbasetype) as ( \
+                 select t.oid, t.typtype, t.typbasetype \
+                 union all \
+                 select b.oid, b.typtype, b.typbasetype \
+                 from under join pg_catalog.pg_type b on b.oid = under.typbasetype \
+                 where under.typtype = 'd') \
+               select under.oid, under.typtype from under where under.typtype <> 'd') base \
+             where a.attrelid in ({oids}) and a.attnum > 0 and not a.attisdropped \
+             order by a.attrelid, a.attnum"
         ),
     )
     .await?;
-    let mut columns = Vec::with_capacity(rows.len());
     for row in &rows {
-        let row = Row::new(row, TABLE);
+        let row = Row::new(row, TABLES);
+        let collation: u32 = row.parse(11)?;
         let column = CatalogColumn {
-            number: row.parse(0)?,
-            name: row.text(1)?.to_string(),
-            type_oid: row.parse(2)?,
+            number: row.parse(1)?,
+            name: row.text(2)?.to_string(),
+            type_oid: row.parse(3)?,
             type_mod: row.parse(4)?,
             declared: row.text(5)?.to_string(),
-            builtin: row.flag(7)?,
             generated: match row.text(6)? {
                 "" => Generated::No,
                 "s" => Generated::Stored,
                 "v" => Generated::Virtual,
                 other => {
                     return Err(CheckError::Query {
-                        purpose: TABLE,
+                        purpose: TABLES,
                         reason: format!("attgenerated is {other:?}, not '', 's', or 'v'"),
                     });
                 }
             },
+            builtin: row.flag(7)?,
+            large: row.flag(8)?,
+            base_type_oid: row.parse(9)?,
+            composite: row.flag(10)?,
+            // 0, for a type without one, is no collation's oid
+            collation: match row.get(12)? {
+                None => None,
+                Some(_) => Some(Collation {
+                    id: collation,
+                    is_default: collation == DEFAULT_COLLATION,
+                    deterministic: row.flag(12)?,
+                }),
+            },
         };
-        columns.push((column, row.flag(3)?));
+        if let Some(table) = of_table(tables, &row)? {
+            table.columns.push(column);
+        }
     }
-    let name_of = |attnum: i16| {
-        columns
-            .iter()
-            .find(|(column, _)| column.number == attnum)
-            .map(|(column, _)| column.name.clone())
-    };
+    Ok(())
+}
 
+/// A table's primary key, or the index its replica identity names.
+struct KeyIndex {
+    /// The table's oid.
+    table: u32,
+    name: String,
+    /// Its key columns' names, in order.
+    columns: Vec<String>,
+    primary: bool,
+    identity: bool,
+    /// Whether it holds at every moment, as the index of a deferrable
+    /// constraint does not.
+    immediate: bool,
+}
+
+/// The indexes `tables`, whose oids are `oids`, can take their keys from.
+async fn read_indexes(
+    client: &mut ReplicationClient,
+    oids: &str,
+    tables: &[TableInfo],
+) -> Result<Vec<KeyIndex>, CheckError> {
     let rows = select(
         client,
-        TABLE,
+        TABLES,
         &format!(
-            "select i.indisprimary, i.indisreplident, i.indkey, c.relname, i.indnkeyatts \
+            "select i.indrelid, c.relname, i.indkey, i.indnkeyatts, i.indisprimary, \
+             i.indisreplident, i.indimmediate \
              from pg_catalog.pg_index i \
              join pg_catalog.pg_class c on c.oid = i.indexrelid \
-             where i.indrelid = {oid} and (i.indisprimary or i.indisreplident)"
+             where i.indrelid in ({oids}) and (i.indisprimary or i.indisreplident)"
         ),
     )
     .await?;
-    let (mut primary, mut replident) = (None, None);
+    let mut indexes = Vec::with_capacity(rows.len());
     for row in &rows {
-        let row = Row::new(row, TABLE);
-        let index = row.text(3)?;
+        let row = Row::new(row, TABLES);
+        let oid: u32 = row.parse(0)?;
+        let Some(info) = tables.iter().find(|table| table.oid == oid) else {
+            continue;
+        };
+        let name = row.text(1)?;
         // `indkey` is the index's attnums, separated by spaces: its key
         // columns, the first `indnkeyatts`, then any INCLUDE columns, which
         // Postgres leaves out of a row's identity
-        let key_columns: usize = row.parse(4)?;
-        let mut key = Vec::new();
+        let key_columns: usize = row.parse(3)?;
+        let mut columns = Vec::new();
         for attnum in row.text(2)?.split_whitespace().take(key_columns) {
-            let name = attnum
-                .parse()
-                .ok()
-                .and_then(name_of)
-                .ok_or_else(|| CheckError::Query {
-                    purpose: TABLE,
-                    reason: format!(
-                        "index {index} names column number {attnum}, which {table} does not have"
-                    ),
-                })?;
-            key.push(name);
+            let number = attnum.parse::<i16>().ok();
+            let mut known = info.columns.iter();
+            let column = known.find(|column| Some(column.number) == number);
+            let column = column.ok_or_else(|| CheckError::Query {
+                purpose: TABLES,
+                reason: format!(
+                    "index {name} names column number {attnum}, which {} does not have",
+                    info.table
+                ),
+            })?;
+            columns.push(column.name.clone());
         }
-        if row.flag(0)? {
-            primary = Some(key.clone());
-        }
-        if row.flag(1)? {
-            replident = Some((index.to_string(), key));
-        }
-    }
-
-    let key = match (identity, &replident) {
-        ("n", _) => {
-            return Err(CheckError::IdentityNothing {
-                table: table.clone(),
-            });
-        }
-        ("i", Some((_, key))) => key.clone(),
-        // the index was dropped; the identity still says "index"
-        ("i", None) => {
-            return Err(CheckError::IdentityIndexGone {
-                table: table.clone(),
-                primary: primary.is_some(),
-            });
-        }
-        _ => primary.clone().ok_or_else(|| CheckError::NoKey {
-            table: table.clone(),
-        })?,
-    };
-
-    let full = identity == "f";
-    let large: Vec<String> = columns
-        .iter()
-        .filter(|(_, large)| *large)
-        .map(|(column, _)| column.name.clone())
-        .collect();
-    if !large.is_empty() && !full {
-        return Err(CheckError::LargeValues {
-            table: table.clone(),
-            columns: large,
-            index: match primary {
-                None => replident.map(|(index, _)| index),
-                Some(_) => None,
-            },
-            slot: slot.to_string(),
+        indexes.push(KeyIndex {
+            table: oid,
+            name: name.to_string(),
+            columns,
+            primary: row.flag(4)?,
+            identity: row.flag(5)?,
+            immediate: row.flag(6)?,
         });
     }
+    Ok(indexes)
+}
 
-    Ok(TableInfo {
-        table: table.clone(),
-        oid,
-        columns: columns.into_iter().map(|(column, _)| column).collect(),
-        key,
-        full,
-        estimated_rows,
-    })
+/// Fills in the tables that inherit from `tables`, whose oids are `oids`.
+async fn read_children(
+    client: &mut ReplicationClient,
+    oids: &str,
+    tables: &mut [TableInfo],
+) -> Result<(), CheckError> {
+    let rows = select(
+        client,
+        TABLES,
+        &format!(
+            "select h.inhparent, n.nspname, c.relname \
+             from pg_catalog.pg_inherits h \
+             join pg_catalog.pg_class c on c.oid = h.inhrelid \
+             join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
+             where h.inhparent in ({oids}) \
+             order by n.nspname, c.relname"
+        ),
+    )
+    .await?;
+    for row in &rows {
+        let row = Row::new(row, TABLES);
+        let child = TableName {
+            schema: row.text(1)?.to_string(),
+            name: row.text(2)?.to_string(),
+        };
+        if let Some(table) = of_table(tables, &row)? {
+            table.children.push(child.sql());
+        }
+    }
+    Ok(())
 }
 
 /// The closest name in the table's schema to the table's, when one is close.
@@ -606,7 +856,7 @@ async fn near_table(
 ) -> Result<Option<String>, CheckError> {
     let rows = select(
         client,
-        TABLE,
+        TABLES,
         &format!(
             "select c.relname from pg_catalog.pg_class c \
              join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
@@ -618,22 +868,32 @@ async fn near_table(
     .await?;
     let names = rows
         .iter()
-        .map(|row| Row::new(row, TABLE).text(0))
+        .map(|row| Row::new(row, TABLES).text(0))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(suggest(&table.name, &names).map(|near| format!("{}.{near}", table.schema)))
 }
 
+/// What the publication checks found.
+pub struct Published {
+    /// S10 or S11.
+    pub fault: Option<CheckError>,
+    /// S12 and S13.
+    pub problems: Vec<CheckError>,
+    /// Whether it publishes stored generated columns; `None` when there is no
+    /// such publication.
+    pub stored_generated: Option<bool>,
+}
+
 /// S10 to S13: the publication exists, publishes every kind of change, and
-/// includes the whole table. Row and column filters exist from Postgres 15.
-/// Returns whether the publication publishes stored generated columns, which
-/// it can from Postgres 18.
+/// includes the whole of each table. Row and column filters exist from Postgres
+/// 15.
 pub async fn check_publication(
     client: &mut ReplicationClient,
     publication: &str,
-    table: &TableInfo,
+    tables: &[TableInfo],
     slot: &str,
     version_num: u32,
-) -> Result<bool, CheckError> {
+) -> Result<Published, CheckError> {
     let name = sql_literal(publication);
     let rows = select(
         client,
@@ -641,7 +901,7 @@ pub async fn check_publication(
         &format!(
             "select pubinsert, pubupdate, pubdelete, pubtruncate, {} \
              from pg_catalog.pg_publication where pubname = {name}",
-            if version_num >= 180000 {
+            if version_num >= PUBLISHES_GENERATED {
                 "pubgencols = 's'"
             } else {
                 "false"
@@ -650,10 +910,14 @@ pub async fn check_publication(
     )
     .await?;
     let Some(row) = rows.first() else {
-        return Err(CheckError::NoPublication {
-            publication: publication.to_string(),
-            table: table.table.clone(),
-            slot: slot.to_string(),
+        return Ok(Published {
+            fault: Some(CheckError::NoPublication {
+                publication: publication.to_string(),
+                tables: tables.iter().map(|table| table.table.clone()).collect(),
+                slot: slot.to_string(),
+            }),
+            problems: Vec::new(),
+            stored_generated: None,
         });
     };
     let row = Row::new(row, PUBLICATION);
@@ -666,73 +930,79 @@ pub async fn check_publication(
             missing.push(op);
         }
     }
-    if !missing.is_empty() {
-        return Err(CheckError::PublishOps {
+    let mut published = Published {
+        fault: (!missing.is_empty()).then(|| CheckError::PublishOps {
             publication: publication.to_string(),
             missing,
-        });
+        }),
+        problems: Vec::new(),
+        stored_generated: Some(row.flag(4)?),
+    };
+    if tables.is_empty() {
+        return Ok(published);
     }
-    let stored_generated = row.flag(4)?;
 
-    let rows = select(
+    let oids = oids(tables);
+    let included = select(
         client,
         PUBLICATION,
-        &published_sql(&name, table.oid, version_num),
+        &published_sql(&name, &oids, version_num),
     )
     .await?;
-    let published = match rows.first() {
-        Some(row) => Row::new(row, PUBLICATION).flag(0)?,
-        None => false,
-    };
-    if !published {
-        return Err(CheckError::NotPublished {
-            publication: publication.to_string(),
-            table: table.table.clone(),
-        });
-    }
-
-    if version_num >= 150000 {
-        let rows = select(
+    let filters = if version_num >= 150000 {
+        select(
             client,
             PUBLICATION,
             &format!(
-                "select r.prqual is not null, r.prattrs is not null \
+                "select r.prrelid, r.prqual is not null, r.prattrs is not null \
                  from pg_catalog.pg_publication_rel r \
                  join pg_catalog.pg_publication p on p.oid = r.prpubid \
-                 where p.pubname = {name} and r.prrelid = {}",
-                table.oid
+                 where p.pubname = {name} and r.prrelid in ({oids})"
             ),
         )
-        .await?;
-        // a publication of all tables or of a schema has no row here
-        if let Some(row) = rows.first() {
-            let row = Row::new(row, PUBLICATION);
-            let what = match (row.flag(0)?, row.flag(1)?) {
-                (true, true) => Some("rows and columns"),
-                (true, false) => Some("rows"),
-                (false, true) => Some("columns"),
-                (false, false) => None,
-            };
-            if let Some(what) = what {
-                return Err(CheckError::Filtered {
-                    publication: publication.to_string(),
-                    table: table.table.clone(),
-                    what,
-                });
-            }
+        .await?
+    } else {
+        Vec::new()
+    };
+    for TableInfo { table, oid, .. } in tables {
+        let included = match row_of(&included, *oid, PUBLICATION)? {
+            Some(row) => row.flag(1)?,
+            None => false,
+        };
+        if !included {
+            published.problems.push(CheckError::NotPublished {
+                publication: publication.to_string(),
+                table: table.clone(),
+            });
+            continue;
         }
+        // a publication of all tables or of a schema has no row here
+        let Some(row) = row_of(&filters, *oid, PUBLICATION)? else {
+            continue;
+        };
+        let what = match (row.flag(1)?, row.flag(2)?) {
+            (true, true) => "rows and columns",
+            (true, false) => "rows",
+            (false, true) => "columns",
+            (false, false) => continue,
+        };
+        published.problems.push(CheckError::Filtered {
+            publication: publication.to_string(),
+            table: table.clone(),
+            what,
+        });
     }
-    Ok(stored_generated)
+    Ok(published)
 }
 
-/// S12's query: one row whose one column says whether publication `name`
-/// (an SQL literal) includes table `oid`, which is an ordinary table and not
-/// a partition. It reads the catalogs as psql's `\d` does, and never
+/// S12's query: for each of the tables `oids`, which are ordinary tables and
+/// not partitions, its oid and whether publication `name` (an SQL literal)
+/// includes it. It reads the catalogs as psql's `\d` does, and never
 /// `pg_publication_tables`: that view looks the publication up by name
 /// through this session's catalog cache, and pgoutput then finds it there
 /// while decoding changes made before the publication existed, so on
 /// Postgres 14 to 17 it skips them instead of failing as it should.
-fn published_sql(name: &str, oid: u32, version_num: u32) -> String {
+fn published_sql(name: &str, oids: &str, version_num: u32) -> String {
     let listed = "select 1 from pg_catalog.pg_publication_rel r \
                   where r.prpubid = p.oid and r.prrelid = c.oid";
     // A publication of all tables or of a schema includes only the tables
@@ -755,11 +1025,96 @@ fn published_sql(name: &str, oid: u32, version_num: u32) -> String {
         String::new()
     };
     format!(
-        "select (p.puballtables and {publishable}{all}) \
+        "select c.oid, (p.puballtables and {publishable}{all}) \
          or exists ({listed}{explicit}){schema} \
          from pg_catalog.pg_publication p, pg_catalog.pg_class c \
-         where p.pubname = {name} and c.oid = {oid}"
+         where p.pubname = {name} and c.oid in ({oids})"
     )
+}
+
+/// The tables as models see them. Those without a key are left out: S8 says
+/// what to do, and a model over one cannot be checked before that is done.
+pub fn catalog(
+    tables: &[TableInfo],
+    missing: Vec<MissingTable>,
+    database: &str,
+    publication: &str,
+    published: &Published,
+    version_num: u32,
+) -> Catalog {
+    let column = |column: &CatalogColumn| SourceColumn {
+        id: column.number.into(),
+        spec: column.spec(),
+        uses: column.uses(),
+        unreadable: unpublished(
+            column.generated,
+            publication,
+            published.stored_generated,
+            version_num,
+        ),
+    };
+    Catalog {
+        database: database.to_string(),
+        tables: tables
+            .iter()
+            .filter(|table| !table.key.is_empty())
+            .map(|table| SourceTable {
+                id: table.oid.into(),
+                name: table.table.clone(),
+                columns: table.columns.iter().map(column).collect(),
+                key: table.key.clone(),
+            })
+            .collect(),
+        missing,
+    }
+}
+
+/// Why the stream does not bring a column, when it does not: the rest of a
+/// sentence that starts with the column's name. `stored` is whether the
+/// publication publishes stored generated columns, if there is a publication.
+fn unpublished(
+    generated: Generated,
+    publication: &str,
+    stored: Option<bool>,
+    version_num: u32,
+) -> Option<String> {
+    let why = format!(
+        "is a generated column that publication {publication} does not publish; leave it out"
+    );
+    match generated {
+        Generated::No => None,
+        Generated::Stored if version_num >= PUBLISHES_GENERATED => match stored {
+            Some(false) => Some(format!(
+                "{why}, or publish it: ALTER PUBLICATION {} SET (publish_generated_columns = stored)",
+                quote_ident(publication)
+            )),
+            // without a publication there is S10, and the new one may publish it
+            Some(true) | None => None,
+        },
+        Generated::Stored | Generated::Virtual => Some(why),
+    }
+}
+
+/// S9: a table that is not `REPLICA IDENTITY FULL` has no column in `shape`,
+/// the columns its models read, that can hold large values. `slot` only goes
+/// into the message.
+pub fn check_large_values(
+    table: &TableInfo,
+    shape: &TableShape,
+    slot: &str,
+) -> Result<(), CheckError> {
+    let read = |column: &&CatalogColumn| shape.columns.iter().any(|c| c.name == column.name);
+    let large = table.columns.iter().filter(|column| column.large);
+    let columns: Vec<String> = large.filter(read).map(|c| c.name.clone()).collect();
+    if table.full || columns.is_empty() {
+        return Ok(());
+    }
+    Err(CheckError::LargeValues {
+        table: table.table.clone(),
+        columns,
+        index: table.identity_index.clone(),
+        slot: slot.to_string(),
+    })
 }
 
 /// S14 to S17: the slot exists, is a pgoutput slot in `database`, is not in
@@ -836,66 +1191,53 @@ pub async fn check_slot(
     }
 }
 
-/// S18 and S19: the role can read the table, and no row-level security
+/// S18 and S19: the role can read each table, and no row-level security
 /// hides rows from it. The reader turns `row_security` off, so a policy that
 /// applies to the role makes a read fail rather than come back short; this
 /// says so up front. `user` only goes into messages.
 pub async fn check_readable(
     client: &mut ReplicationClient,
-    table: &TableInfo,
+    tables: &[TableInfo],
     user: &str,
 ) -> Result<(), CheckError> {
-    let rows = select(
-        client,
-        TABLE,
-        &format!(
-            "select pg_catalog.has_schema_privilege({}, 'USAGE'), \
-             pg_catalog.has_table_privilege({}::oid, 'SELECT')",
-            sql_literal(&table.table.schema),
-            table.oid
-        ),
-    )
-    .await?;
-    let Some(row) = rows.first() else {
-        return Err(CheckError::Query {
-            purpose: TABLE,
-            reason: "the server's answer has no row".to_string(),
-        });
-    };
-    let row = Row::new(row, TABLE);
-    let (usage, select_privilege) = (row.flag(0)?, row.flag(1)?);
-    if !usage || !select_privilege {
-        return Err(CheckError::CannotRead {
-            table: table.table.clone(),
-            user: user.to_string(),
-            usage: !usage,
-            select: !select_privilege,
-        });
-    }
-
     // A policy applies to the role unless it is a superuser, has BYPASSRLS,
     // or owns the table without FORCE ROW LEVEL SECURITY.
     let rows = select(
         client,
-        TABLE,
+        TABLES,
         &format!(
-            "select c.relrowsecurity and not r.rolsuper and not r.rolbypassrls \
+            "select c.oid, pg_catalog.has_schema_privilege(c.relnamespace, 'USAGE'), \
+             pg_catalog.has_table_privilege(c.oid, 'SELECT'), \
+             c.relrowsecurity and not r.rolsuper and not r.rolbypassrls \
              and (c.relforcerowsecurity or not pg_catalog.pg_has_role(c.relowner, 'USAGE')) \
              from pg_catalog.pg_class c, pg_catalog.pg_roles r \
-             where c.oid = {} and r.rolname = current_user",
-            table.oid
+             where c.oid in ({}) and r.rolname = current_user",
+            oids(tables)
         ),
     )
     .await?;
-    if let Some(row) = rows.first()
-        && Row::new(row, TABLE).flag(0)?
-    {
-        return Err(CheckError::RowSecurity {
-            table: table.table.clone(),
-            user: user.to_string(),
-        });
+    let mut problems = Vec::new();
+    for TableInfo { table, oid, .. } in tables {
+        let row = row_of(&rows, *oid, TABLES)?.ok_or_else(|| CheckError::Query {
+            purpose: TABLES,
+            reason: format!("the server's answer has no row for {table}"),
+        })?;
+        let (usage, select) = (row.flag(1)?, row.flag(2)?);
+        if !usage || !select {
+            problems.push(CheckError::CannotRead {
+                table: table.clone(),
+                user: user.to_string(),
+                usage: !usage,
+                select: !select,
+            });
+        } else if row.flag(3)? {
+            problems.push(CheckError::RowSecurity {
+                table: table.clone(),
+                user: user.to_string(),
+            });
+        }
     }
-    Ok(())
+    CheckError::from_problems(Vec::new(), problems)
 }
 
 /// Which server, database, and encoding this is, for comparing with the
@@ -938,6 +1280,21 @@ async fn select(
             purpose,
             reason: error.to_string(),
         })
+}
+
+/// The one of `rows` whose column 0 is `oid`.
+fn row_of<'a>(
+    rows: &'a [QueryRow],
+    oid: u32,
+    purpose: &'static str,
+) -> Result<Option<Row<'a>>, CheckError> {
+    for row in rows {
+        let row = Row::new(row, purpose);
+        if row.parse::<u32>(0)? == oid {
+            return Ok(Some(row));
+        }
+    }
+    Ok(None)
 }
 
 /// `text`, a value of a catalog query for `purpose`, as a `T`.
@@ -1041,15 +1398,15 @@ mod tests {
     #[test]
     fn s12_reads_the_catalogs_for_each_version() {
         assert_eq!(
-            published_sql("'p'", 42, 140000),
-            "select (p.puballtables and pg_catalog.pg_relation_is_publishable(c.oid)) \
+            published_sql("'p'", "42, 43", 140000),
+            "select c.oid, (p.puballtables and pg_catalog.pg_relation_is_publishable(c.oid)) \
              or exists (select 1 from pg_catalog.pg_publication_rel r \
              where r.prpubid = p.oid and r.prrelid = c.oid) \
              from pg_catalog.pg_publication p, pg_catalog.pg_class c \
-             where p.pubname = 'p' and c.oid = 42"
+             where p.pubname = 'p' and c.oid in (42, 43)"
         );
         for version_num in [140000, 150000, 180000, 190000] {
-            let sql = published_sql("'p'", 42, version_num);
+            let sql = published_sql("'p'", "42", version_num);
             // the view would cache the publication in the session
             assert!(!sql.contains("publication_tables"), "{sql}");
             assert_eq!(
@@ -1059,7 +1416,7 @@ mod tests {
             );
             assert_eq!(sql.contains("prexcept"), version_num >= 190000, "{sql}");
         }
-        assert!(published_sql("'p'", 42, 190000).contains(
+        assert!(published_sql("'p'", "42", 190000).contains(
             "(p.puballtables and pg_catalog.pg_relation_is_publishable(c.oid) and not exists ("
         ));
     }
@@ -1146,22 +1503,6 @@ mod tests {
                 "u@h:5432/d has wal_level = replica; slip-stream needs wal_level = logical, which takes a server restart",
             ),
             (
-                CheckError::NoTable {
-                    table: TableName::parse("public.ordrs").unwrap(),
-                    database: "slip".into(),
-                    near: Some("public.orders".into()),
-                },
-                "table public.ordrs does not exist in database slip (did you mean public.orders?)",
-            ),
-            (
-                CheckError::NoTable {
-                    table: TableName::parse("public.ordrs").unwrap(),
-                    database: "slip".into(),
-                    near: None,
-                },
-                "table public.ordrs does not exist in database slip",
-            ),
-            (
                 CheckError::NotATable {
                     table: orders.clone(),
                     kind: "materialized view",
@@ -1215,10 +1556,10 @@ mod tests {
             (
                 CheckError::NoPublication {
                     publication: "p".into(),
-                    table: orders.clone(),
+                    tables: vec![spaced.clone(), orders.clone()],
                     slot: "s".into(),
                 },
-                "publication p does not exist\n  CREATE PUBLICATION p FOR TABLE public.orders;\n  If slot s already exists, drop and recreate it after creating the publication.",
+                "publication p does not exist\n  CREATE PUBLICATION p FOR TABLE \"Sales\".\"Order Lines\", public.orders;\n  If slot s already exists, drop and recreate it after creating the publication.",
             ),
             (
                 CheckError::PublishOps {
@@ -1273,6 +1614,21 @@ mod tests {
                 "replication slot s has been invalidated, so the changes it held are lost. The usual cause is max_slot_wal_keep_size. Start over with a new slot and a new change file:\n  SELECT pg_drop_replication_slot('s');\n  SELECT pg_create_logical_replication_slot('s', 'pgoutput');",
             ),
             (
+                CheckError::Inherited {
+                    table: spaced.clone(),
+                    children: vec!["\"Sales\".\"Old Lines\"".into(), "public.old".into()],
+                },
+                "Sales.Order Lines has tables that inherit from it (\"Sales\".\"Old Lines\", public.old). In Postgres a model over it includes their rows, and slip-stream follows only the table itself\n  ALTER TABLE \"Sales\".\"Old Lines\" NO INHERIT \"Sales\".\"Order Lines\";\n  ALTER TABLE public.old NO INHERIT \"Sales\".\"Order Lines\";",
+            ),
+            (
+                CheckError::DeferrableKey {
+                    table: spaced.clone(),
+                    constraint: "Lines_pkey".into(),
+                    columns: vec!["id".into(), "Line No".into()],
+                },
+                "Sales.Order Lines has a deferrable primary key, which slip-stream cannot follow: within one statement two rows can have the same key, and the changes no longer say which one is left\n  ALTER TABLE \"Sales\".\"Order Lines\" DROP CONSTRAINT \"Lines_pkey\", ADD PRIMARY KEY (id, \"Line No\");",
+            ),
+            (
                 CheckError::Query {
                     purpose: "wal_level",
                     reason: "server error: boom".into(),
@@ -1283,5 +1639,156 @@ mod tests {
         for (error, expected) in cases {
             assert_eq!(error.to_string(), expected);
         }
+    }
+
+    #[test]
+    fn problems_count_models_and_tables_and_list_what_is_wrong_with_each() {
+        let orders = || TableName::parse("public.orders").unwrap();
+        let bills = || TableName::parse("billing.orders").unwrap();
+        let no_key = |table| CheckError::NoKey { table };
+        let not_published = |table| CheckError::NotPublished {
+            publication: "p".into(),
+            table,
+        };
+        let problem = |file: &str, line| ModelProblem {
+            path: format!("/m/{file}.sql").into(),
+            line,
+            message: "no".into(),
+        };
+        let shown = |models, tables| {
+            let error = CheckError::from_problems(models, tables).unwrap_err();
+            error.to_string()
+        };
+        assert!(CheckError::from_problems(Vec::new(), Vec::new()).is_ok());
+        // one table's only problem reads as it does by itself
+        assert_eq!(
+            shown(vec![], vec![no_key(orders())]),
+            no_key(orders()).to_string()
+        );
+        assert_eq!(
+            shown(vec![problem("a", 1)], vec![]),
+            "1 model has problems\n  /m/a.sql line 1: no"
+        );
+        // one model's two problems, and one table's
+        let steps = "\n    ALTER PUBLICATION p ADD TABLE";
+        let identity = "REPLICA IDENTITY USING INDEX <unique index>;";
+        let lacks = "it needs a primary key, or a replica identity that names a unique index";
+        assert_eq!(
+            shown(
+                vec![problem("a", 1), problem("a", 2)],
+                vec![no_key(orders()), not_published(orders())]
+            ),
+            format!(
+                "1 model has problems\n  /m/a.sql line 1: no\n  /m/a.sql line 2: no\n1 table has problems\n  public.orders has no key: {lacks}\n    ALTER TABLE public.orders ADD PRIMARY KEY (<columns>);\n    or: ALTER TABLE public.orders {identity}\n  publication p does not include public.orders{steps} public.orders;"
+            )
+        );
+        // two of each: the tables in name order, each with its own problems
+        assert_eq!(
+            shown(
+                vec![problem("a", 1), problem("b", 3)],
+                vec![
+                    no_key(orders()),
+                    not_published(orders()),
+                    not_published(bills())
+                ]
+            ),
+            format!(
+                "2 models have problems\n  /m/a.sql line 1: no\n  /m/b.sql line 3: no\n2 tables have problems\n  publication p does not include billing.orders{steps} billing.orders;\n  public.orders has no key: {lacks}\n    ALTER TABLE public.orders ADD PRIMARY KEY (<columns>);\n    or: ALTER TABLE public.orders {identity}\n  publication p does not include public.orders{steps} public.orders;"
+            )
+        );
+        assert_eq!(
+            shown(
+                vec![],
+                vec![not_published(orders()), not_published(bills())]
+            ),
+            format!(
+                "2 tables have problems\n  publication p does not include billing.orders{steps} billing.orders;\n  publication p does not include public.orders{steps} public.orders;"
+            )
+        );
+    }
+
+    /// A column of the type with this oid, which is not a domain.
+    fn column(type_oid: u32) -> CatalogColumn {
+        CatalogColumn {
+            number: 1,
+            name: "c".into(),
+            type_oid,
+            type_mod: -1,
+            declared: "whatever".into(),
+            builtin: true,
+            large: false,
+            base_type_oid: type_oid,
+            composite: false,
+            collation: None,
+            generated: Generated::No,
+        }
+    }
+
+    #[test]
+    fn what_a_model_may_do_with_a_column_follows_its_declared_type() {
+        let collation = Collation {
+            id: 100,
+            is_default: true,
+            deterministic: true,
+        };
+        let text = |type_oid| CatalogColumn {
+            collation: Some(collation),
+            ..column(type_oid)
+        };
+        for oid in [21, 23, 20, 16] {
+            assert_eq!(column(oid).uses(), Uses::All, "{oid}");
+        }
+        for oid in [25, 1043] {
+            assert_eq!(text(oid).uses(), Uses::Text(collation), "{oid}");
+        }
+        // char(n), name, numeric, and an array of integers
+        for column in [text(1042), text(19), column(1700), column(1007)] {
+            assert_eq!(column.uses(), Uses::NullTest, "{}", column.type_oid);
+        }
+        // domains over an integer and over text
+        for base in [23, 25] {
+            let domain = CatalogColumn {
+                base_type_oid: base,
+                ..text(16500)
+            };
+            assert_eq!(domain.uses(), Uses::NullTest, "{base}");
+        }
+        // a composite type, and a domain over it
+        for declared in [16600, 16601] {
+            let composite = CatalogColumn {
+                base_type_oid: 16600,
+                composite: true,
+                ..column(declared)
+            };
+            assert_eq!(composite.uses(), Uses::Nothing, "{declared}");
+        }
+    }
+
+    #[test]
+    fn a_generated_column_is_unreadable_unless_it_is_published() {
+        let why = |generated, stored, version| unpublished(generated, "p", stored, version);
+        let leave_out =
+            "is a generated column that publication p does not publish; leave it out".to_string();
+        let publish = format!(
+            "{leave_out}, or publish it: ALTER PUBLICATION p SET (publish_generated_columns = stored)"
+        );
+        for version in [140000, 180000] {
+            assert_eq!(why(Generated::No, Some(false), version), None);
+            let answer = why(Generated::Virtual, Some(true), version);
+            assert_eq!(answer.as_ref(), Some(&leave_out), "{version}");
+        }
+        let stored = |published, version| why(Generated::Stored, published, version);
+        assert_eq!(stored(Some(false), 170000), Some(leave_out));
+        assert_eq!(stored(Some(false), 180000), Some(publish));
+        assert_eq!(stored(Some(true), 180000), None);
+        // nobody knows before the publication is made
+        assert_eq!(stored(None, 180000), None);
+        // the step quotes the name, and the sentence does not
+        let quoted = unpublished(Generated::Stored, "user", Some(false), 190000).unwrap();
+        assert!(quoted.contains("that publication user does"), "{quoted}");
+        assert!(
+            quoted.contains("ALTER PUBLICATION \"user\" SET"),
+            "{quoted}"
+        );
     }
 }

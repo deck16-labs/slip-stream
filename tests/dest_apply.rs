@@ -149,7 +149,6 @@ fn identity(confirmed: &str) -> StreamIdentity {
         names: vec![
             ("system_id", "1".to_string()),
             ("database", "slip".to_string()),
-            ("table", "public.t".to_string()),
             ("slot", "s".to_string()),
         ],
         timeline: 1,
@@ -414,14 +413,17 @@ async fn a_new_copy_and_its_bookkeeping_are_created_together() {
         let mut client = server.admin_db("slip_dest");
         let row = client
             .query_one(
-                "select version, source->>'table', source_timeline, slot_start::text, \
+                "select version, source::text, source_timeline, slot_start::text, \
                  position::text, last_commit_at::text, phase, fill_end::text \
                  from apply_new._slip_stream_progress",
                 &[],
             )
             .unwrap();
         assert_eq!(row.get::<_, i32>(0), 3);
-        assert_eq!(row.get::<_, String>(1), "public.t");
+        assert_eq!(
+            row.get::<_, String>(1),
+            r#"{"slot": "s", "database": "slip", "system_id": "1"}"#
+        );
         assert_eq!(row.get::<_, i64>(2), 1);
         assert_eq!(pos(row.get(3)), pos("0/1000"));
         assert_eq!(row.get::<_, Option<String>>(4), None);
@@ -1722,7 +1724,7 @@ async fn the_checks_on_a_restart_come_in_order() {
     assert!(text.starts_with("the source is on timeline 2, "), "{text}");
     assert!(text.ends_with(&steps), "{text}");
 
-    stream.names[3].1 = "other".into();
+    stream.names[2].1 = "other".into();
     let text = refused(server, schema, &stream, &edited).await;
     assert!(text.contains(" was written for slot s, but "), "{text}");
 

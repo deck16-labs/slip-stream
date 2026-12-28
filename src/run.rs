@@ -61,10 +61,7 @@ pub async fn run_pipeline(
             run_with(source, dest, timings, stop).await
         }
         DestinationKind::Postgres(config) => {
-            // the source's one model is named after its table
-            let models = match &pipeline.source.kind {
-                SourceKind::Postgres(source) => [source.table.name.clone()],
-            };
+            let models: Vec<String> = pipeline.models.iter().map(|m| m.name.clone()).collect();
             let dest = tokio::select! {
                 biased;
                 () = &mut stop => return stopped_before_streaming(),
@@ -106,7 +103,7 @@ async fn connect_source(
                     stopped_before_streaming()?;
                     return Ok(None);
                 }
-                connected = PostgresSource::connect(config) => {
+                connected = PostgresSource::connect(config, &pipeline.models) => {
                     connected.map_err(|error| RunError::Source(Box::new(error)))?
                 }
             };
@@ -115,9 +112,12 @@ async fn connect_source(
                 source.endpoint(),
                 source.server_version()
             );
+            let tables = source.tables().iter().map(|info| info.table.to_string());
             eprintln!(
                 "info: source checks passed for {}, publication {}, slot {}",
-                config.table, config.publication, config.slot
+                tables.collect::<Vec<_>>().join(", "),
+                config.publication,
+                config.slot
             );
             Ok(Some(source))
         }
@@ -278,10 +278,7 @@ mod tests {
             }
             NeverStarts {
                 identity: StreamIdentity {
-                    names: vec![
-                        ("table", "public.orders".to_string()),
-                        ("slot", "slot_a".to_string()),
-                    ],
+                    names: vec![("slot", "slot_a".to_string())],
                     timeline: 1,
                     confirmed: Position(0x10),
                     head: Position(0x10),

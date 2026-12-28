@@ -120,7 +120,7 @@ impl FakeSource {
     pub(super) fn new(recorder: &Recorder, confirmed: u64) -> FakeSource {
         FakeSource {
             identity: StreamIdentity {
-                names: vec![("table", table().to_string())],
+                names: vec![("slot", "slot_a".to_string())],
                 timeline: 1,
                 confirmed: Position(confirmed),
                 head: Position(confirmed),

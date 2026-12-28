@@ -80,11 +80,19 @@ impl Drop for Slot {
     }
 }
 
-/// A source for table, publication, and slot `name`, connected and checked.
+/// A source for table, publication, and slot `name`, connected and checked, with
+/// one model that copies the whole table.
 async fn connect(server: &PgServer, name: &str) -> PostgresSource {
-    let pipeline = StreamFixture::new(server, name, name, name).load().unwrap();
+    connect_to(&StreamFixture::new(server, name, name, name)).await
+}
+
+/// The source of `f`'s pipeline, connected and checked.
+async fn connect_to(f: &StreamFixture) -> PostgresSource {
+    let pipeline = f.load().unwrap();
     let SourceKind::Postgres(config) = &pipeline.source.kind;
-    PostgresSource::connect(config).await.unwrap()
+    PostgresSource::connect(config, &pipeline.models)
+        .await
+        .unwrap()
 }
 
 /// The next event; fails the test if none comes within `TIMEOUT`.
@@ -477,38 +485,10 @@ async fn a_key_the_table_no_longer_accepts_is_refused_without_its_value() {
     );
     let text = error.to_string();
     assert!(!text.contains("happy"), "{text}");
-}
-
-/// A publication of a table includes the tables that inherit from it; the
-/// fill follows only the configured table.
-#[tokio::test(flavor = "multi_thread")]
-async fn rows_of_inheriting_tables_are_left_out() {
-    let server = blocking(PgServer::shared);
-    sql(
-        server,
-        "create table src_parent (id bigint primary key, n int);
-         create table src_parent_child () inherits (src_parent);
-         insert into src_parent values (1, 10), (3, 30);
-         insert into src_parent_child values (2, 20), (4, 40);
-         create publication src_parent for table src_parent;",
+    assert!(
+        text.contains(" of public.src_key_rename (SQLSTATE 22P02)"),
+        "{text}"
     );
-    let count: i64 = blocking(|| {
-        server
-            .admin()
-            .query_one("select count(*) from src_parent", &[])
-            .unwrap()
-            .get(0)
-    });
-    assert_eq!(count, 4, "a plain select reads the child's rows too");
-    let _slot = Slot::logical(server, "src_parent");
-    let mut source = connect(server, "src_parent").await;
-
-    let rows: Vec<String> = read_all(&mut source, 1024)
-        .await
-        .iter()
-        .flat_map(show_rows)
-        .collect();
-    assert_eq!(rows, ["insert 1 10", "insert 3 30"]);
 }
 
 /// The slot still holds a change from before the column was added, and that
@@ -528,21 +508,14 @@ async fn a_column_added_since_the_slots_changes_is_r6() {
     let mut source = connect(server, "src_added").await;
     source.start(None).await.unwrap();
 
-    let error = loop {
-        match tokio::time::timeout(TIMEOUT, source.next()).await {
-            Ok(Ok(Some(SourceEvent::Progress { .. }))) => {}
-            Ok(Err(error)) => break error,
-            other => panic!("expected the stream to stop, got {other:?}"),
-        }
-    };
     assert_eq!(
-        error.to_string(),
+        stream_error(&mut source).await.to_string(),
         "public.src_added: column extra, which a model reads, was added, dropped, renamed, or given another type, and slot src_added holds changes from before and after that. slip-stream follows column changes from slice 4.7.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('src_added');\n    SELECT pg_create_logical_replication_slot('src_added', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination."
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_generated_column_the_publication_leaves_out_is_not_read() {
+async fn a_generated_column_no_model_names_is_not_read() {
     let server = blocking(PgServer::shared);
     sql(
         server,
@@ -552,7 +525,9 @@ async fn a_generated_column_the_publication_leaves_out_is_not_read() {
          create publication src_generated for table src_generated;",
     );
     let _slot = Slot::logical(server, "src_generated");
-    let mut source = connect(server, "src_generated").await;
+    let mut f = StreamFixture::new(server, "src_generated", "src_generated", "src_generated");
+    f.with_models(&[("m", "select id, n from src_generated")]);
+    let mut source = connect_to(&f).await;
 
     let batch = source.read_rows(0, None).await.unwrap().unwrap();
     assert_eq!(batch.column_specs(), source.plan().tables[0].columns);
@@ -670,9 +645,7 @@ async fn a_role_with_a_short_idle_session_timeout_keeps_both_sessions() {
         "src_idle_timeout",
     );
     f.replace("user = \"postgres\"", "user = \"fill_idle\"");
-    let pipeline = f.load().unwrap();
-    let SourceKind::Postgres(config) = &pipeline.source.kind;
-    let mut source = PostgresSource::connect(config).await.unwrap();
+    let mut source = connect_to(&f).await;
 
     tokio::time::sleep(Duration::from_secs(1)).await;
     let read = source.read_rows(0, None).await.unwrap().unwrap();
@@ -870,4 +843,171 @@ async fn a_slot_another_consumer_moved_is_s20() {
     assert!(now > startup, "{now} is not past {startup}");
     let text = error.to_string();
     assert!(text.contains("moved from"), "{text}");
+}
+
+/// The error that ends the stream, with nothing but progress before it.
+async fn stream_error(source: &mut PostgresSource) -> StreamError {
+    loop {
+        match tokio::time::timeout(TIMEOUT, source.next()).await {
+            Ok(Ok(Some(SourceEvent::Progress { .. }))) => {}
+            Ok(Err(error)) => return error,
+            other => panic!("expected the stream to stop, got {other:?}"),
+        }
+    }
+}
+
+/// Runs a query of one value as the superuser.
+fn query<T: for<'a> ::postgres::types::FromSql<'a>>(server: &PgServer, text: &str) -> T {
+    blocking(|| server.admin().query_one(text, &[]).unwrap().get(0))
+}
+
+/// Postgres can stream a transaction before anyone else sees what it did, here
+/// because its commit waits for a synchronous standby. The catalog then still
+/// has the names from before it, so the columns look unchanged.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_catalog_is_read_once_the_streamed_transaction_shows_in_it() {
+    let server = blocking(|| PgServer::start(&[], &[]));
+    sql(
+        &server,
+        "create table src_unseen (id bigint primary key, a int, b int);
+         create publication src_unseen for table src_unseen;",
+    );
+    sql(
+        &server,
+        "select pg_create_logical_replication_slot('src_unseen', 'pgoutput')",
+    );
+    let mut f = StreamFixture::new(&server, "src_unseen", "src_unseen", "src_unseen");
+    f.with_models(&[("m", "select id, a from src_unseen")]);
+    let mut source = connect_to(&f).await;
+    source.start(None).await.unwrap();
+    sql(&server, "insert into src_unseen values (1, 5, 50)");
+    let (_, batches, _) = transaction_batches(&mut source).await;
+    assert_eq!(show_rows(&batches[0]), ["insert 1 5"]);
+
+    sql(
+        &server,
+        "alter system set synchronous_standby_names = 'nobody'",
+    );
+    sql(&server, "select pg_reload_conf()");
+    let deadline = Instant::now() + TIMEOUT;
+    let wait_for_waiting = |commits: i64| {
+        let waiting = "select count(*) from pg_stat_activity where wait_event = 'SyncRep'";
+        while query::<i64>(&server, waiting) < commits {
+            assert!(Instant::now() < deadline, "{commits} commits never waited");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let in_thread = |text: &'static str, times: usize| {
+        let mut session = blocking(|| server.admin());
+        thread::spawn(move || {
+            for _ in 0..times {
+                session.batch_execute(text).unwrap();
+            }
+        })
+    };
+    // the setting takes a moment to hold: until one of these commits waits
+    let probe = in_thread(
+        "select pg_logical_emit_message(true, '', ''), pg_sleep(0.01)",
+        300,
+    );
+    wait_for_waiting(1);
+    let writer = in_thread(
+        "alter table src_unseen rename a to spare; alter table src_unseen rename b to a;
+         alter table src_unseen rename spare to b; insert into src_unseen values (2, 60, 6)",
+        1,
+    );
+    wait_for_waiting(2);
+    // What `next` gives meanwhile, dropped each time as the engine drops it, and
+    // what it gives after. Looked at only once the server is gone: it waits for
+    // the source to let go of it.
+    let mut early = Vec::new();
+    for _ in 0..20 {
+        match tokio::time::timeout(Duration::from_millis(50), source.next()).await {
+            Err(_) | Ok(Ok(Some(SourceEvent::Progress { .. }))) => {}
+            Ok(event) => early.push(format!("{event:?}")),
+        }
+    }
+    // the swap does not show: the second column still has its old name
+    let second: String = query(
+        &server,
+        "select attname::text from pg_attribute where attrelid = 'src_unseen'::regclass and attnum = 2",
+    );
+    sql(&server, "alter system reset synchronous_standby_names");
+    sql(&server, "select pg_reload_conf()");
+    let mut late = String::new();
+    while late.is_empty() && Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_secs(5), source.next()).await {
+            Ok(Ok(Some(SourceEvent::Progress { .. }))) => {}
+            event => late = format!("{event:?}"),
+        }
+    }
+    writer.join().unwrap();
+    probe.join().unwrap();
+    source.shutdown().await;
+    blocking(|| drop(server));
+    assert_eq!(second, "a", "the commit showed at once");
+    assert_eq!(early, Vec::<String>::new());
+    assert!(
+        late.contains(r#"ColumnChanged { table: TableName { schema: "public", name: "src_unseen" }, column: "a""#),
+        "{late}"
+    );
+}
+
+/// The reader has nothing to do once the stream runs, so its session may be long
+/// gone when a table is next altered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_whose_session_ended_is_opened_again() {
+    let server = blocking(PgServer::shared);
+    let role = |name: &str| {
+        format!(
+            "create table {name} (id bigint primary key, n int);
+             create publication {name} for table {name};
+             create role {name} login replication password '{PG_PASSWORD}';
+             grant select on {name} to {name};"
+        )
+    };
+    let end_reader = |name: &str| {
+        let gone = format!(
+            "select count(*) from pg_stat_activity where usename = '{name}' and backend_type = 'client backend'"
+        );
+        let end = format!(
+            "select pg_terminate_backend(pid) from pg_stat_activity where usename = '{name}' and backend_type = 'client backend'"
+        );
+        assert_eq!(query::<i64>(server, &gone), 1);
+        assert!(query::<bool>(server, &end));
+        while query::<i64>(server, &gone) > 0 {
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    for (name, still_let_in) in [("src_reopened", true), ("src_kept_out", false)] {
+        sql(server, &role(name));
+        let _slot = Slot::logical(server, name);
+        let mut f = StreamFixture::new(server, name, name, name);
+        f.replace("user = \"postgres\"", &format!("user = \"{name}\""));
+        let mut source = connect_to(&f).await;
+        source.start(None).await.unwrap();
+        end_reader(name);
+        if !still_let_in {
+            sql(server, &format!("alter role {name} nologin"));
+        }
+        sql(server, &format!("insert into {name} values (1, 10)"));
+        if still_let_in {
+            let (_, batches, _) = transaction_batches(&mut source).await;
+            assert_eq!(show_rows(&batches[0]), ["insert 1 10"]);
+            // and again, at another change of the table
+            end_reader(name);
+            sql(server, &format!("alter table {name} add more int"));
+            sql(server, &format!("insert into {name} values (2, 20, 5)"));
+            let (_, batches, _) = transaction_batches(&mut source).await;
+            assert_eq!(show_rows(&batches[0]), ["insert 2 20"]);
+        } else {
+            let at = format!("{name}@127.0.0.1:{}/slip", server.port);
+            assert_eq!(
+                stream_error(&mut source).await.to_string(),
+                format!(
+                    "public.{name} may have changed, and slip-stream cannot read its columns from {at}: it rejected the login: role \"{name}\" is not permitted to log in. It does not go on unchecked, because a column it copies could be another one of that name by now. The next start resumes the copy."
+                )
+            );
+        }
+    }
 }

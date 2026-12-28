@@ -71,6 +71,8 @@ pub struct Section<'a, 'i> {
     label: String,
     span: Option<Range<usize>>,
     table: &'a DeTable<'i>,
+    /// Keys `retired` has seen to, which `finish` passes over.
+    retired: Vec<&'static str>,
 }
 
 impl<'a, 'i> Section<'a, 'i> {
@@ -84,6 +86,7 @@ impl<'a, 'i> Section<'a, 'i> {
             label: label.into(),
             span,
             table,
+            retired: Vec::new(),
         }
     }
 
@@ -192,11 +195,26 @@ impl<'a, 'i> Section<'a, 'i> {
         }
     }
 
+    /// Reports `key`, a setting that is gone, when it is there. `instead` says
+    /// what took its place.
+    pub fn retired(&mut self, ctx: &mut Ctx<'_>, key: &'static str, instead: &str) {
+        if let Some(span) = self.key_span(key) {
+            ctx.report(
+                &span,
+                format!(
+                    "`{key}` in {} is no longer a setting: {instead}",
+                    self.label
+                ),
+            );
+        }
+        self.retired.push(key);
+    }
+
     /// Reports every key not in `allowed`, suggesting the closest allowed key.
     pub fn finish(&self, ctx: &mut Ctx<'_>, allowed: &[&str]) {
         for (key, _) in self.table.iter() {
             let name = key.get_ref().as_ref();
-            if allowed.contains(&name) {
+            if allowed.contains(&name) || self.retired.contains(&name) {
                 continue;
             }
             let mut message = format!("unknown key `{name}` in {}", self.label);

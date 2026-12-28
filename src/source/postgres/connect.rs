@@ -126,7 +126,7 @@ mod tests {
     use pgwire_replication::config::SslMode as WireMode;
 
     use super::*;
-    use crate::config::{PostgresConn, RootCert, Secret, SecretFrom, SslMode, TableName, Tls};
+    use crate::config::{PostgresConn, RootCert, Secret, SecretFrom, SslMode, Tls};
 
     fn source(host: &str, tls: Tls) -> PostgresSourceConfig {
         PostgresSourceConfig {
@@ -140,7 +140,6 @@ mod tests {
                 application_name: None,
                 secret_from: SecretFrom::PasswordEnv("PW".into()),
             },
-            table: TableName::parse("public.orders").unwrap(),
             publication: "pub_a".into(),
             slot: "slot_a".into(),
         }

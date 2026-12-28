@@ -612,12 +612,11 @@ mod tests {
     use crate::model::plan_over;
     use crate::source::TableShape;
 
-    fn identity(table: &str, timeline: u32, confirmed: u64) -> StreamIdentity {
+    fn identity(timeline: u32, confirmed: u64) -> StreamIdentity {
         StreamIdentity {
             names: vec![
                 ("system_id", "7381234567890123456".to_string()),
                 ("database", "app".to_string()),
-                ("table", table.to_string()),
                 ("slot", "slip_stream_app".to_string()),
             ],
             timeline,
@@ -744,7 +743,7 @@ mod tests {
     async fn a_new_file_gets_a_durable_header() {
         let dir = dir();
         let path = dir.path().join("changes.jsonl");
-        let id = identity("public.orders", 1, 0x16B0000);
+        let id = identity(1, 0x16B0000);
         let mut file = JsonlFile::lock(&path).unwrap();
         assert_eq!(file.open(&id, &plan()).await.unwrap(), filling(None, 0));
         assert_eq!(fs::read(&path).unwrap(), header(&id));
@@ -789,7 +788,7 @@ mod tests {
         let dir = dir();
         let path = dir.path().join("changes.jsonl");
         fs::write(&path, b"{\"slip_stream\":\"cha").unwrap();
-        let id = identity("public.orders", 1, 0x5);
+        let id = identity(1, 0x5);
         let mut file = JsonlFile::lock(&path).unwrap();
         assert_eq!(file.open(&id, &plan()).await.unwrap(), filling(None, 0));
         assert_eq!(fs::read(&path).unwrap(), header(&id));
@@ -831,58 +830,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn another_table_or_slot_is_f2() {
+    async fn another_database_or_slot_is_f2() {
         let dir = dir();
         let path = dir.path().join("changes.jsonl");
-        let mut written = header(&identity("public.a", 1, 0x5));
+        let mut written = header(&identity(1, 0x5));
         written.extend(commit(0x10));
         fs::write(&path, &written).unwrap();
 
-        let error = JsonlFile::lock(&path)
-            .unwrap()
-            .open(&identity("public.b", 1, 0x10), &plan())
-            .await
-            .err()
-            .unwrap();
-        assert!(matches!(error, FileError::OtherStream { .. }), "{error:?}");
-        assert_eq!(
-            error.to_string(),
-            format!(
-                "{} was written for table public.a, but the source has table public.b",
-                path.display()
-            )
-        );
-        assert_eq!(fs::read(&path).unwrap(), written);
-
-        let mut other_slot = identity("public.a", 1, 0x10);
-        other_slot.names[3].1 = "other_slot".to_string();
-        let error = JsonlFile::lock(&path)
-            .unwrap()
-            .open(&other_slot, &plan())
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(
-            error.to_string(),
-            format!(
-                "{} was written for slot slip_stream_app, but the source has slot other_slot",
-                path.display()
-            )
-        );
-        assert_eq!(fs::read(&path).unwrap(), written);
+        for (name, value, message) in [
+            (
+                1,
+                "other_app",
+                "was written for database app, but the source has database other_app",
+            ),
+            (
+                2,
+                "other_slot",
+                "was written for slot slip_stream_app, but the source has slot other_slot",
+            ),
+        ] {
+            let mut other = identity(1, 0x10);
+            other.names[name].1 = value.to_string();
+            let error = JsonlFile::lock(&path)
+                .unwrap()
+                .open(&other, &plan())
+                .await
+                .err()
+                .unwrap();
+            assert!(matches!(error, FileError::OtherStream { .. }), "{error:?}");
+            assert_eq!(error.to_string(), format!("{} {message}", path.display()));
+            assert_eq!(fs::read(&path).unwrap(), written);
+        }
     }
 
     #[tokio::test]
     async fn another_timeline_is_f7() {
         let dir = dir();
         let path = dir.path().join("changes.jsonl");
-        let mut written = header(&identity("public.orders", 1, 0x5));
+        let mut written = header(&identity(1, 0x5));
         written.extend(commit(0x10));
         fs::write(&path, &written).unwrap();
 
         let error = JsonlFile::lock(&path)
             .unwrap()
-            .open(&identity("public.orders", 2, 0x10), &plan())
+            .open(&identity(2, 0x10), &plan())
             .await
             .err()
             .unwrap();
@@ -911,7 +902,7 @@ mod tests {
     async fn writes_are_appended_and_flush_returns_the_last_marker() {
         let dir = dir();
         let path = dir.path().join("changes.jsonl");
-        let id = identity("public.orders", 1, 0x5);
+        let id = identity(1, 0x5);
         let mut file = JsonlFile::lock(&path).unwrap();
         assert_eq!(file.open(&id, &plan()).await.unwrap(), filling(None, 0));
         file.changes(0, &batch()).await.unwrap();
@@ -934,9 +925,7 @@ mod tests {
         // The slot confirmed 0/10 before the stop: the file is ahead of it.
         let mut file = JsonlFile::lock(&path).unwrap();
         assert_eq!(
-            file.open(&identity("public.orders", 1, 0x10), &plan())
-                .await
-                .unwrap(),
+            file.open(&identity(1, 0x10), &plan()).await.unwrap(),
             current(Some(0x20))
         );
         assert_eq!(file.flush(true).await.unwrap(), Some(Position(0x20)));
@@ -953,7 +942,7 @@ mod tests {
         // Opens the file again, with the slot at `confirmed`.
         let open = async |confirmed: u64| {
             let mut file = JsonlFile::lock(&path).unwrap();
-            let id = identity("public.orders", 1, confirmed);
+            let id = identity(1, confirmed);
             let opened = file.open(&id, &plan()).await.unwrap();
             (file, opened)
         };
@@ -962,7 +951,7 @@ mod tests {
                 "{{\"model\":\"orders\",\"op\":\"upsert\",\"key\":{{\"id\":{id}}},\"row\":{{\"id\":{id}}}}}\n"
             )
         };
-        let mut expected = String::from_utf8(header(&identity("public.orders", 1, 0x5))).unwrap();
+        let mut expected = String::from_utf8(header(&identity(1, 0x5))).unwrap();
 
         let (mut file, opened) = open(0x5).await;
         assert_eq!(opened, filling(None, 0));
@@ -1024,7 +1013,7 @@ mod tests {
     async fn a_read_without_writes_moves_the_fill() {
         let dir = dir();
         let path = dir.path().join("changes.jsonl");
-        let id = identity("public.orders", 1, 0x5);
+        let id = identity(1, 0x5);
         let mut file = JsonlFile::lock(&path).unwrap();
         file.open(&id, &plan()).await.unwrap();
         let read = FillRows {
@@ -1099,7 +1088,7 @@ mod tests {
         let path = dir.path().join("changes.jsonl");
         let open = async |confirmed: u64| {
             let mut file = JsonlFile::lock(&path).unwrap();
-            let id = identity("public.orders", 1, confirmed);
+            let id = identity(1, confirmed);
             let opened = file.open(&id, &two_tables()).await.unwrap();
             (file, opened)
         };
@@ -1203,7 +1192,7 @@ mod tests {
         // For a new file, and one opened again.
         for _ in 0..2 {
             let mut file = JsonlFile::lock(&path).unwrap();
-            let id = identity("public.orders", 1, 0x5);
+            let id = identity(1, 0x5);
             file.open(&id, &plan()).await.unwrap();
             assert_eq!(
                 file.start_over(),
@@ -1233,7 +1222,7 @@ mod tests {
             fs::write(&path, &written).unwrap();
             let error = JsonlFile::lock(&path)
                 .unwrap()
-                .open(&identity("public.orders", 1, 0x10), &plan())
+                .open(&identity(1, 0x10), &plan())
                 .await
                 .err()
                 .unwrap();
@@ -1254,7 +1243,7 @@ mod tests {
     async fn a_fill_marker_that_does_not_decode_is_f1() {
         let dir = dir();
         let path = dir.path().join("changes.jsonl");
-        let id = identity("public.orders", 1, 0x5);
+        let id = identity(1, 0x5);
         for marker in [
             r#"{"fill":"rows","table":"public.orders","after":{"code":"a7"},"rows_read":1,"table_rows":1}"#,
             r#"{"fill":"rows","table":"public.other","after":{"id":1},"rows_read":1,"table_rows":1}"#,
@@ -1282,7 +1271,7 @@ mod tests {
         fs::write(path, written).unwrap();
         let error = JsonlFile::lock(path)
             .unwrap()
-            .open(&identity("public.orders", 1, 0x10), plan)
+            .open(&identity(1, 0x10), plan)
             .await
             .err()
             .unwrap();
@@ -1300,7 +1289,7 @@ mod tests {
 
     /// A file for `plan()` with a transaction and a torn line after it.
     fn written_for_plan() -> String {
-        let id = identity("public.orders", 1, 0x5);
+        let id = identity(1, 0x5);
         let lines = [header(&id), changes(), commit(0x10), b"{\"tab".to_vec()];
         String::from_utf8(lines.concat()).unwrap()
     }
@@ -1381,7 +1370,7 @@ mod tests {
     async fn the_unfinished_tail_is_cut_before_appending() {
         let dir = dir();
         let path = dir.path().join("changes.jsonl");
-        let id = identity("public.orders", 1, 0x5);
+        let id = identity(1, 0x5);
         let mut kept = header(&id);
         kept.extend(changes());
         kept.extend(commit(0x10));
@@ -1392,9 +1381,7 @@ mod tests {
 
         let mut file = JsonlFile::lock(&path).unwrap();
         assert_eq!(
-            file.open(&identity("public.orders", 1, 0x10), &plan())
-                .await
-                .unwrap(),
+            file.open(&identity(1, 0x10), &plan()).await.unwrap(),
             current(Some(0x10))
         );
         assert_eq!(fs::read(&path).unwrap(), kept);
@@ -1410,7 +1397,7 @@ mod tests {
     async fn faults_leave_the_file_unchanged() {
         let dir = dir();
         let path = dir.path().join("changes.jsonl");
-        let mut written = header(&identity("public.orders", 1, 0x5));
+        let mut written = header(&identity(1, 0x5));
         written.extend(commit(0x10));
         written.extend(changes());
         written.extend(commit(0x30));
@@ -1420,7 +1407,7 @@ mod tests {
         let open = async |confirmed| {
             JsonlFile::lock(&path)
                 .unwrap()
-                .open(&identity("public.orders", 1, confirmed), &plan())
+                .open(&identity(1, confirmed), &plan())
                 .await
                 .err()
                 .unwrap()

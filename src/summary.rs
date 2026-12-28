@@ -54,8 +54,8 @@ pub fn render(pipeline: &Pipeline) -> String {
     }
     let SourceKind::Postgres(source) = &pipeline.source.kind;
     out.push_str(&format!(
-        "  {:<LABEL_WIDTH$}{}  publication {}  slot {}\n",
-        "table", source.table, source.publication, source.slot
+        "  {:<LABEL_WIDTH$}publication {}  slot {}\n",
+        "stream", source.publication, source.slot
     ));
     out.push_str(&format!(
         "  {:<LABEL_WIDTH$}{}\n",
@@ -102,8 +102,7 @@ fn postgres_row(name: &str, conn: &PostgresConn) -> Row {
 mod tests {
     use super::*;
     use crate::config::{
-        Destination, Model, PostgresDestConfig, PostgresSourceConfig, Source, SslMode, TableName,
-        Tls,
+        Destination, Model, PostgresDestConfig, PostgresSourceConfig, Source, SslMode, Tls,
     };
 
     fn sample(destination: Destination, source_secret: SecretFrom) -> Pipeline {
@@ -127,10 +126,6 @@ mod tests {
                         tls: Tls::default(),
                         application_name: None,
                         secret_from: source_secret,
-                    },
-                    table: TableName {
-                        schema: "public".into(),
-                        name: "orders".into(),
                     },
                     publication: "slip_stream".into(),
                     slot: "slip_stream_app".into(),
@@ -171,7 +166,7 @@ mod tests {
                 "loaded /srv/slip/pipeline.toml\n",
                 "  source       app     postgres  replicator@db.internal:5432/app    password from $APP_PG_PASSWORD  sslmode prefer\n",
                 "  destination  search  postgres  search@pg.example.com:5432/search  from $SEARCH_DATABASE_URL       sslmode require  schema search\n",
-                "  table        public.orders  publication slip_stream  slot slip_stream_app\n",
+                "  stream       publication slip_stream  slot slip_stream_app\n",
                 "  state dir    /srv/slip/state\n",
                 "  models       3 in /srv/slip/models\n",
                 "    customers    from public.customers\n",

@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use doc::{Ctx, Field, Section};
-use names::{NAME_RULE, OWN_PREFIX, is_valid_name, is_valid_schema_name, is_valid_slot_name};
+use names::{NAME_RULE, is_valid_name, is_valid_schema_name, is_valid_slot_name};
 use postgres::parse_postgres;
 use problem::suggest;
 
@@ -47,7 +47,6 @@ pub enum SourceKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PostgresSourceConfig {
     pub conn: PostgresConn,
-    pub table: TableName,
     pub publication: String,
     pub slot: String,
 }
@@ -74,7 +73,7 @@ pub enum DestinationKind {
 const TOP_KEYS: &[&str] = &["state_dir", "models_dir", "source", "destination"];
 const SOURCE_KINDS: &[&str] = &["postgres"];
 const DESTINATION_KINDS: &[&str] = &["jsonl", "postgres"];
-const SOURCE_KEYS: &[&str] = &["table", "publication", "slot"];
+const SOURCE_KEYS: &[&str] = &["publication", "slot"];
 const JSONL_KEYS: &[&str] = &["kind", "path"];
 const WRITE_CHECK: &str = ".slip-stream-write-check";
 
@@ -116,16 +115,6 @@ pub fn load(path: &Path, env: &dyn Env) -> Result<Pipeline, LoadError> {
     });
     let source = load_source(&mut ctx, &top, base, env);
     let destination = load_destination(&mut ctx, &top, base, env);
-    if let (Some((source, Some((span, name)))), Some(destination)) = (&source, &destination)
-        && matches!(destination.kind, DestinationKind::Postgres(_))
-        && name.starts_with(OWN_PREFIX)
-    {
-        ctx.report(
-            span,
-            format!("`table` in [source.{}] is a table named {name}; names starting with `{OWN_PREFIX}` are kept for slip-stream's own tables in a postgres destination", source.name),
-        );
-    }
-    let source = source.map(|(source, _)| source);
 
     let problems = ctx.into_problems();
     match (state_dir, models_dir, source, destination) {
@@ -179,54 +168,33 @@ fn check_state_dir(ctx: &mut Ctx<'_>, field: &Field<&str>, base: &Path) -> Optio
     Some(dir)
 }
 
-/// The source, plus its `table` value's span and the table's name without its
-/// schema (when the table parsed).
-type LoadedSource = (Source, Option<TableValue>);
-
-/// A `table` value's span and the table's name without its schema.
-type TableValue = (std::ops::Range<usize>, String);
-
 fn load_source(
     ctx: &mut Ctx<'_>,
     top: &Section<'_, '_>,
     base: &Path,
     env: &dyn Env,
-) -> Option<LoadedSource> {
-    let (name, section) = single_entry(ctx, top, "source")?;
-    let (kind, table) = match entry_kind(ctx, &section, SOURCE_KINDS)? {
+) -> Option<Source> {
+    let (name, mut section) = single_entry(ctx, top, "source")?;
+    let kind = match entry_kind(ctx, &section, SOURCE_KINDS)? {
         "postgres" => {
-            let (config, table) = load_postgres_source(ctx, &section, base, env)?;
-            (SourceKind::Postgres(config), table)
+            section.retired(ctx, "table", "each model names its table in FROM");
+            SourceKind::Postgres(load_postgres_source(ctx, &section, base, env)?)
         }
         other => unreachable!("`{other}` is not in SOURCE_KINDS"),
     };
-    Some((Source { name: name?, kind }, table))
+    Some(Source { name: name?, kind })
 }
 
-/// The connection, table, publication, and slot of a `postgres` source. All
-/// are checked before giving up on any of them.
+/// The connection, publication, and slot of a `postgres` source. All are
+/// checked before giving up on any of them.
 fn load_postgres_source(
     ctx: &mut Ctx<'_>,
     section: &Section<'_, '_>,
     base: &Path,
     env: &dyn Env,
-) -> Option<(PostgresSourceConfig, Option<TableValue>)> {
+) -> Option<PostgresSourceConfig> {
     let conn = parse_postgres(ctx, section, env, base, SOURCE_KEYS);
     let label = section.label();
-    let mut table_span = None;
-    let table = section.required_string(ctx, "table").and_then(|field| {
-        table_span = Some(field.span.clone());
-        TableName::parse(field.value).or_else(|| {
-            ctx.report(
-                &field.span,
-                format!("`table` in {label} must be `table` or `schema.table`, each part at most 63 bytes"),
-            );
-            None
-        })
-    });
-    let own_table = table_span
-        .zip(table.as_ref())
-        .map(|(span, table)| (span, table.name.clone()));
     let mut identifier = |key: &str, what: &str| {
         let field = section.required_string(ctx, key)?;
         if is_valid_slot_name(field.value) {
@@ -240,13 +208,11 @@ fn load_postgres_source(
     };
     let publication = identifier("publication", "publication");
     let slot = identifier("slot", "slot");
-    let config = PostgresSourceConfig {
+    Some(PostgresSourceConfig {
         conn: conn?,
-        table: table?,
         publication: publication?,
         slot: slot?,
-    };
-    Some((config, own_table))
+    })
 }
 
 fn load_destination(

@@ -321,7 +321,7 @@ mod tests {
         let identity = StreamIdentity {
             names: vec![
                 ("system_id", "7381234567890123456".to_string()),
-                ("table", "public.orders".to_string()),
+                ("slot", "slip_stream_app".to_string()),
             ],
             timeline: 1,
             confirmed: Position(slot_start),

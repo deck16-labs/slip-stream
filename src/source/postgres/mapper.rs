@@ -11,6 +11,7 @@ use super::checks::TableInfo;
 use super::error::StreamError;
 use super::pgoutput::{self, Datum, Message, OldTuple, Relation};
 use crate::change::{BATCH_ROWS, ChangeBatchBuilder, Op, ValueKind, ValueRef};
+use crate::config::TableName;
 use crate::position::Position;
 use crate::source::{SourceEvent, TableShape};
 
@@ -25,6 +26,8 @@ struct Tracked {
     shape: TableShape,
     /// `None` until the table's first Relation message.
     form: Option<Form>,
+    /// Whether that message still has to be compared with the catalog.
+    unchecked: bool,
     /// Rows not yet sent as `Changes`.
     builder: ChangeBatchBuilder,
 }
@@ -39,11 +42,23 @@ struct Form {
 
 /// The transaction being read.
 struct Txn {
+    xid: u32,
     commit: Position,
     committed_at: SystemTime,
     /// Whether its `Begin` went out, which happens before its first change
     /// to a followed table.
     begun: bool,
+}
+
+/// A followed table whose columns must be compared with the catalog's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unchecked<'a> {
+    pub table: &'a TableName,
+    /// Its relation id.
+    pub oid: u32,
+    /// The transaction being read, which may have changed the table itself: the
+    /// catalog must be read as it left it.
+    pub xid: Option<u32>,
 }
 
 /// Turns replication events into source events for the followed tables.
@@ -66,6 +81,7 @@ impl ChangeMapper {
                 table,
                 shape,
                 form: None,
+                unchecked: false,
             })
             .collect();
         ChangeMapper {
@@ -73,6 +89,46 @@ impl ChangeMapper {
             slot,
             txn: None,
         }
+    }
+
+    /// A followed table whose columns must be compared with the catalog's, with
+    /// `check`, before another event is mapped. Every Relation message of a
+    /// followed table asks for it. Such a message holds names and types only, so
+    /// it can look like the one before it although a column was dropped and
+    /// another took its name. Postgres sends one when it first streams a table
+    /// and after it forgot what it knew of it, as after an `ALTER TABLE`, and so
+    /// not often.
+    pub fn unchecked(&self) -> Option<Unchecked<'_>> {
+        let table = self.tables.iter().find(|table| table.unchecked)?;
+        Some(Unchecked {
+            table: &table.shape.table,
+            oid: table.table.oid,
+            xid: self.txn.as_ref().map(|txn| txn.xid),
+        })
+    }
+
+    /// Compares the columns that are read with `now`, the names and numbers the
+    /// catalog has for the table with relation id `oid`. It may be ahead of the
+    /// stream, and show a change the stream has yet to come to: that one would
+    /// stop the run too.
+    pub fn check(&mut self, oid: u32, now: &[(String, i16)]) -> Result<(), StreamError> {
+        let Some(table) = find(&mut self.tables, oid) else {
+            return Ok(());
+        };
+        for column in &table.shape.columns {
+            let number = |c: &(String, i16)| (c.0 == column.name).then_some(c.1);
+            let mut known = table.table.columns.iter();
+            let known = known.find(|c| c.name == column.name).map(|c| c.number);
+            if known.is_none() || now.iter().find_map(number) != known {
+                return Err(StreamError::ColumnChanged {
+                    table: table.shape.table.clone(),
+                    column: column.name.clone(),
+                    slot: self.slot.clone(),
+                });
+            }
+        }
+        table.unchecked = false;
+        Ok(())
     }
 
     /// Maps one replication event, adding what it gives to `out`.
@@ -84,8 +140,8 @@ impl ChangeMapper {
         match event {
             ReplicationEvent::Begin {
                 final_lsn,
+                xid,
                 commit_time_micros,
-                ..
             } => {
                 if let Some(txn) = &self.txn {
                     return Err(decode(
@@ -94,6 +150,7 @@ impl ChangeMapper {
                     ));
                 }
                 self.txn = Some(Txn {
+                    xid,
                     commit: Position(final_lsn.0),
                     committed_at: pg_time(commit_time_micros),
                     begun: false,
@@ -292,6 +349,7 @@ impl Tracked {
             width: relation.columns.len(),
             places,
         });
+        self.unchecked = true;
         Ok(())
     }
 
@@ -466,7 +524,6 @@ mod tests {
 
     use super::*;
     use crate::change::{Op, ValueRef};
-    use crate::config::TableName;
     use crate::source::postgres::checks::{CatalogColumn, Generated};
     use crate::source::postgres::pgoutput::RelColumn;
     use crate::source::postgres::pgoutput::test_encode::{self as enc, UNCHANGED};
@@ -507,12 +564,28 @@ mod tests {
                     type_mod: -1,
                     declared: declared(*type_oid).to_string(),
                     builtin: true,
+                    large: false,
+                    base_type_oid: *type_oid,
+                    composite: false,
+                    collation: None,
                     generated: Generated::No,
                 })
                 .collect(),
             key: key.iter().map(|name| name.to_string()).collect(),
+            identity_index: None,
             full: true,
+            children: Vec::new(),
             estimated_rows: None,
+        }
+    }
+
+    /// The shape for a model of every column.
+    fn shape_of(table: &TableInfo) -> TableShape {
+        let place = |name: &String| table.columns.iter().position(|c| c.name == *name);
+        TableShape {
+            table: table.table.clone(),
+            columns: table.columns.iter().map(CatalogColumn::spec).collect(),
+            key: table.key.iter().filter_map(place).collect(),
         }
     }
 
@@ -582,7 +655,7 @@ mod tests {
         let mut info = table.clone();
         info.columns
             .retain(|column| names.contains(&column.name.as_str()));
-        info.shape(false)
+        shape_of(&info)
     }
 
     /// Table `public.u`, the second of two, with the columns of `t`.
@@ -600,7 +673,7 @@ mod tests {
         table: TableInfo,
         events: Vec<ReplicationEvent>,
     ) -> Result<Vec<SourceEvent>, StreamError> {
-        let shape = table.shape(false);
+        let shape = shape_of(&table);
         map_tables(vec![(table, shape)], events)
     }
 
@@ -989,7 +1062,7 @@ mod tests {
     #[test]
     fn two_tables_keep_their_own_order_inside_one_transaction() {
         let (t, u) = (table(), second_table());
-        let tables = vec![(t.clone(), t.shape(false)), (u.clone(), u.shape(false))];
+        let tables = vec![(t.clone(), shape_of(&t)), (u.clone(), shape_of(&u))];
         let mut events = vec![begin(0x10), relation(), relation_for(OTHER, COLUMNS)];
         for id in 0..1500 {
             let id = id.to_string();
@@ -1031,7 +1104,7 @@ mod tests {
     #[test]
     fn a_truncate_of_several_tables_gives_an_event_for_each() {
         let (t, u) = (table(), second_table());
-        let tables = vec![(t.clone(), t.shape(false)), (u.clone(), u.shape(false))];
+        let tables = vec![(t.clone(), shape_of(&t)), (u.clone(), shape_of(&u))];
         let events = map_tables(
             tables,
             vec![
@@ -1055,6 +1128,77 @@ mod tests {
                 "truncate public.u",
                 "commit 0/20"
             ]
+        );
+    }
+
+    /// The truncate sends what its own table has pending, and nothing else.
+    #[test]
+    fn a_truncate_of_one_table_leaves_the_others_rows_pending() {
+        let (t, u) = (table(), second_table());
+        let tables = vec![(t.clone(), shape_of(&t)), (u.clone(), shape_of(&u))];
+        let events = map_tables(
+            tables,
+            vec![
+                begin(0x10),
+                relation(),
+                relation_for(OTHER, COLUMNS),
+                insert(&[Some("1"), Some("a"), Some("5")]),
+                xlog(enc::insert(OTHER, &[Some("2"), Some("b"), Some("6")])),
+                xlog(enc::truncate(&[OTHER])),
+                insert(&[Some("3"), Some("c"), Some("7")]),
+                xlog(enc::insert(OTHER, &[Some("4"), Some("d"), Some("8")])),
+                commit(0x10, 0x20),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            show(&events),
+            [
+                "begin 0/10",
+                r#"changes: insert 2 "b" 6"#,
+                "truncate public.u",
+                r#"changes: insert 1 "a" 5; insert 3 "c" 7"#,
+                r#"changes: insert 4 "d" 8"#,
+                "commit 0/20"
+            ]
+        );
+    }
+
+    /// The full old row has every column of the table, and the shape two of
+    /// them, with one it does not read between.
+    #[test]
+    fn a_full_old_row_is_read_by_the_columns_places() {
+        let table = table_with(&[("id", 20), ("x", 25), ("name", 25), ("n", 23)], &["id"]);
+        let shape = reading(&table, &["id", "name"]);
+        let relation = relation_for(OID, &[("id", 20), ("x", 25), ("name", 25), ("n", 23)]);
+        let events = map_tables(
+            vec![(table, shape)],
+            vec![
+                begin(0x10),
+                relation,
+                xlog(enc::update(
+                    OID,
+                    Some((b'O', &[Some("1"), Some("x"), Some("a"), Some("5")])),
+                    &[Some("1"), Some("y"), Some("b"), Some("6")],
+                )),
+                // both texts left out, with a new key too
+                xlog(enc::update(
+                    OID,
+                    Some((b'O', &[Some("1"), Some("y"), Some("b"), Some("6")])),
+                    &[Some("2"), Some(UNCHANGED), Some(UNCHANGED), Some("7")],
+                )),
+                xlog(enc::delete(
+                    OID,
+                    b'O',
+                    &[Some("2"), Some("y"), Some("b"), Some("7")],
+                )),
+                commit(0x10, 0x20),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            show(&events[1..2]),
+            [r#"changes: upsert 1 "b"; delete 1 null; insert 2 "b"; delete 2 null"#]
         );
     }
 
@@ -1206,6 +1350,80 @@ mod tests {
         assert_eq!(error.to_string(), r6("amount"));
     }
 
+    /// The names and numbers of `table`'s columns, as the catalog gives them.
+    fn numbers(table: &TableInfo) -> Vec<(String, i16)> {
+        let columns = table.columns.iter();
+        columns.map(|c| (c.name.clone(), c.number)).collect()
+    }
+
+    /// Names and types cannot say that a column is another one now, so every
+    /// Relation message of a followed table asks for its columns' numbers.
+    #[test]
+    fn a_relation_message_asks_for_the_columns_numbers() {
+        let (t, u) = (table(), second_table());
+        let followed = vec![(t.clone(), shape_of(&t)), (u.clone(), shape_of(&u))];
+        let mut mapper = ChangeMapper::new(followed, "slot_a".to_string());
+        let mut out = VecDeque::new();
+        let mut feed = |mapper: &mut ChangeMapper, event| {
+            mapper.on_event(event, &mut out).unwrap();
+        };
+        let asks = |table, oid| {
+            Some(Unchecked {
+                table,
+                oid,
+                xid: Some(700),
+            })
+        };
+        assert_eq!(mapper.unchecked(), None);
+        feed(&mut mapper, begin(0x10));
+        // a table nobody follows
+        feed(&mut mapper, relation_for(16999, COLUMNS));
+        assert_eq!(mapper.unchecked(), None);
+        // the first message, and one that says the same again
+        for _ in 0..2 {
+            feed(&mut mapper, relation());
+            assert_eq!(mapper.unchecked(), asks(&t.table, OID));
+            mapper.check(OID, &numbers(&t)).unwrap();
+            assert_eq!(mapper.unchecked(), None);
+            feed(&mut mapper, insert(&[Some("1"), None, None]));
+            assert_eq!(mapper.unchecked(), None);
+        }
+        feed(&mut mapper, relation_for(OTHER, COLUMNS));
+        assert_eq!(mapper.unchecked(), asks(&u.table, OTHER));
+    }
+
+    #[test]
+    fn a_column_read_with_another_number_is_r6() {
+        let table = table();
+        let check = |read: &[&str], now: &[(&str, i16)]| {
+            let followed = vec![(table.clone(), reading(&table, read))];
+            let mut mapper = ChangeMapper::new(followed, "slot_a".to_string());
+            let mut out = VecDeque::new();
+            mapper.on_event(relation(), &mut out).unwrap();
+            let now: Vec<(String, i16)> = now.iter().map(|(n, i)| (n.to_string(), *i)).collect();
+            let checked = mapper.check(OID, &now);
+            assert_eq!(mapper.unchecked().is_none(), checked.is_ok());
+            checked.map_err(|error| error.to_string())
+        };
+        let all = &["id", "name", "n"];
+        let now = &[("id", 1), ("name", 2), ("n", 3)];
+        assert_eq!(check(all, now), Ok(()));
+        // the catalog's order says nothing, and others may have come
+        let more = &[("x", 9), ("n", 3), ("name", 2), ("id", 1)];
+        assert_eq!(check(all, more), Ok(()));
+        // name was dropped, and another column took its name
+        let replaced = &[("id", 1), ("name", 4), ("n", 3)];
+        assert_eq!(check(all, replaced), Err(r6("name")));
+        // which is nothing to a model that does not read it
+        assert_eq!(check(&["id", "n"], replaced), Ok(()));
+        // gone, in the catalog only: the stream has yet to come to that
+        assert_eq!(check(all, &[("id", 1), ("name", 2)]), Err(r6("n")));
+        // the key counts too, and so does a table that is gone
+        let key = &[("id", 4), ("name", 2), ("n", 3)];
+        assert_eq!(check(&["id", "n"], key), Err(r6("id")));
+        assert_eq!(check(all, &[]), Err(r6("id")));
+    }
+
     /// Two columns of one type can swap names by renames, and a column can be
     /// dropped and added back: every name and type is then as before, but the
     /// rows are not. Only the order tells.
@@ -1306,7 +1524,7 @@ mod tests {
             let mut mapper = ChangeMapper::new(
                 vec![{
                     let table = table_with(COLUMNS, &["id"]);
-                    let shape = table.shape(false);
+                    let shape = shape_of(&table);
                     (table, shape)
                 }],
                 "slot_a".to_string(),

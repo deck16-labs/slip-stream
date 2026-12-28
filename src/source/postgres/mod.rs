@@ -8,16 +8,15 @@ pub mod mapper;
 pub mod pgoutput;
 pub mod slot;
 
-use std::collections::VecDeque;
-use std::path::Path;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pgwire_replication::{Lsn, PgWireError, ReplicationClient};
 
 use checks::{
-    CheckError, SERVER, TABLE, TableInfo, check_publication, check_readable, check_slot,
-    check_table, check_version, server_instance,
+    CheckError, SERVER, TableInfo, Tables, catalog, check_large_values, check_publication,
+    check_readable, check_slot, check_version, read_tables, server_instance,
 };
 use connect::{Endpoint, classify_connect, replication_config, sqlstate};
 use error::StreamError;
@@ -29,10 +28,10 @@ use slot::{
 };
 
 use super::{Source, SourceEvent, StreamIdentity};
-use crate::change::{BATCH_ROWS, ChangeBatch, ValueKind};
-use crate::config::PostgresSourceConfig;
+use crate::change::{BATCH_ROWS, ChangeBatch};
+use crate::config::{PostgresSourceConfig, TableName};
 use crate::fill::{FillReport, FillStage, RowKey};
-use crate::model::{Catalog, Model, Plan, SourceColumn, SourceTable, Uses, check_models};
+use crate::model::{Model, Plan, check_models};
 use crate::pg::{ServerInstance, no_answer};
 use crate::position::Position;
 
@@ -86,18 +85,23 @@ struct Watch {
 }
 
 impl PostgresSource {
-    /// Connects and runs the startup checks over the replication session,
-    /// in the order server, table, publication, slot, readable, then opens the reader.
-    /// The replication session runs only `IDENTIFY_SYSTEM`, `SHOW`, `SET
-    /// idle_session_timeout`, and `SELECT`s on the catalog. Gives up with S1
-    /// if all of it takes longer than 30 s.
-    pub async fn connect(config: &PostgresSourceConfig) -> Result<PostgresSource, CheckError> {
-        connect_within(config, CONNECT_LIMIT).await
+    /// Connects and runs the startup checks over the replication session, in the
+    /// order server, tables, publication, models, slot, readable, then opens the
+    /// reader. What is wrong with the tables, the publication, and `models` is
+    /// reported together. The replication session runs only `IDENTIFY_SYSTEM`,
+    /// `SHOW`, `SET idle_session_timeout`, and `SELECT`s on the catalog. Gives
+    /// up with S1 if all of it takes longer than 30 s.
+    pub async fn connect(
+        config: &PostgresSourceConfig,
+        models: &[Model],
+    ) -> Result<PostgresSource, CheckError> {
+        connect_within(config, models, CONNECT_LIMIT).await
     }
 
     /// `connect` without its time limit.
     async fn connect_and_check(
         config: &PostgresSourceConfig,
+        models: &[Model],
     ) -> Result<PostgresSource, CheckError> {
         let at = Endpoint::from(&config.conn);
         let fail = |error| classify_connect(error, &at);
@@ -136,41 +140,30 @@ impl PostgresSource {
         }
 
         let database = &config.conn.database;
-        let table = check_table(&mut client, &config.table, database, &config.slot).await?;
-        let stored_generated = check_publication(
-            &mut client,
-            &config.publication,
-            &table,
-            &config.slot,
-            version_num,
-        )
-        .await?;
+        let (plan, tables) = check_plan(&mut client, config, models, version_num).await?;
         let confirmed = check_slot(&mut client, &config.slot, database, version_num).await?;
-        check_readable(&mut client, &table, &config.conn.user).await?;
-        let plan = whole_table(&table, stored_generated, database)?;
+        check_readable(&mut client, &tables, &config.conn.user).await?;
         let reader = Reader::open(&config.conn, &config.slot).await?;
 
         let identity = StreamIdentity {
             names: vec![
                 ("system_id", system.system_id),
                 ("database", database.clone()),
-                ("table", config.table.to_string()),
                 ("slot", config.slot.clone()),
             ],
             timeline: system.timeline,
             confirmed,
             head: Position(system.xlogpos.0),
         };
+        let shapes = plan.tables.iter().cloned();
+        let followed = tables.iter().cloned().zip(shapes).collect();
         Ok(PostgresSource {
             client,
             reader,
             identity,
-            mapper: ChangeMapper::new(
-                vec![(table.clone(), plan.tables[0].clone())],
-                config.slot.clone(),
-            ),
-            plan,
-            tables: vec![table],
+            mapper: ChangeMapper::new(followed, config.slot.clone()),
+            plan: Arc::new(plan),
+            tables,
             endpoint: at,
             server_version,
             version_num,
@@ -185,15 +178,15 @@ impl PostgresSource {
         })
     }
 
-    /// What this stream is: the server, database, table, and slot, the
-    /// server's timeline, and the slot's confirmed position.
+    /// What this stream is: the server, database, and slot, the server's
+    /// timeline, and the slot's confirmed position.
     pub fn identity(&self) -> &StreamIdentity {
         &self.identity
     }
 
-    /// The table, as the checks found it.
-    pub fn table(&self) -> &TableInfo {
-        &self.tables[0]
+    /// The plan's tables, in its order, as the checks found them.
+    pub fn tables(&self) -> &[TableInfo] {
+        &self.tables
     }
 
     pub fn endpoint(&self) -> &Endpoint {
@@ -331,57 +324,80 @@ impl PostgresSource {
         &self.instance
     }
 
+    /// Compares a table's columns with the catalog's when the mapper asks for
+    /// it. It asks until it has an answer, so dropping this loses nothing.
+    async fn check_columns(&mut self) -> Result<(), StreamError> {
+        while let Some(unchecked) = self.mapper.unchecked() {
+            let oid = unchecked.oid;
+            let now = self.reader.column_numbers(unchecked).await?;
+            self.mapper.check(oid, &now)?;
+        }
+        Ok(())
+    }
+
     fn stream_error(&self, error: PgWireError) -> StreamError {
         stream_error(error, &self.endpoint, &self.slot, &self.publication)
     }
 }
 
-/// The plan of one model, named after the table, that copies every column its
-/// changes carry.
-fn whole_table(
-    table: &TableInfo,
-    stored_generated: bool,
-    database: &str,
-) -> Result<Arc<Plan>, CheckError> {
-    let shape = table.shape(stored_generated);
-    let name = &shape.table.name;
-    let sql = format!("select * from {}", shape.table.sql());
-    let columns = table.columns.iter().filter_map(|column| {
-        let spec = shape.columns.iter().find(|spec| spec.name == column.name)?;
-        Some(SourceColumn {
-            id: column.number.into(),
-            spec: spec.clone(),
-            uses: match spec.kind {
-                // what more a text allows depends on its type, and `*` asks for
-                // no more
-                ValueKind::Text => Uses::NullTest,
-                _ => Uses::All,
-            },
-            unreadable: None,
-        })
+/// The tables the models read, the publication, and the models themselves
+/// (S6 to S13, S23, and S24): the plan, and its tables in its order. Everything
+/// found wrong is reported together. Only S10 and S11, which are about the
+/// publication and no table, stand alone, once nothing else is wrong: S10's
+/// step can only be run when every table is there.
+async fn check_plan(
+    client: &mut ReplicationClient,
+    config: &PostgresSourceConfig,
+    models: &[Model],
+    version_num: u32,
+) -> Result<(Plan, Vec<TableInfo>), CheckError> {
+    let database = &config.conn.database;
+    // A model that names another database is refused, whatever it reads there.
+    let here = models.iter().filter(|model| {
+        let named = model.parsed.database.as_ref();
+        named.is_none_or(|named| named == database)
     });
-    let catalog = Catalog {
-        database: database.to_string(),
-        tables: vec![SourceTable {
-            id: table.oid.into(),
-            name: shape.table.clone(),
-            columns: columns.collect(),
-            key: shape.key_names(),
-        }],
-        missing: Vec::new(),
-    };
-    let (models, problems) = match Model::parse(name, Path::new(name), &sql) {
-        Ok(model) => check_models(&[model], &catalog),
-        Err(problems) => (Vec::new(), problems),
-    };
-    // A name can hold `{{` or `{%`, which a model refuses even in quotes.
-    if let Some(problem) = problems.first() {
-        return Err(CheckError::Query {
-            purpose: TABLE,
-            reason: problem.message.clone(),
-        });
+    let names: BTreeSet<(&str, &str)> = here
+        .map(Model::table)
+        .map(|table| (table.schema.as_str(), table.name.as_str()))
+        .collect();
+    let names: Vec<TableName> = names
+        .into_iter()
+        .map(|(schema, name)| TableName {
+            schema: schema.to_string(),
+            name: name.to_string(),
+        })
+        .collect();
+    let Tables {
+        found,
+        missing,
+        mut problems,
+    } = read_tables(client, &names).await?;
+    let (publication, slot) = (&config.publication, &config.slot);
+    let mut published = check_publication(client, publication, &found, slot, version_num).await?;
+    problems.append(&mut published.problems);
+    let catalog = catalog(
+        &found,
+        missing,
+        database,
+        publication,
+        &published,
+        version_num,
+    );
+    let (models, refused) = check_models(models, &catalog);
+    let plan = Plan::new(models, catalog);
+    let mut tables = Vec::with_capacity(plan.tables.len());
+    for shape in &plan.tables {
+        let info = found.iter().find(|info| info.table == shape.table);
+        let info = info.expect("a plan's table is in the catalog").clone();
+        problems.extend(check_large_values(&info, shape, slot).err());
+        tables.push(info);
     }
-    Ok(Arc::new(Plan::new(models, catalog)))
+    CheckError::from_problems(refused, problems)?;
+    match published.fault {
+        Some(fault) => Err(fault),
+        None => Ok((plan, tables)),
+    }
 }
 
 /// About how many rows the tables hold together; `None` when one of them does
@@ -395,9 +411,10 @@ fn all_rows(tables: &[TableInfo]) -> Option<u64> {
 /// pooler, or a check query that stalls, would hold startup forever.
 async fn connect_within(
     config: &PostgresSourceConfig,
+    models: &[Model],
     limit: Duration,
 ) -> Result<PostgresSource, CheckError> {
-    match tokio::time::timeout(limit, PostgresSource::connect_and_check(config)).await {
+    match tokio::time::timeout(limit, PostgresSource::connect_and_check(config, models)).await {
         Ok(connected) => connected,
         Err(_) => Err(CheckError::CannotConnect {
             at: Endpoint::from(&config.conn),
@@ -496,14 +513,17 @@ impl Source for PostgresSource {
             if let Some(event) = self.queue.pop_front() {
                 return Ok(Some(event));
             }
-            // The one await, so that `next` is cancel-safe: the client's
-            // channel keeps an event until `recv` returns it, and the mapper
-            // and the queue keep everything after that.
+            // `next` is cancel-safe. What the mapper wants compared with the
+            // catalog it goes on asking for, and no event is taken before that
+            // is done. Then the client's channel keeps an event until `recv`
+            // returns it, and the mapper and the queue keep everything after
+            // that.
             // One gap: once the worker has ended, `recv` takes its handle and
             // awaits its result. If that await is cancelled, the worker's
             // real error is lost, and the next `recv` says only "replication
             // worker already joined". Closing it needs a change in
             // pgwire-replication.
+            self.check_columns().await?;
             let event = match self.client.recv().await {
                 Ok(Some(event)) => event,
                 Ok(None) => {
@@ -567,11 +587,8 @@ fn stream_error(error: PgWireError, at: &Endpoint, slot: &str, publication: &str
 mod tests {
     use std::net::TcpListener;
 
-    use super::checks::{CatalogColumn, Generated};
     use super::*;
-    use crate::change::ColumnSpec;
-    use crate::config::{PostgresConn, Secret, SecretFrom, TableName, Tls};
-    use Generated::{No, Virtual};
+    use crate::config::{PostgresConn, Secret, SecretFrom, Tls};
 
     /// A host that takes the connection and never answers, like a stuck
     /// pooler, is S1 once the limit passes, and the run can exit.
@@ -592,13 +609,12 @@ mod tests {
                 application_name: None,
                 secret_from: SecretFrom::PasswordEnv("PW".into()),
             },
-            table: TableName::parse("public.orders").unwrap(),
             publication: "pub_a".into(),
             slot: "slot_a".into(),
         };
 
         let started = Instant::now();
-        let connecting = connect_within(&config, Duration::from_millis(200));
+        let connecting = connect_within(&config, &[], Duration::from_millis(200));
         let connected = tokio::time::timeout(Duration::from_secs(5), connecting)
             .await
             .expect("connecting gave up within 5 s");
@@ -621,77 +637,6 @@ mod tests {
     }
 
     #[test]
-    fn the_configured_table_is_one_model_of_every_column() {
-        let column = |number, name: &str, type_oid, declared: &str, generated| CatalogColumn {
-            number,
-            name: name.into(),
-            type_oid,
-            type_mod: -1,
-            declared: declared.into(),
-            builtin: true,
-            generated,
-        };
-        // names that need quotes, and a key that is not in table order
-        for (schema, name) in [
-            ("public", "orders"),
-            ("app", "Order Lines"),
-            ("select", "a\"b.c"),
-            ("public", "back\\slash's"),
-            ("public", "größe"),
-        ] {
-            let table = TableInfo {
-                table: TableName {
-                    schema: schema.into(),
-                    name: name.into(),
-                },
-                oid: u32::MAX,
-                // column 3 was dropped
-                columns: vec![
-                    column(1, "Region \"x\"", 1043, "character varying(10)", No),
-                    column(2, "total", 1700, "numeric(10,2)", No),
-                    column(4, "id", 23, "integer", No),
-                    column(5, "twice", 23, "integer", Virtual),
-                    column(6, "select", 16, "boolean", No),
-                ],
-                key: vec!["id".into(), "Region \"x\"".into()],
-                full: true,
-                estimated_rows: None,
-            };
-            let shape = table.shape(false);
-            assert_eq!((shape.columns.len(), &shape.key[..]), (4, &[2, 0][..]));
-            let plan = whole_table(&table, false, "app").unwrap();
-            assert_eq!(plan.tables, std::slice::from_ref(&shape));
-            let recorded = &plan.recorded_tables()[0];
-            assert_eq!(recorded.id, i64::from(u32::MAX));
-            let ids: Vec<i64> = recorded.columns.iter().map(|column| column.id).collect();
-            assert_eq!(ids, [1, 2, 4, 6]);
-            let [model] = &plan.models[..] else {
-                panic!("{:?}", plan.models);
-            };
-            assert_eq!((model.name.as_str(), &model.key), (name, &shape.key));
-            let outputs: Vec<&ColumnSpec> = model.outputs.iter().map(|o| &o.spec).collect();
-            assert_eq!(outputs, shape.columns.iter().collect::<Vec<_>>());
-            assert_eq!(model.conditions, []);
-        }
-
-        let templating = TableInfo {
-            table: TableName::parse("a{{b").unwrap(),
-            oid: 1,
-            columns: vec![column(1, "id", 20, "bigint", No)],
-            key: vec!["id".into()],
-            full: true,
-            estimated_rows: None,
-        };
-        let error = whole_table(&templating, false, "app")
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.starts_with("cannot check the table: `{{` is templating"),
-            "{error}"
-        );
-    }
-
-    #[test]
     fn the_estimate_is_of_every_table_or_none() {
         let tables = |estimates: &[Option<u64>]| -> Vec<TableInfo> {
             let table = |estimated_rows: &Option<u64>| TableInfo {
@@ -699,7 +644,9 @@ mod tests {
                 oid: 1,
                 columns: Vec::new(),
                 key: Vec::new(),
+                identity_index: None,
                 full: false,
+                children: Vec::new(),
                 estimated_rows: *estimated_rows,
             };
             estimates.iter().map(table).collect()

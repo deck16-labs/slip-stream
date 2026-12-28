@@ -174,8 +174,8 @@ fn lines(f: &StreamFixture) -> Vec<String> {
     out
 }
 
-/// The header's `tables` and `models` for one whole table keyed by `id`, as
-/// the binary names it in its config; empty when the server has no such table.
+/// The header's `tables` and `models` for one whole table keyed by `id`, given
+/// as `schema.table`.
 fn records(server: &PgServer, table: &str) -> (String, String) {
     let (schema, name) = table.split_once('.').expect("schema.table");
     let columns = server
@@ -191,10 +191,7 @@ fn records(server: &PgServer, table: &str) -> (String, String) {
             &[&schema, &name],
         )
         .unwrap();
-    let Some(first) = columns.first() else {
-        return (String::new(), String::new());
-    };
-    let oid: i64 = first.get(0);
+    let oid: i64 = columns[0].get(0);
     let columns: Vec<String> = columns
         .iter()
         .map(|column| {
@@ -226,7 +223,7 @@ fn header(
 ) -> String {
     let (tables, models) = records(server, table);
     format!(
-        "{{\"slip_stream\":\"changes\",\"version\":3,\"system_id\":\"{}\",\"timeline\":{timeline},\"database\":\"slip\",\"table\":\"{table}\",\"slot\":\"{slot}\",\"slot_start\":\"{slot_start}\",\"tables\":[{tables}],\"models\":[{models}]}}\n",
+        "{{\"slip_stream\":\"changes\",\"version\":3,\"system_id\":\"{}\",\"timeline\":{timeline},\"database\":\"slip\",\"slot\":\"{slot}\",\"slot_start\":\"{slot_start}\",\"tables\":[{tables}],\"models\":[{models}]}}\n",
         server.system_id()
     )
 }
@@ -759,21 +756,23 @@ fn a_table_whose_name_needs_quoting_streams() {
         "{stderr}"
     );
     let header: Value = serde_json::from_str(&header_line(&f)).unwrap();
-    assert_eq!(header["table"], "public.Order Lines");
-    // the records quote a name that is not plain
+    // which table it is, only the records say
+    assert_eq!(header.get("table"), None);
+    // they quote a name that is not plain
     assert_eq!(header["tables"][0]["table"], r#"public."Order Lines""#);
-    assert_eq!(header["models"][0]["model"], "Order Lines");
+    assert_eq!(header["models"][0]["model"], "changes");
     assert_eq!(header["models"][0]["table"], r#"public."Order Lines""#);
     assert_eq!(
         lines(&f),
         [
-            r#"{"model":"Order Lines","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
-            r#"{"model":"Order Lines","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
+            r#"{"model":"changes","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
+            r#"{"model":"changes","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
             "commit",
         ]
     );
 }
 
+/// The model is `select *`, which has the new column from the next start on.
 #[test]
 fn a_new_column_is_ignored_while_running() {
     let server = PgServer::shared();
@@ -803,6 +802,17 @@ fn a_new_column_is_ignored_while_running() {
             r#"{"model":"e2e_newcol","op":"upsert","key":{"id":1},"row":{"id":1,"n":11}}"#,
             "commit",
         ]
+    );
+
+    sql(server, "alter table e2e_newcol replica identity full");
+    wait_slot_inactive(server, "e2e_newcol");
+    let stderr = failed(&f.run_binary(TIMEOUT));
+    assert!(
+        stderr.ends_with(&format!(
+            "\nerror: public.e2e_newcol changed on the source since the copies were made: the models now read column `extra`, which is new. {path} may hold rows that no longer match. Start over with a new slot and a new change file: recreate slot e2e_newcol on the source, then move {path} aside.\n",
+            path = f.changes_path().display()
+        )),
+        "{stderr}"
     );
 }
 
@@ -976,7 +986,7 @@ fn a_foreign_file_is_f1() {
 }
 
 #[test]
-fn a_file_for_another_table_is_f2() {
+fn a_file_for_another_slot_is_f2() {
     let server = PgServer::shared();
     let (_slot, f) = table(
         server,
@@ -985,8 +995,8 @@ fn a_file_for_another_table_is_f2() {
     );
     let written = header(
         server,
-        "public.e2e_other",
-        "e2e_f2",
+        "public.e2e_f2",
+        "e2e_other",
         1,
         confirmed_flush_lsn(server, "e2e_f2"),
     );
@@ -994,7 +1004,7 @@ fn a_file_for_another_table_is_f2() {
     let stderr = failed(&f.run_binary(TIMEOUT));
     assert!(
         stderr.ends_with(&format!(
-            "\nerror: {} was written for table public.e2e_other, but the source has table public.e2e_f2\n",
+            "\nerror: {} was written for slot e2e_other, but the source has slot e2e_f2\n",
             f.changes_path().display()
         )),
         "{stderr}"
@@ -1290,7 +1300,8 @@ fn a_change_file_from_slice_1_2_is_f8() {
     );
     let slot_start = confirmed_flush_lsn(server, "e2e_f8");
     let written = header(server, "public.e2e_f8", "e2e_f8", 1, slot_start)
-        .replace("\"version\":3", "\"version\":1");
+        .replace("\"version\":3", "\"version\":1")
+        .replace("\"slot\":", "\"table\":\"public.e2e_f8\",\"slot\":");
     assert!(written.contains("\"version\":1,"), "{written}");
     fs::write(f.changes_path(), &written).unwrap();
 
