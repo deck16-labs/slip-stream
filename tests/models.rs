@@ -1176,6 +1176,105 @@ fn an_unread_column_replaced_while_running_does_nothing() {
     }
 }
 
+/// R4 for key column `column` of the pipeline's table.
+fn r4(pipe: &Pipe, column: &str) -> String {
+    let name = &pipe.name;
+    format!(
+        "error: public.{name}: key column {column} was dropped, renamed, given another type, or left out of the table's replica identity, and slot {name} holds changes from before and after that. slip-stream cannot follow a change of a table's key.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('{name}');\n    SELECT pg_create_logical_replication_slot('{name}', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.\n"
+    )
+}
+
+/// With `FULL`, Postgres flags every column as the replica identity's, so its
+/// messages say nothing of a primary key that changed; without it, they say
+/// nothing of one that grew. The copy would keep one of the two rows with id 2.
+#[test]
+fn another_primary_key_while_running_is_r4() {
+    let query = "select id, region, n from {t}";
+    for to in BOTH {
+        for (name, identity) in [("mdl_key_full", "full"), ("mdl_key_default", "default")] {
+            let pipe = Pipe::new(
+                to,
+                name,
+                &format!(
+                    "create table {{t}} (id bigint primary key, region int not null, n int);
+                     alter table {{t}} replica identity {identity};
+                     insert into {{t}} values (1, 1, 10)"
+                ),
+                "{t}",
+                &[("m", query)],
+            );
+            let running = pipe.live();
+            pipe.sql("insert into {t} values (2, 1, 20)");
+            let before = pipe.wait_equal("m", query, "id, region, n");
+            assert_eq!(before.len(), 2);
+            pipe.sql(
+                "alter table {t} drop constraint {t}_pkey, add primary key (id, region);
+                 insert into {t} values (2, 2, 21)",
+            );
+            assert_eq!(pipe.error(running), r4(&pipe, "region"), "{to:?} {name}");
+            let after = pipe.rows("m", "id, region, n");
+            assert_eq!(after, before, "{to:?} {name}");
+
+            let again = pipe.error(pipe.f.spawn());
+            let expected = format!(
+                "error: public.{} changed on the source since the copies were made: its key was (id) and is now (id, region). ",
+                pipe.name
+            );
+            assert!(again.starts_with(&expected), "{to:?}: {again}");
+        }
+    }
+}
+
+/// Postgres describes the table again after each of these, and its key is still
+/// the same one.
+#[test]
+fn a_key_index_made_again_while_running_does_nothing() {
+    let query = "select id, n from {t}";
+    for to in BOTH {
+        for (name, identity) in [
+            ("mdl_rekey_full", "full"),
+            ("mdl_rekey_default", "default"),
+            ("mdl_rekey_index", "using index {t}_ref"),
+        ] {
+            let pipe = Pipe::new(
+                to,
+                name,
+                &format!(
+                    "create table {{t}} (id bigint primary key, n int);
+                     create unique index {{t}}_ref on {{t}} (id);
+                     alter table {{t}} replica identity {identity};
+                     insert into {{t}} values (1, 10)"
+                ),
+                "{t}",
+                &[("m", query)],
+            );
+            let running = pipe.live();
+            for (i, change) in [
+                "reindex table {t}",
+                "reindex table concurrently {t}",
+                "alter index {t}_ref rename to {t}_other",
+                "alter table {t} drop constraint {t}_pkey, add primary key (id)",
+                "create unique index {t}_new on {t} (id) include (n);
+                 alter table {t} drop constraint {t}_pkey, add constraint {t}_pk primary key using index {t}_new",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                pipe.sql(change);
+                pipe.sql(&format!("insert into {{t}} values ({}, {i})", i + 2));
+                pipe.sql("update {t} set n = n + 1");
+                pipe.wait_equal("m", query, "id, n");
+            }
+            pipe.stop(running);
+            // nor does it matter to the next start
+            let running = pipe.f.spawn();
+            pipe.sql("delete from {t} where id = 1");
+            assert_eq!(pipe.wait_equal("m", query, "id, n").len(), 5);
+            pipe.stop(running);
+        }
+    }
+}
+
 /// R7 for the pipeline's table.
 fn r7(pipe: &Pipe) -> String {
     let name = &pipe.name;
@@ -1236,6 +1335,12 @@ fn what_is_replaced_during_the_fill_stops_it_before_the_copies_go_live() {
             "column `a` was integer and is now bigint",
         ),
         (
+            "mdl_fill_key",
+            "alter table {t} drop constraint {t}_pkey, add primary key (id, a)",
+            |pipe| r4(pipe, "a"),
+            "its key was (id) and is now (id, a)",
+        ),
+        (
             "mdl_fill_table",
             "alter table {t} rename to {t}_old; alter table {t}_new rename to {t}",
             r7,
@@ -1248,6 +1353,7 @@ fn what_is_replaced_during_the_fill_stops_it_before_the_copies_go_live() {
                 to,
                 name,
                 "create table {t} (id bigint primary key, a int);
+                 alter table {t} replica identity full;
                  insert into {t} select g, g from generate_series(1, 5000) g;
                  create table {t}_new (id bigint primary key, a int);
                  insert into {t}_new select g, -g from generate_series(1, 5000) g",

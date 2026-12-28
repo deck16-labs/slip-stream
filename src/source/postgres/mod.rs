@@ -16,9 +16,8 @@ use std::time::{Duration, Instant};
 use pgwire_replication::{Lsn, PgWireError, ReplicationClient};
 
 use checks::{
-    CatalogColumn, CheckError, SERVER, TableInfo, Tables, catalog, check_large_values,
-    check_publication, check_readable, check_slot, check_version, read_columns_again, read_tables,
-    server_instance,
+    CheckError, SERVER, TableInfo, Tables, catalog, check_large_values, check_publication,
+    check_readable, check_slot, check_version, read_tables, read_tables_again, server_instance,
 };
 use connect::{Endpoint, classify_connect, replication_config, sqlstate};
 use describe::describe;
@@ -102,8 +101,8 @@ impl PostgresSource {
         connect_within(config, models, CONNECT_LIMIT).await
     }
 
-    /// Sets how long to ask the server about the tables' columns while the stream
-    /// runs, in place of `ANSWER_LIMIT`.
+    /// Sets how long to ask the server about the tables while the stream runs, in
+    /// place of `ANSWER_LIMIT`.
     pub fn answer_within(mut self, limit: Duration) -> PostgresSource {
         self.reader.limit = limit;
         self
@@ -355,45 +354,27 @@ impl PostgresSource {
     }
 
     /// Compares every table with what the startup checks found. The fill reads by
-    /// name, for hours at times, so it read on when a table or a column was
-    /// replaced meanwhile. The stream tells of that only when a row of the table
-    /// changes later, and none may.
+    /// name, for hours at times, so it read on when a table, a column, or the key
+    /// was replaced meanwhile. The stream tells of that only when a row of the
+    /// table changes later, and none may.
     async fn check_tables(&mut self) -> Result<(), StreamError> {
-        let now = read_columns_again(&mut self.client, &self.tables)
+        let now = read_tables_again(&mut self.client, &self.tables)
             .await
             .map_err(StreamError::Check)?;
-        for ((info, shape), now) in self.tables.iter().zip(&self.plan.tables).zip(now) {
-            let (table, slot) = (info.table.clone(), self.slot.clone());
-            let Some(now) = now else {
-                return Err(StreamError::TableReplaced { table, slot });
-            };
-            let changed = shape.columns.iter().find(|column| {
-                let one = |columns: &[CatalogColumn]| {
-                    let found = columns.iter().find(|c| c.name == column.name);
-                    found.map(|c| (c.number, c.type_oid, c.type_mod))
-                };
-                one(&now) != one(&info.columns)
-            });
-            if let Some(column) = changed {
-                let column = column.name.clone();
-                return Err(StreamError::ColumnChanged {
-                    table,
-                    column,
-                    slot,
-                });
-            }
+        for (info, now) in self.tables.iter().zip(&now) {
+            self.mapper.check(info.oid, now.as_ref())?;
         }
         Ok(())
     }
 
-    /// Compares a table's columns with the catalog's when the mapper asks for
-    /// it. The mapper goes on asking until it has an answer, and the reader knows
-    /// since when, so dropping this loses nothing.
-    async fn check_columns(&mut self) -> Result<(), StreamError> {
+    /// Compares a table with the catalog when the mapper asks for it. The mapper
+    /// goes on asking until it has an answer, and the reader knows since when, so
+    /// dropping this loses nothing.
+    async fn check_catalog(&mut self) -> Result<(), StreamError> {
         while let Some(unchecked) = self.mapper.unchecked() {
-            let oid = unchecked.oid;
-            let now = self.reader.column_numbers(unchecked).await?;
-            self.mapper.check(oid, &now)?;
+            let oid = unchecked.table.oid;
+            let now = self.reader.table_now(unchecked).await?;
+            self.mapper.check(oid, now.as_ref())?;
         }
         Ok(())
     }
@@ -574,9 +555,9 @@ impl Source for PostgresSource {
 
     async fn next(&mut self) -> Result<Option<SourceEvent>, StreamError> {
         loop {
-            // First, so that no row goes out before its table's columns are
-            // known to be the ones the plan reads.
-            self.check_columns().await?;
+            // First, so that no row goes out before its table's columns and key
+            // are known to be the ones the plan has.
+            self.check_catalog().await?;
             if let Some(event) = self.queue.pop_front() {
                 return Ok(Some(event));
             }

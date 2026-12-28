@@ -68,6 +68,15 @@ pub struct CatalogColumn {
     pub operator_schemas: Vec<String>,
 }
 
+/// What tells a column from any other that takes its name, and from itself with
+/// another type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColumnId {
+    pub number: i16,
+    pub type_oid: u32,
+    pub type_mod: i32,
+}
+
 /// Whether a column is generated, from `attgenerated`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Generated {
@@ -77,6 +86,14 @@ pub enum Generated {
 }
 
 impl CatalogColumn {
+    pub fn id(&self) -> ColumnId {
+        ColumnId {
+            number: self.number,
+            type_oid: self.type_oid,
+            type_mod: self.type_mod,
+        }
+    }
+
     /// The hint a change batch carries for a column of this type.
     pub fn source_type(&self) -> SourceType {
         SourceType {
@@ -653,38 +670,32 @@ pub async fn read_tables(
 
     let oids = oids(&tables.found);
     read_columns(client, &oids, &mut tables.found).await?;
-    let indexes = read_indexes(client, &oids, &tables.found).await?;
+    let indexes = key_indexes(&select(client, TABLES, &indexes_sql(&oids)).await?)?;
     read_children(client, &oids, &mut tables.found).await?;
     for (info, identity) in tables.found.iter_mut().zip(identities) {
         let mut own = indexes.iter().filter(|index| index.table == info.oid);
-        let primary = own.clone().find(|index| index.primary);
-        let replident = own.find(|index| index.identity);
+        let primary = own.clone().any(|index| index.primary);
         let table = info.table.clone();
-        match (identity.as_str(), replident) {
-            ("n", _) => tables.problems.push(CheckError::IdentityNothing { table }),
-            // always an immediate one: Postgres refuses any other
-            ("i", Some(index)) => info.key = index.columns.clone(),
-            // the index was dropped; the identity still says "index"
-            ("i", None) => tables.problems.push(CheckError::IdentityIndexGone {
-                table,
-                primary: primary.is_some(),
-            }),
-            _ => match primary {
-                None => tables.problems.push(CheckError::NoKey { table }),
-                Some(index) => {
-                    info.key = index.columns.clone();
-                    if !index.immediate {
-                        // Postgres names a constraint and its index alike
-                        tables.problems.push(CheckError::DeferrableKey {
-                            table,
-                            constraint: index.name.clone(),
-                            columns: index.columns.clone(),
-                        });
-                    }
+        match key_index(&identity, info.oid, &indexes) {
+            Ok(index) => {
+                info.key = index.column_names(info)?;
+                if !index.immediate {
+                    // Postgres names a constraint and its index alike
+                    tables.problems.push(CheckError::DeferrableKey {
+                        table,
+                        constraint: index.name.clone(),
+                        columns: info.key.clone(),
+                    });
                 }
-            },
+            }
+            Err(Keyless::Nothing) => tables.problems.push(CheckError::IdentityNothing { table }),
+            Err(Keyless::IndexGone) => tables
+                .problems
+                .push(CheckError::IdentityIndexGone { table, primary }),
+            Err(Keyless::NoPrimaryKey) => tables.problems.push(CheckError::NoKey { table }),
         }
-        if primary.is_none() {
+        if !primary {
+            let replident = own.find(|index| index.identity);
             info.identity_index = replident.map(|index| index.name.clone());
         }
         if !info.children.is_empty() {
@@ -697,47 +708,97 @@ pub async fn read_tables(
     Ok(tables)
 }
 
-/// Reads the columns of `tables` once more, long after `read_tables` did: none
-/// for a table that was dropped, and `None` for one that no longer has its name,
-/// or whose name another one has. The answers are in the order of `tables`.
-pub async fn read_columns_again(
+/// What a table's copies depend on, as the catalog has it now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableNow {
+    /// Its columns by name; none when the table was dropped.
+    pub columns: Vec<(String, ColumnId)>,
+    /// The numbers of its key's columns, in key order; none when it has no key
+    /// that the startup checks would take.
+    pub key: Vec<i16>,
+}
+
+/// The queries `tables_now` reads the answers to, in either order: both compare
+/// with what the startup checks read, and not with each other. There is at least
+/// one table.
+pub fn tables_now_sql(tables: &[TableInfo]) -> [String; 2] {
+    let oids = oids(tables);
+    let names: Vec<String> = tables
+        .iter()
+        .map(|info| sql_literal(&info.table.name))
+        .collect();
+    [
+        // by the name alone, which an index finds; `tables_now` looks at the schema
+        format!(
+            "select c.oid, n.nspname, c.relname, c.relreplident, \
+             a.attname, a.attnum, a.atttypid, a.atttypmod \
+             from pg_catalog.pg_class c \
+             join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
+             left join pg_catalog.pg_attribute a \
+               on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped \
+             where c.oid in ({oids}) or c.relname in ({})",
+            names.join(", ")
+        ),
+        indexes_sql(&oids),
+    ]
+}
+
+/// What became of `tables` since `read_tables` read them, in their order, from
+/// the answers to `tables_now_sql`. `None` is for a table that no longer has its
+/// name, or whose name another one has.
+pub fn tables_now(
+    tables: &[TableInfo],
+    [columns, indexes]: &[Vec<QueryRow>; 2],
+) -> Result<Vec<Option<TableNow>>, CheckError> {
+    let indexes = key_indexes(indexes)?;
+    let now = |info: &TableInfo| {
+        let mut own_columns = Vec::new();
+        // a dropped table has no key either
+        let mut identity = "n";
+        for row in columns {
+            let row = Row::new(row, TABLES);
+            let own = row.parse::<u32>(0)? == info.oid;
+            let named = row.text(1)? == info.table.schema && row.text(2)? == info.table.name;
+            if named != own {
+                return Ok(None);
+            }
+            if !own {
+                continue;
+            }
+            identity = row.text(3)?;
+            // a table without columns has a row too
+            if let Some(name) = row.get(4)? {
+                let id = ColumnId {
+                    number: row.parse(5)?,
+                    type_oid: row.parse(6)?,
+                    type_mod: row.parse(7)?,
+                };
+                own_columns.push((name.to_string(), id));
+            }
+        }
+        let index = key_index(identity, info.oid, &indexes).ok();
+        let index = index.filter(|index| index.immediate);
+        Ok(Some(TableNow {
+            columns: own_columns,
+            key: index.map(|index| index.columns.clone()).unwrap_or_default(),
+        }))
+    };
+    tables.iter().map(now).collect()
+}
+
+/// Asks what became of `tables` on the replication session, long after
+/// `read_tables` read them.
+pub async fn read_tables_again(
     client: &mut ReplicationClient,
     tables: &[TableInfo],
-) -> Result<Vec<Option<Vec<CatalogColumn>>>, CheckError> {
+) -> Result<Vec<Option<TableNow>>, CheckError> {
     if tables.is_empty() {
         return Ok(Vec::new());
     }
-    let oids = oids(tables);
-    let names: Vec<TableName> = tables.iter().map(|info| info.table.clone()).collect();
-    let rows = select(
-        client,
-        TABLES,
-        &format!(
-            "select c.oid, n.nspname, c.relname \
-             from pg_catalog.pg_class c \
-             join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
-             where c.oid in ({oids}) or (n.nspname, c.relname) in ({})",
-            name_pairs(&names)
-        ),
-    )
-    .await?;
-    let mut now = tables.to_vec();
-    for info in &mut now {
-        info.columns.clear();
-    }
-    read_columns(client, &oids, &mut now).await?;
-    now.into_iter()
-        .map(|info| {
-            for row in &rows {
-                let row = Row::new(row, TABLES);
-                let named = row.text(1)? == info.table.schema && row.text(2)? == info.table.name;
-                if named != (row.parse::<u32>(0)? == info.oid) {
-                    return Ok(None);
-                }
-            }
-            Ok(Some(info.columns))
-        })
-        .collect()
+    let [columns, indexes] = tables_now_sql(tables);
+    let columns = select(client, TABLES, &columns).await?;
+    let indexes = select(client, TABLES, &indexes).await?;
+    tables_now(tables, &[columns, indexes])
 }
 
 /// Tables' schemas and names as an SQL list of pairs. There is at least one.
@@ -889,8 +950,8 @@ struct KeyIndex {
     /// The table's oid.
     table: u32,
     name: String,
-    /// Its key columns' names, in order.
-    columns: Vec<String>,
+    /// Its key columns' numbers, in order.
+    columns: Vec<i16>,
     primary: bool,
     identity: bool,
     /// Whether it holds at every moment, as the index of a deferrable
@@ -898,60 +959,86 @@ struct KeyIndex {
     immediate: bool,
 }
 
-/// The indexes `tables`, whose oids are `oids`, can take their keys from.
-async fn read_indexes(
-    client: &mut ReplicationClient,
-    oids: &str,
-    tables: &[TableInfo],
-) -> Result<Vec<KeyIndex>, CheckError> {
-    let rows = select(
-        client,
-        TABLES,
-        &format!(
-            "select i.indrelid, c.relname, i.indkey, i.indnkeyatts, i.indisprimary, \
-             i.indisreplident, i.indimmediate \
-             from pg_catalog.pg_index i \
-             join pg_catalog.pg_class c on c.oid = i.indexrelid \
-             where i.indrelid in ({oids}) and (i.indisprimary or i.indisreplident)"
-        ),
-    )
-    .await?;
-    let mut indexes = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let row = Row::new(row, TABLES);
-        let oid: u32 = row.parse(0)?;
-        let Some(info) = tables.iter().find(|table| table.oid == oid) else {
-            continue;
+impl KeyIndex {
+    /// Its columns' names, from those of its table.
+    fn column_names(&self, info: &TableInfo) -> Result<Vec<String>, CheckError> {
+        let name = |number: &i16| {
+            let mut known = info.columns.iter();
+            let column = known.find(|column| column.number == *number);
+            let column = column.ok_or_else(|| CheckError::Query {
+                purpose: TABLES,
+                reason: format!(
+                    "index {} names column number {number}, which {} does not have",
+                    self.name, info.table
+                ),
+            })?;
+            Ok(column.name.clone())
         };
-        let name = row.text(1)?;
+        self.columns.iter().map(name).collect()
+    }
+}
+
+/// Why a table has no key.
+#[derive(Debug, PartialEq, Eq)]
+enum Keyless {
+    /// Its replica identity is `NOTHING`.
+    Nothing,
+    /// The index its replica identity named was dropped.
+    IndexGone,
+    NoPrimaryKey,
+}
+
+/// The one of `indexes` that the table with this oid takes its key from: the
+/// index its replica identity names, or else its primary key's. `identity` is
+/// its `relreplident`. The startup checks and the ones made later both ask here,
+/// so that they mean the same key.
+fn key_index<'i>(
+    identity: &str,
+    table: u32,
+    indexes: &'i [KeyIndex],
+) -> Result<&'i KeyIndex, Keyless> {
+    let mut own = indexes.iter().filter(|index| index.table == table);
+    match identity {
+        "n" => Err(Keyless::Nothing),
+        // always an immediate one: Postgres refuses any other. Once the index is
+        // dropped, the identity still says "index".
+        "i" => own.find(|index| index.identity).ok_or(Keyless::IndexGone),
+        _ => own.find(|index| index.primary).ok_or(Keyless::NoPrimaryKey),
+    }
+}
+
+/// The query for the indexes the tables with these oids can take their keys
+/// from. `key_indexes` reads its answer.
+fn indexes_sql(oids: &str) -> String {
+    format!(
+        "select i.indrelid, c.relname, i.indkey, i.indnkeyatts, i.indisprimary, \
+         i.indisreplident, i.indimmediate \
+         from pg_catalog.pg_index i \
+         join pg_catalog.pg_class c on c.oid = i.indexrelid \
+         where i.indrelid in ({oids}) and (i.indisprimary or i.indisreplident)"
+    )
+}
+
+fn key_indexes(rows: &[QueryRow]) -> Result<Vec<KeyIndex>, CheckError> {
+    let index = |row| {
+        let row = Row::new(row, TABLES);
         // `indkey` is the index's attnums, separated by spaces: its key
         // columns, the first `indnkeyatts`, then any INCLUDE columns, which
         // Postgres leaves out of a row's identity
         let key_columns: usize = row.parse(3)?;
-        let mut columns = Vec::new();
-        for attnum in row.text(2)?.split_whitespace().take(key_columns) {
-            let number = attnum.parse::<i16>().ok();
-            let mut known = info.columns.iter();
-            let column = known.find(|column| Some(column.number) == number);
-            let column = column.ok_or_else(|| CheckError::Query {
-                purpose: TABLES,
-                reason: format!(
-                    "index {name} names column number {attnum}, which {} does not have",
-                    info.table
-                ),
-            })?;
-            columns.push(column.name.clone());
-        }
-        indexes.push(KeyIndex {
-            table: oid,
-            name: name.to_string(),
-            columns,
+        let numbers = row.text(2)?.split_whitespace().take(key_columns);
+        Ok(KeyIndex {
+            table: row.parse(0)?,
+            name: row.text(1)?.to_string(),
+            columns: numbers
+                .map(|number| parse(number, TABLES))
+                .collect::<Result<_, _>>()?,
             primary: row.flag(4)?,
             identity: row.flag(5)?,
             immediate: row.flag(6)?,
-        });
-    }
-    Ok(indexes)
+        })
+    };
+    rows.iter().map(index).collect()
 }
 
 /// Fills in the tables that inherit from `tables`, whose oids are `oids`.

@@ -731,8 +731,12 @@ wrong:
 
 - A column that a model reads, also one it only filters by, is dropped,
   renamed, given another type, or replaced by another column of its name.
-- The table's key changes, or its replica identity no longer holds the key, or
-  is no longer `FULL` where step 4 needs it.
+- The table's key changes: it gets other columns, or the same ones in another
+  order, or it is dropped or made deferrable. The key is the one from step 3,
+  also when the table is `REPLICA IDENTITY FULL`. A `REINDEX`, a new name for
+  the index, or a new index on the same columns is no change.
+- The table's replica identity no longer holds the key, or is no longer `FULL`
+  where step 4 needs it.
 - The table is renamed or dropped, or another table takes its name. A migration
   that builds `orders_new` and renames it to `orders` does that.
 
@@ -753,10 +757,11 @@ type at any time. A model with `*` reads every column.
   changes afterwards. Until the table's next change, or slip-stream's next
   start, the copy keeps the old values. If the new table is not in the
   publication, its changes never arrive, and only the next start tells.
-- **A new primary key is noticed only at the next start** when the table is
-  `REPLICA IDENTITY FULL`. Until then the copy keeps the old key, and rows that
-  have the same value there replace each other. Stop slip-stream before you
-  change a primary key, and start over after.
+- **A key that is changed and changed back can go unnoticed.** slip-stream
+  compares the key the table has at that moment. If it was stopped or behind
+  during both changes, it finds the same key as before, although two rows may
+  have had the same value there in between. The copy can then miss a row. Start
+  over after that.
 - **New values under the same type are never noticed.** This statement gives
   every row a new `quantity`, and Postgres does not send any of them. The column
   looks the same afterwards, so no check can see it. Start over after a

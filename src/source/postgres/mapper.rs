@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pgwire_replication::ReplicationEvent;
 
-use super::checks::TableInfo;
+use super::checks::{CatalogColumn, TableInfo, TableNow};
 use super::error::StreamError;
 use super::pgoutput::{self, Datum, Message, OldTuple, Relation};
 use crate::change::{BATCH_ROWS, ChangeBatchBuilder, Op, ValueKind, ValueRef};
@@ -26,13 +26,13 @@ struct Tracked {
     shape: TableShape,
     /// `None` until the table's first Relation message.
     form: Option<Form>,
-    /// Whether its columns still have to be compared with the catalog's.
+    /// Whether it still has to be compared with the catalog.
     check: Check,
     /// Rows not yet sent as `Changes`.
     builder: ChangeBatchBuilder,
 }
 
-/// Where the comparison of a table's columns with the catalog's stands.
+/// Where the comparison of a table with the catalog stands.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Check {
     /// Before its next row: a Relation message came.
@@ -60,12 +60,10 @@ struct Txn {
     begun: bool,
 }
 
-/// A followed table whose columns must be compared with the catalog's.
+/// A followed table that must be compared with the catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unchecked<'a> {
-    pub table: &'a TableName,
-    /// Its relation id.
-    pub oid: u32,
+    pub table: &'a TableInfo,
     /// The transaction being read, which may have altered the table itself: the
     /// catalog must be read as that left it.
     pub xid: Option<u32>,
@@ -101,43 +99,56 @@ impl ChangeMapper {
         }
     }
 
-    /// A followed table whose columns must be compared with the catalog's, with
-    /// `check`, before what was mapped goes out. The first row after every
-    /// Relation message of a followed table asks for it. Such a message holds
-    /// names and types only, so it can look like the one before it although a
-    /// column was dropped and another took its name. Postgres sends one when it
-    /// first streams a table and after it forgot what it knew of it, as after an
-    /// `ALTER TABLE`, and so not often.
+    /// A followed table that must be compared with the catalog, with `check`,
+    /// before what was mapped goes out. The first row after every Relation
+    /// message of a followed table asks for it. Such a message holds names and
+    /// types only, so it can look like the one before it although a column was
+    /// dropped and another took its name, or although the key is another one.
+    /// Postgres sends one when it first streams a table and after it forgot what
+    /// it knew of it, as after an `ALTER TABLE`, and so not often.
     pub fn unchecked(&self) -> Option<Unchecked<'_>> {
         let table = self.tables.iter().find(|table| table.check == Check::Now)?;
         Some(Unchecked {
-            table: &table.shape.table,
-            oid: table.table.oid,
+            table: &table.table,
             xid: self.txn.as_ref().map(|txn| txn.xid),
         })
     }
 
-    /// Compares the columns that are read with `now`, the names and numbers the
-    /// catalog has for the table with relation id `oid`. It may be ahead of the
-    /// stream, and show a change the stream has yet to come to: that one would
-    /// stop the run too.
-    pub fn check(&mut self, oid: u32, now: &[(String, i16)]) -> Result<(), StreamError> {
-        let Some(table) = find(&mut self.tables, oid) else {
+    /// Compares the table with relation id `oid` with `now`, which the catalog
+    /// has for it: its name, the columns that are read, and its key. It may be
+    /// ahead of the stream, and show a change the stream has yet to come to: that
+    /// one would stop the run too.
+    pub fn check(&mut self, oid: u32, now: Option<&TableNow>) -> Result<(), StreamError> {
+        let Some(tracked) = find(&mut self.tables, oid) else {
             return Ok(());
         };
-        for column in &table.shape.columns {
-            let number = |c: &(String, i16)| (c.0 == column.name).then_some(c.1);
-            let mut known = table.table.columns.iter();
-            let known = known.find(|c| c.name == column.name).map(|c| c.number);
-            if known.is_none() || now.iter().find_map(number) != known {
-                return Err(StreamError::ColumnChanged {
-                    table: table.shape.table.clone(),
-                    column: column.name.clone(),
-                    slot: self.slot.clone(),
-                });
-            }
+        let info = &tracked.table;
+        let (table, slot) = (info.table.clone(), self.slot.clone());
+        let Some(now) = now else {
+            return Err(StreamError::TableReplaced { table, slot });
+        };
+        let changed = tracked.shape.columns.iter().find(|column| {
+            let before = info.columns.iter().find(|c| c.name == column.name);
+            let mut columns = now.columns.iter();
+            let now = columns.find(|(name, _)| *name == column.name);
+            before.map(CatalogColumn::id) != now.map(|(_, id)| *id)
+        });
+        if let Some(column) = changed {
+            let column = column.name.clone();
+            return Err(StreamError::ColumnChanged {
+                table,
+                column,
+                slot,
+            });
         }
-        table.check = Check::Done;
+        if let Some(column) = changed_key_column(info, now) {
+            return Err(StreamError::KeyChanged {
+                table,
+                column,
+                slot,
+            });
+        }
+        tracked.check = Check::Done;
         Ok(())
     }
 
@@ -320,6 +331,26 @@ impl ChangeMapper {
             _ => Ok(()),
         }
     }
+}
+
+/// The first column of a table's key that is not the one it was. It is the key's
+/// old column in that place, or the new one where the key only grew.
+fn changed_key_column(info: &TableInfo, now: &TableNow) -> Option<String> {
+    let number = |name: &String| {
+        let column = info.columns.iter().find(|column| column.name == *name);
+        column.map(|column| column.number)
+    };
+    let before: Vec<i16> = info.key.iter().filter_map(number).collect();
+    let mut places = 0..before.len().max(now.key.len());
+    let place = places.find(|&i| before.get(i) != now.key.get(i))?;
+    let grown = now.key.get(place).and_then(|number| {
+        let mut columns = now.columns.iter();
+        columns.find(|(_, id)| id.number == *number)
+    });
+    let known = info.key.get(place).or(grown.map(|(name, _)| name));
+    // The columns and the key are read one after the other, so a new column of
+    // the key can be missing from them.
+    known.or(info.key.first()).cloned()
 }
 
 /// The followed table with relation id `oid`.
@@ -563,7 +594,7 @@ mod tests {
 
     use super::*;
     use crate::change::{Op, ValueRef};
-    use crate::source::postgres::checks::{CatalogColumn, Generated};
+    use crate::source::postgres::checks::{ColumnId, Generated};
     use crate::source::postgres::pgoutput::RelColumn;
     use crate::source::postgres::pgoutput::test_encode::{self as enc, UNCHANGED};
 
@@ -1398,17 +1429,52 @@ mod tests {
         assert_eq!(error.to_string(), r6("amount"));
     }
 
-    /// The names and numbers of `table`'s columns, as the catalog gives them.
-    fn numbers(table: &TableInfo) -> Vec<(String, i16)> {
-        let columns = table.columns.iter();
-        columns.map(|c| (c.name.clone(), c.number)).collect()
+    /// What the catalog has for `table` when nothing changed.
+    fn unchanged(table: &TableInfo) -> TableNow {
+        let number = |name: &String| {
+            let mut columns = table.columns.iter();
+            columns.find(|c| c.name == *name).unwrap().number
+        };
+        TableNow {
+            columns: table
+                .columns
+                .iter()
+                .map(|c| (c.name.clone(), c.id()))
+                .collect(),
+            key: table.key.iter().map(number).collect(),
+        }
     }
 
-    /// Names and types cannot say that a column is another one now, so the first
-    /// row after every Relation message of a followed table asks for its columns'
-    /// numbers.
+    /// What `check` says of `now` after a Relation message and a row of `table`.
+    /// The mapper goes on asking until it has passed.
+    fn checked(table: &TableInfo, shape: TableShape, now: Option<&TableNow>) -> Result<(), String> {
+        let followed = vec![(table.clone(), shape)];
+        let mut mapper = ChangeMapper::new(followed, "slot_a".to_string());
+        let mut out = VecDeque::new();
+        let columns: Vec<(&str, u32)> = table
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.type_oid))
+            .collect();
+        let key: Vec<&str> = table.key.iter().map(String::as_str).collect();
+        let row: Vec<Option<&str>> = columns.iter().map(|_| Some("1")).collect();
+        for event in [
+            begin(0x10),
+            relation_keyed(OID, &columns, &key),
+            insert(&row),
+        ] {
+            mapper.on_event(event, &mut out).unwrap();
+        }
+        let checked = mapper.check(OID, now);
+        assert_eq!(mapper.unchecked().is_none(), checked.is_ok());
+        checked.map_err(|error| error.to_string())
+    }
+
+    /// Names and types cannot say that a column or the key is another one now, so
+    /// the first row after every Relation message of a followed table asks for
+    /// what the catalog has.
     #[test]
-    fn the_first_row_after_a_relation_message_asks_for_the_columns_numbers() {
+    fn the_first_row_after_a_relation_message_asks_for_the_catalog() {
         let (t, u) = (table(), second_table());
         let followed = vec![(t.clone(), shape_of(&t)), (u.clone(), shape_of(&u))];
         let mut mapper = ChangeMapper::new(followed, "slot_a".to_string());
@@ -1416,10 +1482,9 @@ mod tests {
         let mut feed = |mapper: &mut ChangeMapper, event| {
             mapper.on_event(event, &mut out).unwrap();
         };
-        let asks = |table, oid| {
+        let asks = |table| {
             Some(Unchecked {
                 table,
-                oid,
                 xid: Some(700),
             })
         };
@@ -1435,10 +1500,10 @@ mod tests {
             feed(&mut mapper, xlog(enc::truncate(&[OID])));
             assert_eq!(mapper.unchecked(), None);
             feed(&mut mapper, insert(&[Some("1"), None, None]));
-            assert_eq!(mapper.unchecked(), asks(&t.table, OID));
+            assert_eq!(mapper.unchecked(), asks(&t));
             feed(&mut mapper, insert(&[Some("2"), None, None]));
-            assert_eq!(mapper.unchecked(), asks(&t.table, OID));
-            mapper.check(OID, &numbers(&t)).unwrap();
+            assert_eq!(mapper.unchecked(), asks(&t));
+            mapper.check(OID, Some(&unchanged(&t))).unwrap();
             assert_eq!(mapper.unchecked(), None);
             feed(&mut mapper, insert(&[Some("3"), None, None]));
             assert_eq!(mapper.unchecked(), None);
@@ -1448,23 +1513,27 @@ mod tests {
             &mut mapper,
             xlog(enc::delete(OTHER, b'K', &[Some("1"), None, None])),
         );
-        assert_eq!(mapper.unchecked(), asks(&u.table, OTHER));
+        assert_eq!(mapper.unchecked(), asks(&u));
     }
 
     #[test]
-    fn a_column_read_with_another_number_is_r6() {
+    fn a_column_read_with_another_number_or_type_is_r6() {
         let table = table();
         let check = |read: &[&str], now: &[(&str, i16)]| {
-            let followed = vec![(table.clone(), reading(&table, read))];
-            let mut mapper = ChangeMapper::new(followed, "slot_a".to_string());
-            let mut out = VecDeque::new();
-            for event in [begin(0x10), relation(), insert(&[Some("1"), None, None])] {
-                mapper.on_event(event, &mut out).unwrap();
-            }
-            let now: Vec<(String, i16)> = now.iter().map(|(n, i)| (n.to_string(), *i)).collect();
-            let checked = mapper.check(OID, &now);
-            assert_eq!(mapper.unchecked().is_none(), checked.is_ok());
-            checked.map_err(|error| error.to_string())
+            let types = |name: &str| COLUMNS.iter().find(|c| c.0 == name).map_or(25, |c| c.1);
+            let columns = now.iter().map(|&(name, number)| {
+                let id = ColumnId {
+                    number,
+                    type_oid: types(name),
+                    type_mod: -1,
+                };
+                (name.to_string(), id)
+            });
+            let now = TableNow {
+                columns: columns.collect(),
+                key: vec![1],
+            };
+            checked(&table, reading(&table, read), Some(&now))
         };
         let all = &["id", "name", "n"];
         let now = &[("id", 1), ("name", 2), ("n", 3)];
@@ -1483,6 +1552,53 @@ mod tests {
         let key = &[("id", 4), ("name", 2), ("n", 3)];
         assert_eq!(check(&["id", "n"], key), Err(r6("id")));
         assert_eq!(check(all, &[]), Err(r6("id")));
+
+        // the same columns, one of them with another type or modifier
+        for change in [
+            |id: &mut ColumnId| id.type_oid = 20,
+            |id: &mut ColumnId| id.type_mod = 7,
+        ] {
+            let mut now = unchanged(&table);
+            change(&mut now.columns[2].1);
+            let check = |read| checked(&table, reading(&table, read), Some(&now));
+            assert_eq!(check(all), Err(r6("n")));
+            assert_eq!(check(&["id", "name"]), Ok(()));
+        }
+        // the table's name is not its own any more
+        assert_eq!(checked(&table, shape_of(&table), None), Err(R7.to_string()));
+    }
+
+    /// A Relation message flags the columns of the replica identity. That says
+    /// nothing of the key with `FULL`, which flags them all, and never which
+    /// order they have.
+    #[test]
+    fn another_key_in_the_catalog_is_r4() {
+        let table = table_with(&[("a", 23), ("b", 23), ("n", 23), ("m", 23)], &["a", "b"]);
+        // the model reads the key and `n`
+        let check = |key: &[i16]| {
+            let now = TableNow {
+                key: key.to_vec(),
+                ..unchanged(&table)
+            };
+            checked(&table, reading(&table, &["a", "b", "n"]), Some(&now))
+        };
+        assert_eq!(check(&[1, 2]), Ok(()));
+        for (key, column) in [
+            (&[3][..], "a"),
+            (&[1], "b"),
+            (&[1, 3], "b"),
+            (&[2, 1], "a"),
+            // it lost none of its columns: the one that came is named, whether
+            // a model reads it or not
+            (&[1, 2, 3], "n"),
+            (&[1, 2, 4], "m"),
+            // there is none any more
+            (&[], "a"),
+            // a column that came after the columns were read
+            (&[1, 2, 9], "a"),
+        ] {
+            assert_eq!(check(key), Err(r4(column)), "{key:?}");
+        }
     }
 
     /// R7 for `public.t`.

@@ -6,10 +6,14 @@
 use std::future::Future;
 use std::time::Duration;
 
+use bytes::Bytes;
+use pgwire_replication::QueryRow;
 use tokio::time::Instant;
 use tokio_postgres::{Client, SimpleQueryMessage};
 
-use super::checks::{CheckError, SLOT, sql_literal};
+use super::checks::{
+    CheckError, SLOT, TableInfo, TableNow, sql_literal, tables_now, tables_now_sql,
+};
 use super::error::StreamError;
 use super::mapper::{Unchecked, typed};
 use super::slot::SlotState;
@@ -263,7 +267,7 @@ pub struct Reader {
     slot: String,
     /// How long to ask for what the stream must know before it goes on.
     pub limit: Duration,
-    /// Since when `column_numbers` has asked without an answer.
+    /// Since when `table_now` has asked without an answer.
     asked: Option<Asked>,
 }
 
@@ -441,29 +445,29 @@ impl Reader {
         }))
     }
 
-    /// The names and numbers of the columns a table has now; none if it was
-    /// dropped. Postgres can stream a transaction before others see what it did,
-    /// and for as long as its commit waits for a synchronous standby. If it may
-    /// have altered the table, this waits until it is over.
+    /// What the catalog has for a table now, as `tables_now` gives it. Postgres
+    /// can stream a transaction before others see what it did, and for as long as
+    /// its commit waits for a synchronous standby. If it may have altered the
+    /// table, this waits until it is over.
     ///
     /// The engine drops this whenever a timer of its own comes due, and asks
     /// again, so what has to outlast that is in `asked`: `limit` counts from the
     /// first time it asked, until it had an answer.
-    pub async fn column_numbers(
+    pub async fn table_now(
         &mut self,
-        Unchecked { table, oid, xid }: Unchecked<'_>,
-    ) -> Result<Vec<(String, i16)>, StreamError> {
+        Unchecked { table, xid }: Unchecked<'_>,
+    ) -> Result<Option<TableNow>, StreamError> {
         let since = self.asked.get_or_insert_with(Asked::now).since;
         let answer = loop {
-            match self.ask_columns(oid, xid).await {
-                Ok(Columns::Are(columns)) => break Ok(columns),
-                Ok(Columns::Unfinished(_)) if since.elapsed() < self.limit => {
+            match self.ask_catalog(table, xid).await {
+                Ok(Answer::Now(now)) => break Ok(now),
+                Ok(Answer::Unfinished(_)) if since.elapsed() < self.limit => {
                     tokio::time::sleep(FINISHED_POLL).await;
                 }
-                Ok(Columns::Unfinished(xid)) => {
+                Ok(Answer::Unfinished(xid)) => {
                     let name = &self.conn.application_name;
                     break Err(StreamError::TransactionUnfinished {
-                        table: table.clone(),
+                        table: table.table.clone(),
                         at: self.at.to_string(),
                         application_name: name.as_deref().unwrap_or(APPLICATION_NAME).to_string(),
                         xid,
@@ -472,7 +476,7 @@ impl Reader {
                 }
                 Err(reason) => {
                     break Err(StreamError::ColumnsUnchecked {
-                        table: table.clone(),
+                        table: table.table.clone(),
                         at: self.at.to_string(),
                         reason,
                     });
@@ -483,17 +487,17 @@ impl Reader {
         answer
     }
 
-    /// Asks for a table's columns once. A session that has ended, or that does
+    /// Asks the catalog about a table once. A session that has ended, or that does
     /// not answer within a sixth of the limit, is replaced by a new one: it may
     /// have sat idle for days, and a firewall that forgot it lets no answer
     /// through. The error is the reason.
-    async fn ask_columns(&mut self, oid: u32, xid: Option<u32>) -> Result<Columns, String> {
+    async fn ask_catalog(&mut self, table: &TableInfo, xid: Option<u32>) -> Result<Answer, String> {
         let asked = self.asked.get_or_insert_with(Asked::now);
         let soon = self.limit / 6;
         if !asked.replace && !self.client.is_closed() {
-            let answer = tokio::time::timeout(soon, read_columns(&self.client, oid, xid)).await;
-            if let Ok(Ok(columns)) = answer {
-                return Ok(columns);
+            let answer = tokio::time::timeout(soon, read_table(&self.client, table, xid)).await;
+            if let Ok(Ok(answer)) = answer {
+                return Ok(answer);
             }
             asked.replace = true;
         }
@@ -505,19 +509,18 @@ impl Reader {
                 SessionError::CannotConnect(reason) => format!("cannot connect: {reason}"),
                 SessionError::LoginRejected(reason) => format!("it rejected the login: {reason}"),
             })?;
-            let columns = read_columns(&client, oid, xid).await;
-            let columns = columns.map_err(|error| reason(&error))?;
-            Ok((client, columns))
+            let answer = read_table(&client, table, xid).await?;
+            Ok((client, answer))
         };
-        let answer = tokio::time::timeout(left, again).await;
-        let (client, columns) = answer.unwrap_or_else(|_| Err(no_answer(self.limit)))?;
+        let answered = tokio::time::timeout(left, again).await;
+        let (client, answer) = answered.unwrap_or_else(|_| Err(no_answer(self.limit)))?;
         self.client = client;
         asked.replace = false;
-        Ok(columns)
+        Ok(answer)
     }
 }
 
-/// A question about a table's columns that has no answer yet.
+/// A question about a table that has no answer yet.
 struct Asked {
     since: Instant,
     /// Whether the session did not answer it, so that only a new one may.
@@ -538,16 +541,16 @@ async fn open_client(conn: &PostgresConn) -> Result<Client, SessionError> {
     open_session(conn, &format!("{OPTIONS} {READER_OPTIONS}")).await
 }
 
-/// What the catalog says of a table's columns.
-enum Columns {
-    /// Their names and numbers.
-    Are(Vec<(String, i16)>),
-    /// This transaction may have altered them, and is not over.
+/// What the catalog says of a table.
+enum Answer {
+    /// As `tables_now` gives it.
+    Now(Option<TableNow>),
+    /// This transaction may have altered it, and is not over.
     Unfinished(u32),
 }
 
 /// Whether transaction `$2` holds the lock on table `$1` that adding, dropping,
-/// and renaming a column take. Postgres lets go of it only once others see what
+/// and renaming a column take, and making another key. Postgres lets go of it only once others see what
 /// the transaction did. A transaction also holds a lock on its own id, and that
 /// tells it from any other: one that alters the table later hides nothing, and
 /// may take long.
@@ -556,37 +559,53 @@ const ALTERING_SQL: &str = "select exists (select 1 from pg_catalog.pg_locks \
      or locktype = 'transactionid' and transactionid::text = $2 and mode = 'ExclusiveLock') \
      group by virtualtransaction having count(distinct locktype) = 2)";
 
-/// The columns of the table with this oid, as the transaction `xid` left them.
-/// The order matters. Had the columns come first, the transaction could end
-/// between the two queries: its lock would be gone, and the columns old.
+/// What the catalog has for a table, as the transaction `xid` left it. The order
+/// matters. Had the catalog come first, the transaction could end between the
+/// queries: its lock would be gone, and the answer old.
 ///
 /// Only a transaction that may have altered the table is waited for. An ordinary
 /// one must never be: its commit may be waiting for slip-stream, if that is a
 /// synchronous standby of the source.
-async fn read_columns(
+async fn read_table(
     client: &Client,
-    oid: u32,
+    table: &TableInfo,
     xid: Option<u32>,
-) -> Result<Columns, tokio_postgres::Error> {
+) -> Result<Answer, String> {
+    let failed = |error: tokio_postgres::Error| reason(&error);
     if let Some(xid) = xid {
         let row = client
-            .query_one(ALTERING_SQL, &[&oid, &xid.to_string()])
-            .await?;
-        if row.try_get(0)? {
-            return Ok(Columns::Unfinished(xid));
+            .query_one(ALTERING_SQL, &[&table.oid, &xid.to_string()])
+            .await
+            .map_err(failed)?;
+        if row.try_get(0).map_err(failed)? {
+            return Ok(Answer::Unfinished(xid));
         }
     }
-    let rows = client
-        .query(
-            "select attname::text, attnum from pg_catalog.pg_attribute \
-             where attrelid = $1 and attnum > 0 and not attisdropped",
-            &[&oid],
-        )
-        .await?;
-    let columns = rows
-        .iter()
-        .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)));
-    Ok(Columns::Are(columns.collect::<Result<_, _>>()?))
+    let table = std::slice::from_ref(table);
+    let [columns, indexes] = tables_now_sql(table);
+    // sent together, so that they take one round trip
+    let answers = tokio::try_join!(text_rows(client, &columns), text_rows(client, &indexes));
+    let (columns, indexes) = answers.map_err(failed)?;
+    let now = tables_now(table, &[columns, indexes]).map_err(|error| error.to_string())?;
+    Ok(Answer::Now(now.into_iter().next().flatten()))
+}
+
+/// The rows a query gives, in the form the replication session gives them.
+async fn text_rows(client: &Client, sql: &str) -> Result<Vec<QueryRow>, tokio_postgres::Error> {
+    let messages = client.simple_query(sql).await?;
+    let rows = messages.iter().filter_map(|message| match message {
+        SimpleQueryMessage::Row(row) => Some(row),
+        _ => None,
+    });
+    rows.map(|row| {
+        let cell = |i| {
+            Ok(row
+                .try_get(i)?
+                .map(|text| Bytes::copy_from_slice(text.as_bytes())))
+        };
+        (0..row.len()).map(cell).collect()
+    })
+    .collect()
 }
 
 #[cfg(test)]

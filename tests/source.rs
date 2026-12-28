@@ -1096,3 +1096,108 @@ async fn another_transactions_lock_does_not_hold_the_stream() {
     let (_, batches, _) = read.expect("the row arrived while the table was locked");
     assert_eq!(show_rows(&batches[0]), ["insert 1"]);
 }
+
+/// What the startup checks call the table's key has to stay that, whatever the
+/// index is called and however often it is made again. No row changes here, so
+/// the stream would say nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_changed_before_the_stream_starts_is_r4() {
+    let server = blocking(PgServer::shared);
+    // what the table has at first, what is run then, and the column R4 names
+    let by_ref = "alter table {t} replica identity using index {t}_ref";
+    let full = "alter table {t} replica identity full";
+    let cases = [
+        // more columns, fewer, others, and another order
+        (
+            full,
+            "drop constraint {t}_pkey, add primary key (a, b, c)",
+            Some("c"),
+        ),
+        (
+            full,
+            "drop constraint {t}_pkey, add primary key (a)",
+            Some("b"),
+        ),
+        (
+            full,
+            "drop constraint {t}_pkey, add primary key (a, c)",
+            Some("b"),
+        ),
+        (
+            full,
+            "drop constraint {t}_pkey, add primary key (b, a)",
+            Some("a"),
+        ),
+        (
+            "",
+            "drop constraint {t}_pkey, add primary key (b, a)",
+            Some("a"),
+        ),
+        // none any more, or one that lets two rows share a key for a while
+        (full, "drop constraint {t}_pkey", Some("a")),
+        (
+            full,
+            "drop constraint {t}_pkey, add primary key (a, b) deferrable",
+            Some("a"),
+        ),
+        ("", "replica identity nothing", Some("a")),
+        // the replica identity's index is the key, not the primary key
+        ("", "replica identity using index {t}_ref", Some("a")),
+        (by_ref, "replica identity full", Some("c")),
+        (by_ref, "drop constraint {t}_pkey", None),
+        // the same key
+        ("", "replica identity full", None),
+        (full, "replica identity default", None),
+        ("", "replica identity using index {t}_same", None),
+        (
+            full,
+            "drop constraint {t}_pkey, add constraint other primary key (a, b)",
+            None,
+        ),
+    ];
+    let change = |name: &str, text: &str| match text {
+        "" => {}
+        _ => sql(server, &text.replace("{t}", name)),
+    };
+    for (i, (setup, alter, column)) in cases.into_iter().enumerate() {
+        let name = format!("src_key_{i}");
+        change(
+            &name,
+            "create table {t} (a int, b int, c int not null, primary key (a, b));
+             create unique index {t}_ref on {t} (c);
+             create unique index {t}_same on {t} (a, b);
+             create publication {t} for table {t}",
+        );
+        change(&name, setup);
+        let _slot = Slot::logical(server, &name);
+        let mut source = connect(server, &name).await;
+        change(&name, &format!("alter table {{t}} {alter}"));
+        let started = source.start(None).await;
+        source.shutdown().await;
+        let error = started.err().map(|error| error.to_string());
+        let expected = column.map(|column| {
+            format!(
+                "public.{name}: key column {column} was dropped, renamed, given another type, or left out of the table's replica identity, and slot {name} holds changes from before and after that. slip-stream cannot follow a change of a table's key.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('{name}');\n    SELECT pg_create_logical_replication_slot('{name}', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination."
+            )
+        });
+        assert_eq!(error, expected, "{setup:?}, then {alter:?}");
+    }
+
+    // the index that gave the key is gone, and the identity still names it
+    let name = "src_key_gone";
+    change(
+        name,
+        "create table {t} (a int primary key, c int not null); create unique index {t}_ref on {t} (c);
+         create publication {t} for table {t}",
+    );
+    change(name, by_ref);
+    let _slot = Slot::logical(server, name);
+    let mut source = connect(server, name).await;
+    change(name, "drop index {t}_ref");
+    let error = source.start(None).await.unwrap_err();
+    source.shutdown().await;
+    assert!(
+        matches!(&error, StreamError::KeyChanged { column, .. } if column == "c"),
+        "{error:?}"
+    );
+}
