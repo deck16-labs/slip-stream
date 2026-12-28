@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use super::Model;
 use super::check::check_models;
@@ -10,6 +11,8 @@ use super::expr::{Expr, kind_name};
 use crate::change::ColumnSpec;
 use crate::config::TableName;
 use crate::source::TableShape;
+use crate::types::TypeTree;
+use crate::value::text::CaseMap;
 use serde_json::Value;
 
 /// The collation of a text column.
@@ -21,11 +24,37 @@ pub struct Collation {
     pub deterministic: bool,
 }
 
+/// What a collation decides, as far as it can be followed exactly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollationRules {
+    /// `Collation::id`.
+    pub id: u32,
+    /// What a message calls it.
+    pub name: String,
+    /// Whether it orders texts by their bytes.
+    pub byte_order: bool,
+    /// What `lower` and `upper` do under it, if that is known.
+    pub case: Option<Arc<CaseMap>>,
+}
+
+impl CollationRules {
+    /// The collation `C`, which every Postgres has.
+    pub fn c() -> CollationRules {
+        CollationRules {
+            id: 950,
+            name: "C".into(),
+            byte_order: true,
+            case: Some(Arc::new(CaseMap::ascii())),
+        }
+    }
+}
+
 /// What a model may do with a column besides selecting it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Uses {
+    /// Everything that its kind allows.
     All,
-    /// Equality, and being the result of a `CASE`.
+    /// The same, for a text or a `char(n)`.
     Text(Collation),
     NullTest,
     /// For composite types, whose text does not show whether they are NULL.
@@ -40,6 +69,11 @@ pub struct SourceColumn {
     /// Its declared type is `spec.source_type`.
     pub spec: ColumnSpec,
     pub uses: Uses,
+    /// Whether the text it travels as is what a cast to `text` gives, whatever the
+    /// server's settings are. Only asked of a column without a kind of its own.
+    pub casts_to_text: bool,
+    /// What its type is made of, when it is one of the source's own.
+    pub own_type: Option<Arc<TypeTree>>,
     /// Why no model can read it: the rest of a sentence that starts with its name.
     pub unreadable: Option<String>,
 }
@@ -79,6 +113,10 @@ pub struct Catalog {
     pub database: String,
     pub tables: Vec<SourceTable>,
     pub missing: Vec<MissingTable>,
+    /// Those of the tables' columns, and the database's own.
+    pub collations: Vec<CollationRules>,
+    /// The encoding of the database's texts, as Postgres names it.
+    pub encoding: String,
 }
 
 /// An output column of a model.
@@ -87,6 +125,10 @@ pub struct Output {
     /// Its `source_type` is its column's, or `None` when it is computed.
     pub spec: ColumnSpec,
     pub expr: Expr,
+    /// What its type is made of, when it is one of the source's own.
+    pub own_type: Option<Arc<TypeTree>>,
+    /// `SourceColumn::casts_to_text` of the column it is.
+    pub casts_to_text: bool,
     /// The line that names it.
     pub line: usize,
 }
@@ -482,6 +524,8 @@ pub(super) mod tests {
                         _ => Uses::All,
                     },
                     spec,
+                    casts_to_text: false,
+                    own_type: None,
                     unreadable: None,
                 })
                 .collect(),
@@ -490,6 +534,8 @@ pub(super) mod tests {
             database: "app".into(),
             tables: tables.collect(),
             missing: Vec::new(),
+            collations: Vec::new(),
+            encoding: "UTF8".into(),
         };
         Arc::new(plan_in(catalog, models))
     }

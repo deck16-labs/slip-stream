@@ -61,9 +61,8 @@ privilege on the tables in it. Owning it is simpler.
 Each model has a table of its own, named after its file, whatever the source
 table is called. With `schema = "search"`, the model `orders.sql` becomes
 `search.orders`. Its columns are the model's columns, and its primary key is the
-source table's key. Columns of Postgres's built-in types keep their type. Enums,
-domains, composite types, and types from extensions arrive as `text` until
-slice 1.7.
+source table's key. Its columns have the types they have on the source; "Types of
+your own" below says how.
 
 None of these tables exists until all of them are current. On its first start,
 slip-stream copies the source's rows into hidden tables in the same schema,
@@ -101,6 +100,36 @@ ALTER DEFAULT PRIVILEGES FOR ROLE slip_stream IN SCHEMA search
 This affects only tables `slip_stream` creates after it runs, and it needs the
 schema to exist. If you chose `GRANT CREATE ON DATABASE` in step 2, the schema
 exists only after slip-stream has started once. Run these grants then.
+
+### Types of your own
+
+slip-stream makes the enums, domains, and composite types that the copies need in
+their schema, under the names they have on the source: `public.order_status` becomes
+`search.order_status`. When two of them share a name, or one has a model's name, it
+gets its schema in front: `search.billing_order_status`.
+
+- **Domains come without their constraints and defaults.** The source has checked
+  the values already. A copy that checked them again could stop at a row that the
+  source accepts.
+- **A type from an extension needs the extension.** Install it in the destination
+  before you start slip-stream, in any schema that the role may use:
+
+  ```sql
+  CREATE EXTENSION citext;
+  ```
+
+  Without it, slip-stream refuses to start. If you cannot install it, have the model
+  select `email::text`, or leave the column out if the message says so: some types,
+  such as PostGIS's `geometry`, have a cast to `text` of their own that slip-stream
+  cannot follow. `citext` ignores case by the rules of the database it is in, so a
+  `citext` key needs the same locale on both sides.
+- **A new label is added by itself.** After `ALTER TYPE ... ADD VALUE` on the source,
+  slip-stream adds the label to the copy's enum, in the same place, when it starts or
+  when the first row with it arrives. For that it connects again, which takes a
+  moment and shows in its output.
+- **A few types arrive as `text`:** ranges you made with `CREATE TYPE ... AS RANGE`,
+  types that only mean something in their own database, such as `regclass`, and types
+  written in C that belong to no extension.
 
 ## 4. Add indexes to the copies
 
@@ -201,7 +230,8 @@ before the first one. Quiet tables leave it unchanged, so an old value means no
 changes arrived, not that slip-stream is behind.
 
 You may query these columns. The others, and slip-stream's tables
-`_slip_stream_tables` and `_slip_stream_confirmed`, are its own bookkeeping.
+`_slip_stream_tables`, `_slip_stream_types`, and `_slip_stream_confirmed`, are its
+own bookkeeping.
 Read them if you like, but never change any of them.
 
 ## 8. Long queries can hold slip-stream up
@@ -311,7 +341,8 @@ error: public.orders changed on the source since the copies were made: column `t
 ```
 
 The way on is then to start over. "Changing the source's tables" in the source
-guide says which changes matter.
+guide says which changes matter. A type of your own that changed on the source is
+refused in the same way, unless it is an enum that only got new labels.
 
 ## Starting over
 
@@ -347,17 +378,19 @@ made by an earlier slip-stream. The error message says so. Then:
 3. Drop your views on the copies (step 5 of the setup). Then, in the
    destination, as `slip_stream` (the tables' owner) or a member of it, drop
    every model's copy, under its real name and its hidden one, and
-   slip-stream's four tables:
+   slip-stream's five tables. Then drop the types it made, if there are any:
 
    ```sql
-   DROP TABLE IF EXISTS search.customers, search._slip_stream_fill_customers_c09344de, search.orders, search._slip_stream_fill_orders_325e96ec, search._slip_stream_progress, search._slip_stream_tables, search._slip_stream_models, search._slip_stream_confirmed;
+   DROP TABLE IF EXISTS search.customers, search._slip_stream_fill_customers_c09344de, search.orders, search._slip_stream_fill_orders_325e96ec, search._slip_stream_progress, search._slip_stream_tables, search._slip_stream_models, search._slip_stream_types, search._slip_stream_confirmed;
+   DROP TYPE IF EXISTS search.order_status;
    ```
 
-   The end of a hidden name depends on the model's name. This lists the
-   tables in the schema, with yours if they are there:
+   The end of a hidden name depends on the model's name. These list the tables in
+   the schema, with yours if they are there, and the types slip-stream made:
 
    ```sql
    SELECT tablename FROM pg_tables WHERE schemaname = 'search';
+   SELECT type_name FROM search._slip_stream_types;
    ```
 
 4. On the source, drop the slot and create it again:
@@ -398,6 +431,13 @@ line. The next start then says that the file
 `path` names the right file. If it does, delete the file and start over.
 
 ### After an upgrade
+
+Copies made before slip-stream restored types cannot be carried on. The message says
+that they were `written by an earlier slip-stream (format version 3)`. Start over
+with the models as they are. If one of them reads a type from an extension, install
+the extension first. Change files of that version carry on, with one difference: a
+column whose type is a domain over an integer type or `boolean` was a string in
+them, and is a JSON number or boolean from then on.
 
 Copies and change files from before slip-stream had models cannot be carried on.
 The message says that they were

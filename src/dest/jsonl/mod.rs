@@ -631,6 +631,7 @@ mod tests {
             columns: vec![ColumnSpec {
                 name: "id".to_string(),
                 kind: ValueKind::Int64,
+                size: None,
                 source_type: None,
             }],
             key: vec![0],
@@ -696,11 +697,13 @@ mod tests {
             ColumnSpec {
                 name: "id".to_string(),
                 kind: ValueKind::Int64,
+                size: None,
                 source_type: None,
             },
             ColumnSpec {
                 name: "total".to_string(),
                 kind: ValueKind::Text,
+                size: None,
                 source_type: None,
             },
         ];

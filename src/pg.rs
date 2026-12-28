@@ -136,6 +136,18 @@ fn connect_error(error: &tokio_postgres::Error) -> SessionError {
     })
 }
 
+/// `text` as an SQL string literal that means `text` whether
+/// `standard_conforming_strings` is on or off: `'…'` with each `'` doubled,
+/// or, when `text` holds a backslash, `E'…'` with each `\` doubled too.
+pub fn sql_literal(text: &str) -> String {
+    let quoted = text.replace('\'', "''");
+    if text.contains('\\') {
+        format!("E'{}'", quoted.replace('\\', r"\\"))
+    } else {
+        format!("'{quoted}'")
+    }
+}
+
 /// A server's own error with its SQLSTATE, else the client's text.
 pub fn reason(error: &tokio_postgres::Error) -> String {
     match error.as_db_error() {

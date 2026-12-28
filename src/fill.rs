@@ -2,8 +2,9 @@
 
 use crate::change::{ChangeBatch, ValueRef};
 use crate::position::Position;
+use crate::written;
 
-/// One value of a row's key.
+/// One value of a row's key. A `Text` is the text that Postgres writes it as.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum KeyValue {
     Int(i64),
@@ -22,8 +23,10 @@ impl RowKey {
         let values = key.iter().map(|&column| match batch.value(column, row) {
             ValueRef::Int(n) => KeyValue::Int(n),
             ValueRef::Bool(b) => KeyValue::Bool(b),
-            ValueRef::Text(t) => KeyValue::Text(t.to_string()),
-            ValueRef::Null => panic!("a key value is never null"),
+            value => {
+                let text = written::write(&value).expect("a key value is never null");
+                KeyValue::Text(text.into_owned())
+            }
         });
         RowKey(values.collect())
     }
@@ -147,6 +150,7 @@ mod tests {
         ColumnSpec {
             name: name.to_string(),
             kind,
+            size: None,
             source_type: None,
         }
     }

@@ -7,16 +7,25 @@ use std::rc::Rc;
 use sqlparser::ast::{
     self, BinaryOperator, CaseWhen, FunctionArg, FunctionArgExpr, FunctionArguments, Ident,
     ObjectName, ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind,
-    SetExpr, TableAlias, TableFactor, TableWithJoins, UnaryOperator, WildcardAdditionalOptions,
+    SetExpr, TableAlias, TableFactor, TableWithJoins, TrimWhereField, UnaryOperator,
+    WildcardAdditionalOptions,
 };
 
 use super::eval::{self, FailureKind};
-use super::expr::{Arith, Compare, Expr, MAX_DEPTH, kind_name, too_deep};
-use super::parse::{Found, cast_kind, line_of, name_of, numeric, unnest};
-use super::plan::{Catalog, CheckedModel, Output, SourceColumn, SourceTable, Uses};
+use super::expr::{Arith, Compare, Expr, Function, MAX_DEPTH, kind_name, too_deep};
+use super::parse::{CastTo, Found, cast_to, interval_text, line_of, name_of, unnest};
+use super::plan::{Catalog, CheckedModel, CollationRules, Output, SourceColumn, SourceTable, Uses};
 use super::{Model, ModelProblem};
-use crate::change::{ColumnSpec, ValueKind};
+use crate::change::{ColumnSpec, DecimalSize, ValueKind};
 use crate::config::problem::suggest;
+use crate::value::ValueError;
+use crate::value::float::Float;
+use crate::value::numeric::Numeric;
+use crate::value::text::Ends;
+use crate::value::time::{self, Field, Interval};
+
+/// `Collation::id` of the one that a text has unless something says otherwise.
+const DEFAULT_COLLATION: u32 = 100;
 
 /// The most parts a model may come to. `COALESCE` and its like repeat their
 /// operands, so nesting them doubles the parts at each level: without a limit,
@@ -83,6 +92,8 @@ fn check(
     let mut checker = Checker {
         database,
         table,
+        collations: &catalog.collations,
+        encoding: &catalog.encoding,
         found: Vec::new(),
         ctes: Vec::new(),
         parts: 0,
@@ -100,9 +111,20 @@ fn check(
     let outputs = relation.columns.into_iter().filter_map(|column| {
         let value = column.value?;
         Some(Output {
+            own_type: value.column.and_then(|c| c.own_type.clone()),
+            casts_to_text: value.column.is_some_and(|c| c.casts_to_text),
             spec: ColumnSpec {
                 name: column.name,
                 kind: value.kind,
+                // Simplifying can leave a column alone, as in `coalesce(total)`.
+                size: match &value.expr {
+                    Expr::Column(name) => {
+                        let mut columns = table.columns.iter();
+                        let column = columns.find(|column| column.spec.name == *name);
+                        column.and_then(|column| column.spec.size)
+                    }
+                    _ => value.size,
+                },
                 source_type: value.column.and_then(|c| c.spec.source_type.clone()),
             },
             expr: value.expr,
@@ -128,6 +150,8 @@ fn check(
 struct Checker<'a> {
     database: &'a str,
     table: &'a SourceTable,
+    collations: &'a [CollationRules],
+    encoding: &'a str,
     found: Vec<Found>,
     /// The CTEs in scope where the walk is. A later one hides an earlier one of
     /// its name.
@@ -164,7 +188,13 @@ struct Value<'a> {
     /// The column it is, when it is nothing else: then `expr` is an
     /// `Expr::Column`.
     column: Option<&'a SourceColumn>,
+    /// What a cast to a `numeric` with a size gave it, until something is computed
+    /// from it.
+    size: Option<DecimalSize>,
     collation: TextCollation,
+    /// Whether it is a text literal and nothing else, which Postgres gives the type
+    /// that its place asks for.
+    unknown: bool,
     mentions: Mentions<'a>,
 }
 
@@ -200,6 +230,8 @@ enum TextCollation {
     Default,
     /// A column's own.
     Named(u32),
+    /// The one that `collate "C"` gives, which wins over all others.
+    Explicit,
     /// Two different ones met in it.
     Mixed,
 }
@@ -214,8 +246,9 @@ impl TextCollation {
     }
 
     fn and(self, other: TextCollation) -> TextCollation {
-        use TextCollation::{Default, Mixed, Named, Unset};
+        use TextCollation::{Default, Explicit, Mixed, Named, Unset};
         match (self, other) {
+            (Explicit, _) | (_, Explicit) => Explicit,
             (Mixed, _) | (_, Mixed) => Mixed,
             (Unset, other) | (other, Unset) => other,
             (Default, other) | (other, Default) => other,
@@ -231,7 +264,9 @@ impl<'a> Value<'a> {
             expr: Expr::Column(column.spec.name.clone()),
             kind: column.spec.kind,
             column: Some(column),
+            size: None,
             collation: TextCollation::of(column),
+            unknown: false,
             mentions: Mentions::default(),
         }
     }
@@ -245,8 +280,17 @@ impl<'a> Value<'a> {
             expr,
             kind,
             column: None,
+            size: None,
             collation,
+            unknown: false,
             mentions,
+        }
+    }
+
+    fn text_literal(text: String) -> Value<'a> {
+        Value {
+            unknown: true,
+            ..Value::literal(Expr::Text(text), ValueKind::Text)
         }
     }
 
@@ -261,6 +305,12 @@ impl<'a> Value<'a> {
     /// Itself, as the column `name` that `line` names.
     fn named(mut self, name: &str, line: usize) -> Value<'a> {
         self.mentions.any = true;
+        // Outside the query that wrote it, a literal is a text, and a collation is
+        // the column's own.
+        self.unknown = false;
+        if self.collation == TextCollation::Explicit {
+            self.collation = TextCollation::Named(CollationRules::c().id);
+        }
         // Of an unreadable column, the message names the line that has its own
         // name last. Under another name, that is the line that renamed it.
         if let Some(column) = self.column
@@ -279,6 +329,11 @@ impl<'a> Value<'a> {
             self.collation = TextCollation::Unset;
         }
         self
+    }
+
+    /// Itself as an argument of a function that takes a text.
+    fn into_text(self) -> Expr {
+        self.into_kind(ValueKind::Text)
     }
 
     fn into_kind(self, kind: ValueKind) -> Expr {
@@ -657,25 +712,20 @@ impl<'a> Checker<'a> {
             E::Identifier(ident) => self.column(std::slice::from_ref(ident), scope),
             E::CompoundIdentifier(parts) => self.column(parts, scope),
             E::Value(value) => match &value.value {
-                ast::Value::Number(..) => self.integer(expr, scope),
+                ast::Value::Number(..) => self.number(expr, scope),
                 ast::Value::Boolean(value) => {
                     Some(Value::literal(Expr::Bool(*value), ValueKind::Boolean))
                 }
-                ast::Value::SingleQuotedString(text) => {
-                    Some(Value::literal(Expr::Text(text.clone()), ValueKind::Text))
+                ast::Value::SingleQuotedString(text) => Some(Value::text_literal(text.clone())),
+                ast::Value::DollarQuotedString(text) => {
+                    Some(Value::text_literal(text.value.clone()))
                 }
-                ast::Value::DollarQuotedString(text) => Some(Value::literal(
-                    Expr::Text(text.value.clone()),
-                    ValueKind::Text,
-                )),
                 _ => self.refuse(expr, scope),
             },
             E::UnaryOp { op, expr: inner } => match op {
-                UnaryOperator::Minus if integer_literal(expr).is_some() => {
-                    self.integer(expr, scope)
-                }
+                UnaryOperator::Minus if integer_literal(expr).is_some() => self.number(expr, scope),
                 UnaryOperator::Minus => {
-                    let value = self.integer_operand(expr, inner, scope)?;
+                    let value = self.number_operand(expr, inner, scope)?;
                     let expr = minus(value.kind, value.expr);
                     Some(Value::computed(expr, value.kind, value.mentions))
                 }
@@ -690,6 +740,9 @@ impl<'a> Checker<'a> {
                     return self.chain(expr, op, scope);
                 }
                 let line = line_of(expr, scope.line);
+                if *op == BinaryOperator::StringConcat {
+                    return self.join(expr, left, right, scope);
+                }
                 match (arithmetic(op), comparison(op)) {
                     (Some(op), _) => self.arithmetic(expr, op, left, right, scope),
                     (_, Some(op)) => self.comparison(line, op, left, right, scope),
@@ -751,11 +804,100 @@ impl<'a> Checker<'a> {
                 expr: inner,
                 data_type,
                 format: _,
-            } => match cast_kind(data_type) {
-                Some(kind) => self.cast(line_of(expr, scope.line), inner, kind, scope),
+            } => match cast_to(data_type) {
+                Some(to) => self.cast(line_of(expr, scope.line), inner, to, scope),
                 None => self.refuse(expr, scope),
             },
             E::Function(function) => self.function(expr, function, scope),
+            _ => self.special(expr, scope),
+        }
+    }
+
+    /// `lower` for what has a syntax of its own. It is apart because `lower` calls
+    /// itself for each level of an expression, and every arm costs it stack.
+    fn special(&mut self, expr: &ast::Expr, scope: &Scope<'a>) -> Option<Value<'a>> {
+        use ast::Expr as E;
+        match expr {
+            E::TypedString(typed) => {
+                let text = typed.value.value.clone().into_string();
+                match (cast_to(&typed.data_type), text) {
+                    (Some(CastTo::Kind(kind)), Some(text)) => {
+                        let value = Value::text_literal(text);
+                        let line = line_of(expr, scope.line);
+                        self.adopted(line, expr, value, kind)
+                    }
+                    _ => self.refuse(expr, scope),
+                }
+            }
+            E::Like {
+                negated,
+                any: false,
+                expr: value,
+                pattern,
+                escape_char,
+            } => self.like(
+                expr,
+                (value, pattern),
+                escape_char.as_deref(),
+                *negated,
+                false,
+                scope,
+            ),
+            E::ILike {
+                negated,
+                any: false,
+                expr: value,
+                pattern,
+                escape_char,
+            } => self.like(
+                expr,
+                (value, pattern),
+                escape_char.as_deref(),
+                *negated,
+                true,
+                scope,
+            ),
+            E::Collate { expr: inner, .. } => self.collate(expr, inner, scope),
+            E::AtTimeZone { timestamp, .. } => self.at_utc(expr, timestamp, scope),
+            E::Extract {
+                field, expr: inner, ..
+            } => self.field_of(expr, &field.to_string(), inner, true, scope),
+            E::Ceil { expr: inner, .. } => self.rounded(expr, Function::Ceil, &[&**inner], scope),
+            E::Floor { expr: inner, .. } => self.rounded(expr, Function::Floor, &[&**inner], scope),
+            E::Position { expr: part, r#in } => {
+                let arguments = [&**r#in, &**part];
+                self.on_texts(expr, Function::Position, &arguments, &[], scope)
+            }
+            E::Substring {
+                expr: value,
+                substring_from,
+                substring_for,
+                ..
+            } => {
+                // Without a start it is the first character.
+                let first = ast::Expr::value(ast::Value::Number("1".into(), false));
+                let start = substring_from.as_deref().unwrap_or(&first);
+                let numbers: Vec<_> = std::iter::once(start)
+                    .chain(substring_for.as_deref())
+                    .collect();
+                self.on_texts(expr, Function::Substring, &[&**value], &numbers, scope)
+            }
+            E::Trim {
+                trim_where,
+                trim_what,
+                expr: value,
+                trim_characters,
+            } => {
+                let ends = match trim_where {
+                    None | Some(TrimWhereField::Both) => Ends::Both,
+                    Some(TrimWhereField::Leading) => Ends::Left,
+                    Some(TrimWhereField::Trailing) => Ends::Right,
+                };
+                let characters = trim_characters.iter().flatten();
+                let characters = trim_what.as_deref().into_iter().chain(characters);
+                let arguments: Vec<_> = std::iter::once(&**value).chain(characters).collect();
+                self.trim(expr, ends, &arguments, scope)
+            }
             _ => self.refuse(expr, scope),
         }
     }
@@ -780,12 +922,14 @@ impl<'a> Checker<'a> {
     }
 
     fn boolean(&mut self, expr: &ast::Expr, scope: &Scope<'a>) -> Option<Value<'a>> {
+        let line = line_of(expr, scope.line);
         let value = self.operand(expr, scope)?;
+        let value = self.adopted(line, expr, value, ValueKind::Boolean)?;
         if value.kind == ValueKind::Boolean {
             return Some(value);
         }
         self.report(
-            line_of(expr, scope.line),
+            line,
             format!(
                 "`{expr}` is {}, where a boolean is needed",
                 kind_name(value.kind)
@@ -794,40 +938,110 @@ impl<'a> Checker<'a> {
         None
     }
 
-    /// The value of `expr`, an operand of `whole`, which computes with integers.
-    fn integer_operand(
+    /// `value`, written as `expr`, where Postgres looks for the kind `kind`: a text
+    /// literal is read as one, and anything else stays what it is.
+    fn adopted(
+        &mut self,
+        line: usize,
+        expr: &ast::Expr,
+        value: Value<'a>,
+        kind: ValueKind,
+    ) -> Option<Value<'a>> {
+        let Expr::Text(text) = &value.expr else {
+            return Some(value);
+        };
+        if !value.unknown || kind == ValueKind::Text {
+            return Some(value);
+        }
+        match literal(text, kind) {
+            Ok(expr) => Some(Value {
+                collation: value.collation,
+                ..Value::literal(expr, kind)
+            }),
+            Err(ValueError::OutOfRange) => {
+                let kind = kind_name(kind);
+                self.report(line, format!("`{expr}` is out of range for {kind}"));
+                None
+            }
+            Err(_) => {
+                let form = match kind {
+                    ValueKind::Date => ": write it as '2026-01-31'",
+                    ValueKind::Timestamp => ": write it as '2026-01-31 12:30:00'",
+                    ValueKind::TimestampTz => {
+                        ": write it as '2026-01-31 12:30:00+00', with its offset from UTC, because \
+                         without one it depends on the session's time zone"
+                    }
+                    _ => "",
+                };
+                let kind = kind_name(kind);
+                self.report(line, format!("`{expr}` is not read as {kind}{form}"));
+                None
+            }
+        }
+    }
+
+    /// Two operands that meet: a text literal takes the kind of the other.
+    fn met(
+        &mut self,
+        line: usize,
+        (left, left_value): (&ast::Expr, Value<'a>),
+        (right, right_value): (&ast::Expr, Value<'a>),
+    ) -> Option<(Value<'a>, Value<'a>)> {
+        match (left_value.unknown, right_value.unknown) {
+            (true, false) => {
+                let left_value = self.adopted(line, left, left_value, right_value.kind)?;
+                Some((left_value, right_value))
+            }
+            (false, true) => {
+                let right_value = self.adopted(line, right, right_value, left_value.kind)?;
+                Some((left_value, right_value))
+            }
+            _ => Some((left_value, right_value)),
+        }
+    }
+
+    /// The value of `expr`, an operand of `whole`, which computes with numbers.
+    fn number_operand(
         &mut self,
         whole: &ast::Expr,
         expr: &ast::Expr,
         scope: &Scope<'a>,
     ) -> Option<Value<'a>> {
         let value = self.operand(expr, scope)?;
-        match value.kind {
-            ValueKind::Int16 | ValueKind::Int32 | ValueKind::Int64 => Some(value),
-            ValueKind::Boolean | ValueKind::Text => {
-                self.report(
-                    line_of(whole, scope.line),
-                    format!("`{whole}` needs integers, not {}", kind_name(value.kind)),
-                );
+        if is_number(value.kind) {
+            return Some(value);
+        }
+        self.report(
+            line_of(whole, scope.line),
+            format!("`{whole}` needs numbers, not {}", kind_name(value.kind)),
+        );
+        None
+    }
+
+    /// A number with its minus signs: an `integer` if it fits, else a `bigint`, and
+    /// a `numeric` if it fits neither or has a point or an exponent.
+    fn number(&mut self, expr: &ast::Expr, scope: &Scope<'a>) -> Option<Value<'a>> {
+        let written = integer_literal(expr);
+        if let Some(number) = written.and_then(|number| i64::try_from(number).ok()) {
+            let kind = match i32::try_from(number) {
+                Ok(_) => ValueKind::Int32,
+                Err(_) => ValueKind::Int64,
+            };
+            return Some(Value::literal(Expr::Int(number, kind), kind));
+        }
+        let digits = match (written, unnest(expr)) {
+            (Some(number), _) => number.to_string(),
+            (None, ast::Expr::Value(value)) => value.value.to_string(),
+            _ => return self.refuse(expr, scope),
+        };
+        let line = line_of(expr, scope.line);
+        match literal(&digits, ValueKind::Numeric) {
+            Ok(value) => Some(Value::literal(value, ValueKind::Numeric)),
+            Err(_) => {
+                self.report(line, format!("`{expr}` is not a number that a model reads"));
                 None
             }
         }
-    }
-
-    /// A number with its minus signs: an `integer` if it fits, else a `bigint`.
-    fn integer(&mut self, expr: &ast::Expr, scope: &Scope<'a>) -> Option<Value<'a>> {
-        let number = integer_literal(expr).and_then(|number| i64::try_from(number).ok());
-        let Some(number) = number else {
-            // Two signs before the least bigint are no sign at all.
-            let message = numeric(&expr.to_string());
-            self.report(line_of(expr, scope.line), message);
-            return None;
-        };
-        let kind = match i32::try_from(number) {
-            Ok(_) => ValueKind::Int32,
-            Err(_) => ValueKind::Int64,
-        };
-        Some(Value::literal(Expr::Int(number, kind), kind))
     }
 
     /// The `AND` or `OR` of every operand of a chain, however long: sqlparser
@@ -873,14 +1087,137 @@ impl<'a> Checker<'a> {
         right: &ast::Expr,
         scope: &Scope<'a>,
     ) -> Option<Value<'a>> {
-        let left = self.integer_operand(whole, left, scope);
-        let right = self.integer_operand(whole, right, scope);
-        let (left, right) = (left?, right?);
-        let kind = common(left.kind, right.kind)?;
-        let mut mentions = left.mentions.clone();
-        mentions.add(right.mentions.clone());
-        let expr = Expr::arith(op, left.into_kind(kind), right.into_kind(kind));
+        let line = line_of(whole, scope.line);
+        match (interval_text(left), interval_text(right), op) {
+            (None, Some(text), Arith::Add | Arith::Subtract) => {
+                let negate = op == Arith::Subtract;
+                return self.plus_interval(whole, left, &text, negate, scope);
+            }
+            (Some(text), None, Arith::Add) => {
+                return self.plus_interval(whole, right, &text, false, scope);
+            }
+            _ => {}
+        }
+        let left_value = self.operand(left, scope);
+        let right_value = self.operand(right, scope);
+        self.calculated(line, whole, op, (left, left_value?), (right, right_value?))
+    }
+
+    /// `whole`, given its operands as written and as read.
+    fn calculated(
+        &mut self,
+        line: usize,
+        whole: &ast::Expr,
+        op: Arith,
+        left: (&ast::Expr, Value<'a>),
+        right: (&ast::Expr, Value<'a>),
+    ) -> Option<Value<'a>> {
+        use ValueKind::{Date, Int16, Int32, Timestamp, TimestampTz};
+        let (a, b) = self.met(line, left, right)?;
+        let mut mentions = a.mentions.clone();
+        mentions.add(b.mentions.clone());
+        let days = |function, date: Value<'a>, days: Value<'a>, mentions| {
+            let arguments = vec![date.expr, days.into_kind(Int32)];
+            Some(Value::computed(
+                Expr::Call(function, arguments),
+                Date,
+                mentions,
+            ))
+        };
+        match (op, a.kind, b.kind) {
+            (Arith::Add, Date, Int16 | Int32) => return days(Function::AddDays, a, b, mentions),
+            (Arith::Add, Int16 | Int32, Date) => return days(Function::AddDays, b, a, mentions),
+            (Arith::Subtract, Date, Int16 | Int32) => {
+                return days(Function::SubtractDays, a, b, mentions);
+            }
+            (Arith::Subtract, Date, Date) => {
+                let expr = Expr::Call(Function::DaysBetween, vec![a.expr, b.expr]);
+                return Some(Value::computed(expr, Int32, mentions));
+            }
+            (Arith::Subtract, Date | Timestamp | TimestampTz, Date | Timestamp | TimestampTz) => {
+                self.report(
+                    line,
+                    format!(
+                        "`{whole}` is an interval, which a model cannot compute with; subtract \
+                         `extract(epoch from ...)` of the two to get seconds"
+                    ),
+                );
+                return None;
+            }
+            _ => {}
+        }
+        for value in [&a, &b] {
+            if !is_number(value.kind) {
+                let kind = kind_name(value.kind);
+                self.report(line, format!("`{whole}` needs numbers, not {kind}"));
+                return None;
+            }
+        }
+        let kind = wider(a.kind, b.kind);
+        if op == Arith::Remainder && matches!(kind, ValueKind::Float32 | ValueKind::Float64) {
+            let kind = kind_name(kind);
+            self.report(line, format!("`{whole}`: `%` does not take {kind}"));
+            return None;
+        }
+        let expr = Expr::arith(op, a.into_kind(kind), b.into_kind(kind));
         Some(Value::computed(expr, kind, mentions))
+    }
+
+    /// `whole`, which moves the date or timestamp `value` by the interval `text`.
+    fn plus_interval(
+        &mut self,
+        whole: &ast::Expr,
+        value: &ast::Expr,
+        text: &str,
+        negate: bool,
+        scope: &Scope<'a>,
+    ) -> Option<Value<'a>> {
+        let line = line_of(whole, scope.line);
+        let interval = time::read_interval(text).and_then(|interval| match negate {
+            true => interval.negated(),
+            false => Ok(interval),
+        });
+        let value = self.operand(value, scope);
+        let interval: Interval = match interval {
+            Ok(interval) => interval,
+            Err(_) => {
+                self.report(
+                    line,
+                    format!("`{text}` is not read as an interval: write it as '1 year 2 days'"),
+                );
+                return None;
+            }
+        };
+        let value = value?;
+        match value.kind {
+            ValueKind::Date | ValueKind::Timestamp => {
+                let mentions = value.mentions.clone();
+                let timestamp = value.into_kind(ValueKind::Timestamp);
+                let expr = Expr::Call(Function::AddInterval(interval), vec![timestamp]);
+                Some(Value::computed(expr, ValueKind::Timestamp, mentions))
+            }
+            ValueKind::TimestampTz => self.zoned(line, whole),
+            kind => {
+                let kind = kind_name(kind);
+                self.report(
+                    line,
+                    format!("`{whole}` needs a date or a timestamp, not {kind}"),
+                );
+                None
+            }
+        }
+    }
+
+    /// Refuses `whole`, which depends on the session's time zone.
+    fn zoned(&mut self, line: usize, whole: &ast::Expr) -> Option<Value<'a>> {
+        self.report(
+            line,
+            format!(
+                "`{whole}` depends on the session's time zone; turn the timestamp with time zone \
+                 into one without, with `at time zone 'UTC'`"
+            ),
+        );
+        None
     }
 
     fn comparison(
@@ -904,20 +1241,73 @@ impl<'a> Checker<'a> {
         (left, left_value): (&ast::Expr, Value<'a>),
         (right, right_value): (&ast::Expr, Value<'a>),
     ) -> Option<Value<'a>> {
-        let Some(kind) = common(left_value.kind, right_value.kind) else {
+        let (left_value, right_value) = self.met(line, (left, left_value), (right, right_value))?;
+        let kinds = (left_value.kind, right_value.kind);
+        let mut mentions = left_value.mentions.clone();
+        mentions.add(right_value.mentions.clone());
+        let orders = matches!(op, Compare::Lt | Compare::Le | Compare::Gt | Compare::Ge);
+        let whole = || format!("`{left} {} {right}`", symbol(op));
+        let kind = match kinds {
+            (a, b) if a == b => a,
+            (a, b) if is_number(a) && is_number(b) => wider(a, b),
+            (ValueKind::Date, ValueKind::Timestamp) | (ValueKind::Timestamp, ValueKind::Date) => {
+                let among = |value: Value<'a>| match value.kind {
+                    ValueKind::Date => Expr::Call(Function::AmongTimestamps, vec![value.expr]),
+                    _ => value.expr,
+                };
+                let expr = Expr::compare(op, among(left_value), among(right_value));
+                return Some(Value::boolean(expr, mentions));
+            }
+            (ValueKind::TimestampTz, ValueKind::Date | ValueKind::Timestamp)
+            | (ValueKind::Date | ValueKind::Timestamp, ValueKind::TimestampTz) => {
+                self.report(
+                    line,
+                    format!(
+                        "{} depends on the session's time zone; turn the timestamp with time zone \
+                         into one without, with `at time zone 'UTC'`",
+                        whole()
+                    ),
+                );
+                return None;
+            }
+            (a, b) => {
+                let hint = match (a, b) {
+                    (ValueKind::Char, ValueKind::Text) | (ValueKind::Text, ValueKind::Char) => {
+                        ", which treat blanks at the end differently; cast both to text"
+                    }
+                    _ => "",
+                };
+                self.report(
+                    line,
+                    format!(
+                        "{} compares {} with {}{hint}",
+                        whole(),
+                        kind_name(a),
+                        kind_name(b)
+                    ),
+                );
+                return None;
+            }
+        };
+        if kind == ValueKind::Enum && orders {
             self.report(
                 line,
                 format!(
-                    "`{left} {} {right}` compares {} with {}",
-                    symbol(op),
-                    kind_name(left_value.kind),
-                    kind_name(right_value.kind)
+                    "{} orders the labels of an enum, which a model cannot",
+                    whole()
                 ),
             );
             return None;
-        };
-        if kind == ValueKind::Text {
-            if matches!(op, Compare::Lt | Compare::Le | Compare::Gt | Compare::Ge) {
+        }
+        if matches!(kind, ValueKind::Text | ValueKind::Char) {
+            // Two texts that lost their collations in an inner select have
+            // none here either.
+            let collation = left_value.collation.and(right_value.collation);
+            let rules = self.rules(line, collation, &whole())?;
+            if orders {
+                self.characters(line, &whole())?;
+            }
+            if orders && !rules.byte_order {
                 let text = match (left_value.column, right_value.column) {
                     (None, Some(_)) => right,
                     _ => left,
@@ -925,33 +1315,72 @@ impl<'a> Checker<'a> {
                 self.report(
                     line_of(text, line),
                     format!(
-                        "`{}` is text; until slice 1.7 a model can only compare text with =, <>, \
-                         IN, and IS [NOT] DISTINCT FROM",
+                        "`{}` is ordered by the collation {}, whose rules slip-stream does not \
+                         have; write `{} collate \"C\"` to order it by character code",
+                        subject(text),
+                        rules.name,
                         subject(text)
                     ),
                 );
                 return None;
             }
-            // Two texts that lost their collations in an inner select have
-            // none here either.
-            let collation = left_value.collation.and(right_value.collation);
-            if matches!(collation, TextCollation::Mixed | TextCollation::Unset) {
-                self.report(
-                    line,
-                    format!(
-                        "`{left} {} {right}` compares two collations, which Postgres refuses",
-                        symbol(op)
-                    ),
-                );
-                return None;
-            }
         }
-        let mut mentions = left_value.mentions.clone();
-        mentions.add(right_value.mentions.clone());
         Some(Value::boolean(
             Expr::compare(op, left_value.into_kind(kind), right_value.into_kind(kind)),
             mentions,
         ))
+    }
+
+    /// Refuses `whole`, which counts, orders, or changes the characters of a text,
+    /// unless the source has them as slip-stream does. Another encoding orders its
+    /// bytes in another way, and `SQL_ASCII` takes each byte for a character.
+    fn characters(&mut self, line: usize, whole: &str) -> Option<()> {
+        if self.encoding == "UTF8" {
+            return Some(());
+        }
+        let encoding = self.encoding;
+        self.report(
+            line,
+            format!(
+                "{whole} works with the characters of a text, which a model can only do in a \
+                 database with the encoding UTF8, and this one has {encoding}"
+            ),
+        );
+        None
+    }
+
+    /// What decides about the texts that `whole` puts together. `None`, and a
+    /// problem, when Postgres does not know either.
+    fn rules(
+        &mut self,
+        line: usize,
+        collation: TextCollation,
+        whole: &str,
+    ) -> Option<CollationRules> {
+        let id = match collation {
+            TextCollation::Explicit => return Some(CollationRules::c()),
+            TextCollation::Default => None,
+            TextCollation::Named(id) => Some(id),
+            TextCollation::Mixed | TextCollation::Unset => {
+                self.report(
+                    line,
+                    format!("{whole} compares two collations, which Postgres refuses"),
+                );
+                return None;
+            }
+        };
+        let id = id.unwrap_or(DEFAULT_COLLATION);
+        if id == CollationRules::c().id {
+            return Some(CollationRules::c());
+        }
+        let known = self.collations.iter().find(|rules| rules.id == id);
+        // One the source says nothing of is one that cannot be followed.
+        Some(known.cloned().unwrap_or_else(|| CollationRules {
+            id,
+            name: "of its column".into(),
+            byte_order: false,
+            case: None,
+        }))
     }
 
     fn null_test(&mut self, expr: &ast::Expr, scope: &Scope<'a>) -> Option<Value<'a>> {
@@ -990,10 +1419,33 @@ impl<'a> Checker<'a> {
         scope: &Scope<'a>,
     ) -> Option<Value<'a>> {
         let value = self.operand(expr, scope);
-        let items: Vec<_> = list
+        let mut items: Vec<_> = list
             .iter()
             .map(|item| (item, self.operand(item, scope)))
             .collect();
+        // The array that Postgres makes of the items below has one type, which the
+        // value on the left has a say in: `r IN (1.1, 2.2)` compares a `real` with
+        // two others, and `r = 1.1` with a `double precision`.
+        if let Some(value) = &value {
+            let is_in_array = |item: &Value<'a>| !item.mentions.any;
+            let in_array: Vec<&Value<'a>> = items
+                .iter()
+                .filter_map(|(_, item)| item.as_ref())
+                .filter(|item| is_in_array(item))
+                .collect();
+            let kind = union(std::iter::once(value).chain(in_array.iter().copied()));
+            if let (true, Some(kind)) = (in_array.len() > 1, kind) {
+                for (written, item) in &mut items {
+                    let line = line_of(written, scope.line);
+                    *item = match item.take() {
+                        Some(value) if is_in_array(&value) => self
+                            .adopted(line, written, value, kind)
+                            .map(|value| self.cast_constant(value, kind)),
+                        item => item,
+                    };
+                }
+            }
+        }
         let values = self.copies(line_of(expr, scope.line), value?, items.len())?;
         let op = if negated { Compare::Ne } else { Compare::Eq };
         let mut tests = Vec::with_capacity(items.len());
@@ -1035,6 +1487,21 @@ impl<'a> Checker<'a> {
             Expr::any(parts)
         };
         Some(Value::boolean(expr, mentions))
+    }
+
+    /// A constant of an `IN` list, in the kind of all of them.
+    fn cast_constant(&mut self, value: Value<'a>, kind: ValueKind) -> Value<'a> {
+        if value.kind == kind {
+            return value;
+        }
+        let (collation, mentions) = (value.collation, value.mentions.clone());
+        let expr = value.into_kind(kind);
+        // One that fails is left to the comparison, which is simplified and reports it.
+        let expr = eval::fold(expr.clone()).unwrap_or(expr);
+        Value {
+            collation,
+            ..Value::computed(expr, kind, mentions)
+        }
     }
 
     /// `x BETWEEN a AND b` is `x >= a AND x <= b`, and `NOT BETWEEN` is
@@ -1113,13 +1580,13 @@ impl<'a> Checker<'a> {
                 None => complete = false,
             }
             match self.operand(result, scope) {
-                Some(result) => results.push(result),
+                Some(value) => results.push((result, value)),
                 None => complete = false,
             }
         }
         if let Some(otherwise) = otherwise {
             match self.operand(otherwise, scope) {
-                Some(result) => results.push(result),
+                Some(value) => results.push((otherwise, value)),
                 None => complete = false,
             }
         }
@@ -1134,51 +1601,103 @@ impl<'a> Checker<'a> {
         Some(results.of_case(arms, last))
     }
 
-    /// The results of a `CASE` or `COALESCE`, brought to their common kind.
-    fn results(&mut self, line: usize, what: &str, values: Vec<Value<'a>>) -> Option<Results<'a>> {
-        let mut results = Results {
-            exprs: Vec::with_capacity(values.len()),
-            kind: values.first()?.kind,
-            collation: TextCollation::Unset,
-            mentions: Mentions::default(),
-        };
-        for value in &values {
-            let Some(kind) = common(results.kind, value.kind) else {
-                self.report(
-                    line,
-                    format!(
-                        "`{what}` gives both {} and {}",
-                        kind_name(results.kind),
-                        kind_name(value.kind)
-                    ),
-                );
-                return None;
-            };
-            results.kind = kind;
-            results.collation = results.collation.and(value.collation);
-            results.mentions.add(value.mentions.clone());
+    /// The results of a `CASE` or `COALESCE`, each with how it is written, brought to
+    /// their common kind.
+    fn results(
+        &mut self,
+        line: usize,
+        what: &str,
+        values: Vec<(&ast::Expr, Value<'a>)>,
+    ) -> Option<Results<'a>> {
+        let mut collation = TextCollation::Unset;
+        let mut mentions = Mentions::default();
+        for (_, value) in &values {
+            collation = collation.and(value.collation);
+            mentions.add(value.mentions.clone());
         }
-        let kind = results.kind;
-        results.exprs = values.into_iter().map(|v| v.into_kind(kind)).collect();
-        Some(results)
+        let Some(kind) = union(values.iter().map(|(_, value)| value)) else {
+            let mut kinds: Vec<ValueKind> = Vec::new();
+            for (_, value) in values.iter().filter(|(_, value)| !value.unknown) {
+                if !kinds.contains(&value.kind) {
+                    kinds.push(value.kind);
+                }
+            }
+            let other = kinds
+                .iter()
+                .find(|kind| kinds[0] != **kind && (!is_number(kinds[0]) || !is_number(**kind)));
+            let (first, other) = (kinds[0], other.copied().unwrap_or(kinds[0]));
+            self.report(
+                line,
+                format!(
+                    "`{what}` gives both {} and {}",
+                    kind_name(first),
+                    kind_name(other)
+                ),
+            );
+            return None;
+        };
+        let mut exprs = Vec::with_capacity(values.len());
+        for (written, value) in values {
+            exprs.push(self.adopted(line, written, value, kind)?.into_kind(kind));
+        }
+        Some(Results {
+            exprs,
+            kind,
+            collation,
+            mentions,
+        })
     }
 
     fn cast(
         &mut self,
         line: usize,
         expr: &ast::Expr,
-        kind: ValueKind,
+        to: CastTo,
         scope: &Scope<'a>,
     ) -> Option<Value<'a>> {
-        use ValueKind::{Boolean, Int16, Int32, Int64, Text};
-        let value = self.operand(expr, scope)?;
-        let allowed = matches!(
-            (value.kind, kind),
-            (Int16 | Int32 | Int64, Int16 | Int32 | Int64)
-                | (Int32 | Boolean, Boolean)
-                | (Boolean, Int32)
-                | (_, Text)
-        );
+        use ValueKind::{Boolean, Date, Int32, Numeric, Text, Timestamp, TimestampTz};
+        let kind = match to {
+            CastTo::Kind(kind) => kind,
+            CastTo::Numeric { .. } => Numeric,
+        };
+        let value = self.value(expr, scope)?;
+        // The text of a column without a kind is what it travels as.
+        let is_its_text = kind == Text
+            && value
+                .column
+                .is_some_and(|column| column.casts_to_text && column.uses == Uses::NullTest);
+        if is_its_text {
+            return Some(Value::computed(
+                Expr::cast(value.expr, Text),
+                Text,
+                value.mentions,
+            ));
+        }
+        if value.column.and_then(limit).is_some() {
+            return self.operand(expr, scope);
+        }
+        let value = self.adopted(line, expr, value, kind)?;
+        if value.kind != kind
+            && value.kind == TimestampTz
+            && matches!(kind, Date | Timestamp | Text)
+        {
+            let whole = format!("a cast of `{expr}` to {}", kind_name(kind));
+            self.report(
+                line,
+                format!(
+                    "{whole} depends on the session's time zone; turn it into a timestamp without \
+                     time zone first, with `at time zone 'UTC'`"
+                ),
+            );
+            return None;
+        }
+        let allowed = match (value.kind, kind) {
+            (from, to) if from == to || (is_number(from) && is_number(to)) => true,
+            (Int32, Boolean) | (Boolean, Int32) => true,
+            (Date, Timestamp) | (Timestamp, Date) => true,
+            (_, Text) => true,
+            _ => false,
+        };
         if !allowed {
             self.report(
                 line,
@@ -1190,6 +1709,15 @@ impl<'a> Checker<'a> {
             );
             return None;
         }
+        if let CastTo::Numeric { precision, scale } = to {
+            let mentions = value.mentions.clone();
+            let function = Function::Fit { precision, scale };
+            let expr = Expr::Call(function, vec![value.into_kind(Numeric)]);
+            return Some(Value {
+                size: DecimalSize::of(precision, scale),
+                ..Value::computed(expr, Numeric, mentions)
+            });
+        }
         // To Postgres this is no operation. It stays on a column and on a text,
         // where it can change the type that the output is declared with.
         if value.kind == kind && kind != Text && value.column.is_none() {
@@ -1198,10 +1726,486 @@ impl<'a> Checker<'a> {
         let was = (value.kind, value.collation);
         let mut cast = Value::computed(Expr::cast(value.expr, kind), kind, value.mentions);
         // A text keeps its collation through a cast to `text`.
-        if let (Text, collation) = was {
+        if let (Text | ValueKind::Char, collation) = was
+            && kind == Text
+        {
             cast.collation = collation;
         }
         Some(cast)
+    }
+
+    /// `x collate "C"`, the only collation that `parse` lets through.
+    fn collate(
+        &mut self,
+        whole: &ast::Expr,
+        expr: &ast::Expr,
+        scope: &Scope<'a>,
+    ) -> Option<Value<'a>> {
+        // Also one whose own collation a model cannot compare by.
+        let value = self.value(expr, scope)?;
+        if !matches!(value.kind, ValueKind::Text | ValueKind::Char)
+            || value
+                .column
+                .is_some_and(|c| matches!(c.uses, Uses::NullTest | Uses::Nothing))
+        {
+            let kind = value
+                .column
+                .map_or(kind_name(value.kind), SourceColumn::declared);
+            let message = format!("`{whole}` needs a text, not {kind}");
+            self.report(line_of(whole, scope.line), message);
+            return None;
+        }
+        let kind = value.kind;
+        Some(Value {
+            collation: TextCollation::Explicit,
+            // The cast does nothing but tell it from the column itself, whose limits
+            // it does not have.
+            ..Value::computed(Expr::cast(value.expr, kind), kind, value.mentions)
+        })
+    }
+
+    /// `x at time zone 'UTC'`, the only zone that `parse` lets through.
+    fn at_utc(
+        &mut self,
+        whole: &ast::Expr,
+        expr: &ast::Expr,
+        scope: &Scope<'a>,
+    ) -> Option<Value<'a>> {
+        let value = self.operand(expr, scope)?;
+        let to = match value.kind {
+            ValueKind::Timestamp => ValueKind::TimestampTz,
+            ValueKind::TimestampTz => ValueKind::Timestamp,
+            kind => {
+                let kind = kind_name(kind);
+                let message = format!("`{whole}` needs a timestamp, not {kind}");
+                self.report(line_of(whole, scope.line), message);
+                return None;
+            }
+        };
+        let expr = Expr::Call(Function::AtUtc { to }, vec![value.expr]);
+        Some(Value::computed(expr, to, value.mentions))
+    }
+
+    /// `extract` or, without `extracts`, `date_part` of the field `name`.
+    fn field_of(
+        &mut self,
+        whole: &ast::Expr,
+        name: &str,
+        expr: &ast::Expr,
+        extracts: bool,
+        scope: &Scope<'a>,
+    ) -> Option<Value<'a>> {
+        let line = line_of(whole, scope.line);
+        let value = self.operand(expr, scope)?;
+        let Some(field) = Field::named(name) else {
+            self.report(line, format!("`{whole}`: a model cannot take `{name}` out"));
+            return None;
+        };
+        match value.kind {
+            ValueKind::Timestamp => {}
+            ValueKind::Date if !field.is_of_a_day() || !extracts => {}
+            ValueKind::Date => {
+                self.report(line, format!("`{whole}`: a date has no {name}"));
+                return None;
+            }
+            // Seconds since 1970 are the same everywhere.
+            ValueKind::TimestampTz if field == Field::Epoch => {}
+            ValueKind::TimestampTz => return self.zoned(line, whole),
+            kind => {
+                let kind = kind_name(kind);
+                let message = format!("`{whole}` needs a date or a timestamp, not {kind}");
+                self.report(line, message);
+                return None;
+            }
+        }
+        let mentions = value.mentions.clone();
+        let (function, argument, kind) = match (extracts, value.kind) {
+            (true, _) => (Function::Extract(field), value.expr, ValueKind::Numeric),
+            (false, ValueKind::Date) => (
+                Function::DatePart(field),
+                value.into_kind(ValueKind::Timestamp),
+                ValueKind::Float64,
+            ),
+            (false, _) => (Function::DatePart(field), value.expr, ValueKind::Float64),
+        };
+        Some(Value::computed(
+            Expr::Call(function, vec![argument]),
+            kind,
+            mentions,
+        ))
+    }
+
+    fn date_trunc(
+        &mut self,
+        whole: &ast::Expr,
+        name: &str,
+        expr: &ast::Expr,
+        scope: &Scope<'a>,
+    ) -> Option<Value<'a>> {
+        let line = line_of(whole, scope.line);
+        let value = self.operand(expr, scope)?;
+        let Some(field) = Field::named(name).filter(|field| field.truncates()) else {
+            self.report(line, format!("`{whole}`: a model cannot cut to `{name}`"));
+            return None;
+        };
+        match value.kind {
+            ValueKind::Timestamp => {
+                let expr = Expr::Call(Function::DateTrunc(field), vec![value.expr]);
+                Some(Value::computed(expr, ValueKind::Timestamp, value.mentions))
+            }
+            ValueKind::TimestampTz => self.zoned(line, whole),
+            // Postgres makes a `timestamptz` of it.
+            ValueKind::Date => {
+                self.report(
+                    line,
+                    format!(
+                        "`{whole}` depends on the session's time zone; cast the date to timestamp"
+                    ),
+                );
+                None
+            }
+            kind => {
+                let kind = kind_name(kind);
+                self.report(line, format!("`{whole}` needs a timestamp, not {kind}"));
+                None
+            }
+        }
+    }
+
+    /// A function that gives a whole number, or `round` and `trunc` to some digits.
+    fn rounded(
+        &mut self,
+        whole: &ast::Expr,
+        function: Function,
+        arguments: &[&ast::Expr],
+        scope: &Scope<'a>,
+    ) -> Option<Value<'a>> {
+        let line = line_of(whole, scope.line);
+        let value = self.number_operand(whole, arguments.first()?, scope)?;
+        let is_float = matches!(value.kind, ValueKind::Float32 | ValueKind::Float64);
+        let mut mentions = value.mentions.clone();
+        let kind = match (value.kind, arguments.get(1)) {
+            (ValueKind::Numeric, _) => ValueKind::Numeric,
+            (_, Some(_)) if !is_float => ValueKind::Numeric,
+            (_, Some(_)) => {
+                let kind = kind_name(value.kind);
+                self.report(
+                    line,
+                    format!("`{whole}` needs a numeric, not {kind}; cast it to numeric"),
+                );
+                return None;
+            }
+            (_, None) => ValueKind::Float64,
+        };
+        let mut values = vec![value.into_kind(kind)];
+        if let Some(digits) = arguments.get(1) {
+            let digits = self.count(whole, digits, scope)?;
+            mentions.add(digits.mentions.clone());
+            values.push(digits.expr);
+        }
+        Some(Value::computed(
+            Expr::Call(function, values),
+            kind,
+            mentions,
+        ))
+    }
+
+    /// The value of `expr`, which `whole` takes as an `integer`.
+    fn count(
+        &mut self,
+        whole: &ast::Expr,
+        expr: &ast::Expr,
+        scope: &Scope<'a>,
+    ) -> Option<Value<'a>> {
+        let line = line_of(whole, scope.line);
+        let value = self.operand(expr, scope)?;
+        let value = self.adopted(line, expr, value, ValueKind::Int32)?;
+        if !matches!(value.kind, ValueKind::Int16 | ValueKind::Int32) {
+            let kind = kind_name(value.kind);
+            self.report(
+                line,
+                format!("`{whole}` takes an integer where it has {kind}"),
+            );
+            return None;
+        }
+        let mentions = value.mentions.clone();
+        let expr = value.into_kind(ValueKind::Int32);
+        Some(Value::computed(expr, ValueKind::Int32, mentions))
+    }
+
+    /// The value of `expr`, which `whole` takes as a `text`.
+    fn text(
+        &mut self,
+        whole: &ast::Expr,
+        expr: &ast::Expr,
+        scope: &Scope<'a>,
+    ) -> Option<Value<'a>> {
+        let value = self.operand(expr, scope)?;
+        if matches!(value.kind, ValueKind::Text | ValueKind::Char) {
+            return Some(value);
+        }
+        let kind = kind_name(value.kind);
+        self.report(
+            line_of(whole, scope.line),
+            format!("`{whole}` needs a text, not {kind}"),
+        );
+        None
+    }
+
+    /// `function` of `texts` and then `counts`.
+    fn on_texts(
+        &mut self,
+        whole: &ast::Expr,
+        function: Function,
+        texts: &[&ast::Expr],
+        counts: &[&ast::Expr],
+        scope: &Scope<'a>,
+    ) -> Option<Value<'a>> {
+        // `substring(x, '2')` is a regular expression to Postgres, and `substr` is not.
+        let is_short = matches!(
+            whole,
+            ast::Expr::Substring {
+                shorthand: true,
+                ..
+            }
+        );
+        if function == Function::Substring
+            && !is_short
+            && let Some(pattern) = counts.iter().find(|count| is_text_literal(count))
+        {
+            self.report(
+                line_of(whole, scope.line),
+                format!(
+                    "`{whole}` takes {pattern} for a pattern, which a model cannot; write a \
+                     position as a number"
+                ),
+            );
+            return None;
+        }
+        let texts: Vec<_> = texts
+            .iter()
+            .map(|expr| self.text(whole, expr, scope))
+            .collect();
+        let counts: Vec<_> = counts
+            .iter()
+            .map(|expr| self.count(whole, expr, scope))
+            .collect();
+        let texts = texts.into_iter().collect::<Option<Vec<_>>>()?;
+        let counts = counts.into_iter().collect::<Option<Vec<_>>>()?;
+        let mut collation = TextCollation::Unset;
+        let mut mentions = Mentions::default();
+        for value in texts.iter().chain(&counts) {
+            collation = collation.and(value.collation);
+            mentions.add(value.mentions.clone());
+        }
+        // Whether two texts are the same is the collation's matter too.
+        let compares = matches!(
+            function,
+            Function::Position
+                | Function::Replace
+                | Function::SplitPart
+                | Function::StartsWith
+                | Function::Like
+        );
+        if compares {
+            self.rules(line_of(whole, scope.line), collation, &format!("`{whole}`"))?;
+        }
+        if !matches!(function, Function::Join | Function::Concat) {
+            self.characters(line_of(whole, scope.line), &format!("`{whole}`"))?;
+        }
+        let kind = function.kind(ValueKind::Text);
+        let values = texts.into_iter().map(Value::into_text);
+        let values = values
+            .chain(counts.into_iter().map(|value| value.expr))
+            .collect();
+        let result = Value::computed(Expr::Call(function, values), kind, mentions);
+        Some(match kind {
+            ValueKind::Text => Value {
+                collation,
+                ..result
+            },
+            _ => result,
+        })
+    }
+
+    /// `lower` and `upper`.
+    fn in_case(
+        &mut self,
+        whole: &ast::Expr,
+        expr: &ast::Expr,
+        lower: bool,
+        scope: &Scope<'a>,
+    ) -> Option<Value<'a>> {
+        let line = line_of(whole, scope.line);
+        let value = self.text(whole, expr, scope)?;
+        self.changed_case(line, (whole, expr), value, lower)
+    }
+
+    /// `value`, written as `expr` in `whole`, in lower or upper case.
+    fn changed_case(
+        &mut self,
+        line: usize,
+        (whole, expr): (&ast::Expr, &ast::Expr),
+        value: Value<'a>,
+        lower: bool,
+    ) -> Option<Value<'a>> {
+        let collation = value.collation;
+        self.characters(line, &format!("`{whole}`"))?;
+        let rules = self.rules(line, collation, &format!("`{whole}`"))?;
+        let Some(map) = rules.case else {
+            self.report(
+                line,
+                format!(
+                    "`{whole}` follows the collation {}, whose letters slip-stream does not know; \
+                     write `{} collate \"C\"` to change only A to Z",
+                    rules.name,
+                    subject(expr)
+                ),
+            );
+            return None;
+        };
+        let function = if lower {
+            Function::Lower(map)
+        } else {
+            Function::Upper(map)
+        };
+        let mentions = value.mentions.clone();
+        let expr = Expr::Call(function, vec![value.into_text()]);
+        Some(Value {
+            collation,
+            ..Value::computed(expr, ValueKind::Text, mentions)
+        })
+    }
+
+    fn trim(
+        &mut self,
+        whole: &ast::Expr,
+        ends: Ends,
+        arguments: &[&ast::Expr],
+        scope: &Scope<'a>,
+    ) -> Option<Value<'a>> {
+        match arguments {
+            [_, _] => self.on_texts(whole, Function::Trim(ends), arguments, &[], scope),
+            [_] => {
+                // Without characters it trims blanks.
+                let mut value = self.on_texts(whole, Function::Join, arguments, &[], scope)?;
+                if let Expr::Call(function, values) = &mut value.expr {
+                    *function = Function::Trim(ends);
+                    values.push(Expr::Text(" ".into()));
+                }
+                Some(value)
+            }
+            _ => self.refuse(whole, scope),
+        }
+    }
+
+    /// `||`, where one side may be anything that has a text.
+    fn join(
+        &mut self,
+        whole: &ast::Expr,
+        left: &ast::Expr,
+        right: &ast::Expr,
+        scope: &Scope<'a>,
+    ) -> Option<Value<'a>> {
+        let line = line_of(whole, scope.line);
+        let values = [left, right].map(|expr| (expr, self.operand(expr, scope)));
+        let is_text = |value: &Value<'a>| matches!(value.kind, ValueKind::Text | ValueKind::Char);
+        let [(_, a), (_, b)] = &values;
+        let (a, b) = (a.as_ref()?, b.as_ref()?);
+        if !is_text(a) && !is_text(b) {
+            let kind = kind_name(a.kind);
+            self.report(line, format!("`{whole}` needs a text, not {kind}"));
+            return None;
+        }
+        let mut collation = TextCollation::Unset;
+        let mut mentions = Mentions::default();
+        let mut parts = Vec::with_capacity(2);
+        for (expr, value) in values {
+            let value = value?;
+            if value.kind == ValueKind::TimestampTz {
+                return self.zoned(line, expr);
+            }
+            collation = collation.and(match is_text(&value) {
+                true => value.collation,
+                false => TextCollation::Default,
+            });
+            mentions.add(value.mentions.clone());
+            parts.push(value.into_text());
+        }
+        Some(Value {
+            collation,
+            ..Value::computed(Expr::Call(Function::Join, parts), ValueKind::Text, mentions)
+        })
+    }
+
+    fn like(
+        &mut self,
+        whole: &ast::Expr,
+        (expr, pattern): (&ast::Expr, &ast::Expr),
+        escape: Option<&ast::Expr>,
+        negated: bool,
+        ignores_case: bool,
+        scope: &Scope<'a>,
+    ) -> Option<Value<'a>> {
+        let line = line_of(whole, scope.line);
+        // A backslash escapes unless something else is said to.
+        let escape = match escape {
+            None => None,
+            Some(escape) => {
+                let text = text_of(escape);
+                let mut characters = text.iter().flat_map(|text| text.chars());
+                let first = characters.next();
+                if text.is_none() || characters.next().is_some() {
+                    self.report(
+                        line,
+                        format!("`{whole}` needs one character to escape with"),
+                    );
+                    return None;
+                }
+                Some(first).filter(|first| *first != Some('\\'))
+            }
+        };
+        let value = self.text(whole, expr, scope);
+        let pattern_value = self.text(whole, pattern, scope);
+        let (value, mut pattern_value) = (value?, pattern_value?);
+        if let Some(escape) = escape {
+            // Postgres rewrites the pattern first, and lowers it for `ILIKE` after that.
+            let arguments = vec![pattern_value.expr];
+            pattern_value.expr = Expr::Call(Function::EscapedBy(escape), arguments);
+        }
+        if [&value, &pattern_value]
+            .iter()
+            .any(|v| v.kind == ValueKind::Char)
+        {
+            self.report(
+                line,
+                format!(
+                    "`{whole}` matches the blanks at the end of a char(n) too; cast it to text"
+                ),
+            );
+            return None;
+        }
+        let collation = value.collation.and(pattern_value.collation);
+        self.characters(line, &format!("`{whole}`"))?;
+        self.rules(line, collation, &format!("`{whole}`"))?;
+        let mut sides = [(expr, value), (pattern, pattern_value)].map(|(expr, value)| {
+            let value = Value { collation, ..value };
+            match ignores_case {
+                true => self.changed_case(line, (whole, expr), value, true),
+                false => Some(value),
+            }
+        });
+        let (value, pattern_value) = (sides[0].take()?, sides[1].take()?);
+        let mut mentions = value.mentions;
+        mentions.add(pattern_value.mentions);
+        let arguments = vec![value.expr, pattern_value.expr];
+        let matches = Expr::Call(Function::Like, arguments);
+        let matches = if negated {
+            Expr::negated(matches)
+        } else {
+            matches
+        };
+        Some(Value::boolean(matches, mentions))
     }
 
     fn function(
@@ -1227,8 +2231,12 @@ impl<'a> Checker<'a> {
         match (name.as_str(), arguments.as_slice()) {
             // `CASE WHEN x < 0 THEN 0 - x ELSE x END`
             ("abs", [argument]) => {
-                let value = self.integer_operand(whole, argument, scope)?;
+                let value = self.number_operand(whole, argument, scope)?;
                 let kind = value.kind;
+                if !is_integer(kind) {
+                    let expr = Expr::Call(Function::Abs, vec![value.expr]);
+                    return Some(Value::computed(expr, kind, value.mentions));
+                }
                 let tested = self.copy(line, &value)?.expr;
                 let negated = self.copy(line, &value)?.expr;
                 let below = Expr::compare(Compare::Lt, tested, Expr::Int(0, kind));
@@ -1240,7 +2248,7 @@ impl<'a> Checker<'a> {
             ("coalesce", [_, ..]) => {
                 let values: Vec<_> = arguments
                     .iter()
-                    .map(|argument| self.operand(argument, scope))
+                    .map(|argument| Some((*argument, self.operand(argument, scope)?)))
                     .collect();
                 let values = values.into_iter().collect::<Option<Vec<_>>>()?;
                 let mut results = self.results(line, "COALESCE", values)?;
@@ -1262,17 +2270,96 @@ impl<'a> Checker<'a> {
             ("nullif", [left, right]) => {
                 let left_value = self.operand(left, scope);
                 let right_value = self.operand(right, scope);
-                let (left_value, right_value) = (left_value?, right_value?);
-                let kind = left_value.kind;
+                let (left_value, right_value) =
+                    self.met(line, (left, left_value?), (right, right_value?))?;
+                // What comes back is the left side as it was compared.
+                let kind = match (left_value.kind, right_value.kind) {
+                    (a, b) if is_number(a) && is_number(b) && !keeps_left(a, b) => wider(a, b),
+                    (a, _) => a,
+                };
                 let collation = left_value.collation.and(right_value.collation);
                 let tested = self.copy(line, &left_value)?;
                 let same = self.compare(line, Compare::Eq, (left, tested), (right, right_value))?;
                 let arms = vec![(same.expr, Expr::Null(kind))];
-                let expr = Expr::Case(arms, Some(Box::new(left_value.expr)));
+                let expr = Expr::Case(arms, Some(Box::new(left_value.into_kind(kind))));
                 Some(Value {
                     collation,
                     ..Value::computed(expr, kind, same.mentions)
                 })
+            }
+            _ => self.scalar_function(whole, &name, &arguments, scope),
+        }
+    }
+
+    /// The functions that come down to one `Function`.
+    fn scalar_function(
+        &mut self,
+        whole: &ast::Expr,
+        name: &str,
+        arguments: &[&ast::Expr],
+        scope: &Scope<'a>,
+    ) -> Option<Value<'a>> {
+        let line = line_of(whole, scope.line);
+        match (name, arguments) {
+            ("round", [_] | [_, _]) => self.rounded(whole, Function::Round, arguments, scope),
+            ("trunc", [_] | [_, _]) => self.rounded(whole, Function::Trunc, arguments, scope),
+            ("ceil" | "ceiling", [_]) => self.rounded(whole, Function::Ceil, arguments, scope),
+            ("floor", [_]) => self.rounded(whole, Function::Floor, arguments, scope),
+            ("sign", [_]) => self.rounded(whole, Function::Sign, arguments, scope),
+            ("date_trunc" | "date_part", [field, value]) => {
+                let Some(field) = text_of(field) else {
+                    self.report(line, format!("`{whole}` needs its field as a text literal"));
+                    return None;
+                };
+                match name {
+                    "date_trunc" => self.date_trunc(whole, &field, value, scope),
+                    _ => self.field_of(whole, &field, value, false, scope),
+                }
+            }
+            ("length" | "char_length" | "character_length", [_]) => {
+                self.on_texts(whole, Function::Length, arguments, &[], scope)
+            }
+            ("lower", [value]) => self.in_case(whole, value, true, scope),
+            ("upper", [value]) => self.in_case(whole, value, false, scope),
+            ("btrim", _) => self.trim(whole, Ends::Both, arguments, scope),
+            ("ltrim", _) => self.trim(whole, Ends::Left, arguments, scope),
+            ("rtrim", _) => self.trim(whole, Ends::Right, arguments, scope),
+            ("substring" | "substr", [value, numbers @ ..]) if (1..=2).contains(&numbers.len()) => {
+                self.on_texts(whole, Function::Substring, &[value], numbers, scope)
+            }
+            ("left", [value, count]) => {
+                self.on_texts(whole, Function::Left, &[value], &[count], scope)
+            }
+            ("right", [value, count]) => {
+                self.on_texts(whole, Function::Right, &[value], &[count], scope)
+            }
+            ("replace", [_, _, _]) => {
+                self.on_texts(whole, Function::Replace, arguments, &[], scope)
+            }
+            ("strpos", [_, _]) => self.on_texts(whole, Function::Position, arguments, &[], scope),
+            ("split_part", [value, separator, number]) => {
+                let texts = [*value, *separator];
+                self.on_texts(whole, Function::SplitPart, &texts, &[number], scope)
+            }
+            ("starts_with", [_, _]) => {
+                self.on_texts(whole, Function::StartsWith, arguments, &[], scope)
+            }
+            ("concat", [_, ..]) => {
+                let is_padded = |value: &Value<'a>| value.kind == ValueKind::Char;
+                let mut padded = false;
+                for argument in arguments {
+                    padded |= self.operand(argument, scope).is_some_and(|v| is_padded(&v));
+                }
+                if padded {
+                    self.report(
+                        line,
+                        format!(
+                            "`{whole}` keeps the blanks at the end of a char(n); cast it to text"
+                        ),
+                    );
+                    return None;
+                }
+                self.on_texts(whole, Function::Concat, arguments, &[], scope)
             }
             _ => self.refuse(whole, scope),
         }
@@ -1296,7 +2383,9 @@ impl<'a> Results<'a> {
             expr: Expr::Case(arms, Some(Box::new(otherwise))),
             kind: self.kind,
             column: None,
+            size: None,
             collation: self.collation,
+            unknown: false,
             mentions: self.mentions,
         }
     }
@@ -1328,10 +2417,7 @@ fn subject(expr: &ast::Expr) -> String {
 fn always_fails(expr: &ast::Expr, part: &Expr, why: FailureKind) -> String {
     let kind = match part {
         Expr::Cast(_, kind) => kind_name(*kind),
-        Expr::Arith(_, left, _) => match **left {
-            Expr::Int(_, kind) => kind_name(kind),
-            _ => "value",
-        },
+        Expr::Arith(..) | Expr::Call(..) => kind_name(part.kind(&[])),
         _ => "value",
     };
     let why = match why {
@@ -1355,13 +2441,98 @@ fn limit(column: &SourceColumn) -> Option<String> {
                 .into(),
         ),
         Uses::NullTest => Some(format!(
-            "is {declared}; until slice 1.7 a model can only select it, rename it, or test it for \
-             NULL"
+            "is {declared}; a model can only select it, rename it, {}",
+            match column.casts_to_text {
+                true => "test it for NULL, or cast it to text",
+                false => "or test it for NULL",
+            }
         )),
         Uses::Nothing => Some(format!(
             "is {declared}, a composite type; a model can only select it or rename it, because \
              its text does not show whether every field is NULL"
         )),
+    }
+}
+
+/// The text that `expr` is a literal of.
+fn text_of(expr: &ast::Expr) -> Option<String> {
+    match unnest(expr) {
+        ast::Expr::Value(value) => match &value.value {
+            ast::Value::SingleQuotedString(text) => Some(text.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_text_literal(expr: &ast::Expr) -> bool {
+    matches!(
+        unnest(expr),
+        ast::Expr::Value(value) if matches!(
+            value.value,
+            ast::Value::SingleQuotedString(_) | ast::Value::DollarQuotedString(_)
+        )
+    )
+}
+
+/// The constant that the text literal `text` is of the kind `kind`. Only forms that
+/// every version and every setting read alike.
+fn literal(text: &str, kind: ValueKind) -> Result<Expr, ValueError> {
+    let whole = || {
+        let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+        match !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            true => text.parse::<i64>().map_err(|_| ValueError::OutOfRange),
+            false => Err(ValueError::Other),
+        }
+    };
+    let written = |text: String| Ok(Expr::Literal(text, kind));
+    match kind {
+        ValueKind::Int16 | ValueKind::Int32 | ValueKind::Int64 => {
+            let value = whole()?;
+            let fits = match kind {
+                ValueKind::Int16 => i16::try_from(value).is_ok(),
+                ValueKind::Int32 => i32::try_from(value).is_ok(),
+                _ => true,
+            };
+            match fits {
+                true => Ok(Expr::Int(value, kind)),
+                false => Err(ValueError::OutOfRange),
+            }
+        }
+        ValueKind::Boolean => match text {
+            "true" | "t" => Ok(Expr::Bool(true)),
+            "false" | "f" => Ok(Expr::Bool(false)),
+            _ => Err(ValueError::Other),
+        },
+        ValueKind::Text => Ok(Expr::Text(text.to_string())),
+        ValueKind::Char | ValueKind::Enum => written(text.to_string()),
+        ValueKind::Uuid => {
+            let is_uuid = text.len() == 36
+                && text.bytes().enumerate().all(|(at, b)| match at {
+                    8 | 13 | 18 | 23 => b == b'-',
+                    _ => b.is_ascii_hexdigit(),
+                });
+            match is_uuid {
+                true => written(text.to_ascii_lowercase()),
+                false => Err(ValueError::Other),
+            }
+        }
+        ValueKind::Numeric => written(text.parse::<Numeric>()?.to_string()),
+        ValueKind::Float32 => written(f32::read(text)?.write()),
+        ValueKind::Float64 => written(f64::read(text)?.write()),
+        ValueKind::Date => written(time::write_date(time::read_date(text)?)),
+        ValueKind::Timestamp => written(time::write_timestamp(
+            time::read_timestamp(text, false)?,
+            false,
+        )),
+        ValueKind::TimestampTz => written(time::write_timestamp(
+            time::read_timestamp(text, true)?,
+            true,
+        )),
+        // Nothing compares with these.
+        ValueKind::Time | ValueKind::Bytes | ValueKind::Json | ValueKind::Other => {
+            Err(ValueError::Other)
+        }
     }
 }
 
@@ -1389,20 +2560,80 @@ fn integer_literal(mut expr: &ast::Expr) -> Option<i128> {
     }
 }
 
-/// `-x`, which overflows as `0 - x` does.
+/// `-x`, which overflows as `0 - x` does for an integer. For a float that would make
+/// a zero lose its sign.
 fn minus(kind: ValueKind, value: Expr) -> Expr {
-    Expr::arith(Arith::Subtract, Expr::Int(0, kind), value)
+    match is_integer(kind) {
+        true => Expr::arith(Arith::Subtract, Expr::Int(0, kind), value),
+        false => Expr::Call(Function::Negate, vec![value]),
+    }
 }
 
-/// The kind two values take when they meet: the wider of two integers.
-fn common(a: ValueKind, b: ValueKind) -> Option<ValueKind> {
-    use ValueKind::{Int16, Int32, Int64};
-    match (a, b) {
-        _ if a == b => Some(a),
-        (Int16 | Int32 | Int64, Int64) | (Int64, Int16 | Int32) => Some(Int64),
-        (Int16, Int32) | (Int32, Int16) => Some(Int32),
-        _ => None,
+fn is_integer(kind: ValueKind) -> bool {
+    matches!(kind, ValueKind::Int16 | ValueKind::Int32 | ValueKind::Int64)
+}
+
+/// The numeric kinds, in the order in which Postgres turns one into another by
+/// itself; `None` for the others.
+fn rank(kind: ValueKind) -> Option<u8> {
+    Some(match kind {
+        ValueKind::Int16 => 0,
+        ValueKind::Int32 => 1,
+        ValueKind::Int64 => 2,
+        ValueKind::Numeric => 3,
+        ValueKind::Float32 => 4,
+        ValueKind::Float64 => 5,
+        _ => return None,
+    })
+}
+
+fn is_number(kind: ValueKind) -> bool {
+    rank(kind).is_some()
+}
+
+/// Whether the operator that Postgres compares two numbers with takes the left one
+/// as it is.
+fn keeps_left(left: ValueKind, right: ValueKind) -> bool {
+    left == right
+        || (is_integer(left) && is_integer(right))
+        || matches!(left, ValueKind::Float32 | ValueKind::Float64)
+}
+
+/// The kind that an operator takes two numbers in. A `real` that meets anything else
+/// becomes a `double precision`, as the other does.
+fn wider(a: ValueKind, b: ValueKind) -> ValueKind {
+    let widest = if rank(a) >= rank(b) { a } else { b };
+    match widest {
+        ValueKind::Float32 if a != b => ValueKind::Float64,
+        widest => widest,
     }
+}
+
+/// The kind of a `CASE`, a `COALESCE`, or an array of these values, which unlike an
+/// operator keeps a `real`. A text literal has no say, unless there is nothing else.
+fn union<'v, 'a: 'v>(values: impl Iterator<Item = &'v Value<'a>>) -> Option<ValueKind> {
+    let mut union: Option<ValueKind> = None;
+    for value in values.filter(|value| !value.unknown) {
+        let kind = value.kind;
+        union = Some(match union {
+            None => kind,
+            Some(so_far) if so_far == kind => kind,
+            Some(so_far) if is_number(so_far) && is_number(kind) => {
+                if rank(so_far) >= rank(kind) {
+                    so_far
+                } else {
+                    kind
+                }
+            }
+            Some(ValueKind::Date | ValueKind::Timestamp)
+                if matches!(kind, ValueKind::Date | ValueKind::Timestamp) =>
+            {
+                ValueKind::Timestamp
+            }
+            Some(_) => return None,
+        });
+    }
+    Some(union.unwrap_or(ValueKind::Text))
 }
 
 fn arithmetic(op: &BinaryOperator) -> Option<Arith> {
@@ -1444,11 +2675,13 @@ fn symbol(op: Compare) -> &'static str {
 #[cfg(test)]
 pub(super) mod tests {
     use std::path::Path;
+    use std::sync::Arc;
 
     use super::super::plan::{Collation, MissingTable};
     use super::*;
     use crate::change::SourceType;
     use crate::config::TableName;
+    use crate::value::text::CaseMap;
 
     pub(in crate::model) fn column(
         name: &str,
@@ -1461,6 +2694,10 @@ pub(super) mod tests {
             spec: ColumnSpec {
                 name: name.into(),
                 kind,
+                size: match declared {
+                    "numeric(10,2)" => DecimalSize::of(10, 2),
+                    _ => None,
+                },
                 source_type: Some(SourceType {
                     system: "postgres".into(),
                     name: declared.into(),
@@ -1468,6 +2705,8 @@ pub(super) mod tests {
                 }),
             },
             uses,
+            casts_to_text: declared == "jsonb",
+            own_type: None,
             unreadable: None,
         }
     }
@@ -1498,7 +2737,10 @@ pub(super) mod tests {
 
     /// The source every test here checks against.
     pub(in crate::model) fn catalog() -> Catalog {
-        use ValueKind::{Boolean, Int16, Int32, Int64, Text};
+        use ValueKind::{
+            Boolean, Char, Date, Enum, Float32, Float64, Int16, Int32, Int64, Json, Numeric, Other,
+            Text, Timestamp, TimestampTz, Uuid,
+        };
         let collation = |id, deterministic| {
             Uses::Text(Collation {
                 id,
@@ -1516,17 +2758,27 @@ pub(super) mod tests {
                     vec![
                         column("id", Int64, "bigint", Uses::All),
                         column("status", Text, "text", text),
-                        column("total", Text, "numeric(10,2)", Uses::NullTest),
+                        column("total", Numeric, "numeric(10,2)", Uses::All),
                         column("quantity", Int32, "integer", Uses::All),
                         column("small", Int16, "smallint", Uses::All),
                         column("big", Int64, "bigint", Uses::All),
                         column("flag", Boolean, "boolean", Uses::All),
                         column("code", Text, "character varying(10)", text),
-                        column("pos", Text, "point_pair", Uses::Nothing),
+                        column("pos", Other, "point_pair", Uses::Nothing),
                         column("ci", Text, "text", collation(7, false)),
                         column("c1", Text, "text", collation(1, true)),
                         column("c2", Text, "text", collation(2, true)),
                         column("Mixed Case", Int32, "integer", Uses::All),
+                        column("doc", Json, "jsonb", Uses::NullTest),
+                        column("span", Other, "interval", Uses::NullTest),
+                        column("share", Float32, "real", Uses::All),
+                        column("ratio", Float64, "double precision", Uses::All),
+                        column("day", Date, "date", Uses::All),
+                        column("made", Timestamp, "timestamp without time zone", Uses::All),
+                        column("seen", TimestampTz, "timestamp with time zone", Uses::All),
+                        column("phase", Enum, "order_state", Uses::All),
+                        column("ref", Uuid, "uuid", Uses::All),
+                        column("pad", Char, "character(5)", text),
                     ],
                 ),
                 source_table(
@@ -1539,6 +2791,21 @@ pub(super) mod tests {
                 ),
             ],
             missing: Vec::new(),
+            encoding: "UTF8".into(),
+            collations: vec![
+                rules(100, "en_US.utf8 (the database's default)", false, true),
+                rules(1, "plain", true, true),
+                rules(2, "de-x-icu", false, false),
+            ],
+        }
+    }
+
+    fn rules(id: u32, name: &str, byte_order: bool, has_letters: bool) -> CollationRules {
+        CollationRules {
+            id,
+            name: name.into(),
+            byte_order,
+            case: has_letters.then(|| Arc::new(CaseMap::ascii())),
         }
     }
 
@@ -1653,12 +2920,15 @@ pub(super) mod tests {
         // Postgres reads the least bigint without its sign as numeric.
         assert_eq!(
             problems("select id,\n-(-9223372036854775808) as x from orders"),
-            [(
-                2,
-                "`-(-9223372036854775808)` is numeric, which a model cannot compute with until \
-                 slice 1.7"
-                    .into()
-            )]
+            []
+        );
+        assert_eq!(
+            expr("-(-9223372036854775808)"),
+            Expr::Literal("9223372036854775808".into(), ValueKind::Numeric)
+        );
+        assert_eq!(
+            expr("-1.50"),
+            Expr::Literal("-1.50".into(), ValueKind::Numeric)
         );
     }
 
@@ -1836,12 +3106,20 @@ pub(super) mod tests {
 
     #[test]
     fn every_type_problem_has_its_message_and_line() {
-        let until = "until slice 1.7 a model can only";
-        let numeric =
-            format!("`total` is numeric(10,2); {until} select it, rename it, or test it for NULL");
+        let only = "a model can only select it, rename it,";
+        let jsonb = format!("`doc` is jsonb; {only} test it for NULL, or cast it to text");
+        let interval = format!("`span` is interval; {only} or test it for NULL");
         let composite = "`pos` is point_pair, a composite type; a model can only select it or \
                          rename it, because its text does not show whether every field is NULL";
-        let compare = format!("{until} compare text with =, <>, IN, and IS [NOT] DISTINCT FROM");
+        let ordered = |text: &str| {
+            format!(
+                "`{text}` is ordered by the collation en_US.utf8 (the database's default), whose \
+                 rules slip-stream does not have; write `{text} collate \"C\"` to order it by \
+                 character code"
+            )
+        };
+        let zone = "depends on the session's time zone";
+        let utc = "turn the timestamp with time zone into one without, with `at time zone 'UTC'`";
         let nondeterministic = "`ci` has a nondeterministic collation, where Postgres may call \
                                 different texts equal; a model can only select it, rename it, or \
                                 test it for NULL";
@@ -1856,23 +3134,24 @@ pub(super) mod tests {
                 "billing.orders.id",
                 "no table or alias `billing.orders` in FROM",
             ),
-            ("total + 1", numeric.as_str()),
-            ("total = '5'", numeric.as_str()),
-            ("total::text", numeric.as_str()),
-            ("coalesce(total, 'x')", numeric.as_str()),
-            ("case when flag then total end", numeric.as_str()),
+            ("doc = '5'", jsonb.as_str()),
+            ("coalesce(doc, 'x')", jsonb.as_str()),
+            ("case when flag then doc end", jsonb.as_str()),
+            (
+                "doc collate \"C\"",
+                "`doc COLLATE \"C\"` needs a text, not jsonb",
+            ),
+            ("span::text", interval.as_str()),
+            ("span + span", interval.as_str()),
             ("pos is null", composite),
             ("pos is not null", composite),
             ("pos = pos", composite),
-            ("status < 'b'", &format!("`status` is text; {compare}")),
-            ("'b' >= status", &format!("`status` is text; {compare}")),
-            (
-                "status between 'a' and 'b'",
-                &format!("`status` is text; {compare}"),
-            ),
+            ("status < 'b'", &ordered("status")),
+            ("'b' >= status", &ordered("status")),
+            ("status between 'a' and 'b'", &ordered("status")),
             (
                 "coalesce(status, 'x') > 'b'",
-                &format!("`coalesce(status, 'x')` is text; {compare}"),
+                &ordered("coalesce(status, 'x')"),
             ),
             ("ci = 'a'", nondeterministic),
             ("nullif(ci, 'a')", nondeterministic),
@@ -1887,9 +3166,130 @@ pub(super) mod tests {
                  Postgres refuses",
             ),
             ("status = 5", "`status = 5` compares text with integer"),
+            ("quantity = '5x'", "`'5x'` is not read as integer"),
+            ("small = '40000'", "`'40000'` is out of range for smallint"),
             (
-                "quantity = '5'",
-                "`quantity = '5'` compares integer with text",
+                "made < '294276-12-31'",
+                "`'294276-12-31'` is out of range for timestamp without time zone",
+            ),
+            (
+                "quantity = status",
+                "`quantity = status` compares integer with text",
+            ),
+            ("ref = 'x'", "`'x'` is not read as uuid"),
+            (
+                "day = 'today'",
+                "`'today'` is not read as date: write it as '2026-01-31'",
+            ),
+            (
+                "seen > '2026-01-01'",
+                "`'2026-01-01'` is not read as timestamp with time zone: write it as '2026-01-31 \
+                 12:30:00+00', with its offset from UTC, because without one it depends on the \
+                 session's time zone",
+            ),
+            ("seen > made", &format!("`seen > made` {zone}; {utc}")),
+            ("day = seen", &format!("`day = seen` {zone}; {utc}")),
+            (
+                "seen + interval '1 day'",
+                &format!("`seen + INTERVAL '1 day'` {zone}; {utc}"),
+            ),
+            (
+                "date_trunc('day', seen)",
+                &format!("`date_trunc('day', seen)` {zone}; {utc}"),
+            ),
+            (
+                "extract(year from seen)",
+                &format!("`EXTRACT(YEAR FROM seen)` {zone}; {utc}"),
+            ),
+            (
+                "seen::date",
+                "a cast of `seen` to date depends on the session's time zone; turn it into a \
+                 timestamp without time zone first, with `at time zone 'UTC'`",
+            ),
+            (
+                "date_trunc('month', day)",
+                "`date_trunc('month', day)` depends on the session's time zone; cast the date to \
+                 timestamp",
+            ),
+            (
+                "date_trunc('dow', made)",
+                "`date_trunc('dow', made)`: a model cannot cut to `dow`",
+            ),
+            (
+                "extract(hour from day)",
+                "`EXTRACT(HOUR FROM day)`: a date has no HOUR",
+            ),
+            (
+                "date_part('julian', made)",
+                "`date_part('julian', made)`: a model cannot take `julian` out",
+            ),
+            (
+                "made - made",
+                "`made - made` is an interval, which a model cannot compute with; subtract \
+                 `extract(epoch from ...)` of the two to get seconds",
+            ),
+            (
+                "made + interval '1 fortnight'",
+                "`1 fortnight` is not read as an interval: write it as '1 year 2 days'",
+            ),
+            ("day + big", "`day + big` needs numbers, not date"),
+            (
+                "day at time zone 'UTC'",
+                "`day AT TIME ZONE 'UTC'` needs a timestamp, not date",
+            ),
+            (
+                "ratio % 2",
+                "`ratio % 2`: `%` does not take double precision",
+            ),
+            (
+                "round(ratio, 2)",
+                "`round(ratio, 2)` needs a numeric, not double precision; cast it to numeric",
+            ),
+            (
+                "round(total, big)",
+                "`round(total, big)` takes an integer where it has bigint",
+            ),
+            (
+                "phase < 'paid'",
+                "`phase < 'paid'` orders the labels of an enum, which a model cannot",
+            ),
+            (
+                "phase = status",
+                "`phase = status` compares an enum with text",
+            ),
+            (
+                "pad = status",
+                "`pad = status` compares character with text, which treat blanks at the end \
+                 differently; cast both to text",
+            ),
+            (
+                "pad like 'a%'",
+                "`pad LIKE 'a%'` matches the blanks at the end of a char(n) too; cast it to text",
+            ),
+            (
+                "concat(pad, 'a')",
+                "`concat(pad, 'a')` keeps the blanks at the end of a char(n); cast it to text",
+            ),
+            (
+                "lower(quantity)",
+                "`lower(quantity)` needs a text, not integer",
+            ),
+            (
+                "lower(c2)",
+                "`lower(c2)` follows the collation de-x-icu, whose letters slip-stream does not \
+                 know; write `c2 collate \"C\"` to change only A to Z",
+            ),
+            (
+                "c1 || c2 like 'a'",
+                "`c1 || c2 LIKE 'a'` compares two collations, which Postgres refuses",
+            ),
+            (
+                "status like 'a' escape 'xy'",
+                "`status LIKE 'a' ESCAPE 'xy'` needs one character to escape with",
+            ),
+            (
+                "quantity || flag",
+                "`quantity || flag` needs a text, not integer",
             ),
             (
                 "status in ('a', 5)",
@@ -1907,10 +3307,10 @@ pub(super) mod tests {
                 "nullif(small, flag)",
                 "`small = flag` compares smallint with boolean",
             ),
-            ("flag + 1", "`flag + 1` needs integers, not boolean"),
-            ("1 % status", "`1 % status` needs integers, not text"),
-            ("-flag", "`-flag` needs integers, not boolean"),
-            ("abs(status)", "`abs(status)` needs integers, not text"),
+            ("flag + 1", "`flag + 1` needs numbers, not boolean"),
+            ("1 % status", "`1 % status` needs numbers, not text"),
+            ("-flag", "`-flag` needs numbers, not boolean"),
+            ("abs(status)", "`abs(status)` needs numbers, not text"),
             (
                 "quantity and flag",
                 "`quantity` is integer, where a boolean is needed",
@@ -1930,7 +3330,7 @@ pub(super) mod tests {
             ),
             (
                 "case when flag then 1 else 'x' end",
-                "`CASE` gives both integer and text",
+                "`'x'` is not read as integer",
             ),
             (
                 "coalesce(flag, small)",
@@ -1939,6 +3339,14 @@ pub(super) mod tests {
             (
                 "status::integer",
                 "a cast from text to integer is not supported in a model",
+            ),
+            (
+                "day::integer",
+                "a cast from date to integer is not supported in a model",
+            ),
+            (
+                "status::date",
+                "a cast from text to date is not supported in a model",
             ),
             (
                 "small::boolean",
@@ -1995,21 +3403,48 @@ pub(super) mod tests {
                 "two output columns are named `id`",
             ),
             (
-                "select id\nfrom orders\nwhere quantity in (1,\n2,\n'3')",
+                "select id\nfrom orders\nwhere quantity in (1,\n2,\n'3x')",
                 5,
-                "`quantity = '3'` compares integer with text",
+                "`'3x'` is not read as integer",
             ),
         ] {
             assert_eq!(problems(sql), [(line, message.to_string())], "{sql}");
         }
         assert_eq!(
-            problems("select id,\nquantity +\nflag as x, total\n= pos as y from orders"),
+            problems("select id,\nquantity +\nflag as x, doc\n= pos as y from orders"),
             [
-                (2, "`quantity + flag` needs integers, not boolean".into()),
-                (3, numeric.clone()),
+                (2, "`quantity + flag` needs numbers, not boolean".into()),
+                (3, jsonb.clone()),
                 (4, composite.into()),
             ]
         );
+    }
+
+    #[test]
+    fn characters_are_only_worked_with_in_utf8() {
+        let mut catalog = catalog();
+        catalog.encoding = "SQL_ASCII".into();
+        for (written, refused) in [
+            ("status = 'a'", false),
+            ("status || 'a'", false),
+            ("concat(status, 'a')", false),
+            ("pad = 'a'", false),
+            ("length(status)", true),
+            ("status collate \"C\" < 'a'", true),
+            ("lower(status collate \"C\")", true),
+            ("status like 'a%'", true),
+            ("left(status, 2)", true),
+        ] {
+            let sql = format!("select id, {written} as x from orders");
+            let found = check_in(&catalog, &sql).err().unwrap_or_default();
+            assert_eq!(found.len(), usize::from(refused), "{written}: {found:?}");
+            assert!(
+                found
+                    .iter()
+                    .all(|(_, m)| m.ends_with("and this one has SQL_ASCII")),
+                "{found:?}"
+            );
+        }
     }
 
     #[test]
@@ -2080,7 +3515,7 @@ pub(super) mod tests {
     fn the_type_table_is_followed() {
         // Each column with the literal it is compared with, and which parts of
         // the spec's table it allows: the test for NULL, equality, and the rest
-        // of the list, where text is only a result.
+        // of the list, which has no order for a `result`.
         let columns = [
             ("small", "1", true, true, "all"),
             ("quantity", "1", true, true, "all"),
@@ -2088,12 +3523,29 @@ pub(super) mod tests {
             ("flag", "true", true, true, "all"),
             ("status", "'a'", true, true, "result"),
             ("code", "'a'", true, true, "result"),
-            ("total", "'1'", true, false, "none"),
+            ("total", "1.5", true, true, "all"),
+            ("total", "'1.5'", true, true, "all"),
+            ("share", "1.5", true, true, "all"),
+            ("ratio", "1e3", true, true, "all"),
+            ("day", "'2026-01-31'", true, true, "all"),
+            ("day", "date '2026-01-31'", true, true, "all"),
+            ("made", "'2026-01-31 12:30:00'", true, true, "all"),
+            (
+                "ref",
+                "'0b6bd1b6-3d0c-4b7c-8a4a-0c4a1f0f3f10'",
+                true,
+                true,
+                "all",
+            ),
+            ("phase", "'paid'", true, true, "result"),
+            ("pad", "'a'", true, true, "result"),
+            ("doc", "'a'", true, false, "none"),
             ("pos", "'a'", false, false, "none"),
             ("ci", "'a'", true, false, "none"),
         ];
         for (c, literal, null_test, equality, rest) in columns {
             let integers = ["small", "quantity", "big"].contains(&c);
+            let numbers = integers || ["total", "share", "ratio"].contains(&c);
             let cells = [
                 (true, vec![c.to_string(), format!("({c})")]),
                 (
@@ -2118,9 +3570,9 @@ pub(super) mod tests {
                         format!("case when flag then {literal} else {c} end"),
                         format!("coalesce({c}, {literal})"),
                         format!("nullif({c}, {literal})"),
-                        format!("{c}::text"),
                     ],
                 ),
+                (rest != "none" || c == "doc", vec![format!("{c}::text")]),
                 (
                     rest == "all",
                     vec![
@@ -2131,14 +3583,17 @@ pub(super) mod tests {
                         format!("{c} between {literal} and {literal}"),
                     ],
                 ),
+                (integers || c == "total", vec![format!("{c} % 1")]),
                 (
-                    integers,
+                    numbers || c == "day",
+                    vec![format!("{c} + 1"), format!("{c} - {c}")],
+                ),
+                (
+                    numbers,
                     vec![
-                        format!("{c} + 1"),
                         format!("1 - {c}"),
                         format!("{c} * {c}"),
                         format!("{c} / 1"),
-                        format!("{c} % 1"),
                         format!("-{c}"),
                         format!("abs({c})"),
                         format!("{c}::smallint"),
@@ -2160,7 +3615,10 @@ pub(super) mod tests {
                     c == "quantity" || c == "flag",
                     vec![format!("{c}::boolean")],
                 ),
-                (c == "flag" || integers, vec![format!("{c}::integer")]),
+                (
+                    c == "flag" || integers || ["total", "share", "ratio"].contains(&c),
+                    vec![format!("{c}::integer")],
+                ),
             ];
             for (allowed, written) in cells {
                 for written in written {
@@ -2426,11 +3884,10 @@ pub(super) mod tests {
     #[test]
     fn an_unused_cte_is_checked_too() {
         assert_eq!(
-            problems("with x as (select\ntotal + 1 as y from orders) select id from orders"),
+            problems("with x as (select\nspan + 1 as y from orders) select id from orders"),
             [(
                 2,
-                "`total` is numeric(10,2); until slice 1.7 a model can only select it, rename \
-                 it, or test it for NULL"
+                "`span` is interval; a model can only select it, rename it, or test it for NULL"
                     .into()
             )]
         );
@@ -2446,7 +3903,7 @@ pub(super) mod tests {
             ),
             [
                 (1, "public.orders has no column `missing`".into()),
-                (2, "`flag + 1` needs integers, not boolean".into()),
+                (2, "`flag + 1` needs numbers, not boolean".into()),
                 (2, LACKS_ID.into()),
             ]
         );
@@ -2454,12 +3911,12 @@ pub(super) mod tests {
 
     #[test]
     fn a_missing_key_is_told_with_every_other_problem() {
-        let numeric = "`total` is numeric(10,2); until slice 1.7 a model can only select it, \
-                       rename it, or test it for NULL";
+        let interval =
+            "`span` is interval; a model can only select it, rename it, or test it for NULL";
         for (sql, others) in [
             (
-                "with s as (select total + 1 as x, status from orders) select x, status from s",
-                vec![numeric],
+                "with s as (select span + 1 as x, status from orders) select x, status from s",
+                vec![interval],
             ),
             (
                 "with s as (select * from orders), s2 as (select id, missing, absent from s)

@@ -201,7 +201,7 @@ fn built_in_types_keep_their_type_and_values() {
     let mut expected = types("slip", "public.built_in");
     let last = expected.last_mut().unwrap();
     assert_eq!(last.0, "m");
-    last.1 = "text".to_string();
+    last.1 = "built_in.built_in_mood".to_string();
     assert_eq!(types("slip_dest", "built_in.built_in"), expected);
 }
 

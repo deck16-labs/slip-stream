@@ -2,8 +2,8 @@
 //! left before the source invalidates it, and the texts that report them.
 //! The reader runs the query; the source keeps the watch.
 
-use super::checks::sql_literal;
 use crate::fill::FillStage;
+use crate::pg::sql_literal;
 
 pub const MB: u64 = 1 << 20;
 pub const GB: u64 = 1 << 30;

@@ -11,21 +11,20 @@ use pgwire_replication::QueryRow;
 use tokio::time::Instant;
 use tokio_postgres::{Client, SimpleQueryMessage};
 
-use super::checks::{
-    CheckError, SLOT, TableInfo, TableNow, sql_literal, tables_now, tables_now_sql,
-};
+use super::checks::{CheckError, SLOT, TableInfo, TableNow, tables_now, tables_now_sql};
 use super::error::StreamError;
-use super::mapper::{Unchecked, typed};
+use super::mapper::Unchecked;
 use super::slot::SlotState;
 use crate::change::{ChangeBatch, ChangeBatchBuilder, ColumnSpec, Op, ValueRef};
 use crate::config::names::quote_ident;
 use crate::config::{PostgresConn, TableName};
 use crate::fill::{KeyValue, RowKey};
 use crate::pg::{
-    APPLICATION_NAME, Endpoint, OPTIONS, SessionError, no_answer, open_session, reason,
+    APPLICATION_NAME, Endpoint, OPTIONS, SessionError, no_answer, open_session, reason, sql_literal,
 };
 use crate::position::Position;
 use crate::source::{ANSWER_LIMIT, TableShape};
+use crate::written::{self, Unreadable};
 
 /// What the reader's session adds to the settings both sides pin. With row
 /// security off, a policy that would hide rows makes a read fail instead,
@@ -239,20 +238,20 @@ fn literal(value: &KeyValue) -> String {
 }
 
 /// One value per column of `shape`, each in its column's kind, from the
-/// row's text forms (`None` for NULL). The error is the reason for
-/// `StreamError::Read`, and names the column without its value.
+/// row's text forms (`None` for NULL). The error names the column whose text gives
+/// none.
 fn row_values<'a>(
-    shape: &TableShape,
+    shape: &'a TableShape,
     texts: &[Option<&'a str>],
-) -> Result<Vec<ValueRef<'a>>, String> {
+) -> Result<Vec<ValueRef<'a>>, (&'a str, Unreadable)> {
     shape
         .columns
         .iter()
         .zip(texts)
         .map(|(column, text)| match text {
             None => Ok(ValueRef::Null),
-            Some(text) => typed(text, column.kind)
-                .map_err(|what| format!("the value of column {} is not {what}", column.name)),
+            Some(text) => written::read(text, column.kind, column.size)
+                .map_err(|why| (column.name.as_str(), why)),
         })
         .collect()
 }
@@ -368,7 +367,18 @@ impl Reader {
             for index in 0..shape.columns.len() {
                 texts.push(row.try_get(index).map_err(|error| failed(reason(&error)))?);
             }
-            let values = row_values(shape, &texts).map_err(failed)?;
+            let values = row_values(shape, &texts).map_err(|(column, why)| match why {
+                Unreadable::Not(what) => {
+                    failed(format!("the value of column {column} is not {what}"))
+                }
+                Unreadable::NoPlace(what) => StreamError::NoPlace {
+                    table: Box::new(table.clone()),
+                    column: column.to_string(),
+                    what,
+                    position: None,
+                    slot: self.slot.clone(),
+                },
+            })?;
             builder.push(Op::Insert, &values);
         }
         Ok((!builder.is_empty()).then(|| builder.finish(table)))
@@ -618,6 +628,7 @@ mod tests {
             .map(|name| ColumnSpec {
                 name: name.to_string(),
                 kind: ValueKind::Text,
+                size: None,
                 source_type: None,
             })
             .collect()
@@ -773,16 +784,19 @@ mod tests {
                 ColumnSpec {
                     name: "id".into(),
                     kind: ValueKind::Int64,
+                    size: None,
                     source_type: None,
                 },
                 ColumnSpec {
                     name: "flag".into(),
                     kind: ValueKind::Boolean,
+                    size: None,
                     source_type: None,
                 },
                 ColumnSpec {
                     name: "note".into(),
                     kind: ValueKind::Text,
+                    size: None,
                     source_type: None,
                 },
             ],
@@ -794,11 +808,11 @@ mod tests {
         );
         assert_eq!(
             row_values(&shape, &[Some("12secret"), None, Some("x")]).unwrap_err(),
-            "the value of column id is not a 64-bit integer"
+            ("id", Unreadable::Not("a 64-bit integer"))
         );
         assert_eq!(
             row_values(&shape, &[Some("1"), Some("secret"), None]).unwrap_err(),
-            "the value of column flag is not a boolean (t or f)"
+            ("flag", Unreadable::Not("a boolean (t or f)"))
         );
     }
 

@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use pgwire_replication::{QueryRow, ReplicationClient};
@@ -11,16 +12,17 @@ use pgwire_replication::{QueryRow, ReplicationClient};
 use super::connect::Endpoint;
 use super::fill::KeyOperators;
 use super::mapper::kind;
-use crate::change::{ColumnSpec, SourceType};
+use crate::change::{ColumnSpec, DecimalSize, SourceType, ValueKind};
 use crate::config::TableName;
 use crate::config::names::quote_ident;
 use crate::config::problem::suggest;
 use crate::model::{
-    Catalog, Collation, MissingTable, ModelProblem, SourceColumn, SourceTable, Uses,
+    Catalog, Collation, CollationRules, MissingTable, ModelProblem, SourceColumn, SourceTable, Uses,
 };
-use crate::pg::ServerInstance;
+use crate::pg::{ServerInstance, sql_literal};
 use crate::position::Position;
 use crate::source::TableShape;
+use crate::types::TypeTree;
 
 /// The oldest server slip-stream reads: Postgres 14.
 const MIN_VERSION_NUM: u32 = 140000;
@@ -43,8 +45,14 @@ const ONE_TRANSACTION: &str = "\n  Run BEGIN to COMMIT as one transaction: a cha
 /// The oid of the collation a text has unless something says otherwise.
 const DEFAULT_COLLATION: u32 = 100;
 
+/// The oids of the types whose text form no setting changes and is what `::text`
+/// gives, themselves or as the elements of an array. The others depend on a time
+/// zone, a style, or a `search_path`, or have a cast of their own, as `inet` has. So
+/// has `xml`, whose text form leaves its declaration out and whose cast keeps it.
+const TEXT_FORMS: &str = "16, 20, 21, 23, 25, 114, 700, 701, 774, 829, 1042, 1043, 1083, 1560, 1562, 1700, 2950, 3614, 3615, 3802";
+
 /// What each group of catalog queries checks, for `CheckError::Query`.
-const TABLES: &str = "the tables";
+pub(super) const TABLES: &str = "the tables";
 const PUBLICATION: &str = "the publication";
 pub(super) const SLOT: &str = "the replication slot";
 pub(super) const SERVER: &str = "the server";
@@ -69,8 +77,17 @@ pub struct CatalogColumn {
     pub large: bool,
     /// The type under the domains its type is made of; its own if it is none.
     pub base_type_oid: u32,
+    /// That type's modifier, which a domain has for its columns.
+    pub base_type_mod: i32,
     /// Whether that type is composite.
     pub composite: bool,
+    /// Whether that type is an enum.
+    pub is_enum: bool,
+    /// Whether the text it travels as is what `::text` gives under any settings.
+    pub casts_to_text: bool,
+    /// What its type is made of, when it does not ship with Postgres. Only
+    /// `read_types` fills it in.
+    pub own_type: Option<Arc<TypeTree>>,
     /// `None` when its type has none.
     pub collation: Option<Collation>,
     pub generated: Generated,
@@ -119,24 +136,36 @@ impl CatalogColumn {
     pub fn spec(&self) -> ColumnSpec {
         ColumnSpec {
             name: self.name.clone(),
-            kind: kind(self.type_oid),
+            kind: kind(self.base_type_oid, self.is_enum),
+            size: match self.base_type_oid {
+                1700 => decimal_size(self.base_type_mod),
+                _ => None,
+            },
             source_type: Some(self.source_type()),
         }
     }
 
-    /// What a model may do with it. Its declared type decides, so a domain is
-    /// not its base type: only whether that is composite matters, since the text
-    /// of a composite value does not show whether it is NULL.
+    /// What a model may do with it. A domain counts as the type under it, as it does
+    /// for Postgres's operators.
     fn uses(&self) -> Uses {
-        match (self.type_oid, self.collation) {
-            // boolean, bigint, smallint, integer
-            (16 | 20 | 21 | 23, _) => Uses::All,
-            // text, character varying
-            (25 | 1043, Some(collation)) => Uses::Text(collation),
+        match (self.spec().kind, self.base_type_oid, self.collation) {
             _ if self.composite => Uses::Nothing,
-            _ => Uses::NullTest,
+            // text, character varying, character
+            (_, 25 | 1042 | 1043, Some(collation)) => Uses::Text(collation),
+            (ValueKind::Time | ValueKind::Bytes | ValueKind::Json | ValueKind::Other, ..) => {
+                Uses::NullTest
+            }
+            _ => Uses::All,
         }
     }
+}
+
+/// The size of a `numeric` with this modifier, if it has one that Arrow has too.
+/// Postgres packs the precision and the scale, which is a signed number of 11 bits.
+fn decimal_size(type_mod: i32) -> Option<DecimalSize> {
+    let packed = u32::try_from(type_mod.checked_sub(4)?).ok()?;
+    let scale = i32::try_from(packed & 0x7FF).expect("it has 11 bits");
+    DecimalSize::of(packed >> 16, (scale ^ 0x400) - 0x400)
 }
 
 /// An ordinary table, as the catalog has it.
@@ -936,18 +965,6 @@ fn needs_full(table: &TableName, columns: &[String]) -> String {
     )
 }
 
-/// `text` as an SQL string literal that means `text` whether
-/// `standard_conforming_strings` is on or off: `'…'` with each `'` doubled,
-/// or, when `text` holds a backslash, `E'…'` with each `\` doubled too.
-pub fn sql_literal(text: &str) -> String {
-    let quoted = text.replace('\'', "''");
-    if text.contains('\\') {
-        format!("E'{}'", quoted.replace('\\', r"\\"))
-    } else {
-        format!("'{quoted}'")
-    }
-}
-
 /// S4: the server must be Postgres 14 or later.
 pub fn check_version(version_num: u32, at: &Endpoint, version: &str) -> Result<(), CheckError> {
     if version_num < MIN_VERSION_NUM {
@@ -1267,19 +1284,27 @@ async fn read_columns(
                     a.attlen = -1 and a.attstorage <> 'p', \
                     base.oid, base.typtype = 'c', a.attcollation, l.collisdeterministic, \
                     ordered.greater_schema, ordered.greater, \
-                    ordered.equal_schema, ordered.equal \
+                    ordered.equal_schema, ordered.equal, \
+                    base.typtype = 'e', \
+                    x.typtype = 'e' or x.oid in ({TEXT_FORMS}) or (x.oid >= 16384 and x.typtype = 'b' \
+                      and not exists (select 1 from pg_catalog.pg_cast k where k.castsource = x.oid \
+                        and k.casttarget = 25 and k.castmethod <> 'i' and x.typname <> 'citext')), \
+                    base.typmod \
              from pg_catalog.pg_attribute a \
              join pg_catalog.pg_type t on t.oid = a.atttypid \
              left join pg_catalog.pg_type e on e.oid = t.typelem and t.typcategory = 'A' \
              left join pg_catalog.pg_collation l on l.oid = a.attcollation \
              cross join lateral ( \
-               with recursive under (oid, typtype, typbasetype) as ( \
-                 select t.oid, t.typtype, t.typbasetype \
+               with recursive under (oid, typtype, typbasetype, typmod, typtypmod) as ( \
+                 select t.oid, t.typtype, t.typbasetype, a.atttypmod, t.typtypmod \
                  union all \
-                 select b.oid, b.typtype, b.typbasetype \
+                 select b.oid, b.typtype, b.typbasetype, under.typtypmod, b.typtypmod \
                  from under join pg_catalog.pg_type b on b.oid = under.typbasetype \
                  where under.typtype = 'd') \
-               select under.oid, under.typtype from under where under.typtype <> 'd') base \
+               select under.oid, under.typtype, under.typmod from under where under.typtype <> 'd') base \
+             join pg_catalog.pg_type b on b.oid = base.oid \
+             join pg_catalog.pg_type x \
+               on x.oid = case when b.typcategory = 'A' and b.typelem <> 0 then b.typelem else b.oid end \
              left join lateral ( \
                select gn.nspname as greater_schema, g.oprname as greater, \
                       en.nspname as equal_schema, e.oprname as equal \
@@ -1352,7 +1377,11 @@ async fn read_columns(
             builtin: row.flag(7)?,
             large: row.flag(8)?,
             base_type_oid: row.parse(9)?,
+            base_type_mod: row.parse(19)?,
             composite: row.flag(10)?,
+            is_enum: row.flag(17)?,
+            casts_to_text: row.flag(18)?,
+            own_type: None,
             // 0, for a type without one, is no collation's oid
             collation: match row.get(12)? {
                 None => None,
@@ -1841,12 +1870,15 @@ pub fn catalog(
     database: &str,
     publication: &str,
     published: &Published,
+    (collations, encoding): (Vec<CollationRules>, String),
     version_num: u32,
 ) -> Catalog {
     let column = |column: &CatalogColumn| SourceColumn {
         id: column.number.into(),
         spec: column.spec(),
         uses: column.uses(),
+        casts_to_text: column.casts_to_text,
+        own_type: column.own_type.clone(),
         unreadable: unpublished(
             column.generated,
             publication,
@@ -1867,6 +1899,8 @@ pub fn catalog(
             })
             .collect(),
         missing,
+        collations,
+        encoding,
     }
 }
 
@@ -2258,7 +2292,7 @@ pub async fn server_instance(
 }
 
 /// The rows of `sql`, a catalog query for `purpose`.
-async fn select(
+pub(super) async fn select(
     client: &mut ReplicationClient,
     purpose: &'static str,
     sql: &str,
@@ -2300,18 +2334,18 @@ fn unexpected(text: &str, purpose: &'static str) -> CheckError {
 }
 
 /// One row of a catalog query's answer, which is in text format.
-struct Row<'a> {
+pub(super) struct Row<'a> {
     values: &'a QueryRow,
     purpose: &'static str,
 }
 
 impl<'a> Row<'a> {
-    fn new(values: &'a QueryRow, purpose: &'static str) -> Row<'a> {
+    pub(super) fn new(values: &'a QueryRow, purpose: &'static str) -> Row<'a> {
         Row { values, purpose }
     }
 
     /// Column `i`, or `None` when it is NULL.
-    fn get(&self, i: usize) -> Result<Option<&'a str>, CheckError> {
+    pub(super) fn get(&self, i: usize) -> Result<Option<&'a str>, CheckError> {
         let malformed = |reason: String| CheckError::Query {
             purpose: self.purpose,
             reason,
@@ -2326,7 +2360,7 @@ impl<'a> Row<'a> {
     }
 
     /// Column `i`, which must not be NULL.
-    fn text(&self, i: usize) -> Result<&'a str, CheckError> {
+    pub(super) fn text(&self, i: usize) -> Result<&'a str, CheckError> {
         self.get(i)?.ok_or_else(|| CheckError::Query {
             purpose: self.purpose,
             reason: format!("column {i} of the server's answer is NULL"),
@@ -2334,7 +2368,7 @@ impl<'a> Row<'a> {
     }
 
     /// Column `i`, a boolean (`t` or `f`).
-    fn flag(&self, i: usize) -> Result<bool, CheckError> {
+    pub(super) fn flag(&self, i: usize) -> Result<bool, CheckError> {
         match self.text(i)? {
             "t" => Ok(true),
             "f" => Ok(false),
@@ -2343,7 +2377,7 @@ impl<'a> Row<'a> {
     }
 
     /// Column `i`, parsed.
-    fn parse<T: FromStr>(&self, i: usize) -> Result<T, CheckError> {
+    pub(super) fn parse<T: FromStr>(&self, i: usize) -> Result<T, CheckError> {
         parse(self.text(i)?, self.purpose)
     }
 }
@@ -2904,7 +2938,11 @@ mod tests {
             builtin: true,
             large: false,
             base_type_oid: type_oid,
+            base_type_mod: -1,
             composite: false,
+            is_enum: false,
+            casts_to_text: true,
+            own_type: None,
             collation: None,
             generated: Generated::No,
             operators: KeyOperators::default(),
@@ -2913,7 +2951,7 @@ mod tests {
     }
 
     #[test]
-    fn what_a_model_may_do_with_a_column_follows_its_declared_type() {
+    fn what_a_model_may_do_with_a_column_follows_the_type_under_its_domains() {
         let collation = Collation {
             id: 100,
             is_default: true,
@@ -2929,17 +2967,36 @@ mod tests {
         for oid in [25, 1043] {
             assert_eq!(text(oid).uses(), Uses::Text(collation), "{oid}");
         }
-        // char(n), name, numeric, and an array of integers
-        for column in [text(1042), text(19), column(1700), column(1007)] {
+        assert_eq!(text(1042).uses(), Uses::Text(collation));
+        // numeric, real, double precision, date, timestamp, timestamptz, uuid
+        for oid in [1700, 700, 701, 1082, 1114, 1184, 2950] {
+            assert_eq!(column(oid).uses(), Uses::All, "{oid}");
+        }
+        let label = CatalogColumn {
+            is_enum: true,
+            ..column(16700)
+        };
+        assert_eq!(
+            (label.uses(), label.spec().kind),
+            (Uses::All, ValueKind::Enum)
+        );
+        // name, jsonb, time, interval, and an array of integers
+        for column in [
+            text(19),
+            column(3802),
+            column(1083),
+            column(1186),
+            column(1007),
+        ] {
             assert_eq!(column.uses(), Uses::NullTest, "{}", column.type_oid);
         }
         // domains over an integer and over text
-        for base in [23, 25] {
+        for (base, uses) in [(23, Uses::All), (25, Uses::Text(collation))] {
             let domain = CatalogColumn {
                 base_type_oid: base,
                 ..text(16500)
             };
-            assert_eq!(domain.uses(), Uses::NullTest, "{base}");
+            assert_eq!(domain.uses(), uses, "{base}");
         }
         // a composite type, and a domain over it
         for declared in [16600, 16601] {
@@ -2950,6 +3007,29 @@ mod tests {
             };
             assert_eq!(composite.uses(), Uses::Nothing, "{declared}");
         }
+    }
+
+    #[test]
+    fn a_numeric_has_the_size_that_its_modifier_packs() {
+        let size = |precision: i32, scale: i32| {
+            let numeric = CatalogColumn {
+                base_type_mod: ((precision << 16) | (scale & 0x7FF)) + 4,
+                ..column(1700)
+            };
+            numeric.spec().size.map(|size| (size.precision, size.scale))
+        };
+        assert_eq!(size(10, 2), Some((10, 2)));
+        assert_eq!(size(38, 0), Some((38, 0)));
+        assert_eq!(size(3, -2), Some((5, 0)));
+        assert_eq!(size(2, 4), Some((4, 4)));
+        assert_eq!(size(1000, 0), None);
+        assert_eq!(column(1700).spec().size, None);
+        // The length of a varchar is no such size.
+        let varchar = CatalogColumn {
+            base_type_mod: 14,
+            ..column(1043)
+        };
+        assert_eq!(varchar.spec().size, None);
     }
 
     #[test]

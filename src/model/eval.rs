@@ -18,19 +18,22 @@ use datafusion_common::{DataFusionError, ScalarValue};
 use datafusion_expr::{ColumnarValue, Operator};
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::expressions::{
-    BinaryExpr, CaseExpr, CastExpr, Column, IsNullExpr, Literal, NotExpr,
+    BinaryExpr, CaseExpr, CastExpr, Column, IsNullExpr, LikeExpr, Literal, NotExpr,
 };
 
-use super::expr::{Arith, Compare, Expr};
+use super::compute::{Computed, Step, from_library, library, native};
+use super::expr::{Arith, Compare, Expr, Function};
 use super::plan::CheckedModel;
-use crate::change::{self, ChangeBatch, ColumnSpec, Op, ValueKind};
+use crate::change::{self, ChangeBatch, ColumnSpec, Op, ValueKind, ValueRef};
 use crate::source::TableShape;
+use crate::value::ValueError;
+use crate::written;
 
 /// Why a value could not be computed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureKind {
     DivisionByZero,
-    /// An integer that its type cannot hold.
+    /// A value that its type cannot hold.
     OutOfRange,
     Other,
 }
@@ -56,7 +59,22 @@ pub struct Failure {
 /// fails, wherever it stands.
 pub fn fold(expr: Expr) -> Result<Expr, (Expr, FailureKind)> {
     match expr {
-        Expr::Column(_) | Expr::Int(..) | Expr::Bool(_) | Expr::Text(_) | Expr::Null(_) => Ok(expr),
+        Expr::Column(_)
+        | Expr::Int(..)
+        | Expr::Bool(_)
+        | Expr::Text(_)
+        | Expr::Literal(..)
+        | Expr::Null(_) => Ok(expr),
+        Expr::Call(function, arguments) => {
+            let arguments = fold_each(arguments)?;
+            let is_null = |argument: &Expr| matches!(argument, Expr::Null(_));
+            if function != Function::Concat && arguments.iter().any(is_null) {
+                // The kind of its first argument decides its own, and a NULL has one.
+                let first = arguments.first().map_or(ValueKind::Text, null_kind);
+                return Ok(Expr::Null(function.kind(first)));
+            }
+            compute_constant(Expr::Call(function, arguments))
+        }
         Expr::Cast(value, kind) => match fold(*value)? {
             Expr::Null(_) => Ok(Expr::Null(kind)),
             value => compute_constant(Expr::cast(value, kind)),
@@ -75,6 +93,16 @@ pub fn fold(expr: Expr) -> Result<Expr, (Expr, FailureKind)> {
         }),
         Expr::IsNull(value) => fold(*value).map(null_test),
         Expr::Case(arms, otherwise) => fold_case(arms, otherwise),
+    }
+}
+
+/// The kind of `first`, the first argument of a function that has a NULL among them.
+/// If it is no constant, the function has another argument, and then gives the kind
+/// of its first only when that is a numeric.
+fn null_kind(first: &Expr) -> ValueKind {
+    match first {
+        Expr::Null(kind) | Expr::Literal(_, kind) | Expr::Int(_, kind) => *kind,
+        _ => ValueKind::Numeric,
     }
 }
 
@@ -215,7 +243,7 @@ fn join(parts: Vec<Expr>, settles: bool) -> Expr {
 fn is_constant(expr: &Expr) -> bool {
     matches!(
         expr,
-        Expr::Int(..) | Expr::Bool(_) | Expr::Text(_) | Expr::Null(_)
+        Expr::Int(..) | Expr::Bool(_) | Expr::Text(_) | Expr::Literal(..) | Expr::Null(_)
     )
 }
 
@@ -226,6 +254,9 @@ fn compute_constant(expr: Expr) -> Result<Expr, (Expr, FailureKind)> {
         Expr::Arith(_, left, right) | Expr::Compare(_, left, right) => {
             is_constant(left) && is_constant(right)
         }
+        // A date past all timestamps has none to be written as.
+        Expr::Call(Function::AmongTimestamps, _) => false,
+        Expr::Call(_, arguments) => arguments.iter().all(is_constant),
         _ => false,
     };
     if !constant {
@@ -234,21 +265,24 @@ fn compute_constant(expr: Expr) -> Result<Expr, (Expr, FailureKind)> {
     let one_row = RecordBatchOptions::new().with_row_count(Some(1));
     let one_row = RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &one_row)
         .expect("a batch may have rows and no columns");
+    let kind = expr.kind(&[]);
     let value = physical(&expr, &[])
         .evaluate(&one_row)
-        .and_then(|value| ScalarValue::try_from_array(&value.into_array(1)?, 0));
-    let int = |value: Option<i64>, kind| value.map_or(Expr::Null(kind), |v| Expr::Int(v, kind));
-    match value {
-        Ok(ScalarValue::Int16(value)) => Ok(int(value.map(i64::from), ValueKind::Int16)),
-        Ok(ScalarValue::Int32(value)) => Ok(int(value.map(i64::from), ValueKind::Int32)),
-        Ok(ScalarValue::Int64(value)) => Ok(int(value, ValueKind::Int64)),
-        Ok(ScalarValue::Boolean(value)) => {
-            Ok(value.map_or(Expr::Null(ValueKind::Boolean), Expr::Bool))
+        .and_then(|value| value.into_array(1));
+    let value = match value {
+        Ok(value) => value,
+        Err(error) => return Err((expr, failure_kind(&error))),
+    };
+    Ok(match change::value_at(&value, 0) {
+        ValueRef::Null => Expr::Null(kind),
+        ValueRef::Int(value) => Expr::Int(value, kind),
+        ValueRef::Bool(value) => Expr::Bool(value),
+        ValueRef::Text(value) if kind == ValueKind::Text => Expr::Text(value.to_string()),
+        value => {
+            let text = written::write(&value).expect("it is not NULL");
+            Expr::Literal(text.into_owned(), kind)
         }
-        Ok(ScalarValue::Utf8(value)) => Ok(value.map_or(Expr::Null(ValueKind::Text), Expr::Text)),
-        Ok(other) => unreachable!("no value has the type {}", other.data_type()),
-        Err(error) => Err((expr, failure_kind(&error))),
-    }
+    })
 }
 
 /// A folded filter as the conditions a row must all pass, as Postgres's planner
@@ -357,16 +391,24 @@ pub struct Applied {
 
 impl Evaluator {
     pub fn new(model: &CheckedModel, table: &TableShape) -> Evaluator {
-        let names: Vec<&str> = model.columns().into_iter().collect();
         let place = |name: &str| {
             let column = table.columns.iter().position(|c| c.name == name);
             // After the operation.
             1 + column.expect("a table has the columns its models read")
         };
+        let names = model.columns().into_iter();
+        let columns: Vec<(&str, ValueKind)> = names
+            .map(|name| (name, table.columns[place(name) - 1].kind))
+            .collect();
         let outputs = model.outputs.iter().enumerate();
         let outputs = outputs.map(|(index, output)| OutputColumn {
             name: output.spec.name.clone(),
-            expr: physical(&output.expr, &names),
+            expr: match (&output.expr, output.spec.size) {
+                // A column is not even read.
+                (Expr::Column(name), _) => column(name, &columns),
+                (expr, Some(size)) => computed(Step::Sized(size), vec![physical(expr, &columns)]),
+                (expr, None) => physical(expr, &columns),
+            },
             key: match &output.expr {
                 Expr::Column(name) if model.key.contains(&index) => Some(place(name)),
                 _ => None,
@@ -378,10 +420,10 @@ impl Evaluator {
             conditions: model
                 .conditions
                 .iter()
-                .map(|condition| physical(condition, &names))
+                .map(|condition| physical(condition, &columns))
                 .collect(),
             schema: Arc::new(change::schema(&specs, &model.key)),
-            reads: names.into_iter().map(place).collect(),
+            reads: columns.iter().map(|(name, _)| place(name)).collect(),
         }
     }
 
@@ -533,8 +575,16 @@ impl Rows {
 
 /// The kind alone: the error's text quotes the row's values.
 fn failure_kind(error: &DataFusionError) -> FailureKind {
-    let DataFusionError::ArrowError(error, _) = error.find_root() else {
-        return FailureKind::Other;
+    let error = match error.find_root() {
+        DataFusionError::ArrowError(error, _) => error,
+        DataFusionError::External(error) => {
+            return match error.downcast_ref::<ValueError>() {
+                Some(ValueError::DivisionByZero) => FailureKind::DivisionByZero,
+                Some(ValueError::OutOfRange) => FailureKind::OutOfRange,
+                Some(ValueError::Other) | None => FailureKind::Other,
+            };
+        }
+        _ => return FailureKind::Other,
     };
     match **error {
         ArrowError::DivideByZero => FailureKind::DivisionByZero,
@@ -543,31 +593,58 @@ fn failure_kind(error: &DataFusionError) -> FailureKind {
     }
 }
 
-/// `expr` as DataFusion computes it, over a batch of `columns`.
-fn physical(expr: &Expr, columns: &[&str]) -> Arc<dyn PhysicalExpr> {
+/// A column as a batch has it.
+fn column(name: &str, columns: &[(&str, ValueKind)]) -> Arc<dyn PhysicalExpr> {
+    let place = columns.iter().position(|(column, _)| *column == name);
+    let place = place.expect("the columns it reads are there");
+    Arc::new(Column::new(name, place))
+}
+
+fn computed(step: Step, arguments: Vec<Arc<dyn PhysicalExpr>>) -> Arc<dyn PhysicalExpr> {
+    Arc::new(Computed { step, arguments })
+}
+
+/// `expr` over a batch of `columns`, in its kind's `native` form.
+fn physical(expr: &Expr, columns: &[(&str, ValueKind)]) -> Arc<dyn PhysicalExpr> {
     let part = |expr: &Expr| physical(expr, columns);
+    // Our own steps read a batch's decimals too.
+    let operand = |expr: &Expr| match expr {
+        Expr::Column(name) => column(name, columns),
+        expr => part(expr),
+    };
     let literal = |value: ScalarValue| Arc::new(Literal::new(value));
     match expr {
-        Expr::Column(name) => {
-            let place = columns.iter().position(|column| column == name);
-            let place = place.expect("the columns it reads are there");
-            Arc::new(Column::new(name, place))
-        }
+        Expr::Column(name) => match expr.kind(columns) {
+            ValueKind::Numeric => computed(Step::Unsized, vec![column(name, columns)]),
+            _ => column(name, columns),
+        },
         Expr::Int(value, kind) => {
-            let value = ScalarValue::Int64(Some(*value)).cast_to(&change::data_type(*kind));
+            let value = ScalarValue::Int64(Some(*value)).cast_to(&native(*kind));
             literal(value.expect("an integer is in its kind's range"))
         }
         Expr::Bool(value) => literal(ScalarValue::Boolean(Some(*value))),
         Expr::Text(value) => literal(ScalarValue::Utf8(Some(value.clone()))),
+        Expr::Literal(text, kind) => {
+            let value = written::read(text, *kind, None).expect("the checks wrote it");
+            let value = ScalarValue::try_from_array(&change::array_of(*kind, &value), 0);
+            literal(value.expect("each kind has a scalar"))
+        }
         Expr::Null(kind) => {
-            let null = ScalarValue::try_new_null(&change::data_type(*kind));
+            let null = ScalarValue::try_new_null(&native(*kind));
             literal(null.expect("each kind has a NULL"))
         }
-        Expr::Cast(value, kind) => {
-            let to = change::data_type(*kind);
-            Arc::new(CastExpr::new(part(value), to, None))
-        }
+        Expr::Cast(value, kind) => match (value.kind(columns), *kind) {
+            (from, to) if from == to => part(value),
+            (from, to) if is_plain(from) && is_plain(to) => {
+                Arc::new(CastExpr::new(part(value), native(to), None))
+            }
+            (from, to) => computed(Step::Cast(from, to), vec![operand(value)]),
+        },
         Expr::Arith(op, left, right) => {
+            let kind = left.kind(columns);
+            if !is_plain(kind) {
+                return computed(Step::Arith(*op, kind), vec![operand(left), operand(right)]);
+            }
             let op = match op {
                 Arith::Add => Operator::Plus,
                 Arith::Subtract => Operator::Minus,
@@ -578,6 +655,17 @@ fn physical(expr: &Expr, columns: &[&str]) -> Arc<dyn PhysicalExpr> {
             binary(part(left), op, part(right))
         }
         Expr::Compare(op, left, right) => {
+            let kind = left.kind(columns);
+            // The others compare as their Arrow types do, infinite dates among them.
+            if matches!(
+                kind,
+                ValueKind::Numeric | ValueKind::Float32 | ValueKind::Float64 | ValueKind::Char
+            ) {
+                return computed(
+                    Step::Compare(*op, kind),
+                    vec![operand(left), operand(right)],
+                );
+            }
             let op = match op {
                 Compare::Eq => Operator::Eq,
                 Compare::Ne => Operator::NotEq,
@@ -590,16 +678,54 @@ fn physical(expr: &Expr, columns: &[&str]) -> Arc<dyn PhysicalExpr> {
             };
             binary(part(left), op, part(right))
         }
+        Expr::Call(function, arguments) => match (function, &arguments[..]) {
+            (Function::Join, [left, right]) => {
+                binary(part(left), Operator::StringConcat, part(right))
+            }
+            (Function::Like, [value, pattern]) => {
+                Arc::new(LikeExpr::new(false, false, part(value), part(pattern)))
+            }
+            (function, arguments) => {
+                let first = arguments.first().expect("each function takes an argument");
+                let first = first.kind(columns);
+                match library(function) {
+                    Some(library) => {
+                        let arguments = arguments.iter().map(|a| (a.kind(columns), part(a)));
+                        from_library(library, arguments.collect(), function.kind(first))
+                    }
+                    None => {
+                        let step = Step::Call(function.clone(), first);
+                        computed(step, arguments.iter().map(operand).collect())
+                    }
+                }
+            }
+        },
         Expr::And(parts) => chain(parts, Operator::And, columns),
         Expr::Or(parts) => chain(parts, Operator::Or, columns),
         Expr::Not(value) => Arc::new(NotExpr::new(part(value))),
-        Expr::IsNull(value) => Arc::new(IsNullExpr::new(part(value))),
+        Expr::IsNull(value) => Arc::new(IsNullExpr::new(match &**value {
+            // Its text need not be read for that.
+            Expr::Column(name) => column(name, columns),
+            value => part(value),
+        })),
         Expr::Case(arms, otherwise) => {
             let arms = arms.iter().map(|(when, then)| (part(when), part(then)));
             let case = CaseExpr::try_new(None, arms.collect(), otherwise.as_deref().map(part));
             Arc::new(Case(case.expect("a CASE has an arm")))
         }
     }
+}
+
+/// Whether DataFusion casts and computes with the kind as Postgres does.
+fn is_plain(kind: ValueKind) -> bool {
+    matches!(
+        kind,
+        ValueKind::Int16
+            | ValueKind::Int32
+            | ValueKind::Int64
+            | ValueKind::Boolean
+            | ValueKind::Text
+    )
 }
 
 fn binary(
@@ -614,7 +740,7 @@ fn binary(
 /// An `AND` or `OR` of `parts`, as a tree of pairs that is as deep as a long
 /// chain allows and no deeper. For one row it computes them in order until one
 /// settles it, as the chain does.
-fn chain(parts: &[Expr], op: Operator, columns: &[&str]) -> Arc<dyn PhysicalExpr> {
+fn chain(parts: &[Expr], op: Operator, columns: &[(&str, ValueKind)]) -> Arc<dyn PhysicalExpr> {
     match parts {
         [part] => physical(part, columns),
         _ => {
@@ -700,6 +826,8 @@ mod tests {
                 ],
             )],
             missing: Vec::new(),
+            collations: Vec::new(),
+            encoding: "UTF8".into(),
         }
     }
 
@@ -731,7 +859,8 @@ mod tests {
         };
         let mut builder = ChangeBatchBuilder::new(&shape.columns, &shape.key);
         for (op, id, n, b, flag) in rows {
-            builder.push(*op, &[Int(*id), *n, *b, *flag, Text("it's")]);
+            let (n, b, flag) = (n.clone(), b.clone(), flag.clone());
+            builder.push(*op, &[Int(*id), n, b, flag, Text("it's")]);
         }
         Evaluator::new(model, &shape).apply(&builder.finish(&shape.table))
     }
@@ -745,10 +874,8 @@ mod tests {
 
     fn show(writes: &ChangeBatch) -> Vec<String> {
         let value = |column, row| match writes.value(column, row) {
-            Null => "null".to_string(),
-            Int(value) => value.to_string(),
-            Bool(value) => value.to_string(),
             Text(value) => format!("{value:?}"),
+            value => written::write(&value).map_or("null".into(), |text| text.into_owned()),
         };
         let rows = (0..writes.num_rows()).map(|row| {
             let (op, columns) = match writes.op(row) {
@@ -770,7 +897,7 @@ mod tests {
     ) -> (Vec<String>, Vec<(usize, Failure)>) {
         let rows: Vec<Row> = (1..)
             .zip(rows)
-            .map(|(id, (n, flag))| (Op::Insert, id, *n, Null, *flag))
+            .map(|(id, (n, flag))| (Op::Insert, id, n.clone(), Null, flag.clone()))
             .collect();
         apply(&format!("select id from t where {filter}"), &rows)
     }
@@ -1166,6 +1293,10 @@ mod tests {
             steps("flag", "case when x then flag end", MAX_DEPTH),
             steps("flag", "not (x = flag)", MAX_DEPTH / 2) + " where x",
             steps("flag", "flag and (n > 1 or x)", MAX_DEPTH / 2 - 1) + " where x",
+            steps("n::numeric", "round(x + 1.5, 2)", MAX_DEPTH / 2 - 1),
+            steps("s", "lower(x || 'a' collate \"C\")", MAX_DEPTH / 3 - 1),
+            steps("s", "coalesce(substring(x from 2), 'a')", 12),
+            steps("s", "case when x like 'a%' then 'b' end", MAX_DEPTH / 2 - 1),
         ];
         let rows = [
             (Op::Insert, 1, Int(5), Null, Bool(true)),
@@ -1173,6 +1304,7 @@ mod tests {
             (Op::Insert, 3, Null, Null, Null),
         ];
         for sql in shapes {
+            let rows = rows.clone();
             with_stack_to_spare(move || {
                 apply(&sql, &rows);
             });
@@ -1205,8 +1337,11 @@ mod tests {
             Expr::Case(vec![(column(), column())], Some(Box::new(inner)))
         });
         // DataFusion's own `CASE` takes twice as long for each further one.
-        let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        physical(&nested, &names);
+        let columns: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), ValueKind::Boolean))
+            .collect();
+        physical(&nested, &columns);
     }
 
     #[test]
@@ -1235,6 +1370,180 @@ mod tests {
                 (vec![format!("upsert 1 {value}")], vec![]),
                 "{written}"
             );
+        }
+    }
+
+    /// What `written` gives for a row, over a column that is not NULL and constants.
+    fn gives(written: &str) -> String {
+        let row = (Op::Insert, 1, Int(1), Null, Bool(true));
+        let (writes, failures) = apply(&format!("select id, {written} as x from t"), &[row]);
+        match (writes.first(), failures.first()) {
+            (Some(row), None) => row.trim_start_matches("upsert 1 ").to_string(),
+            (_, Some((_, failure))) => format!("{:?}", failure.kind),
+            (None, None) => panic!("the row is gone"),
+        }
+    }
+
+    /// Where DataFusion's functions could count, search, or fail in another way. `s`
+    /// is `it's`, and `coalesce` keeps the other texts from being computed at once.
+    #[test]
+    fn the_functions_of_the_library_give_what_postgres_gives() {
+        let hello = "coalesce(nullif(s, 'x'), '') || 'é'";
+        for (written, gives_it) in [
+            (format!("substring({hello}, 3, 3)"), "\"'sé\""),
+            (format!("substring({hello}, -1, 4)"), "\"it\""),
+            (format!("substring({hello}, 5)"), "\"é\""),
+            (format!("substring({hello}, 9, 2)"), "\"\""),
+            (
+                format!("substring({hello}, 2147483647, 2147483647)"),
+                "\"\"",
+            ),
+            (format!("substring({hello}, 1, -1)"), "Other"),
+            (format!("left({hello}, -2)"), "\"it'\""),
+            (format!("left({hello}, -9)"), "\"\""),
+            (format!("right({hello}, 2)"), "\"sé\""),
+            (format!("right({hello}, -4)"), "\"é\""),
+            (format!("length({hello})"), "5"),
+            (format!("strpos({hello}, 'é')"), "5"),
+            (format!("strpos({hello}, '')"), "1"),
+            (format!("strpos({hello}, 'z')"), "0"),
+            (format!("btrim({hello}, 'ié')"), "\"t's\""),
+            (format!("rtrim({hello}, '')"), "\"it'sé\""),
+            (format!("replace({hello}, '', 'b')"), "\"it'sé\""),
+            ("replace(s || 'aaa', 'aa', 'b')".into(), "\"it'sba\""),
+            ("starts_with(s, 'i%')".into(), "false"),
+            ("starts_with(s, '')".into(), "true"),
+            ("concat(s, nullif(s, s), 'x')".into(), "\"it'sx\""),
+            ("s || nullif(s, s)".into(), "null"),
+            // Ours, and here to be told from the library's.
+            ("split_part(s || 'aaa', 'aa', -1)".into(), "\"a\""),
+        ] {
+            assert_eq!(gives(&written), gives_it, "{written}");
+        }
+    }
+
+    #[test]
+    fn like_follows_postgres() {
+        for (text, pattern, matches) in [
+            ("abc", "abc", true),
+            ("abc", "a%", true),
+            ("abc", "a_", false),
+            ("abc", "%b%", true),
+            ("abc", "", false),
+            ("", "", true),
+            ("", "%", true),
+            ("", "_", false),
+            ("a%c", "a\\%c", true),
+            ("abc", "a\\%c", false),
+            ("a\nb", "a_b", true),
+            ("a\nb", "a%b", true),
+            ("é", "_", true),
+            ("a.c", "a.c", true),
+            ("abc", "a.c", false),
+            ("ab", "%_%_%", true),
+            ("a", "%_%_%", false),
+            ("aabaab", "%aab", true),
+            ("abcab", "%ab%c", false),
+        ] {
+            // From a row, and as a constant, which DataFusion reads in another way.
+            for pattern in [
+                format!("coalesce(nullif(s, s), '{pattern}')"),
+                format!("'{pattern}'"),
+            ] {
+                let written = format!("coalesce(nullif(s, s), '{text}') like {pattern}");
+                assert_eq!(gives(&written), matches.to_string(), "{written}");
+            }
+        }
+        for (written, matches) in [
+            ("s || '%' like '%!%' escape '!'", "true"),
+            ("s like '%!%' escape '!'", "false"),
+            ("s || '%' like 'it''s%%' escape '%'", "true"),
+            ("s like 'IT''S'", "false"),
+            ("s ilike 'IT''S' collate \"C\"", "true"),
+        ] {
+            assert_eq!(gives(written), matches, "{written}");
+        }
+    }
+
+    /// A pattern may come from a row, so its length must not cost stack.
+    #[test]
+    fn a_pattern_may_be_long() {
+        let (text, pattern) = ("ab".repeat(20_000), "%a%b".repeat(20_000));
+        let written = format!("coalesce(nullif(s, s), '{text}') like '{pattern}'");
+        assert_eq!(gives(&written), "true");
+    }
+
+    #[test]
+    fn a_numeric_with_a_size_is_an_arrow_decimal() {
+        let row = (Op::Insert, 1, Int(5), Null, Null);
+        let sql = "select id, (n / 2.0)::numeric(6,2) as x, n / 2.0 as y, nullif(n, 5)::numeric(50,1) as z from t";
+        let applied = applied(&model(sql), &[row]);
+        let schema = applied.writes.batch.schema();
+        let types: Vec<_> = (2..5)
+            .map(|at| schema.field(at).data_type().clone())
+            .collect();
+        assert_eq!(
+            types,
+            [
+                DataType::Decimal128(6, 2),
+                DataType::Utf8,
+                DataType::Decimal256(50, 1)
+            ]
+        );
+        assert_eq!(
+            show(&applied.writes),
+            ["upsert 1 2.50 \"2.5000000000000000\" null"]
+        );
+    }
+
+    /// Simplifying can leave a column alone, or a constant, and each output still has
+    /// the Arrow type that its schema says.
+    #[test]
+    fn what_simplifying_leaves_has_the_type_of_its_output() {
+        let mut catalog = catalog();
+        catalog.tables[0] = source_table(
+            1,
+            "t",
+            vec![
+                column("id", ValueKind::Int64, "bigint", Uses::All),
+                column("p", ValueKind::Numeric, "numeric(10,2)", Uses::All),
+            ],
+        );
+        let columns = catalog.tables[0].columns.iter();
+        let shape = TableShape {
+            table: table_name("t"),
+            columns: columns.map(|column| column.spec.clone()).collect(),
+            key: vec![0],
+        };
+        let mut rows = ChangeBatchBuilder::new(&shape.columns, &shape.key);
+        let price = written::read("19.99", ValueKind::Numeric, shape.columns[1].size);
+        rows.push(Op::Insert, &[Int(1), price.unwrap()]);
+        let rows = rows.finish(&shape.table);
+        let sized = DataType::Decimal128(10, 2);
+        for (written, data_type, value) in [
+            ("p", &sized, "19.99"),
+            ("coalesce(p)", &sized, "19.99"),
+            ("coalesce(p, nullif(1, 1))", &sized, "19.99"),
+            ("case when true then p else 0 end", &sized, "19.99"),
+            ("coalesce(p, 0)", &DataType::Utf8, "19.99"),
+            ("p + 0", &DataType::Utf8, "19.99"),
+            ("(p / 3)::numeric(10,2)", &sized, "6.66"),
+            ("1.5::numeric(10,2)", &sized, "1.50"),
+            ("nullif(1, 1)::numeric(10,2)", &sized, "null"),
+            ("p::numeric(10,2) + 1", &DataType::Utf8, "20.99"),
+        ] {
+            let sql = format!("select id, {written} as x from t");
+            let model = Model::parse("m", Path::new("m.sql"), &sql).unwrap();
+            let (models, problems) = check_models(&[model], &catalog);
+            assert_eq!(problems, [], "{written}");
+            let writes = Evaluator::new(&models[0], &shape).apply(&rows).writes;
+            assert_eq!(
+                writes.batch.schema().field(2).data_type(),
+                data_type,
+                "{written}"
+            );
+            let text = written::write(&writes.value(1, 0));
+            assert_eq!(text.as_deref().unwrap_or("null"), value, "{written}");
         }
     }
 }

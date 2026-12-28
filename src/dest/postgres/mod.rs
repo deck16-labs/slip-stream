@@ -5,10 +5,13 @@ pub mod checks;
 pub mod connect;
 pub mod progress;
 pub mod sql;
+pub mod types;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, Statement};
 
@@ -19,20 +22,22 @@ use checks::{
 };
 use connect::open_client;
 
-use crate::change::{ChangeBatch, ColumnSpec};
+use crate::change::ChangeBatch;
 use crate::config::PostgresDestConfig;
 use crate::config::names::quote_ident;
 use crate::dest::Destination;
 use crate::fill::{FillRows, Opened};
-use crate::model::{Plan, RecordedTable, columns_to_json};
+use crate::model::{Expr, Plan, RecordedTable, columns_to_json};
 use crate::pg::{Endpoint, ServerInstance, no_answer, reason};
 use crate::position::Position;
 use crate::source::StreamIdentity;
+use crate::types::TypeTree;
 use progress::{Phase, ProgressRow, VERSION, WAITING, other_name};
 use sql::{
-    CONFIRMED, CopyColumn, MODELS, ModelCopy, OWN_TABLES, PROGRESS, TABLES, copy_columns,
+    CONFIRMED, CopyColumn, MODELS, ModelCopy, OWN_TABLES, PROGRESS, TABLES, TYPES, copy_columns,
     create_sql, delete_sql, hidden_name, rename_sql, upsert_sql,
 };
+use types::{TypeNames, extension_types, is_restorable};
 
 /// How long connecting and the startup checks may take together.
 const CONNECT_LIMIT: Duration = Duration::from_secs(30);
@@ -68,6 +73,8 @@ pub struct PostgresDest {
     /// The source's slot, for the start-over steps in messages. `open` learns
     /// it.
     slot: Option<String>,
+    /// The types slip-stream made in the schema, for the same. `open` learns them.
+    types: Vec<String>,
     write: Option<Write>,
 }
 
@@ -79,6 +86,8 @@ struct Write {
     copies: Vec<ModelCopy>,
     /// They go to the hidden names until the copies are current.
     statements: Vec<Statements>,
+    /// Whether some copy has a type that slip-stream made.
+    has_own_types: bool,
     phase: Phase,
     fill_end: Option<Position>,
     /// The last read of the fill, until a commit records it.
@@ -238,6 +247,7 @@ impl PostgresDest {
                 state: SchemaState::Missing,
                 found: Vec::new(),
                 slot: None,
+                types: Vec::new(),
                 write: None,
             });
         }
@@ -315,6 +325,7 @@ impl PostgresDest {
             },
             found: found.into_iter().map(|table| table.name).collect(),
             slot: None,
+            types: Vec::new(),
             write: None,
         })
     }
@@ -491,14 +502,11 @@ fn system_id_text(bigint: i64) -> String {
 }
 
 /// The copies of the plan's models, in its order.
-fn copies_of(plan: &Plan) -> Vec<ModelCopy> {
-    let copies = plan.models.iter().map(|model| {
-        let specs: Vec<ColumnSpec> = model.outputs.iter().map(|o| o.spec.clone()).collect();
-        ModelCopy {
-            name: model.name.clone(),
-            columns: copy_columns(&specs),
-            key: model.key.clone(),
-        }
+fn copies_of(plan: &Plan, types: &TypeNames) -> Vec<ModelCopy> {
+    let copies = plan.models.iter().map(|model| ModelCopy {
+        name: model.name.clone(),
+        columns: copy_columns(&model.outputs, types),
+        key: model.key.clone(),
     });
     copies.collect()
 }
@@ -525,11 +533,30 @@ impl PostgresDest {
         }
     }
 
+    /// `failed` for a write to a copy, whose types may be older than the source's. The
+    /// server's words for a value that it refuses quote the value, so its code has to
+    /// say enough.
+    fn refused(&self, during: &'static str, error: &tokio_postgres::Error) -> DestError {
+        let code = error.code().map_or("", SqlState::code);
+        // Data exceptions.
+        if !code.starts_with("22") {
+            return self.failed(during, error);
+        }
+        DestError::ValueRefused {
+            at: Box::new(self.endpoint.clone()),
+            during,
+            code: code.to_string(),
+            reason: reason(error),
+            may_be_outdated: self.write.as_ref().is_some_and(|write| write.has_own_types),
+        }
+    }
+
     /// How to start over with this schema, which holds the copies of `models`.
     fn steps(&self, models: Vec<String>) -> StartOver {
         StartOver {
             schema: self.schema.clone(),
             models,
+            types: self.types.clone(),
             slot: self.slot.clone(),
         }
     }
@@ -542,12 +569,136 @@ impl PostgresDest {
         self.found.iter().any(|found| found == table)
     }
 
-    /// D11 to D21 against the copies the schema holds, and where they stand.
+    /// D22: what the source's own types are called here. The extensions that some of
+    /// them belong to must be there.
+    async fn name_types(&self, plan: &Plan) -> Result<TypeNames, DestError> {
+        let outputs = || plan.models.iter().flat_map(|model| &model.outputs);
+        let trees: Vec<Arc<TypeTree>> = outputs()
+            .filter_map(|output| output.own_type.clone())
+            .filter(|tree| is_restorable(tree))
+            .collect();
+        let needed = extension_types(&trees);
+        let mut extensions = BTreeMap::new();
+        if !needed.is_empty() {
+            let rows = self
+                .client
+                .query(
+                    "select x.extname::text, t.typname::text, n.nspname::text \
+                     from pg_catalog.pg_extension x \
+                     join pg_catalog.pg_depend d on d.refobjid = x.oid and d.deptype = 'e' \
+                       and d.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass \
+                       and d.classid = 'pg_catalog.pg_type'::pg_catalog.regclass \
+                     join pg_catalog.pg_type t on t.oid = d.objid \
+                     join pg_catalog.pg_namespace n on n.oid = t.typnamespace",
+                    &[],
+                )
+                .await
+                .map_err(|error| self.failed("while checking it", &error))?;
+            for row in rows {
+                extensions.insert((row.get(0), row.get(1)), row.get(2));
+            }
+        }
+        for (extension, name) in needed {
+            if extensions.contains_key(&(extension.clone(), name.clone())) {
+                continue;
+            }
+            let needs = |tree: &Arc<TypeTree>| {
+                extension_types(std::slice::from_ref(tree))
+                    .contains(&(extension.clone(), name.clone()))
+            };
+            for model in &plan.models {
+                let mut outputs = model.outputs.iter();
+                if let Some(output) = outputs.find(|o| o.own_type.as_ref().is_some_and(needs)) {
+                    let column = match &output.expr {
+                        Expr::Column(column) => column,
+                        // An enum that is computed, from a column that is one.
+                        _ => &output.spec.name,
+                    };
+                    return Err(DestError::ExtensionMissing {
+                        at: Box::new(self.endpoint.clone()),
+                        model: model.name.clone(),
+                        column: column.clone(),
+                        casts_to_text: output.casts_to_text,
+                        name,
+                        extension,
+                    });
+                }
+            }
+        }
+        Ok(TypeNames::new(
+            &self.schema,
+            &trees,
+            &self.models,
+            extensions,
+        ))
+    }
+
+    /// D23: the types the schema holds are the ones the copies need, but for labels
+    /// that the source has got since. Returns what adds those.
+    fn compare_types(
+        &self,
+        types: &TypeNames,
+        recorded: &[(String, serde_json::Value)],
+        start_over: &StartOver,
+    ) -> Result<Vec<String>, DestError> {
+        let mut changes = Vec::new();
+        for own in &types.own {
+            let was = recorded.iter().find(|(name, _)| *name == own.name);
+            let found = match was {
+                Some((_, was)) => own.changes(&self.schema, was),
+                None => Err("the copies do not have it yet".to_string()),
+            };
+            changes.extend(found.map_err(|difference| DestError::TypeChanged {
+                source_type: own.source.clone(),
+                difference,
+                start_over: Box::new(start_over.clone()),
+            })?);
+        }
+        Ok(changes)
+    }
+
+    /// Adds labels to the copies' enums. Each is its own transaction, because a label
+    /// cannot be used in the one that adds it. One that ends before the types are
+    /// recorded is done again, to no effect.
+    async fn add_labels(&self, types: &TypeNames, changes: &[String]) -> Result<(), DestError> {
+        const DURING: &str = "while adding the source's new labels to an enum";
+        for change in changes {
+            self.client
+                .batch_execute(change)
+                .await
+                .map_err(|error| self.failed(DURING, &error))?;
+        }
+        for own in types.own.iter().filter(|_| !changes.is_empty()) {
+            self.client
+                .execute(
+                    &format!(
+                        "UPDATE {} SET definition = $1::text::jsonb WHERE type_name = $2",
+                        self.qualified(TYPES)
+                    ),
+                    &[&own.to_json().to_string(), &own.name],
+                )
+                .await
+                .map_err(|error| self.failed(DURING, &error))?;
+        }
+        if !changes.is_empty() {
+            let count = changes.len();
+            let labels = if count == 1 { "label" } else { "labels" };
+            eprintln!(
+                "info: added {count} new {labels} to the enums in schema {}",
+                self.schema
+            );
+        }
+        Ok(())
+    }
+
+    /// D11 to D23 against the copies the schema holds, and where they stand.
     /// Then records their position. A fault leaves everything as it was.
     async fn recover(
         &self,
         identity: &StreamIdentity,
         plan: &Plan,
+        types: &TypeNames,
+        recorded_types: &[(String, serde_json::Value)],
         copies: &[ModelCopy],
     ) -> Result<(ProgressRow, Opened), DestError> {
         self.check_format().await?;
@@ -601,6 +752,8 @@ impl PostgresDest {
                 changed,
                 start_over: start_over_box(),
             })?;
+        needs(TYPES)?;
+        let new_labels = self.compare_types(types, recorded_types, start_over)?;
         for model in copies {
             self.check_copy(model, row.phase, start_over).await?;
         }
@@ -609,6 +762,7 @@ impl PostgresDest {
         let position = row.resume();
         self.check_slot(identity, &row, position, start_over)
             .await?;
+        self.add_labels(types, &new_labels).await?;
         let slot = (identity.confirmed != position).then_some(identity.confirmed);
         self.record_and_prune(position, slot).await?;
         for ModelCopy { name, .. } in copies {
@@ -666,6 +820,11 @@ impl PostgresDest {
     async fn read_copy(&self, table: &str) -> Result<(Vec<CopyColumn>, Vec<String>), DestError> {
         const DURING: &str = "while checking it";
         let name = self.qualified(table);
+        // Under this path Postgres writes the schema of every type but its own.
+        self.client
+            .batch_execute("set search_path = pg_catalog")
+            .await
+            .map_err(|error| self.failed(DURING, &error))?;
         let columns = self
             .client
             .query(
@@ -681,8 +840,13 @@ impl PostgresDest {
             .map(|row| CopyColumn {
                 name: row.get(0),
                 sql_type: row.get(1),
+                equals: "=".to_string(),
             })
             .collect();
+        self.client
+            .batch_execute("reset search_path")
+            .await
+            .map_err(|error| self.failed(DURING, &error))?;
         let key = self
             .client
             .query(
@@ -790,14 +954,18 @@ impl PostgresDest {
         &self,
         identity: &StreamIdentity,
         plan: &Plan,
+        types: &TypeNames,
         copies: &[ModelCopy],
     ) -> Result<(), DestError> {
         const DURING: &str = "while creating the copy";
         let create_schema = self.state == SchemaState::Missing;
-        let script = format!("BEGIN; {}", create_sql(&self.schema, copies, create_schema));
+        let script = format!(
+            "BEGIN; {}",
+            create_sql(&self.schema, &types.own, copies, create_schema)
+        );
         let result = async {
             self.client.batch_execute(&script).await?;
-            self.record_new(identity, plan).await?;
+            self.record_new(identity, plan, types).await?;
             self.client.batch_execute("COMMIT").await
         }
         .await;
@@ -814,6 +982,7 @@ impl PostgresDest {
         &self,
         identity: &StreamIdentity,
         plan: &Plan,
+        types: &TypeNames,
     ) -> Result<(), tokio_postgres::Error> {
         let source: serde_json::Map<String, serde_json::Value> = identity
             .names
@@ -836,6 +1005,18 @@ impl PostgresDest {
                 ],
             )
             .await?;
+        for own in &types.own {
+            self.client
+                .execute(
+                    &format!(
+                        "INSERT INTO {} (type_name, source_type, definition) \
+                         VALUES ($1, $2, $3::text::jsonb)",
+                        self.qualified(TYPES)
+                    ),
+                    &[&own.name, &own.source, &own.to_json().to_string()],
+                )
+                .await?;
+        }
         for table in plan.recorded_tables() {
             self.client
                 .execute(
@@ -976,13 +1157,13 @@ impl PostgresDest {
             self.client
                 .execute(&delete, &text_params(&reduced.deletes))
                 .await
-                .map_err(|error| self.failed(during, &error))?;
+                .map_err(|error| self.refused(during, &error))?;
         }
         if reduced.upserts.first().is_some_and(|c| !c.is_empty()) {
             self.client
                 .execute(&upsert, &text_params(&reduced.upserts))
                 .await
-                .map_err(|error| self.failed(during, &error))?;
+                .map_err(|error| self.refused(during, &error))?;
         }
         Ok(())
     }
@@ -1063,7 +1244,8 @@ impl Destination for PostgresDest {
             .iter()
             .find(|(name, _)| *name == "slot")
             .map(|(_, value)| value.clone());
-        let copies = copies_of(plan);
+        let types = self.name_types(plan).await?;
+        let copies = copies_of(plan, &types);
         debug_assert!(
             copies.len() == self.models.len()
                 && copies.iter().all(|copy| self.models.contains(&copy.name)),
@@ -1071,10 +1253,20 @@ impl Destination for PostgresDest {
         );
 
         let (row, opened) = if self.state == SchemaState::Ours {
-            let (row, opened) = self.recover(identity, plan, &copies).await?;
+            // For the steps to start over, which drop what was made, whatever the
+            // models need now.
+            let recorded = match self.has(TYPES) {
+                true => self.read_types().await?,
+                false => Vec::new(),
+            };
+            self.types = recorded.iter().map(|(name, _)| name.clone()).collect();
+            let (row, opened) = self
+                .recover(identity, plan, &types, &recorded, &copies)
+                .await?;
             (Some(row), opened)
         } else {
-            self.create(identity, plan, &copies).await?;
+            self.create(identity, plan, &types, &copies).await?;
+            self.types = types.own.iter().map(|own| own.name.clone()).collect();
             for ModelCopy { name, .. } in &copies {
                 eprintln!(
                     "info: created the copy {s}.{name}; it fills as {s}.{} and takes its name once it is current",
@@ -1101,6 +1293,7 @@ impl Destination for PostgresDest {
             plan: plan.clone(),
             statements: self.prepare(&copies, phase).await?,
             copies,
+            has_own_types: !types.own.is_empty(),
             phase,
             fill_end: row.and_then(|row| row.fill_end),
             pending_fill: None,

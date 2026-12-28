@@ -2,8 +2,10 @@
 //! tables. Pure functions: nothing here talks to a server.
 
 use super::checks::fnv1a;
+use super::types::{OwnType, TypeNames, is_restorable};
 use crate::change::{ColumnSpec, SourceType, ValueKind};
 use crate::config::names::quote_ident;
+use crate::model::Output;
 
 /// Whose copies the schema holds, and where they stand: one row.
 pub const PROGRESS: &str = "_slip_stream_progress";
@@ -11,11 +13,13 @@ pub const PROGRESS: &str = "_slip_stream_progress";
 pub const TABLES: &str = "_slip_stream_tables";
 /// The models, each with its phase, for readers and tools too.
 pub const MODELS: &str = "_slip_stream_models";
+/// The types slip-stream made, each with its definition.
+pub const TYPES: &str = "_slip_stream_types";
 /// The positions confirmed to the source.
 pub const CONFIRMED: &str = "_slip_stream_confirmed";
 
 /// Every table slip-stream keeps beside the copies.
-pub const OWN_TABLES: [&str; 4] = [PROGRESS, TABLES, MODELS, CONFIRMED];
+pub const OWN_TABLES: [&str; 5] = [PROGRESS, TABLES, MODELS, TYPES, CONFIRMED];
 
 /// `name` cut to at most `max_bytes`, at a character boundary.
 pub fn clip(name: &str, max_bytes: usize) -> &str {
@@ -56,6 +60,8 @@ pub struct ModelCopy {
 pub struct CopyColumn {
     pub name: String,
     pub sql_type: String,
+    /// The operator that compares two of its values.
+    pub equals: String,
 }
 
 /// Built-in types whose values cannot be loaded back from their text form.
@@ -81,7 +87,7 @@ const UNLOADABLE: &[&str] = &[
     "regtype",
 ];
 
-fn is_unloadable(name: &str) -> bool {
+pub(super) fn is_unloadable(name: &str) -> bool {
     let mut base = name;
     while let Some(stripped) = base.strip_suffix("[]") {
         base = stripped;
@@ -97,9 +103,9 @@ pub fn postgres_hint(column: &ColumnSpec) -> Option<&SourceType> {
         .filter(|hint| hint.system == "postgres")
 }
 
-/// The copy's type for a column: the source's declared type when it is a
-/// loadable built-in Postgres type, `text` for other Postgres types, and the
-/// column's kind otherwise.
+/// The copy's type for a column whose type is not one of `types`: the source's
+/// declared type when it is a loadable built-in Postgres type, `text` for other
+/// Postgres types, and the column's kind otherwise.
 pub fn copy_type(column: &ColumnSpec) -> String {
     if let Some(hint) = postgres_hint(column) {
         return if hint.builtin && !is_unloadable(&hint.name) {
@@ -113,17 +119,37 @@ pub fn copy_type(column: &ColumnSpec) -> String {
         ValueKind::Int32 => "integer",
         ValueKind::Int64 => "bigint",
         ValueKind::Boolean => "boolean",
-        ValueKind::Text => "text",
+        ValueKind::Char => "character",
+        // Another kind of source may have enums too, and none that Postgres knows.
+        ValueKind::Text | ValueKind::Enum | ValueKind::Other => "text",
+        ValueKind::Uuid => "uuid",
+        ValueKind::Numeric => "numeric",
+        ValueKind::Float32 => "real",
+        ValueKind::Float64 => "double precision",
+        ValueKind::Date => "date",
+        ValueKind::Time => "time without time zone",
+        ValueKind::Timestamp => "timestamp without time zone",
+        ValueKind::TimestampTz => "timestamp with time zone",
+        ValueKind::Bytes => "bytea",
+        ValueKind::Json => "jsonb",
     }
     .to_string()
 }
 
-pub fn copy_columns(columns: &[ColumnSpec]) -> Vec<CopyColumn> {
-    columns
+/// The columns of a model's copy.
+pub fn copy_columns(outputs: &[Output], types: &TypeNames) -> Vec<CopyColumn> {
+    outputs
         .iter()
-        .map(|c| CopyColumn {
-            name: c.name.clone(),
-            sql_type: copy_type(c),
+        .map(|output| {
+            let own = output.own_type.as_ref().filter(|tree| is_restorable(tree));
+            CopyColumn {
+                name: output.spec.name.clone(),
+                sql_type: match own {
+                    Some(tree) => types.sql(tree),
+                    None => copy_type(&output.spec),
+                },
+                equals: own.map_or("=".to_string(), |tree| types.equals(tree)),
+            }
         })
         .collect()
 }
@@ -136,14 +162,20 @@ fn names(columns: &[CopyColumn], indices: impl Iterator<Item = usize>) -> Vec<St
     indices.map(|i| quote_ident(&columns[i].name)).collect()
 }
 
-/// One `;`-separated script: the schema (optionally), each copy under its
-/// hidden name, and slip-stream's own tables.
-pub fn create_sql(schema: &str, copies: &[ModelCopy], create_schema: bool) -> String {
+/// One `;`-separated script: the schema (optionally), the types the copies need,
+/// each copy under its hidden name, and slip-stream's own tables.
+pub fn create_sql(
+    schema: &str,
+    types: &[OwnType],
+    copies: &[ModelCopy],
+    create_schema: bool,
+) -> String {
     let s = quote_ident(schema);
     let mut statements = Vec::new();
     if create_schema {
         statements.push(format!("CREATE SCHEMA {s}"));
     }
+    statements.extend(types.iter().map(|own| own.create_sql(schema)));
     let models: Vec<String> = copies.iter().map(|copy| copy.name.clone()).collect();
     for copy in copies {
         let defs: Vec<String> = copy
@@ -172,6 +204,10 @@ pub fn create_sql(schema: &str, copies: &[ModelCopy], create_schema: bool) -> St
     statements.push(format!(
         "CREATE TABLE {s}.{MODELS} (model text PRIMARY KEY, source_table text NOT NULL, \
          sql text NOT NULL, phase text NOT NULL, rows_read bigint NOT NULL)"
+    ));
+    statements.push(format!(
+        "CREATE TABLE {s}.{TYPES} (type_name text PRIMARY KEY, source_type text NOT NULL, \
+         definition jsonb NOT NULL)"
     ));
     statements.push(format!(
         "CREATE TABLE {s}.{CONFIRMED} (position pg_lsn PRIMARY KEY, recorded_at timestamptz NOT NULL)"
@@ -237,8 +273,9 @@ pub fn delete_sql(schema: &str, copy: &str, columns: &[CopyColumn], key: &[usize
         .enumerate()
         .map(|(n, &i)| {
             format!(
-                "t.{} = u.v{}::{}",
+                "t.{} {} u.v{}::{}",
                 quote_ident(&columns[i].name),
+                columns[i].equals,
                 n + 1,
                 columns[i].sql_type
             )
@@ -268,6 +305,7 @@ mod tests {
         .map(|(name, sql_type)| CopyColumn {
             name: name.into(),
             sql_type: sql_type.into(),
+            equals: "=".into(),
         })
         .collect()
     }
@@ -287,23 +325,24 @@ mod tests {
             copy("orders", cols()[..1].to_vec(), &[0]),
         ];
         assert_eq!(
-            create_sql("search", &copies, true),
+            create_sql("search", &[], &copies, true),
             "CREATE SCHEMA search; \
              CREATE TABLE search.\"_slip_stream_fill_Order Lines_7bf0ae0c\" (id bigint, \"Note\" text, total numeric(10,2), CONSTRAINT \"Order Lines_pkey\" PRIMARY KEY (\"Note\", id)); \
              CREATE TABLE search._slip_stream_fill_orders_325e96ec (id bigint, CONSTRAINT orders_pkey PRIMARY KEY (id)); \
              CREATE TABLE search._slip_stream_progress (version integer NOT NULL, source jsonb NOT NULL, source_timeline bigint NOT NULL, slot_start pg_lsn NOT NULL, position pg_lsn, last_commit_at timestamptz, phase text NOT NULL, fill_end pg_lsn); \
              CREATE TABLE search._slip_stream_tables (source_table text PRIMARY KEY, table_id bigint NOT NULL, key jsonb NOT NULL, columns jsonb NOT NULL, rows_read bigint NOT NULL, fill_after jsonb, filled boolean NOT NULL); \
              CREATE TABLE search._slip_stream_models (model text PRIMARY KEY, source_table text NOT NULL, sql text NOT NULL, phase text NOT NULL, rows_read bigint NOT NULL); \
+             CREATE TABLE search._slip_stream_types (type_name text PRIMARY KEY, source_type text NOT NULL, definition jsonb NOT NULL); \
              CREATE TABLE search._slip_stream_confirmed (position pg_lsn PRIMARY KEY, recorded_at timestamptz NOT NULL)"
         );
-        assert!(!create_sql("search", &copies, false).contains("CREATE SCHEMA"));
+        assert!(!create_sql("search", &[], &copies, false).contains("CREATE SCHEMA"));
 
         // a key's name depends on the other models
         let copies = [
             copy("orders", cols(), &[0]),
             copy("orders_pkey", cols(), &[0]),
         ];
-        let sql = create_sql("search", &copies, false);
+        let sql = create_sql("search", &[], &copies, false);
         assert!(
             sql.contains("CONSTRAINT _slip_stream_pkey_orders_325e96ec PRIMARY KEY (id)"),
             "{sql}"
@@ -406,6 +445,7 @@ mod tests {
             .map(|(name, sql_type)| CopyColumn {
                 name: name.into(),
                 sql_type: sql_type.into(),
+                equals: "=".into(),
             })
             .collect();
         assert_eq!(
@@ -423,6 +463,7 @@ mod tests {
         ColumnSpec {
             name: "c".into(),
             kind,
+            size: None,
             source_type: hint.map(|(system, name, builtin)| SourceType {
                 system: system.into(),
                 name: name.into(),

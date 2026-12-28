@@ -2,17 +2,20 @@
 
 use std::fmt;
 use std::future::Future;
+use std::pin::Pin;
+use std::time::{Duration, Instant};
 
-use crate::config::{DestinationKind, Pipeline, SourceKind};
+use crate::config::{DestinationKind, Pipeline, PostgresDestConfig, SourceKind};
 use crate::dest::Destination;
 use crate::dest::jsonl::JsonlFile;
 use crate::dest::postgres::PostgresDest;
-use crate::dest::postgres::checks::compare_servers;
+use crate::dest::postgres::checks::{DestError, compare_servers};
 use crate::engine::{self, EngineError, FillStart, ModelError, Timings};
 use crate::fill::Opened;
 use crate::position::Position;
 use crate::source::Source;
 use crate::source::postgres::PostgresSource;
+use crate::source::postgres::checks::CheckError;
 
 #[derive(Debug)]
 pub enum RunError {
@@ -40,6 +43,10 @@ impl fmt::Display for RunError {
 
 impl std::error::Error for RunError {}
 
+/// How long a new connection may wait for the last one's sessions to end, which hold
+/// the destination's schema and the source's slot.
+const HANDOVER: Duration = Duration::from_secs(30);
+
 /// Runs `pipeline` until `stop` resolves. A jsonl destination: locks the
 /// change file, connects to the source and checks it, then streams. A
 /// postgres destination: connects to it and checks it first, then the source,
@@ -61,30 +68,96 @@ pub async fn run_pipeline(
             run_with(source, dest, timings, stop).await
         }
         DestinationKind::Postgres(config) => {
-            let models: Vec<String> = pipeline.models.iter().map(|m| m.name.clone()).collect();
-            let dest = tokio::select! {
-                biased;
-                () = &mut stop => return stopped_before_streaming(),
-                connected = PostgresDest::connect(config, &models) => {
-                    connected.map_err(|error| RunError::Destination(Box::new(error)))?
+            let mut last: Option<String> = None;
+            loop {
+                let since = last.as_ref().map(|_| Instant::now());
+                let result = loop {
+                    let run = run_to_postgres(pipeline, config, timings, stop.as_mut()).await;
+                    match (&run, since) {
+                        (Err(error), Some(since))
+                            if is_handover(error) && since.elapsed() < HANDOVER =>
+                        {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                        _ => break run,
+                    }
+                };
+                // Most likely a new label of an enum on the source: opening the
+                // destination again adds it. The same refusal twice in a row is
+                // something else.
+                match outdated_type(&result) {
+                    Some(reason) if last.as_ref() != Some(&reason) => {
+                        eprintln!(
+                            "info: the destination does not know a value's type as the source has it now; connecting again to compare the types"
+                        );
+                        last = Some(reason);
+                    }
+                    _ => return result,
                 }
-            };
-            eprintln!(
-                "info: connected to the destination {} (Postgres {})",
-                dest.endpoint(),
-                dest.server_version()
-            );
-            eprintln!(
-                "info: destination checks passed for schema {}",
-                dest.schema()
-            );
-            let Some(source) = connect_source(pipeline, timings, &mut stop).await? else {
-                return Ok(());
-            };
-            compare_servers(source.instance(), dest.instance(), dest.endpoint())
-                .map_err(|error| RunError::Destination(Box::new(error)))?;
-            run_with(source, dest, timings, stop).await
+            }
         }
+    }
+}
+
+/// One run to a Postgres destination, from connecting on.
+async fn run_to_postgres(
+    pipeline: &Pipeline,
+    config: &PostgresDestConfig,
+    timings: Timings,
+    mut stop: Pin<&mut impl Future<Output = ()>>,
+) -> Result<(), RunError> {
+    let models: Vec<String> = pipeline.models.iter().map(|m| m.name.clone()).collect();
+    let dest = tokio::select! {
+        biased;
+        () = &mut stop => return stopped_before_streaming(),
+        connected = PostgresDest::connect(config, &models) => {
+            connected.map_err(|error| RunError::Destination(Box::new(error)))?
+        }
+    };
+    eprintln!(
+        "info: connected to the destination {} (Postgres {})",
+        dest.endpoint(),
+        dest.server_version()
+    );
+    eprintln!(
+        "info: destination checks passed for schema {}",
+        dest.schema()
+    );
+    let Some(source) = connect_source(pipeline, timings, &mut stop).await? else {
+        return Ok(());
+    };
+    compare_servers(source.instance(), dest.instance(), dest.endpoint())
+        .map_err(|error| RunError::Destination(Box::new(error)))?;
+    run_with(source, dest, timings, stop).await
+}
+
+/// Why the destination refused a value, if a type that changed may be the reason.
+fn outdated_type(result: &Result<(), RunError>) -> Option<String> {
+    let Err(RunError::Destination(error)) = result else {
+        return None;
+    };
+    match error.downcast_ref::<DestError>()? {
+        DestError::ValueRefused {
+            reason,
+            may_be_outdated: true,
+            ..
+        } => Some(reason.clone()),
+        _ => None,
+    }
+}
+
+/// Whether a session of the run before is still in the way.
+fn is_handover(error: &RunError) -> bool {
+    match error {
+        RunError::Destination(error) => matches!(
+            error.downcast_ref::<DestError>(),
+            Some(DestError::Locked { .. })
+        ),
+        RunError::Source(error) => matches!(
+            error.downcast_ref::<CheckError>(),
+            Some(CheckError::SlotInUse { .. })
+        ),
+        RunError::Model { .. } => false,
     }
 }
 
@@ -269,6 +342,7 @@ mod tests {
                 columns: vec![ColumnSpec {
                     name: "id".to_string(),
                     kind: ValueKind::Int64,
+                    size: None,
                     source_type: None,
                 }],
                 key: vec![0],

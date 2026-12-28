@@ -16,6 +16,8 @@ pub struct StartOver {
     pub schema: String,
     /// The models whose copies the schema holds.
     pub models: Vec<String>,
+    /// The types slip-stream made there.
+    pub types: Vec<String>,
     pub slot: Option<String>,
 }
 
@@ -33,9 +35,18 @@ impl fmt::Display for StartOver {
             .collect();
         write!(
             f,
-            "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS {};\n  and ",
+            "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS {};",
             tables.join(", ")
         )?;
+        if !self.types.is_empty() {
+            let types: Vec<String> = self
+                .types
+                .iter()
+                .map(|name| format!("{s}.{}", quote_ident(name)))
+                .collect();
+            write!(f, "\n    DROP TYPE IF EXISTS {};", types.join(", "))?;
+        }
+        write!(f, "\n  and ")?;
         match &self.slot {
             Some(slot) => write!(
                 f,
@@ -153,6 +164,37 @@ pub enum DestError {
     TableChanged {
         changed: TableChanged,
         start_over: Box<StartOver>,
+    },
+    /// D22
+    ExtensionMissing {
+        at: Box<Endpoint>,
+        /// A model, and the column it selects that needs it.
+        model: String,
+        column: String,
+        /// Whether the model can select the column's text instead.
+        casts_to_text: bool,
+        /// The type, and the extension it belongs to.
+        name: String,
+        extension: String,
+    },
+    /// D23
+    TypeChanged {
+        source_type: String,
+        difference: String,
+        start_over: Box<StartOver>,
+    },
+    /// The destination refused a value of the source.
+    ValueRefused {
+        at: Box<Endpoint>,
+        during: &'static str,
+        /// The SQLSTATE.
+        code: String,
+        /// The server's own words. They quote the value, so no message has them.
+        reason: String,
+        /// Whether a copy has types of the source's own, which may have changed there.
+        /// Connecting again adds the labels that an enum has got, and finds any other
+        /// change.
+        may_be_outdated: bool,
     },
     Failed {
         at: Box<Endpoint>,
@@ -322,6 +364,9 @@ impl fmt::Display for DestError {
                 start_over,
             } => {
                 let lacks = match version {
+                    3 => {
+                        "kept enums, domains, and other types of the source's own as text, so its columns do not have the types they should"
+                    }
                     1 => {
                         "did not copy the rows the table already held, so the copy is missing every row that has not changed since its slot was made"
                     }
@@ -349,6 +394,39 @@ impl fmt::Display for DestError {
             } => write!(
                 f,
                 "{changed}. The copies may hold rows that no longer match.{start_over}"
+            ),
+            DestError::ExtensionMissing {
+                at,
+                model,
+                column,
+                casts_to_text,
+                name,
+                extension,
+            } => {
+                let instead = match casts_to_text {
+                    true => format!("have the model select {}::text", quote_ident(column)),
+                    false => "leave the column out of the model".to_string(),
+                };
+                write!(
+                    f,
+                    "column {column}, which model {model} selects, needs the type {name} from the extension {extension}, which the destination {at} does not have. Install it there:\n  CREATE EXTENSION {};\n  or {instead}",
+                    quote_ident(extension)
+                )
+            }
+            DestError::TypeChanged {
+                source_type,
+                difference,
+                start_over,
+            } => write!(
+                f,
+                "the type {source_type} changed on the source since the copies in schema {} were made: {difference}. The copies may hold values that no longer match.{start_over}",
+                start_over.schema
+            ),
+            DestError::ValueRefused {
+                at, during, code, ..
+            } => write!(
+                f,
+                "the destination {at} failed {during}: it refuses a value of the source as one of its column's type (SQLSTATE {code})"
             ),
             DestError::Failed { at, during, reason } => {
                 write!(f, "the destination {at} failed {during}: {reason}")
@@ -516,11 +594,12 @@ mod tests {
         StartOver {
             schema: "search".into(),
             models: vec!["Order Lines".into(), "orders".into()],
+            types: Vec::new(),
             slot: Some("slot_a".into()),
         }
     }
 
-    const DROP: &str = "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS search.\"Order Lines\", search.\"_slip_stream_fill_Order Lines_7bf0ae0c\", search.orders, search._slip_stream_fill_orders_325e96ec, search._slip_stream_progress, search._slip_stream_tables, search._slip_stream_models, search._slip_stream_confirmed;\n  and on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');";
+    const DROP: &str = "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS search.\"Order Lines\", search.\"_slip_stream_fill_Order Lines_7bf0ae0c\", search.orders, search._slip_stream_fill_orders_325e96ec, search._slip_stream_progress, search._slip_stream_tables, search._slip_stream_models, search._slip_stream_types, search._slip_stream_confirmed;\n  and on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');";
 
     #[test]
     fn every_destination_problem_says_what_to_fix() {
@@ -797,12 +876,13 @@ mod tests {
         // StartOver without a slot
         let no_slot = StartOver {
             schema: "search".into(),
+            types: Vec::new(),
             models: vec!["orders".into()],
             slot: None,
         };
         assert_eq!(
             no_slot.to_string(),
-            "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS search.orders, search._slip_stream_fill_orders_325e96ec, search._slip_stream_progress, search._slip_stream_tables, search._slip_stream_models, search._slip_stream_confirmed;\n  and drop and recreate the source's replication slot."
+            "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS search.orders, search._slip_stream_fill_orders_325e96ec, search._slip_stream_progress, search._slip_stream_tables, search._slip_stream_models, search._slip_stream_types, search._slip_stream_confirmed;\n  and drop and recreate the source's replication slot."
         );
     }
 
@@ -900,6 +980,7 @@ mod tests {
         CopyColumn {
             name: name.into(),
             sql_type: ty.into(),
+            equals: "=".into(),
         }
     }
 

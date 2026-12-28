@@ -297,11 +297,13 @@ mod tests {
             ColumnSpec {
                 name: "id".to_string(),
                 kind: ValueKind::Int64,
+                size: None,
                 source_type: None,
             },
             ColumnSpec {
                 name: "note".to_string(),
                 kind: ValueKind::Text,
+                size: None,
                 source_type: None,
             },
         ];
@@ -333,6 +335,7 @@ mod tests {
             columns: vec![ColumnSpec {
                 name: "id".to_string(),
                 kind: ValueKind::Int64,
+                size: None,
                 source_type: None,
             }],
             key: vec![0],

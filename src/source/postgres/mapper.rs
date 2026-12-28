@@ -10,10 +10,11 @@ use pgwire_replication::ReplicationEvent;
 use super::checks::{CatalogColumn, KeyNow, TableInfo, TableNow};
 use super::error::{NewKey, StreamError};
 use super::pgoutput::{self, Datum, Message, OldTuple, Relation};
-use crate::change::{BATCH_ROWS, ChangeBatchBuilder, Op, ValueKind, ValueRef};
+use crate::change::{BATCH_ROWS, ChangeBatchBuilder, ColumnSpec, Op, ValueKind, ValueRef};
 use crate::config::TableName;
 use crate::position::Position;
 use crate::source::{SourceEvent, TableShape};
+use crate::written::{self, Unreadable};
 
 /// Microseconds from 1970-01-01 to 2000-01-01, where Postgres counts from.
 const PG_EPOCH_MICROS: i64 = 946_684_800_000_000;
@@ -261,7 +262,7 @@ impl ChangeMapper {
                     return Ok(());
                 };
                 let new = table.pick(&new, at)?;
-                let row = table.row(&new, false, at)?;
+                let row = table.row(&new, false, at, &self.slot)?;
                 begin(&mut self.txn, at, out)?;
                 table.push(Op::Insert, &row, out);
                 Ok(())
@@ -288,10 +289,10 @@ impl ChangeMapper {
                 // the old row, when the update moved it to another key
                 let moved = old.filter(|old| table.shape.key.iter().any(|&k| old[k] != new[k]));
                 let deleted = match &moved {
-                    Some(old) => Some(table.row(old, true, at)?),
+                    Some(old) => Some(table.row(old, true, at, &self.slot)?),
                     None => None,
                 };
-                let row = table.row(&new, false, at)?;
+                let row = table.row(&new, false, at, &self.slot)?;
                 begin(&mut self.txn, at, out)?;
                 match deleted {
                     Some(deleted) => {
@@ -310,7 +311,7 @@ impl ChangeMapper {
                     return Ok(());
                 };
                 let old = table.pick(&old, at)?;
-                let row = table.row(&old, true, at)?;
+                let row = table.row(&old, true, at, &self.slot)?;
                 begin(&mut self.txn, at, out)?;
                 table.push(Op::Delete, &row, out);
                 Ok(())
@@ -451,6 +452,7 @@ impl Tracked {
         datums: &[&'a Datum],
         key_only: bool,
         at: Position,
+        slot: &str,
     ) -> Result<Vec<ValueRef<'a>>, StreamError> {
         let table = &self.shape.table;
         self.shape
@@ -462,13 +464,20 @@ impl Tracked {
                 if key_only && !self.shape.key.contains(&index) {
                     return Ok(ValueRef::Null);
                 }
-                value(datum, column.kind).map_err(|bad| match bad {
+                value(datum, column).map_err(|bad| match bad {
                     Bad::Missing => StreamError::MissingValue {
                         table: table.clone(),
                         column: column.name.clone(),
                         position: at,
                     },
-                    Bad::Invalid(what) => decode(
+                    Bad::Text(Unreadable::NoPlace(what)) => StreamError::NoPlace {
+                        table: Box::new(table.clone()),
+                        column: column.name.clone(),
+                        what,
+                        position: Some(at),
+                        slot: slot.to_string(),
+                    },
+                    Bad::Text(Unreadable::Not(what)) => decode(
                         at,
                         format!(
                             "the value of column {} of {table} is not {what}",
@@ -529,48 +538,43 @@ fn decode(position: Position, detail: impl Into<String>) -> StreamError {
 enum Bad {
     /// Postgres left the value out.
     Missing,
-    /// The text is not of its kind; this says what it should be.
-    Invalid(&'static str),
+    /// Its text is not one that a batch holds.
+    Text(Unreadable),
 }
 
 /// A datum in its column's kind.
-fn value(datum: &Datum, kind: ValueKind) -> Result<ValueRef<'_>, Bad> {
+fn value<'a>(datum: &'a Datum, column: &ColumnSpec) -> Result<ValueRef<'a>, Bad> {
     let bytes = match datum {
         Datum::Null => return Ok(ValueRef::Null),
         Datum::Unchanged => return Err(Bad::Missing),
         Datum::Text(bytes) => bytes,
     };
-    let text = std::str::from_utf8(bytes).map_err(|_| Bad::Invalid("UTF-8 text"))?;
-    typed(text, kind).map_err(Bad::Invalid)
+    let text = std::str::from_utf8(bytes).map_err(|_| Unreadable::Not("UTF-8 text"));
+    text.and_then(|text| written::read(text, column.kind, column.size))
+        .map_err(Bad::Text)
 }
 
-/// A value's text form in its column's kind. Integers come as decimal text
-/// and booleans as `t` or `f`. The error says what the text should have
-/// been, and never holds the text.
-pub(super) fn typed(text: &str, kind: ValueKind) -> Result<ValueRef<'_>, &'static str> {
-    let int = |parsed: Option<i64>, what| parsed.map(ValueRef::Int).ok_or(what);
-    match kind {
-        ValueKind::Int16 => int(text.parse::<i16>().ok().map(i64::from), "a 16-bit integer"),
-        ValueKind::Int32 => int(text.parse::<i32>().ok().map(i64::from), "a 32-bit integer"),
-        ValueKind::Int64 => int(text.parse::<i64>().ok(), "a 64-bit integer"),
-        ValueKind::Boolean => match text {
-            "t" => Ok(ValueRef::Bool(true)),
-            "f" => Ok(ValueRef::Bool(false)),
-            _ => Err("a boolean (t or f)"),
-        },
-        ValueKind::Text => Ok(ValueRef::Text(text)),
-    }
-}
-
-/// The kind of a column's values, by its type oid: `int2`, `int4`, `int8`,
-/// and `bool` have their own, and every other type travels as text.
-pub(super) fn kind(type_oid: u32) -> ValueKind {
+/// The kind of a column's values, by the oid of the type under its domains.
+pub(super) fn kind(type_oid: u32, is_enum: bool) -> ValueKind {
     match type_oid {
+        _ if is_enum => ValueKind::Enum,
         16 => ValueKind::Boolean,
+        17 => ValueKind::Bytes,
         20 => ValueKind::Int64,
         21 => ValueKind::Int16,
         23 => ValueKind::Int32,
-        _ => ValueKind::Text,
+        25 | 1043 => ValueKind::Text,
+        114 | 3802 => ValueKind::Json,
+        700 => ValueKind::Float32,
+        701 => ValueKind::Float64,
+        1042 => ValueKind::Char,
+        1082 => ValueKind::Date,
+        1083 => ValueKind::Time,
+        1114 => ValueKind::Timestamp,
+        1184 => ValueKind::TimestampTz,
+        1700 => ValueKind::Numeric,
+        2950 => ValueKind::Uuid,
+        _ => ValueKind::Other,
     }
 }
 
@@ -639,7 +643,11 @@ mod tests {
                     builtin: true,
                     large: false,
                     base_type_oid: *type_oid,
+                    base_type_mod: -1,
                     composite: false,
+                    is_enum: false,
+                    casts_to_text: true,
+                    own_type: None,
                     collation: None,
                     generated: Generated::No,
                     operators: Default::default(),
@@ -786,10 +794,8 @@ mod tests {
                             };
                             let values: Vec<String> = (0..batch.columns().len())
                                 .map(|column| match batch.value(column, row) {
-                                    ValueRef::Null => "null".to_string(),
-                                    ValueRef::Int(v) => v.to_string(),
-                                    ValueRef::Bool(v) => v.to_string(),
                                     ValueRef::Text(v) => format!("{v:?}"),
+                                    v => written::write(&v).map_or("null".into(), Into::into),
                                 })
                                 .collect();
                             format!("{op} {}", values.join(" "))

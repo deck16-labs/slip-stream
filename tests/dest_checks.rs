@@ -387,7 +387,7 @@ fn error_of(stderr: &str) -> String {
 /// The start-over text for copy `name` in schema `name` with slot `slot`.
 fn start_over(name: &str, slot: &str) -> String {
     format!(
-        "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS {name}.{name}, {}, {name}._slip_stream_progress, {name}._slip_stream_tables, {name}._slip_stream_models, {name}._slip_stream_confirmed;\n  and on the source:\n    SELECT pg_drop_replication_slot('{slot}');\n    SELECT pg_create_logical_replication_slot('{slot}', 'pgoutput');\n",
+        "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS {name}.{name}, {}, {name}._slip_stream_progress, {name}._slip_stream_tables, {name}._slip_stream_models, {name}._slip_stream_types, {name}._slip_stream_confirmed;\n  and on the source:\n    SELECT pg_drop_replication_slot('{slot}');\n    SELECT pg_create_logical_replication_slot('{slot}', 'pgoutput');\n",
         hidden(name, name)
     )
 }

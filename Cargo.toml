@@ -12,11 +12,14 @@ strsim = "0.11"
 toml = "1.2"
 url = "2.5"
 arrow-array = "60"
-arrow-schema = "60"
+arrow-buffer = "60"
+arrow-schema = { version = "60", features = ["canonical_extension_types"] }
 arrow-select = "60"
 datafusion-common = { version = "56", default-features = false }
 datafusion-expr = { version = "56", default-features = false }
+datafusion-functions = { version = "56", default-features = false, features = ["string_expressions", "unicode_expressions"] }
 datafusion-physical-expr = { version = "56", default-features = false }
+num-bigint = "0.5"
 serde_json = "1"
 bytes = "1"
 pgwire-replication = "0.5"

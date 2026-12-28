@@ -358,6 +358,7 @@ fn columns() -> Vec<ColumnSpec> {
     vec![ColumnSpec {
         name: "id".to_string(),
         kind: ValueKind::Int64,
+        size: None,
         source_type: None,
     }]
 }

@@ -21,15 +21,18 @@ use support::stream::{
 };
 use support::*;
 
-/// The schema of the shared server's `citext`, which no role's own
+/// The schema of the shared server's `citext` in both databases, which no role's own
 /// `search_path` has. A database holds one, so the tests share it.
 fn citext() {
     static MADE: std::sync::Once = std::sync::Once::new();
     MADE.call_once(|| {
-        sql(
-            PgServer::shared(),
-            "create schema ext; create extension citext schema ext",
-        );
+        let server = PgServer::shared();
+        for database in ["slip", "slip_dest"] {
+            let mut client = server.admin_db(database);
+            client
+                .batch_execute("create schema ext; create extension citext schema ext")
+                .unwrap();
+        }
     });
 }
 
@@ -183,7 +186,7 @@ impl Pipe {
             .iter()
             .map(|model| format!("{name}.{model}, {}, ", hidden(name, model)));
         format!(
-            "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS {}{name}._slip_stream_progress, {name}._slip_stream_tables, {name}._slip_stream_models, {name}._slip_stream_confirmed;\n  and on the source:\n    SELECT pg_drop_replication_slot('{name}');\n    SELECT pg_create_logical_replication_slot('{name}', 'pgoutput');\n",
+            "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS {}{name}._slip_stream_progress, {name}._slip_stream_tables, {name}._slip_stream_models, {name}._slip_stream_types, {name}._slip_stream_confirmed;\n  and on the source:\n    SELECT pg_drop_replication_slot('{name}');\n    SELECT pg_create_logical_replication_slot('{name}', 'pgoutput');\n",
             copies.collect::<String>()
         )
     }

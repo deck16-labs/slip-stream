@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use crate::change::{ChangeBatch, Op, ValueRef};
+use crate::written;
 
 type TextColumn = Vec<Option<String>>;
 
@@ -17,12 +18,7 @@ pub struct Reduced {
 }
 
 fn text(value: ValueRef<'_>) -> Option<String> {
-    match value {
-        ValueRef::Null => None,
-        ValueRef::Int(v) => Some(v.to_string()),
-        ValueRef::Bool(v) => Some(v.to_string()),
-        ValueRef::Text(v) => Some(v.to_string()),
-    }
+    written::write(&value).map(|text| text.into_owned())
 }
 
 /// Keeps the last change per key, ordered by the row index of that change.
@@ -68,6 +64,7 @@ mod tests {
         ColumnSpec {
             name: name.into(),
             kind,
+            size: None,
             source_type: None,
         }
     }

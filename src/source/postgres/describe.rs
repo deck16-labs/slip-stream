@@ -2,6 +2,7 @@
 //! in our checks. Each model's SQL is prepared, which parses it and names its
 //! columns and their types, and it is never run.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio_postgres::Client;
@@ -62,6 +63,12 @@ pub fn difference(
                 &column.declared[..],
             ),
             None => {
+                let enums: Vec<u32> = table
+                    .columns
+                    .iter()
+                    .filter(|column| column.is_enum)
+                    .map(|column| column.base_type_oid)
+                    .collect();
                 let (oids, ours): (&[u32], _) = match output.spec.kind {
                     ValueKind::Int16 => (&[21], "smallint"),
                     ValueKind::Int32 => (&[23], "integer"),
@@ -69,6 +76,20 @@ pub fn difference(
                     ValueKind::Boolean => (&[16], "boolean"),
                     // text, character varying
                     ValueKind::Text => (&[25, 1043], "text"),
+                    ValueKind::Char => (&[1042], "character"),
+                    // A label comes from a column, or is compared with one.
+                    ValueKind::Enum => (&enums, "an enum"),
+                    ValueKind::Uuid => (&[2950], "uuid"),
+                    ValueKind::Numeric => (&[1700], "numeric"),
+                    ValueKind::Float32 => (&[700], "real"),
+                    ValueKind::Float64 => (&[701], "double precision"),
+                    ValueKind::Date => (&[1082], "date"),
+                    ValueKind::Timestamp => (&[1114], "timestamp without time zone"),
+                    ValueKind::TimestampTz => (&[1184], "timestamp with time zone"),
+                    // A model can only select these, as the column that they are.
+                    ValueKind::Time | ValueKind::Bytes | ValueKind::Json | ValueKind::Other => {
+                        (&[], "the type of a column")
+                    }
                 };
                 (oids.contains(&server.type_oid), ours)
             }
@@ -253,14 +274,20 @@ fn failed(error: &tokio_postgres::Error) -> CheckError {
     }
 }
 
-/// Gives each computed column the type the server reports.
+/// Gives each computed column the type the server reports. An enum is that of the
+/// column it comes from: no other type of the source's own can be computed.
 fn give_types(model: &mut CheckedModel, table: &TableInfo, described: Vec<Described>) {
     for (output, server) in model.outputs.iter_mut().zip(described) {
         if plain_column(output, table).is_none() {
+            let mut columns = table.columns.iter();
+            let of_enum = columns.find(|c| c.is_enum && c.base_type_oid == server.type_oid);
+            output.own_type = of_enum
+                .and_then(|column| column.own_type.as_ref())
+                .map(|tree| Arc::new(tree.without_domains().clone()));
             output.spec.source_type = Some(SourceType {
                 system: "postgres".to_string(),
                 name: server.declared,
-                builtin: true,
+                builtin: of_enum.is_none(),
             });
         }
     }
@@ -293,7 +320,11 @@ mod tests {
             builtin: type_oid < 10_000,
             large: false,
             base_type_oid: base,
+            base_type_mod: -1,
             composite: false,
+            is_enum: false,
+            casts_to_text: true,
+            own_type: None,
             collation: None,
             generated: Generated::No,
             operators: Default::default(),
@@ -330,6 +361,8 @@ mod tests {
             },
             expr: Expr::Column(of.into()),
             line,
+            own_type: None,
+            casts_to_text: false,
         }
     }
 
@@ -338,10 +371,13 @@ mod tests {
             spec: ColumnSpec {
                 name: name.into(),
                 kind,
+                size: None,
                 source_type: None,
             },
             expr: Expr::Null(kind),
             line,
+            own_type: None,
+            casts_to_text: false,
         }
     }
 

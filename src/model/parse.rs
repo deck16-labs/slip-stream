@@ -4,11 +4,12 @@
 use std::path::Path;
 
 use sqlparser::ast::{
-    BinaryOperator, CaseWhen, CastKind, Cte, CteAsMaterialized, DataType, Distinct, Expr, Function,
-    FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident,
-    LimitClause, LockType, NamedWindowDefinition, NamedWindowExpr, ObjectName, ObjectNamePart,
-    OrderByKind, Query, Select, SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
-    SetOperator, Spanned, Statement, TableAlias, TableFactor, TableWithJoins, UnaryOperator, Value,
+    BinaryOperator, CaseWhen, CastKind, CeilFloorKind, Cte, CteAsMaterialized, DataType,
+    DateTimeField, Distinct, ExactNumberInfo, Expr, Function, FunctionArg, FunctionArgExpr,
+    FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, Interval, LimitClause, LockType,
+    NamedWindowDefinition, NamedWindowExpr, ObjectName, ObjectNamePart, OrderByKind, Query, Select,
+    SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, Spanned,
+    Statement, TableAlias, TableFactor, TableWithJoins, TimezoneInfo, UnaryOperator, Value,
     ValueWithSpan, WildcardAdditionalOptions, WindowFrameBound, WindowSpec, WindowType, With,
 };
 use sqlparser::dialect::PostgreSqlDialect;
@@ -230,8 +231,9 @@ impl<'a> Reader<'a> {
         );
     }
 
-    fn numeric(&mut self, line: usize, written: &str) {
-        self.report(line, numeric(written));
+    /// Refuses a number that only some versions read.
+    fn number(&mut self, line: usize, written: &str) {
+        self.unsupported(line, format_args!("the number `{written}`"));
     }
 
     fn finish(mut self, statement: Statement) -> Result<Parsed, Vec<Found>> {
@@ -327,7 +329,10 @@ impl<'a> Reader<'a> {
             let tail = matches!(&pair[1].token, Token::Word(w) if w.keyword == Keyword::NoKeyword && w.quote_style.is_none());
             (number && tail).then(|| {
                 let written = self.written(Span::new(pair[0].span.start, pair[1].span.end));
-                (pair[0].span.start.line as usize, numeric(written))
+                (
+                    pair[0].span.start.line as usize,
+                    format!("the number `{written}` is not supported in a model"),
+                )
             })
         })
     }
@@ -1061,6 +1066,21 @@ impl<'a> Reader<'a> {
                     low,
                     high,
                 } => rest.extend([&**high, &**low, &**expr]),
+                // The checks read the interval themselves.
+                Expr::BinaryOp {
+                    left,
+                    op: BinaryOperator::Plus | BinaryOperator::Minus,
+                    right,
+                } if interval_text(right).is_some() => rest.push(left),
+                Expr::BinaryOp {
+                    left,
+                    op: BinaryOperator::Plus,
+                    right,
+                } if interval_text(left).is_some() => rest.push(right),
+                Expr::Interval(_) => {
+                    let line = line_of(expr, fallback);
+                    self.unsupported(line, INTERVAL);
+                }
                 Expr::BinaryOp { left, op, right } => {
                     match op {
                         BinaryOperator::Plus
@@ -1075,7 +1095,8 @@ impl<'a> Reader<'a> {
                         | BinaryOperator::Gt
                         | BinaryOperator::GtEq
                         | BinaryOperator::And
-                        | BinaryOperator::Or => {}
+                        | BinaryOperator::Or
+                        | BinaryOperator::StringConcat => {}
                         other => {
                             let line = line_of(expr, fallback);
                             self.unsupported(line, format_args!("the operator `{other}`"));
@@ -1085,9 +1106,6 @@ impl<'a> Reader<'a> {
                 }
                 Expr::UnaryOp { op, expr: inner } => match op {
                     UnaryOperator::Not => rest.push(inner),
-                    // The least bigint is one past the greatest without its
-                    // sign.
-                    UnaryOperator::Minus if self.is_least_bigint(inner) => {}
                     UnaryOperator::Minus => rest.push(inner),
                     other => {
                         let line = line_of(expr, fallback);
@@ -1117,7 +1135,9 @@ impl<'a> Reader<'a> {
                     let line = line_of(expr, fallback);
                     match kind {
                         CastKind::Cast | CastKind::DoubleColon if format.is_none() => {
-                            if cast_kind(data_type).is_none() {
+                            if matches!(data_type, DataType::Interval { .. }) {
+                                self.unsupported(line, INTERVAL);
+                            } else if cast_to(data_type).is_none() {
                                 self.unsupported(line, format_args!("a cast to `{data_type}`"));
                             }
                         }
@@ -1126,6 +1146,86 @@ impl<'a> Reader<'a> {
                     rest.push(inner);
                 }
                 Expr::Value(value) => self.value(value),
+                Expr::TypedString(typed)
+                    if !typed.uses_odbc_syntax
+                        && matches!(cast_to(&typed.data_type), Some(CastTo::Kind(_)))
+                        && matches!(typed.value.value, Value::SingleQuotedString(_)) => {}
+                Expr::Like {
+                    any: false,
+                    expr,
+                    pattern,
+                    escape_char,
+                    ..
+                }
+                | Expr::ILike {
+                    any: false,
+                    expr,
+                    pattern,
+                    escape_char,
+                    ..
+                } => {
+                    rest.extend(escape_char.as_deref());
+                    rest.extend([&**pattern, &**expr]);
+                }
+                Expr::Collate {
+                    expr: inner,
+                    collation,
+                } => {
+                    if !is_c(collation) {
+                        let line = line_of(expr, fallback);
+                        self.unsupported(
+                            line,
+                            format_args!("the collation `{collation}`: only `\"C\"`"),
+                        );
+                    }
+                    rest.push(inner);
+                }
+                Expr::AtTimeZone {
+                    timestamp,
+                    time_zone,
+                } => {
+                    let is_utc = matches!(
+                        unnest(time_zone),
+                        Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(zone), .. })
+                            if zone.eq_ignore_ascii_case("utc")
+                    );
+                    if !is_utc {
+                        let line = line_of(expr, fallback);
+                        self.unsupported(line, "a time zone other than 'UTC'");
+                        rest.push(time_zone);
+                    }
+                    rest.push(timestamp);
+                }
+                Expr::Extract { expr, .. } => rest.push(expr),
+                Expr::Ceil {
+                    expr,
+                    field: CeilFloorKind::DateTimeField(DateTimeField::NoDateTime),
+                }
+                | Expr::Floor {
+                    expr,
+                    field: CeilFloorKind::DateTimeField(DateTimeField::NoDateTime),
+                } => rest.push(expr),
+                Expr::Position { expr, r#in } => rest.extend([&**r#in, &**expr]),
+                Expr::Substring {
+                    expr,
+                    substring_from,
+                    substring_for,
+                    ..
+                } if substring_from.is_some() || substring_for.is_some() => {
+                    rest.extend(substring_for.as_deref());
+                    rest.extend(substring_from.as_deref());
+                    rest.push(expr);
+                }
+                Expr::Trim {
+                    expr,
+                    trim_what,
+                    trim_characters,
+                    ..
+                } => {
+                    rest.extend(trim_characters.iter().flatten());
+                    rest.extend(trim_what.as_deref());
+                    rest.push(expr);
+                }
                 Expr::Function(function) => {
                     let line = line_of(expr, fallback);
                     self.function(function, line, &mut rest);
@@ -1170,14 +1270,16 @@ impl<'a> Reader<'a> {
         match &value.value {
             Value::Number(..) => {
                 let written = self.written(value.span);
-                if !is_digits(written) || written.parse::<i64>().is_err() {
-                    self.numeric(line, written);
+                // Later versions read `1_000` too, and earlier ones otherwise.
+                let is_number = |b: u8| matches!(b, b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-');
+                if !written.bytes().all(is_number) {
+                    self.number(line, written);
                 }
             }
             // `0x1F` is a number to Postgres, `X'1F'` a bit string.
             Value::HexStringLiteral(_) if is_prefixed_hex(self.written(value.span)) => {
                 let written = self.written(value.span);
-                self.numeric(line, written);
+                self.number(line, written);
             }
             Value::Boolean(_) | Value::SingleQuotedString(_) | Value::DollarQuotedString(_) => {}
             Value::Null => self.unsupported(line, "NULL as a value"),
@@ -1188,19 +1290,8 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Whether `expr`, after a minus sign, is the digits of the least bigint.
-    fn is_least_bigint(&self, expr: &Expr) -> bool {
-        let Expr::Value(value) = unnest(expr) else {
-            return false;
-        };
-        let written = self.written(value.span);
-        matches!(value.value, Value::Number(..))
-            && is_digits(written)
-            && written.parse() == Ok(i64::MIN.unsigned_abs())
-    }
-
-    /// Refuses every call but `abs`, `coalesce`, and `nullif`, and leaves the
-    /// arguments of any call on `rest`.
+    /// Refuses every call but those of `FUNCTIONS`, and leaves the arguments of any
+    /// call on `rest`.
     fn function<'e>(&mut self, function: &'e Function, line: usize, rest: &mut Vec<&'e Expr>) {
         let Function {
             name,
@@ -1261,12 +1352,9 @@ impl<'a> Reader<'a> {
             && filter.is_none()
             && null_treatment.is_none();
         let accepted = plain
-            && match lowercase.as_str() {
-                "abs" => arguments.len() == 1,
-                "coalesce" => !arguments.is_empty(),
-                "nullif" => arguments.len() == 2,
-                _ => false,
-            };
+            && FUNCTIONS.iter().any(|(name, least, most)| {
+                *name == lowercase && (*least..=*most).contains(&arguments.len())
+            });
         let aggregate = AGGREGATES.contains(&lowercase.as_str())
             || filter.is_some()
             || !within_group.is_empty();
@@ -1289,6 +1377,41 @@ impl<'a> Reader<'a> {
 
 const NO_TABLE: &str = "a model needs a table: add FROM";
 const SUBQUERY: &str = "a subquery in an expression";
+const INTERVAL: &str =
+    "an interval that is not added to or subtracted from a date or a timestamp as a literal";
+
+/// The functions a model may call, with the fewest and the most arguments. `CASE`-like
+/// ones are among them, and those with a syntax of their own are not.
+const FUNCTIONS: &[(&str, usize, usize)] = &[
+    ("abs", 1, 1),
+    ("btrim", 1, 2),
+    ("ceil", 1, 1),
+    ("ceiling", 1, 1),
+    ("char_length", 1, 1),
+    ("character_length", 1, 1),
+    ("coalesce", 1, usize::MAX),
+    ("concat", 1, usize::MAX),
+    ("date_part", 2, 2),
+    ("date_trunc", 2, 2),
+    ("floor", 1, 1),
+    ("left", 2, 2),
+    ("length", 1, 1),
+    ("lower", 1, 1),
+    ("ltrim", 1, 2),
+    ("nullif", 2, 2),
+    ("replace", 3, 3),
+    ("right", 2, 2),
+    ("round", 1, 2),
+    ("rtrim", 1, 2),
+    ("sign", 1, 1),
+    ("split_part", 3, 3),
+    ("starts_with", 2, 2),
+    ("strpos", 2, 2),
+    ("substr", 2, 3),
+    ("substring", 2, 3),
+    ("trunc", 1, 2),
+    ("upper", 1, 1),
+];
 
 /// Names Postgres reserves for functions called without parentheses.
 const BARE_FUNCTIONS: &[&str] = &[
@@ -1334,17 +1457,8 @@ const AGGREGATES: &[&str] = &[
     "xmlagg",
 ];
 
-fn is_digits(written: &str) -> bool {
-    written.bytes().all(|b| b.is_ascii_digit())
-}
-
 fn is_prefixed_hex(written: &str) -> bool {
     written.starts_with("0x") || written.starts_with("0X")
-}
-
-/// Why a number is refused.
-pub(super) fn numeric(written: &str) -> String {
-    format!("`{written}` is numeric, which a model cannot compute with until slice 1.7")
 }
 
 /// An identifier as Postgres reads it: ASCII lowercase unless quoted.
@@ -1355,16 +1469,92 @@ pub(super) fn name_of(ident: &Ident) -> String {
     }
 }
 
-/// The kind a cast gives, for the types a model may cast to.
-pub(super) fn cast_kind(data_type: &DataType) -> Option<ValueKind> {
-    Some(match data_type {
+/// What a cast gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CastTo {
+    Kind(ValueKind),
+    /// `numeric(precision, scale)`.
+    Numeric {
+        precision: u32,
+        scale: i32,
+    },
+}
+
+/// What a cast to `data_type` gives, for the types a model may cast to.
+pub(super) fn cast_to(data_type: &DataType) -> Option<CastTo> {
+    let sized = |precision: u64, scale: i64| {
+        let fits = (1..=1000).contains(&precision) && (-1000..=1000).contains(&scale);
+        fits.then_some(CastTo::Numeric {
+            precision: precision as u32,
+            scale: scale as i32,
+        })
+    };
+    Some(CastTo::Kind(match data_type {
         DataType::SmallInt(None) | DataType::Int2(None) => ValueKind::Int16,
         DataType::Int(None) | DataType::Int4(None) | DataType::Integer(None) => ValueKind::Int32,
         DataType::BigInt(None) | DataType::Int8(None) => ValueKind::Int64,
         DataType::Boolean | DataType::Bool => ValueKind::Boolean,
         DataType::Text => ValueKind::Text,
+        DataType::Numeric(size) | DataType::Decimal(size) | DataType::Dec(size) => match size {
+            ExactNumberInfo::None => ValueKind::Numeric,
+            ExactNumberInfo::Precision(precision) => return sized(*precision, 0),
+            ExactNumberInfo::PrecisionAndScale(precision, scale) => {
+                return sized(*precision, *scale);
+            }
+        },
+        DataType::Real | DataType::Float4 => ValueKind::Float32,
+        DataType::DoublePrecision | DataType::Float8 | DataType::Float(ExactNumberInfo::None) => {
+            ValueKind::Float64
+        }
+        DataType::Date => ValueKind::Date,
+        DataType::Timestamp(None, zone) => match zone {
+            TimezoneInfo::None | TimezoneInfo::WithoutTimeZone => ValueKind::Timestamp,
+            TimezoneInfo::Tz | TimezoneInfo::WithTimeZone => ValueKind::TimestampTz,
+        },
+        DataType::Uuid => ValueKind::Uuid,
         _ => return None,
-    })
+    }))
+}
+
+/// The text of an interval literal: `interval '1 day'` or `'1 day'::interval`.
+pub(super) fn interval_text(expr: &Expr) -> Option<String> {
+    let literal = |expr: &Expr| match unnest(expr) {
+        Expr::Value(ValueWithSpan {
+            value: Value::SingleQuotedString(text),
+            ..
+        }) => Some(text.clone()),
+        _ => None,
+    };
+    match unnest(expr) {
+        Expr::Interval(Interval {
+            value,
+            leading_field: None,
+            leading_precision: None,
+            last_field: None,
+            fractional_seconds_precision: None,
+        }) => literal(value),
+        Expr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            expr,
+            data_type:
+                DataType::Interval {
+                    fields: None,
+                    precision: None,
+                },
+            format: None,
+        } => literal(expr),
+        _ => None,
+    }
+}
+
+/// Whether `collation` is `"C"`.
+fn is_c(collation: &ObjectName) -> bool {
+    let is = |part: &ObjectNamePart, name: &str| matches!(part, ObjectNamePart::Identifier(ident) if name_of(ident) == name);
+    match collation.0.as_slice() {
+        [name] => is(name, "C"),
+        [schema, name] => is(schema, "pg_catalog") && is(name, "C"),
+        _ => false,
+    }
 }
 
 /// Parentheses around an expression change nothing about it.
@@ -1495,7 +1685,13 @@ pub(super) fn line_of(mut expr: &Expr, fallback: usize) -> usize {
             | Expr::UnaryOp { expr: inner, .. }
             | Expr::Cast { expr: inner, .. }
             | Expr::InList { expr: inner, .. }
-            | Expr::Between { expr: inner, .. } => inner,
+            | Expr::Between { expr: inner, .. }
+            | Expr::Like { expr: inner, .. }
+            | Expr::ILike { expr: inner, .. }
+            | Expr::Collate { expr: inner, .. }
+            | Expr::AtTimeZone {
+                timestamp: inner, ..
+            } => inner,
             Expr::BinaryOp { left, .. } | Expr::AnyOp { left, .. } | Expr::AllOp { left, .. } => {
                 left
             }
@@ -1637,9 +1833,7 @@ mod tests {
             )
         };
         let not = |what: &str| format!("{what} is not supported in a model");
-        let numeric = |written: &str| {
-            format!("`{written}` is numeric, which a model cannot compute with until slice 1.7")
-        };
+        let number = |written: &str| not(&format!("the number `{written}`"));
         let long = "a".repeat(64);
         let long_name =
             format!("the name `{long}` is longer than 63 bytes, where Postgres cuts names");
@@ -1789,12 +1983,8 @@ mod tests {
                 not("a function in FROM"),
             ),
             ("select id\ninto other from orders", not("SELECT INTO")),
-            ("select\na || b as c from orders", not("the operator `||`")),
             ("select\n+a as c from orders", not("the operator `+`")),
-            (
-                "select\na::numeric(3,1) as c from orders",
-                not("a cast to `NUMERIC(3,1)`"),
-            ),
+            ("select\na::numeric(2000,1) as c from orders", not("a cast to `NUMERIC(2000,1)`")),
             (
                 "select id,\nflag isnull as missing from orders",
                 not("the operator `isnull`"),
@@ -1820,47 +2010,19 @@ mod tests {
                 "select id from orders where\na == 1",
                 not("the operator `==`"),
             ),
-            (
-                "select id from orders where\na like 'x'",
-                not("the operator `LIKE`"),
-            ),
-            (
-                "select id from orders where\na not ilike 'x'",
-                not("the operator `NOT ILIKE`"),
-            ),
+            ("select\na::timestamptz(3) as c from orders", not("a cast to `TIMESTAMPTZ(3)`")),
             (
                 "select id from orders where\na similar to 'x'",
                 not("the operator `SIMILAR TO`"),
             ),
-            ("select\na collate \"C\" as c from orders", not("COLLATE")),
-            (
-                "select\na at time zone 'UTC' as c from orders",
-                not("the operator `AT TIME ZONE`"),
-            ),
-            (
-                "select\nsubstring(a from 1) as c from orders",
-                not("the function `substring`"),
-            ),
-            (
-                "select\ntrim(a) as c from orders",
-                not("the function `trim`"),
-            ),
-            (
-                "select\nextract(year from a) as c from orders",
-                not("the function `extract`"),
-            ),
-            (
-                "select\nposition('a' in a) as c from orders",
-                not("the function `position`"),
-            ),
-            (
-                "select\nceil(a) as c from orders",
-                not("the function `ceil`"),
-            ),
-            (
-                "select\nfloor(a) as c from orders",
-                not("the function `floor`"),
-            ),
+            ("select\na collate \"de_DE\" as c from orders", not("the collation `\"de_DE\"`: only `\"C\"`")),
+            ("select\na at time zone 'Europe/Paris' as c from orders", not("a time zone other than 'UTC'")),
+            ("select\ninterval '1 day' as c from orders", not("an interval that is not added to or subtracted from a date or a timestamp as a literal")),
+            ("select\na * '1 day'::interval as c from orders", not("an interval that is not added to or subtracted from a date or a timestamp as a literal")),
+            ("select\nto_char(a, 'x') as c from orders", not("the function `to_char`")),
+            ("select\nround(a, 1, 2) as c from orders", not("the function `round`")),
+            ("select\nceil(a to day) as c from orders", not("the function `ceil`")),
+            ("select\nfloor(a, 2) as c from orders", not("the function `floor`")),
             (
                 "select\noverlay(a placing 'b' from 1) as c from orders",
                 not("the function `overlay`"),
@@ -1937,26 +2099,11 @@ mod tests {
                 "select status,\nid as STATUS from orders",
                 "two output columns are named `status`".into(),
             ),
-            ("select\n1.5 as x from orders", numeric("1.5")),
-            ("select\n1e3 as x from orders", numeric("1e3")),
-            ("select\n.5 as x from orders", numeric(".5")),
-            ("select\n0x1F as x from orders", numeric("0x1F")),
-            ("select\n1_000 as x from orders", numeric("1_000")),
-            ("select\n0b101 as x from orders", numeric("0b101")),
-            ("select\n0o7 as x from orders", numeric("0o7")),
-            (
-                "select\n9223372036854775808 as x from orders",
-                numeric("9223372036854775808"),
-            ),
-            (
-                "select\n-9223372036854775809 as x from orders",
-                numeric("9223372036854775809"),
-            ),
+            ("select\n0x1F as x from orders", number("0x1F")),
+            ("select\n1_000 as x from orders", number("1_000")),
+            ("select\n0b101 as x from orders", number("0b101")),
+            ("select\n0o7 as x from orders", number("0o7")),
             // `::` binds closer than the minus, so the cast has no sign.
-            (
-                "select\n-9223372036854775808::bigint as x from orders",
-                numeric("9223372036854775808"),
-            ),
         ]
         .into_iter()
         .map(|(sql, message): (&str, String)| (sql.to_string(), 2, message))
@@ -2085,85 +2232,55 @@ mod tests {
         let not = |what: &str| format!("{what} is not supported in a model");
         for (condition, refused) in [
             (
-                "lower(a) like $1",
+                "md5(a) like $1",
+                &["the function `md5`", "the query parameter `$1`"][..],
+            ),
+            ("a ilike md5(a)", &["the function `md5`"]),
+            (
+                "a similar to md5(a)",
+                &["the operator `SIMILAR TO`", "the function `md5`"],
+            ),
+            (
+                "now() at time zone md5(a) = a",
                 &[
-                    "the operator `LIKE`",
-                    "the function `lower`",
-                    "the query parameter `$1`",
-                ][..],
-            ),
-            (
-                "a ilike lower(a)",
-                &["the operator `ILIKE`", "the function `lower`"],
-            ),
-            (
-                "a similar to lower(a)",
-                &["the operator `SIMILAR TO`", "the function `lower`"],
-            ),
-            (
-                "now() at time zone lower(a) = a",
-                &[
-                    "the operator `AT TIME ZONE`",
+                    "a time zone other than 'UTC'",
                     "the function `now`",
-                    "the function `lower`",
+                    "the function `md5`",
                 ],
             ),
+            ("md5(a) collate \"C\" = a", &["the function `md5`"]),
+            ("trim(md5(a)) = a", &["the function `md5`"]),
             (
-                "lower(a) collate \"C\" = a",
-                &["COLLATE", "the function `lower`"],
+                "trim(both md5(a) from initcap(a)) = a",
+                &["the function `md5`", "the function `initcap`"],
             ),
             (
-                "trim(lower(a)) = a",
-                &["the function `trim`", "the function `lower`"],
-            ),
-            (
-                "trim(both lower(a) from upper(a)) = a",
+                "substring(md5(a) from $1 for $2) = a",
                 &[
-                    "the function `trim`",
-                    "the function `lower`",
-                    "the function `upper`",
-                ],
-            ),
-            (
-                "substring(lower(a) from $1 for $2) = a",
-                &[
-                    "the function `substring`",
-                    "the function `lower`",
+                    "the function `md5`",
                     "the query parameter `$1`",
                     "the query parameter `$2`",
                 ],
             ),
             (
-                "position(lower(a) in upper(a)) = 1",
-                &[
-                    "the function `position`",
-                    "the function `lower`",
-                    "the function `upper`",
-                ],
+                "position(md5(a) in initcap(a)) = 1",
+                &["the function `md5`", "the function `initcap`"],
             ),
             (
-                "overlay(lower(a) placing upper(a) from $1 for $2) = a",
+                "overlay(md5(a) placing initcap(a) from $1 for $2) = a",
                 &[
                     "the function `overlay`",
-                    "the function `lower`",
-                    "the function `upper`",
+                    "the function `md5`",
+                    "the function `initcap`",
                     "the query parameter `$1`",
                     "the query parameter `$2`",
                 ],
             ),
             (
-                "ceil(lower(a)) = floor(upper(a))",
-                &[
-                    "the function `ceil`",
-                    "the function `lower`",
-                    "the function `floor`",
-                    "the function `upper`",
-                ],
+                "ceil(md5(a)) = floor(initcap(a))",
+                &["the function `md5`", "the function `initcap`"],
             ),
-            (
-                "extract(year from now()) = 1",
-                &["the function `extract`", "the function `now`"],
-            ),
+            ("extract(year from now()) = 1", &["the function `now`"]),
         ] {
             let mut found = problems(&format!("select id from orders where {condition}"));
             let mut expected: Vec<_> = refused.iter().map(|what| (1, not(what))).collect();
@@ -2176,15 +2293,15 @@ mod tests {
             [(1, not("DISTINCT")), (1, not("the function `now`"))]
         );
         let mut found = problems(
-            "select sum(a) over (partition by lower(a) order by upper(a)\n\
+            "select sum(a) over (partition by md5(a) order by initcap(a)\n\
              rows between $1 preceding and $2 following) as x from orders",
         );
         found.sort();
         assert_eq!(
             found,
             [
-                (1, not("the function `lower`")),
-                (1, not("the function `upper`")),
+                (1, not("the function `initcap`")),
+                (1, not("the function `md5`")),
                 (1, not("the window function `sum`")),
                 (2, not("the query parameter `$1`")),
                 (2, not("the query parameter `$2`")),

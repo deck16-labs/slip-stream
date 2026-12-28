@@ -1,6 +1,7 @@
 //! A Postgres source, read through a logical replication slot.
 
 pub mod checks;
+mod collations;
 pub mod connect;
 pub mod describe;
 pub mod error;
@@ -8,6 +9,7 @@ pub mod fill;
 pub mod mapper;
 pub mod pgoutput;
 pub mod slot;
+mod types;
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -20,6 +22,7 @@ use checks::{
     check_publication, check_readable, check_slot, check_version, read_tables, read_tables_again,
     recollated, server_instance,
 };
+use collations::read_collations;
 use connect::{Endpoint, classify_connect, replication_config, sqlstate};
 use describe::describe;
 use error::StreamError;
@@ -29,6 +32,7 @@ use slot::{
     SlotState, fill_start_status, idle_timeout_warning, loss, low_room_warning, progress_text,
     room_level, share, status,
 };
+use types::read_types;
 
 use super::{Source, SourceEvent, StreamIdentity};
 use crate::change::{BATCH_ROWS, ChangeBatch};
@@ -445,19 +449,22 @@ async fn check_plan(
         })
         .collect();
     let Tables {
-        found,
+        mut found,
         missing,
         mut problems,
     } = read_tables(client, &names).await?;
+    read_types(client, &mut found).await?;
     let (publication, slot) = (&config.publication, &config.slot);
     let mut published = check_publication(client, publication, &found, version_num).await?;
     problems.append(&mut published.problems);
+    let texts = read_collations(client, &found, models, version_num).await?;
     let catalog = catalog(
         &found,
         missing,
         database,
         publication,
         &published,
+        texts,
         version_num,
     );
     let (models, refused) = check_models(models, &catalog);

@@ -411,6 +411,16 @@ slot does not match the new one.
 A slot keeps WAL until slip-stream confirms it. If slip-stream is stopped for
 a long time, the WAL piles up on the source's disk (see steps 7 and 8).
 
+Make the slot while no migration runs. Postgres can make a slot that misses a table
+created at that very moment, if a long transaction is open too. slip-stream then stops,
+at once or later, and at every start, with this error from the source:
+
+```
+could not map filenumber "base/16384/17005" to relation OID (SQLSTATE XX000)
+```
+
+Drop the slot, make it again, and start over.
+
 ## 7. Limit how much WAL a slot can hold
 
 A slot that nothing reads keeps every WAL file since its position, and the
@@ -584,24 +594,38 @@ What a model may do with a column depends on its type:
 
 | Column's type | A model can |
 |---|---|
-| `smallint`, `integer`, `bigint`, `boolean` | use it in everything listed below |
-| `text`, `varchar` | select it, rename it, test it for `NULL`, compare it with `=`, `<>`, `IN`, and `IS [NOT] DISTINCT FROM`, and use it in `CASE`, `COALESCE`, and `NULLIF` |
+| `smallint`, `integer`, `bigint`, `numeric`, `real`, `double precision`, `boolean`, `date`, `timestamp`, `timestamptz`, `uuid` | use it in everything below that fits its type |
+| `text`, `varchar`, `char(n)` | the same, but see "Collations" |
+| an enum | select it, rename it, test it for `NULL`, compare it with `=`, `<>`, `IN`, and `IS [NOT] DISTINCT FROM`, cast it to `text`, and use it in `CASE`, `COALESCE`, and `NULLIF` |
+| a domain | what the type under it allows |
 | a composite type | select it and rename it |
-| every other type, such as `numeric`, `timestamptz`, `jsonb`, an enum, or a domain | select it, rename it, and test it for `NULL` |
+| every other type, such as `jsonb`, `time`, `interval`, or an array | select it, rename it, and test it for `NULL`; many can be cast to `text` too |
 
-A text column with a nondeterministic collation counts as "every other type".
-Slice 1.7 will add more types.
+A text column with a nondeterministic collation counts as "every other type",
+unless the model gives it another one with `collate "C"`.
 
 Expressions can use:
 
-- `+`, `-`, `*`, `/`, `%`, and `abs` on integers
+- `+`, `-`, `*`, `/`, `%`, `abs`, `sign`, `round`, `trunc`, `ceil`, and `floor` on
+  numbers
 - `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN` with a list, and
   `IS [NOT] DISTINCT FROM`
 - `AND`, `OR`, `NOT`, and `IS [NOT]` with `NULL`, `TRUE`, `FALSE`, or `UNKNOWN`
 - `CASE`, `COALESCE`, and `NULLIF`
-- casts between the integer types, between `integer` and `boolean`, and from
-  integers, booleans, and `varchar` to `text`
-- integers such as `5`, `true` and `false`, and texts such as `'paid'`
+- a `date` plus or minus days, one `date` minus another, and a `date` or
+  `timestamp` plus or minus a literal such as `interval '1 month'`
+- `date_trunc`, `extract`, and `date_part`, and `at time zone 'UTC'`
+- `||`, `concat`, `length`, `lower`, `upper`, `trim`, `btrim`, `ltrim`, `rtrim`,
+  `substring`, `left`, `right`, `replace`, `position`, `strpos`, `split_part`, and
+  `starts_with` on texts
+- `LIKE`, `ILIKE`, and `collate "C"`
+- casts between the kinds of numbers, to `numeric(10,2)` and the like, between
+  `date` and `timestamp`, between `integer` and `boolean`, and to `text`
+- numbers such as `5` and `1.5`, `true` and `false`, and texts such as `'paid'`
+
+As in Postgres, a text literal takes the type of what it is next to:
+`created_on >= '2026-01-01'`, `status = 'paid'`. Dates and times are written as
+above, and a `timestamptz` needs its offset: `'2026-01-01 00:00:00+00'`.
 
 slip-stream refuses everything else, because it might not do exactly what
 Postgres does:
@@ -610,12 +634,40 @@ Postgres does:
 - `GROUP BY`, aggregates, `DISTINCT`, and window functions
 - `ORDER BY`, `LIMIT`, `OFFSET`, `UNION`, `INTERSECT`, and `EXCEPT`
 - a subquery inside an expression
-- every other function and operator, such as `now()`, `lower()`, `LIKE`, and
-  `||`
-- numbers with a decimal point, and `NULL` as a value: leave out the `ELSE` of
-  a `CASE`, or use `NULLIF`
+- every other function and operator, such as `now()`, `to_char()`, or `->>`
+- `NULL` as a value: leave out the `ELSE` of a `CASE`, or use `NULLIF`
 
-A text is not a number here: write `quantity = 5`, not `quantity = '5'`.
+#### Time zones
+
+Casting a `timestamptz` to a `date` gives another day in Tokyo than in New York:
+Postgres uses the time zone of the session that asks. slip-stream refuses
+whatever depends on that. Say which time zone you mean, which can only be UTC:
+
+```sql
+select id, (created_at at time zone 'UTC')::date as created_on from orders
+```
+
+#### Collations
+
+What comes first in `name < 'm'`, and what `lower('É')` is, depends on the
+collation of the text. slip-stream does the same as Postgres, or refuses:
+
+- `<`, `>`, `BETWEEN`, and the like work under the collations `C` and `POSIX`, and
+  under those of Postgres's own provider, such as `C.UTF-8` on Postgres 17 and
+  later.
+- `lower`, `upper`, and `ILIKE` work under all but ICU collations and
+  `PG_UNICODE_FAST`. slip-stream asks the source at startup what each letter
+  becomes.
+
+Anywhere else, add `collate "C"`: `name collate "C" < 'm'` compares by character
+code, and `lower(name collate "C")` changes only A to Z. `=`, `LIKE`, and the other
+functions work under every deterministic collation.
+
+In a database whose encoding is not UTF8, a model can compare texts with `=` and the
+like, and join them with `||` and `concat`. The other functions, `LIKE`, and `<` are
+refused there, because they count or order characters.
+
+### How models are checked
 
 Every start checks all the models, in two rounds. Each round lists the problems
 of every model, with their files and lines. The first looks only at the SQL,
@@ -631,12 +683,12 @@ error: /srv/slip/pipeline.toml has 1 problem
 Once the first finds nothing, the second compares the models with the source's
 tables. It finds missing tables and columns, and types a model cannot compute
 with. This is with `emial` in `customers.sql`, and with a third line
-`where total > 100` in `orders.sql`:
+`where total > status` in `orders.sql`:
 
 ```
 error: 2 models have problems
   /srv/slip/models/customers.sql line 2: public.customers has no column `emial` (did you mean `email`?)
-  /srv/slip/models/orders.sql line 3: `total` is numeric(10,2); until slice 1.7 a model can only select it, rename it, or test it for NULL
+  /srv/slip/models/orders.sql line 3: `total > status` compares numeric with text
 ```
 
 ### Models from dbt
@@ -648,8 +700,8 @@ as dbt writes them, such as `"app"."public"."orders"`, are fine.
 
 ### When a row cannot be computed
 
-A division by zero, or a result too large for its integer type, fails in
-slip-stream as it does in Postgres. slip-stream then stops, for all models, and
+A division by zero, or a result that its type cannot hold, fails in slip-stream
+as it does in Postgres. slip-stream then stops, for all models, and
 commits nothing of the source transaction that holds the row:
 
 ```
@@ -699,6 +751,31 @@ slip-stream where Postgres would run them:
 - `customer_id = 100 / quantity and 100 / quantity = 5`
 
 A `nullif` around the divisor fixes both.
+
+In three rare cases the two differ on whether a row can be computed:
+
+- A `LIKE` pattern that ends in its escape character, such as `'50\'`. slip-stream takes
+  that character for itself.
+- A cast to `numeric(10,2)` and the like, as a column of its own, fails for `NaN`.
+- A timestamp that a model computes, such as `created_at + interval '1000 years'`, fails
+  past 294247-01-10 04:00:54, and in Postgres 30 years later.
+
+### Values that slip-stream cannot carry
+
+Two kinds of values stop slip-stream when a model reads their column:
+
+- `NaN` in a `numeric` with a size, such as `numeric(10,2)`. In a plain `numeric` it is
+  fine.
+- a `timestamp` or `timestamptz` past 294247-01-10 04:00:54. `infinity` is fine.
+
+The message names the column, and never the value:
+
+```
+error: public.orders: column total of a row holds NaN in a numeric with a size, in the change at 0/1A2B3C8, and slip-stream cannot carry that. A restart meets the same row again. Correct the row on the source, or have no model read the column.
+```
+
+The steps to start over follow it. slip-stream passes every value on in a form that is
+not Postgres's own, and that form has no place for these.
 
 ## The config
 
@@ -772,7 +849,9 @@ Only the copies of one pipeline show a source transaction at the same moment.
 slip-stream reads Postgres's catalogs to check the steps above. It also has
 Postgres prepare each model's SQL. That names the model's columns and their
 types, and does not run the model. If Postgres reads a model in another way
-than slip-stream does, slip-stream refuses to run it.
+than slip-stream does, slip-stream refuses to run it. When a model uses `lower`,
+`upper`, or `ILIKE`, slip-stream also asks what the letters of Unicode become, in one
+query that reads no table.
 
 To prepare a model, Postgres takes a short lock on its table, as for a
 `SELECT`. An `ALTER TABLE` or a `TRUNCATE` whose transaction is still open
@@ -891,6 +970,10 @@ whole copy is lost. So do not alter these tables until the copies are current.
 
 The way on is to start over, with models that fit the new table: see "Starting
 over" in `docs/postgres-destination-setup.md`.
+
+A new label of an enum is no such change: slip-stream adds it to the copy's type.
+A change file takes it as it comes. A label that is renamed, or a composite type
+that gets or loses a field, means starting over a `postgres` destination.
 
 A column that no model reads can be added, dropped, renamed, or given another
 type at any time. A model with `*` reads every column.

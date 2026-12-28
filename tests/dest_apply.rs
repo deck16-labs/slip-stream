@@ -39,7 +39,7 @@ fn steps(schema: &str, models: &[&str]) -> String {
         .flat_map(|model| [format!("{schema}.{model}"), hidden(schema, model)]);
     let copies: Vec<String> = copies.collect();
     format!(
-        "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS {}, {schema}._slip_stream_progress, {schema}._slip_stream_tables, {schema}._slip_stream_models, {schema}._slip_stream_confirmed;\n  and on the source:\n    SELECT pg_drop_replication_slot('s');\n    SELECT pg_create_logical_replication_slot('s', 'pgoutput');",
+        "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS {}, {schema}._slip_stream_progress, {schema}._slip_stream_tables, {schema}._slip_stream_models, {schema}._slip_stream_types, {schema}._slip_stream_confirmed;\n  and on the source:\n    SELECT pg_drop_replication_slot('s');\n    SELECT pg_create_logical_replication_slot('s', 'pgoutput');",
         copies.join(", ")
     )
 }
@@ -71,6 +71,7 @@ fn hinted(name: &str, kind: ValueKind, type_name: &str) -> ColumnSpec {
     ColumnSpec {
         name: name.into(),
         kind,
+        size: None,
         source_type: Some(SourceType {
             system: "postgres".into(),
             name: type_name.into(),
@@ -108,6 +109,8 @@ fn source_table(id: i64, shape: &TableShape) -> SourceTable {
             ValueKind::Text => Uses::NullTest,
             _ => Uses::All,
         },
+        casts_to_text: false,
+        own_type: None,
         unreadable: None,
     });
     SourceTable {
@@ -124,6 +127,8 @@ fn plan_over(tables: Vec<SourceTable>, models: &[(&str, &str)]) -> Arc<Plan> {
         database: "slip".into(),
         tables,
         missing: Vec::new(),
+        collations: Vec::new(),
+        encoding: "UTF8".into(),
     };
     let models: Vec<Model> = models
         .iter()
@@ -419,7 +424,7 @@ async fn a_new_copy_and_its_bookkeeping_are_created_together() {
                 &[],
             )
             .unwrap();
-        assert_eq!(row.get::<_, i32>(0), 3);
+        assert_eq!(row.get::<_, i32>(0), 4);
         assert_eq!(
             row.get::<_, String>(1),
             r#"{"slot": "s", "database": "slip", "system_id": "1"}"#
@@ -1665,6 +1670,28 @@ async fn a_format_2_schema_is_d19() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_format_3_schema_is_d19() {
+    let server = shared();
+    let schema = "apply_d19_3";
+    drop(three_live(server, schema).await);
+    // as slice 1.6 left them
+    run_sql(
+        server,
+        &format!(
+            "drop table {schema}._slip_stream_types; update {schema}._slip_stream_progress set version = 3"
+        ),
+    );
+    let text = refused(server, schema, &identity("0/9000"), &three()).await;
+    assert_eq!(
+        text,
+        format!(
+            "{schema}._slip_stream_progress was written by an earlier slip-stream (format version 3), which kept enums, domains, and other types of the source's own as text, so its columns do not have the types they should.{}",
+            steps(schema, &NAMES)
+        )
+    );
+}
+
 /// Each change to the schema or the stream makes one more check fail, the last
 /// one first: what is reported is always the earliest.
 #[tokio::test(flavor = "multi_thread")]
@@ -1748,6 +1775,7 @@ async fn a_bookkeeping_table_that_is_gone_or_changed_is_told() {
     for (schema, table) in [
         ("apply_no_tables", "_slip_stream_tables"),
         ("apply_no_models", "_slip_stream_models"),
+        ("apply_no_types", "_slip_stream_types"),
         ("apply_no_confirmed", "_slip_stream_confirmed"),
     ] {
         drop(open_three(server, schema).await);

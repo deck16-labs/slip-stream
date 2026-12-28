@@ -1830,7 +1830,7 @@ fn generated_columns_are_read_when_published_and_other_types_are_not_builtin() {
     let names: Vec<&str> = shape.columns.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["id", "m"]);
     let mood = &shape.columns[1];
-    assert_eq!(mood.kind, ValueKind::Text);
+    assert_eq!(mood.kind, ValueKind::Enum);
     let hint = mood.source_type.as_ref().unwrap();
     assert_eq!((hint.name.as_str(), hint.builtin), ("s_gen_mood", false));
 
@@ -2135,7 +2135,7 @@ fn problems_of_every_model_and_table_are_reported_together() {
         // two problems in one model, over a table that has none
         (
             "customers",
-            "select id, emial\nfrom many.customers\nwhere email > 'a'",
+            "select id, emial\nfrom many.customers\nwhere email > 5",
         ),
         ("events", "select id from many.events"),
         ("fine", "select id, email from many.customers"),
@@ -2148,7 +2148,7 @@ fn problems_of_every_model_and_table_are_reported_together() {
         format!(
             "error: 2 models have problems
   {models}/customers.sql line 1: many.customers has no column `emial` (did you mean `email`?)
-  {models}/customers.sql line 3: `email` is text; until slice 1.7 a model can only compare text with =, <>, IN, and IS [NOT] DISTINCT FROM
+  {models}/customers.sql line 3: `email > 5` compares text with integer
   {models}/orders.sql line 2: table many.orders does not exist in database slip
 2 tables have problems
   many.events has no key: it needs a primary key, or a replica identity that names a unique index
@@ -2239,7 +2239,8 @@ fn columns_can_do_what_their_declared_types_allow() {
         (
             "used",
             "select id from s_uses where t = 'a' and v = 'b' and tc = 'c' and c is null \
-             and n is null and di is null and dt is null and nd is null and ia is null",
+             and n is null and di is null and dt is null and nd is null and ia is null \
+             and c = 'a' and di = 1 and dt < 'b'",
         ),
     ]);
     let source = connect(&f);
@@ -2261,7 +2262,13 @@ fn columns_can_do_what_their_declared_types_allow() {
     drop(source);
     wait_slot_inactive(server, "s_uses");
 
-    let refused = ["p is null", "dp is null", "nd = 'a'", "c = 'a'", "di = 1"];
+    let refused = [
+        "p is null",
+        "dp is null",
+        "nd = 'a'",
+        "n = 'a'",
+        "ia = '{1}'",
+    ];
     let sql: Vec<(String, String)> = (1..)
         .zip(refused)
         .map(|(i, filter)| {

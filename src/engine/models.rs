@@ -39,7 +39,7 @@ impl fmt::Display for ModelError {
         }
         let kind = match self.failure.kind {
             FailureKind::DivisionByZero => "division by zero",
-            FailureKind::OutOfRange => "integer out of range",
+            FailureKind::OutOfRange => "a value out of its type's range",
             FailureKind::Other => "a value it cannot compute",
         };
         write!(f, " for a row of {}: {kind}, ", self.table)?;
@@ -210,6 +210,7 @@ mod tests {
         let column = |name: &str, kind| ColumnSpec {
             name: name.into(),
             kind,
+            size: None,
             source_type: None,
         };
         TableShape {
@@ -470,7 +471,7 @@ mod tests {
         assert_eq!(
             text(doubled(), FailureKind::OutOfRange, RowAt::Commit(END)),
             format!(
-                "model paid_orders cannot compute `doubled` for a row of public.orders: integer out of range, in the transaction that ends at 0/16B3748.{REST}"
+                "model paid_orders cannot compute `doubled` for a row of public.orders: a value out of its type's range, in the transaction that ends at 0/16B3748.{REST}"
             )
         );
         assert_eq!(

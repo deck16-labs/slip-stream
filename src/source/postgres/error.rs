@@ -25,6 +25,16 @@ pub enum StreamError {
     },
     /// R3
     Decode { position: Position, detail: String },
+    /// A row holds a value that no batch has a place for.
+    NoPlace {
+        table: Box<TableName>,
+        column: String,
+        /// What it is, without the value.
+        what: &'static str,
+        /// The change it came in; `None` for a row of the first copy.
+        position: Option<Position>,
+        slot: String,
+    },
     /// R4, as a Relation message shows it: a column of the key is not as it was,
     /// or not in the replica identity any more.
     KeyChanged {
@@ -166,6 +176,23 @@ impl fmt::Display for StreamError {
                 f,
                 "cannot decode a change from the replication stream at {position}: {detail}"
             ),
+            StreamError::NoPlace {
+                table,
+                column,
+                what,
+                position,
+                slot,
+            } => {
+                let place = match position {
+                    Some(position) => format!("in the change at {position}"),
+                    None => "while the table was being copied".to_string(),
+                };
+                write!(
+                    f,
+                    "{table}: column {column} of a row holds {what}, {place}, and slip-stream cannot carry that. A restart meets the same row again. Correct the row on the source, or have no model read the column.{}",
+                    start_over_steps(slot)
+                )
+            }
             StreamError::KeyChanged {
                 table,
                 column,
@@ -324,6 +351,16 @@ mod tests {
                     detail: "truncated pgoutput message: missing datum bytes".into(),
                 },
                 "cannot decode a change from the replication stream at 0/16B3748: truncated pgoutput message: missing datum bytes",
+            ),
+            (
+                StreamError::NoPlace {
+                    table: Box::new(orders()),
+                    column: "total".into(),
+                    what: "NaN in a numeric with a size",
+                    position: Some(Position(0x16B3748)),
+                    slot: "slot_a".into(),
+                },
+                "public.orders: column total of a row holds NaN in a numeric with a size, in the change at 0/16B3748, and slip-stream cannot carry that. A restart meets the same row again. Correct the row on the source, or have no model read the column.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.",
             ),
             (
                 StreamError::KeyChanged {

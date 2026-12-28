@@ -6,15 +6,15 @@ use std::time::SystemTime;
 
 use super::PostgresDest;
 use super::checks::{DestError, StartOver};
-use super::sql::{MODELS, PROGRESS, TABLES};
+use super::sql::{MODELS, PROGRESS, TABLES, TYPES};
 use crate::config::TableName;
 use crate::fill::{Opened, RowKey};
 use crate::model::{Plan, RecordedModel, RecordedTable, columns_from_json, key_from_json};
 use crate::position::Position;
 
-/// The format these tables are written in. Version 1 had no fill, and version 2
-/// one table and no models.
-pub const VERSION: i32 = 3;
+/// The format these tables are written in. Version 1 had no fill, version 2 one
+/// table and no models, and version 3 no types.
+pub const VERSION: i32 = 4;
 
 /// What reading them is for, in an error.
 const DURING: &str = "while reading the copy's progress";
@@ -158,6 +158,17 @@ impl PostgresDest {
         };
         match version {
             VERSION => Ok(()),
+            3 => {
+                let models = match self.has(MODELS) {
+                    true => self.read_models().await?,
+                    false => Vec::new(),
+                };
+                let names = models.into_iter().map(|model| model.name).collect();
+                Err(DestError::FromEarlierSlice {
+                    version,
+                    start_over: Box::new(self.steps(names)),
+                })
+            }
             1 | 2 => {
                 let source: Option<String> = self
                     .client
@@ -255,6 +266,29 @@ impl PostgresDest {
                 name: row.get(0),
                 table: row.get(1),
                 sql: row.get(2),
+            })
+            .collect())
+    }
+
+    /// The types slip-stream made: each one's name and its definition, in the order
+    /// they were made in.
+    pub(super) async fn read_types(&self) -> Result<Vec<(String, serde_json::Value)>, DestError> {
+        let rows = self
+            .client
+            .query(
+                &format!(
+                    "select type_name, definition::text from {} order by type_name collate \"C\"",
+                    self.qualified(TYPES)
+                ),
+                &[],
+            )
+            .await
+            .map_err(|error| self.failed(DURING, &error))?;
+        Ok(rows
+            .iter()
+            .map(|row| {
+                let definition = serde_json::from_str(row.get(1)).unwrap_or_default();
+                (row.get(0), definition)
             })
             .collect())
     }
@@ -361,6 +395,7 @@ mod tests {
     fn start_over() -> StartOver {
         StartOver {
             schema: "search".into(),
+            types: Vec::new(),
             models: vec!["orders".into()],
             slot: None,
         }

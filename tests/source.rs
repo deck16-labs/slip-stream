@@ -15,6 +15,7 @@ use slip_stream::source::postgres::describe::describe;
 use slip_stream::source::postgres::error::StreamError;
 use slip_stream::source::postgres::slot::SlotLoss;
 use slip_stream::source::{Source, SourceEvent};
+use slip_stream::written;
 use support::pg::{PG_PASSWORD, PgServer};
 use support::stream::StreamFixture;
 use support::*;
@@ -118,10 +119,8 @@ fn show_rows(batch: &ChangeBatch) -> Vec<String> {
             };
             let values: Vec<String> = (0..batch.columns().len())
                 .map(|column| match batch.value(column, row) {
-                    ValueRef::Null => "null".to_string(),
-                    ValueRef::Int(v) => v.to_string(),
-                    ValueRef::Bool(v) => v.to_string(),
                     ValueRef::Text(v) => format!("{v:?}"),
+                    v => written::write(&v).map_or("null".into(), |text| text.into_owned()),
                 })
                 .collect();
             format!("{op} {}", values.join(" "))

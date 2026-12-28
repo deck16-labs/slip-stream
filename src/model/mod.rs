@@ -1,6 +1,7 @@
 //! Models: the SQL files that say what the destination holds.
 
 mod check;
+mod compute;
 mod eval;
 mod expr;
 mod parse;
@@ -12,12 +13,12 @@ use crate::config::TableName;
 
 pub use check::check_models;
 pub use eval::{Applied, Evaluator, Failure, FailureKind, Place};
-pub use expr::{Arith, Compare, Expr};
+pub use expr::{Arith, Compare, Expr, Function};
 pub use parse::Parsed;
 pub use plan::{
-    Catalog, CheckedModel, Collation, MissingTable, ModelsChanged, Output, Plan, RecordedColumn,
-    RecordedModel, RecordedTable, SourceColumn, SourceTable, TableChanged, Uses, columns_from_json,
-    columns_to_json, key_from_json,
+    Catalog, CheckedModel, Collation, CollationRules, MissingTable, ModelsChanged, Output, Plan,
+    RecordedColumn, RecordedModel, RecordedTable, SourceColumn, SourceTable, TableChanged, Uses,
+    columns_from_json, columns_to_json, key_from_json,
 };
 
 #[cfg(test)]
@@ -43,6 +44,15 @@ impl Model {
             sql: sql.to_string(),
             parsed,
         })
+    }
+
+    /// Whether it may use `lower`, `upper`, or `ILIKE`. Too often rather than too
+    /// seldom: it may only have a column with such a name.
+    pub fn may_change_case(&self) -> bool {
+        let sql = self.sql.to_ascii_lowercase();
+        ["lower", "upper", "ilike"]
+            .iter()
+            .any(|word| sql.contains(word))
     }
 
     /// The one table the model reads.

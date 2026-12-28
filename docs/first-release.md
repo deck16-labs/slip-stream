@@ -27,7 +27,7 @@ how we know it is done. How it is built is decided in that slice's brainstorm.
 | 1.3 | Postgres destination | The engine creates the destination table and applies keyed upserts and deletes to a second Postgres. The copy lives in a schema slip-stream owns there. Readers see whole source transactions, never part of one. Built-in types keep their declared type. | Live changes to the source table show up in the destination table. Applying the same changes twice gives the same result. |
 | 1.4 | Initial snapshot and handoff | Rows that already exist are copied first. Live changes then follow without a gap. The slot already exists before the snapshot, because slip-stream does not create slots, so changes are replayed from the slot's position over the snapshot. The snapshot reads the table in key-ordered batches, each a short read, so it holds no long transaction on the source and resumes after a crash. The copy fills under a hidden name and takes its real name in the same commit that makes it current, so readers never see a partial or stale copy. The WAL the slot holds during the fill is reported, and every warning about it gives the steps to fix it. A standby source is supported. | Starting against a table that is being written to gives a destination with no missing rows and no duplicates. |
 | 1.5 | Comparison test harness | A repeatable test that runs random inserts, updates, and deletes against the source, and compares the destination with the source at checkpoints during the run, not only at the end. The kill tests share its workload and comparison. | The harness passes for a whole-table copy. It fails when a change is deliberately dropped. |
-| 1.6 | SQL models on one table | Model files replace the configured table list. A model selects columns, computes expressions, and filters with `WHERE` over one table, and different models may read different tables. Expressions cover integers, booleans, and equality on text; other types pass through until slice 1.7. DataFusion parses the SQL and computes the rows; slip-stream checks names and types itself. The output key comes from the table's key: its primary key, or its replica identity index. A pipeline can hold several models, which share one position and go live together. | The harness passes for filtered and reshaped models, including rows that move into and out of a filter. Unsupported SQL is refused at startup with a message naming the model and the construct. |
+| 1.6 | SQL models on one table | Model files replace the configured table list. A model selects columns, computes expressions, and filters with `WHERE` over one table, and different models may read different tables. Expressions cover integers, booleans, and equality on text; slice 1.7 adds the other types. DataFusion parses the SQL and computes the rows; slip-stream checks names and types itself. The output key comes from the table's key: its primary key, or its replica identity index. A pipeline can hold several models, which share one position and go live together. | The harness passes for filtered and reshaped models, including rows that move into and out of a filter. Unsupported SQL is refused at startup with a message naming the model and the construct. |
 | 1.7 | Postgres type coverage | A defined mapping from Postgres types to Arrow and back. Common types are covered fully. All other types travel as text and are restored at a Postgres destination. Since slice 1.3, built-in types already keep their declared type at a Postgres destination. This slice widens the Arrow mapping and restores the remaining types: enums, domains, composite types, and extension types. Models can then compute and compare with the types it maps, and use text functions and text ordering. | A table with a column of every listed type arrives with identical values, including NULLs and extreme values. Expressions over the mapped types give what Postgres gives. |
 | 1.8 | Restart and crash recovery | A local state store (redb behind the storage interface) for engine state, saved together with the source position. Since slice 1.2, each destination already reports the position it durably holds, and progress is confirmed to the source only after that. This slice adds the state store that later slices need for mirrors. It also makes positions opaque to everything but the source, takes the Postgres timeline out of the shared stream identity, and moves the resume checks (the file's F4, F6, and F7, and the destination's D12 to D15, with their start-over steps) from the destinations to the source side, before mirrors save positions too. | The harness passes with the process killed at random points and restarted, with checkpoints between the kills. |
 | 1.9 | Lag measurement | Lag per model, measured from source commit to destination commit, reported in the logs. | Reported lag matches the lag the harness measures independently. |
@@ -66,8 +66,6 @@ Known limits from slice 1.3, the Postgres destination:
 - A source column change stops a pipeline with a `postgres` destination until
   slice 4.7. From slice 1.6, only a change to a column a model reads does, with
   either kind of destination. The fix is to start over.
-- Enums, domains, composite types, and extension types arrive as `text` until
-  slice 1.7.
 - Generated columns the publication does not publish are missing from the
   copy. Postgres 14 to 17 never publish them, and 18 publishes stored ones
   only when the publication sets `publish_generated_columns`. A stored
@@ -139,6 +137,36 @@ Known limits from slice 1.6, SQL models:
   live or the source truncates. If Postgres ends slip-stream's side, it exits
   with an error, and the next start resumes.
 - Copies and change files made by earlier slices must start over.
+
+Known limits from slice 1.7, type coverage:
+
+- A `NaN` in a `numeric` with a size, or a timestamp past 294247-01-10 04:00:54, stops
+  slip-stream when a model reads its column: Arrow's types have no place for them.
+- Arrow has no type for a `numeric` without a size, so it travels as text, marked as a
+  `numeric`. A destination that is not Postgres must decide what to make of it.
+- `infinity` in a date or a timestamp is the greatest value of its Arrow type. Every
+  destination must look for it.
+- A `LIKE` pattern that ends in its escape character does not fail, as it does in Postgres.
+- Computing with `json`, `jsonb`, `time`, `interval` columns, arrays, and ranges is
+  not supported. They can be selected, and most can be cast to `text`.
+- UTC is the only time zone in expressions, and it must be written out.
+- Text order needs `collate "C"` under most collations, and `lower`, `upper`, and
+  `ILIKE` need it under ICU ones.
+- The copy's domains have no constraints.
+- In a source database whose encoding is not UTF8, a model cannot order texts or use
+  most functions on them.
+- An extension type needs its extension in the destination. Most can be cast to `text`
+  instead, but not those with a cast function of their own, such as `geometry`.
+- A `citext` key needs the same locale in both databases.
+- Ranges made by the user, and base types without an extension, arrive as `text`.
+- An `xml` value arrives without a plain `<?xml version="1.0"?>`, which Postgres does
+  not send.
+- A batch whose texts come to more than 2 GB in one column ends the process. A batch
+  has up to 1024 rows, so this takes very large rows, or a model that makes them so.
+  Slice 4.3 gives every buffer a limit.
+- Renaming a label of an enum, or changing a composite type's fields, means starting
+  over a `postgres` destination.
+- Copies made by earlier slices must start over. Change files carry on.
 
 Connection strings: the plan to hand them to the client library's parser was
 dropped in slice 1.2. The replication client has no parser, and

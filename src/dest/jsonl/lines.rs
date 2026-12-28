@@ -10,6 +10,7 @@ use crate::model::{
 };
 use crate::position::Position;
 use crate::source::StreamIdentity;
+use crate::written;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Header {
@@ -58,7 +59,7 @@ fn value(v: ValueRef<'_>, out: &mut Vec<u8>) {
         ValueRef::Int(n) => out.extend_from_slice(n.to_string().as_bytes()),
         ValueRef::Bool(true) => out.extend_from_slice(b"true"),
         ValueRef::Bool(false) => out.extend_from_slice(b"false"),
-        ValueRef::Text(t) => string(t, out),
+        value => string(&written::write(&value).expect("it is not NULL"), out),
     }
 }
 
@@ -377,6 +378,7 @@ mod tests {
         ColumnSpec {
             name: name.to_string(),
             kind,
+            size: None,
             source_type: None,
         }
     }
