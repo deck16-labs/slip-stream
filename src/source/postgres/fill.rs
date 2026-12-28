@@ -190,8 +190,9 @@ fn after_conditions(keys: &[&str], operators: &[KeyOperators], values: &[String]
 
 /// The next read of `table`: at most `limit` rows after `after` in key
 /// order, or from the start. `columns` are in table order, `key` holds column
-/// indices in key order, and `operators` what compares each of those. `ONLY` leaves out the rows of tables that
-/// inherit from it, which a publication of the table would include.
+/// indices in key order, and `operators` what compares each of those. `ONLY`
+/// leaves out the rows of tables that inherit from it, which a publication of
+/// the table would include.
 pub fn keyset_sql(
     table: &TableName,
     columns: &[ColumnSpec],
@@ -550,10 +551,10 @@ enum Answer {
 }
 
 /// Whether transaction `$2` holds the lock on table `$1` that adding, dropping,
-/// and renaming a column take, and making another key. Postgres lets go of it only once others see what
-/// the transaction did. A transaction also holds a lock on its own id, and that
-/// tells it from any other: one that alters the table later hides nothing, and
-/// may take long.
+/// and renaming a column take, and making another key. Postgres lets go of it
+/// only once others see what the transaction did. A transaction also holds a
+/// lock on its own id, and that tells it from any other: one that alters the
+/// table later hides nothing, and may take long.
 const ALTERING_SQL: &str = "select exists (select 1 from pg_catalog.pg_locks \
      where granted and (locktype = 'relation' and relation = $1 and mode = 'AccessExclusiveLock' \
      or locktype = 'transactionid' and transactionid::text = $2 and mode = 'ExclusiveLock') \

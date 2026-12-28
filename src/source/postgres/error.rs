@@ -8,6 +8,7 @@ use std::time::Duration;
 use super::checks::CheckError;
 use super::slot::{SlotLoss, limit_bytes, size, start_over_steps};
 use crate::config::TableName;
+use crate::pg::no_answer;
 use crate::position::Position;
 
 /// A problem with the stream or with a read of a table. Messages never
@@ -59,6 +60,13 @@ pub enum StreamError {
     /// was dropped, or the slot was created before it. Postgres 14 to 17
     /// fail so; 18 and later skip such changes with a warning.
     PublicationMissing { slot: String, publication: String },
+    /// The source did not answer the checks before the stream starts.
+    StartUnanswered {
+        slot: String,
+        at: String,
+        /// How long it was waited for.
+        limit: Duration,
+    },
     /// A table's key and the columns the models read could not be compared with
     /// the catalog after a Relation message.
     ColumnsUnchecked {
@@ -204,6 +212,11 @@ impl fmt::Display for StreamError {
             StreamError::PublicationMissing { slot, publication } => write!(
                 f,
                 "publication {publication} does not exist for a change in slot {slot}: the publication was dropped, or the slot was created before it. Postgres cannot read the slot past that change. Create the publication if it is missing, then recreate the slot:\n  SELECT pg_drop_replication_slot('{slot}');\n  SELECT pg_create_logical_replication_slot('{slot}', 'pgoutput');\n  If the change file already has changes, start a new file too."
+            ),
+            StreamError::StartUnanswered { slot, at, limit } => write!(
+                f,
+                "cannot check slot {slot} and the tables on {at} before the stream starts: {}. A firewall may have dropped the session, which sits idle while the tables are copied. The next start resumes the copy.",
+                no_answer(*limit)
             ),
             StreamError::ColumnsUnchecked { table, at, reason } => write!(
                 f,
@@ -358,6 +371,14 @@ mod tests {
                     publication: "pub_a".into(),
                 },
                 "publication pub_a does not exist for a change in slot slot_a: the publication was dropped, or the slot was created before it. Postgres cannot read the slot past that change. Create the publication if it is missing, then recreate the slot:\n  SELECT pg_drop_replication_slot('slot_a');\n  SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  If the change file already has changes, start a new file too.",
+            ),
+            (
+                StreamError::StartUnanswered {
+                    slot: "slot_a".into(),
+                    at: "rep@db:5432/app".into(),
+                    limit: Duration::from_secs(30),
+                },
+                "cannot check slot slot_a and the tables on rep@db:5432/app before the stream starts: no answer within 30 s. A firewall may have dropped the session, which sits idle while the tables are copied. The next start resumes the copy.",
             ),
             (
                 StreamError::ColumnsUnchecked {

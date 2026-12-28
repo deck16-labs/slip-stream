@@ -8,8 +8,10 @@ use std::time::{Duration, Instant};
 
 use slip_stream::change::{ChangeBatch, Op, ValueRef};
 use slip_stream::fill::{FillStage, KeyValue, RowKey};
+use slip_stream::pg::open_session;
 use slip_stream::position::Position;
 use slip_stream::source::postgres::PostgresSource;
+use slip_stream::source::postgres::describe::describe;
 use slip_stream::source::postgres::error::StreamError;
 use slip_stream::source::postgres::slot::SlotLoss;
 use slip_stream::source::{Source, SourceEvent};
@@ -1326,4 +1328,85 @@ async fn a_replica_identity_that_changes_while_it_is_read_is_no_other_key() {
     blocking(|| writer.join().unwrap());
     source.shutdown().await;
     assert_eq!(stopped, None);
+}
+
+/// The session that streams sits idle while the tables are copied, for hours at
+/// times. A firewall can forget it, and then lets no answer through.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_does_not_answer_before_the_stream_ends_the_run_at_the_limit() {
+    let server = blocking(|| PgServer::start(&[], &[]));
+    let t = "src_silent";
+    sql(
+        &server,
+        &format!("create table {t} (id bigint primary key); create publication {t} for table {t};"),
+    );
+    let slot = format!("select pg_create_logical_replication_slot('{t}', 'pgoutput')");
+    sql(&server, &slot);
+    let source = connect(&server, t).await;
+    let mut source = source.answer_within(Duration::from_secs(2));
+    let session: i32 = query(
+        &server,
+        "select pid from pg_stat_activity where backend_type = 'walsender'",
+    );
+    signal(session, "-STOP");
+    let started = Instant::now();
+    let start = tokio::time::timeout(Duration::from_secs(10), source.start(None)).await;
+    let took = started.elapsed();
+    signal(session, "-CONT");
+    source.shutdown().await;
+    let at = format!("postgres@127.0.0.1:{}/slip", server.port);
+    blocking(|| drop(server));
+
+    let error = start.expect("`start` gave up").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "cannot check slot {t} and the tables on {at} before the stream starts: no answer within 2 s. A firewall may have dropped the session, which sits idle while the tables are copied. The next start resumes the copy."
+        )
+    );
+    assert!(took < Duration::from_secs(5), "took {took:?}");
+}
+
+/// The fill reads on the session that asks what the models mean, and writes some
+/// values as the role's own settings say, as the stream does.
+#[tokio::test(flavor = "multi_thread")]
+async fn asking_what_the_models_mean_leaves_the_sessions_settings_as_they_were() {
+    let server = blocking(PgServer::shared);
+    let t = "src_settings";
+    sql(
+        server,
+        &format!("create table {t} (id int primary key); create publication {t} for table {t};"),
+    );
+    let _slot = Slot::logical(server, t);
+    let f = StreamFixture::new(server, t, t, t);
+    let source = connect_to(&f).await;
+    let mut models = source.plan().models.clone();
+
+    let pipeline = f.load().unwrap();
+    let SourceKind::Postgres(config) = &pipeline.source.kind;
+    let mut options = "-c search_path=pg_temp,public -c lock_timeout=1234".to_string();
+    // Postgres 19 knows no other value
+    if server.version_num < 190000 {
+        options += " -c standard_conforming_strings=off";
+    }
+    let Ok(client) = open_session(&config.conn, &options).await else {
+        panic!("no session");
+    };
+    let settings = async || {
+        let shown = "select current_setting('search_path'), current_setting('lock_timeout'), \
+                     current_setting('standard_conforming_strings')";
+        let row = client.query_one(shown, &[]).await.unwrap();
+        [0, 1, 2].map(|i| row.get::<_, String>(i))
+    };
+    let before = settings().await;
+    assert_eq!(before[..2], ["pg_temp,public", "1234ms"]);
+    let described = describe(&client, &mut models, source.tables(), "slip-stream").await;
+    described.unwrap();
+    assert_eq!(settings().await, before);
+
+    models[0].sql = format!("select nothing from {t}");
+    let refused = describe(&client, &mut models, source.tables(), "slip-stream").await;
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("\"nothing\" does not exist"), "{refused}");
+    assert_eq!(settings().await, before);
 }

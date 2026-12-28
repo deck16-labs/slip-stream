@@ -614,7 +614,7 @@ fn the_steps_that_publish_a_full_table_keep_its_changes_going() {
     let f = table(t, "virtual", "id, n", other);
     let steps = identity(t)
         + &add(t)
-        + "  Keep this order: the table is REPLICA IDENTITY FULL, and no publication can publish its virtual generated column g, so Postgres would refuse every UPDATE and DELETE on it.\n";
+        + "  Keep this order: the table is REPLICA IDENTITY FULL, and no publication can publish its virtual generated column g, so Postgres would refuse every UPDATE and DELETE on it.\n  Other programs may read a slot without a publication, as wal2json does: they then no longer get the full old rows.\n";
     assert_eq!(follow_the_steps(server, &f, t), [s12(t, &steps)]);
 
     let t = "s10_virtual";
@@ -622,7 +622,7 @@ fn the_steps_that_publish_a_full_table_keep_its_changes_going() {
     assert_eq!(
         follow_the_steps(server, &f, t),
         [format!(
-            "error: publication {t} does not exist\n{}  CREATE PUBLICATION {t} FOR TABLE public.{t};\n  Keep this order: Postgres would refuse every UPDATE and DELETE on these tables, which are REPLICA IDENTITY FULL and have virtual generated columns, once they are published: public.{t}.\n  If slot {t} already exists, drop and recreate it after creating the publication.\n",
+            "error: publication {t} does not exist\n{}  CREATE PUBLICATION {t} FOR TABLE public.{t};\n  Keep this order: Postgres would refuse every UPDATE and DELETE on these tables, which are REPLICA IDENTITY FULL and have virtual generated columns, once they are published: public.{t}.\n  Other programs may read a slot without a publication, as wal2json does: they then no longer get the full old rows.\n  If slot {t} already exists, drop and recreate it after creating the publication.\n",
             identity(t)
         )]
     );
@@ -648,6 +648,69 @@ fn the_steps_that_publish_a_full_table_keep_its_changes_going() {
     assert!(!stderr.contains("PUBLICATION"), "{stderr}");
     f.with_models(&[("m", &format!("select id from {t}"))]);
     assert_eq!(follow_the_steps(server, &f, t).len(), 1);
+}
+
+/// The pipeline's own publication can list some of a table's columns. S13 says
+/// what to do, but whoever starts with S9's steps must be safe as well.
+#[test]
+fn s9s_steps_publish_the_whole_table_before_full() {
+    let server = PgServer::shared();
+    if server.version_num < 150000 {
+        return;
+    }
+    let mut cases = vec![("s9_own_list", "int"), ("s9_own_list_all", "int")];
+    if server.version_num >= 180000 {
+        let generated = "int generated always as (n * 2) stored";
+        cases.push(("s9_own_list_generated", generated));
+    }
+    for (t, g) in cases {
+        setup(
+            server,
+            &format!(
+                "create table {t} (id bigint primary key, n int, note text, g {g});
+                 insert into {t} (id, n, note) values (1, 1, 'a'), (2, 2, 'b');
+                 create publication {t} for table {t} (id, n)"
+            ),
+        );
+        let mut f = StreamFixture::new(server, t, t, t);
+        f.with_models(&[("m", &format!("select id, note from {t}"))]);
+        if t == "s9_own_list_all" {
+            // from the top, S13's first
+            assert_eq!(follow_the_steps(server, &f, t).len(), 1);
+            continue;
+        }
+        let stderr = failed(&f.run_binary(TIMEOUT));
+        let whole = format!(
+            "  ALTER PUBLICATION {t} DROP TABLE public.{t};\n  ALTER PUBLICATION {t} ADD TABLE public.{t};\n"
+        );
+        let publish = match t {
+            "s9_own_list" => String::new(),
+            _ => format!("  ALTER PUBLICATION {t} SET (publish_generated_columns = stored);\n"),
+        };
+        let s9 = s9(
+            t,
+            &format!(
+                "{publish}{whole}  ALTER TABLE public.{t} REPLICA IDENTITY FULL;\n  Keep this order: once the table is FULL, Postgres refuses every UPDATE and DELETE on it while a publication that has it leaves out one of its columns.\n"
+            ),
+        );
+        let s9 = s9
+            .strip_prefix("error: ")
+            .unwrap()
+            .replace("\n  ", "\n    ");
+        assert_eq!(
+            stderr,
+            format!(
+                "error: 1 table has problems\n  publication {t} publishes only some columns of public.{t}; slip-stream needs the whole table\n{}  {s9}",
+                whole.replace("  ALTER", "    ALTER")
+            )
+        );
+        for statement in s9.lines().map(str::trim).filter(|line| line.ends_with(';')) {
+            setup(server, statement);
+            takes_changes(server, t, statement);
+        }
+        let _slot = Slot::logical(server, t);
+        connect(&f);
+    }
 }
 
 /// Postgres makes only some indexes a primary key. For the others S9 asks for a
@@ -693,8 +756,12 @@ fn s9s_step_for_a_primary_key_works_for_every_identity_index() {
             true => format!("USING INDEX {t}_r"),
             false => "(ref)".to_string(),
         };
+        let builds = match adopted {
+            true => "",
+            false => "  ADD PRIMARY KEY builds an index, and locks the table meanwhile.\n",
+        };
         let steps = format!(
-            "  ALTER TABLE public.{t} ADD PRIMARY KEY {key};\n  ALTER TABLE public.{t} REPLICA IDENTITY FULL;\n"
+            "  ALTER TABLE public.{t} ADD PRIMARY KEY {key};\n  ALTER TABLE public.{t} REPLICA IDENTITY FULL;\n{builds}"
         );
         let expected = s9(&t, &steps).replace("(note)", "(ref, note)");
         assert_eq!(follow_the_steps(server, &f, &t), [expected], "{index}");
@@ -718,7 +785,7 @@ fn s9s_step_for_a_primary_key_works_for_every_identity_index() {
         &format!("select \"Order\" as o, \"No\" as no, note from {t}"),
     )]);
     let steps = format!(
-        "  ALTER TABLE public.{t} ADD PRIMARY KEY (\"Order\", \"No\");\n  ALTER TABLE public.{t} REPLICA IDENTITY FULL;\n"
+        "  ALTER TABLE public.{t} ADD PRIMARY KEY (\"Order\", \"No\");\n  ALTER TABLE public.{t} REPLICA IDENTITY FULL;\n  ADD PRIMARY KEY builds an index, and locks the table meanwhile.\n"
     );
     assert_eq!(follow_the_steps(server, &f, t), [s9(t, &steps)]);
 }
@@ -774,11 +841,64 @@ fn publication_without_truncate_is_s11() {
          create publication s11 for table s11 with (publish = 'insert, update, delete');",
     );
     let f = StreamFixture::new(server, "s11", "s11", "s11");
-    let stderr = failed(&f.run_binary(TIMEOUT));
-    assert!(
-        stderr.contains("publication s11 does not publish truncate\n"),
-        "{stderr}"
+    // publishing this too harms no other table
+    assert_eq!(
+        failed(&f.run_binary(TIMEOUT)),
+        "error: publication s11 does not publish truncate\n  ALTER PUBLICATION s11 SET (publish = 'insert, update, delete, truncate');\n"
     );
+}
+
+/// A publication is often one of inserts only because some of its tables have no
+/// key. Those take no updates and no deletes once it publishes them.
+#[test]
+fn s11_warns_about_the_publications_other_tables() {
+    let server = PgServer::shared();
+    let (t, keyless) = ("s11_inserts", "s11_keyless");
+    setup(
+        server,
+        &format!(
+            "create table {t} (id bigint primary key, n int);
+             insert into {t} values (1, 1), (2, 2);
+             create table {keyless} (n int); insert into {keyless} values (1), (2);
+             create publication {t} for table {t}, {keyless} with (publish = 'insert')"
+        ),
+    );
+    let mut f = StreamFixture::new(server, t, t, t);
+    let stderr = failed(&f.run_binary(TIMEOUT));
+    assert_eq!(
+        stderr,
+        format!(
+            "error: publication {t} does not publish update, delete, truncate\n  First check every table in it. Once it publishes updates and deletes, Postgres refuses them on a table that has no replica identity, whose row filter or column list does not fit its replica identity, or that is REPLICA IDENTITY FULL with a generated column left out.\n  ALTER PUBLICATION {t} SET (publish = 'insert, update, delete, truncate');\n  Or give slip-stream a publication of its own: name a new one in `publication`, and the next start prints the SQL for it.\n"
+        )
+    );
+    // it is right
+    let step = steps(&stderr);
+    let changes = format!("begin; {step} update {keyless} set n = 3; rollback");
+    let error = server.admin().batch_execute(&changes).unwrap_err();
+    let error = error.as_db_error().unwrap().message().to_string();
+    assert!(
+        error.starts_with(&format!("cannot update table \"{keyless}\"")),
+        "{error}"
+    );
+
+    // the way out touches no other table
+    f.replace(
+        &format!("publication = \"{t}\""),
+        "publication = \"s11_own\"",
+    );
+    assert_eq!(follow_the_steps(server, &f, t).len(), 1);
+    takes_changes(server, keyless, "the way out");
+
+    // and the step itself works once every table is fit for it
+    f.replace(
+        "publication = \"s11_own\"",
+        &format!("publication = \"{t}\""),
+    );
+    setup(
+        server,
+        &format!("alter publication {t} drop table {keyless}"),
+    );
+    assert_eq!(follow_the_steps(server, &f, t).len(), 1);
 }
 
 #[test]
@@ -1364,7 +1484,7 @@ fn a_deferrable_primary_key_is_s24() {
         assert_eq!(
             stderr,
             format!(
-                "error: public.{table} has a deferrable primary key, which slip-stream cannot follow: within one statement two rows can have the same key, and the changes no longer say which one is left\n  ALTER TABLE public.{table} DROP CONSTRAINT \"{table} Key\", ADD PRIMARY KEY (id, \"Line No\");\n"
+                "error: public.{table} has a deferrable primary key, which slip-stream cannot follow: within one statement two rows can have the same key, and the changes no longer say which one is left\n  ALTER TABLE public.{table} DROP CONSTRAINT \"{table} Key\", ADD PRIMARY KEY (id, \"Line No\");\n  ADD PRIMARY KEY builds an index, and locks the table meanwhile.\n"
             )
         );
 

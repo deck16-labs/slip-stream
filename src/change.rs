@@ -104,7 +104,8 @@ impl ColumnBuilder {
             (Self::Int64(b), ValueRef::Int(v)) => b.append_value(v),
             (Self::Boolean(b), ValueRef::Bool(v)) => b.append_value(v),
             (Self::Text(b), ValueRef::Text(v)) => b.append_value(v),
-            (_, value) => panic!("value {value:?} does not match its column's kind"),
+            // a panic's text reaches the log, and values are customer data
+            _ => panic!("a value does not match its column's kind"),
         }
     }
 
@@ -315,6 +316,23 @@ mod tests {
             kind,
             source_type: None,
         }
+    }
+
+    /// A panic's text reaches the log, and a row's values must not.
+    #[test]
+    fn a_value_of_another_kind_panics_without_the_value() {
+        let columns = [spec("id", ValueKind::Int64)];
+        let push = || {
+            let mut builder = ChangeBatchBuilder::new(&columns, &[0]);
+            builder.push(Op::Insert, &[ValueRef::Text("s3cret")]);
+        };
+        let panic = std::panic::catch_unwind(push).unwrap_err();
+        let text = panic.downcast_ref::<&str>().map(|text| text.to_string());
+        let text = text.or_else(|| panic.downcast_ref::<String>().cloned());
+        assert_eq!(
+            text.as_deref(),
+            Some("a value does not match its column's kind")
+        );
     }
 
     #[test]

@@ -108,8 +108,9 @@ const LOCK_WAIT: Duration = Duration::from_secs(10);
 /// What a model is read under: its bare names mean `public`'s, and a backslash
 /// in its texts is one. Only for asking about the models: some values, such as a
 /// `regclass`, are written according to the `search_path`, and the fill must
-/// write them as the stream does, under the role's own. Preparing takes a lock on the table, which
-/// a commit that waits for slip-stream may hold, so no wait for it is endless.
+/// write them as the stream does, under the role's own. Preparing takes a lock
+/// on the table, which a commit that waits for slip-stream may hold, so no wait
+/// for it is endless.
 fn settings() -> String {
     format!(
         "set search_path = public; set standard_conforming_strings = on; set lock_timeout = {}",

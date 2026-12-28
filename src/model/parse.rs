@@ -561,7 +561,8 @@ impl<'a> Reader<'a> {
                 }
                 LimitClause::OffsetCommaLimit { offset, limit } => (Some(limit), Some(offset)),
             };
-            // `LIMIT ALL` leaves both empty.
+            // `LIMIT ALL` means no limit. sqlparser gives no clause for it, so it
+            // does not come here, and is accepted.
             if limit.is_some() || offset.is_none() {
                 let line = self.keyword_line(anchor, Keyword::LIMIT, false);
                 self.unsupported(line, "LIMIT");

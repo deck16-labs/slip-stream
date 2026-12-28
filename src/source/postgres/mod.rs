@@ -90,11 +90,12 @@ struct Watch {
 impl PostgresSource {
     /// Connects and runs the startup checks over the replication session, in the
     /// order server, tables, publication, models, slot, readable, then opens the
-    /// reader and asks the server on it what the models mean. What is wrong with the tables, the publication, and `models` is
-    /// reported together. The replication session runs only `IDENTIFY_SYSTEM`,
-    /// `SHOW`, `SET idle_session_timeout`, and `SELECT`s on the catalog. A model's
-    /// SQL is only ever prepared, on the reader. Gives
-    /// up with S1 if all of it takes longer than 30 s.
+    /// reader and asks the server on it what the models mean. What is wrong with
+    /// the tables, the publication, and `models` is reported together. The
+    /// replication session runs only `IDENTIFY_SYSTEM`, `SHOW`, `SET
+    /// idle_session_timeout`, and `SELECT`s on the catalog. A model's SQL is only
+    /// ever prepared, on the reader. Gives up with S1 if all of it takes longer
+    /// than 30 s.
     pub async fn connect(
         config: &PostgresSourceConfig,
         models: &[Model],
@@ -102,8 +103,9 @@ impl PostgresSource {
         connect_within(config, models, CONNECT_LIMIT).await
     }
 
-    /// Sets how long to ask the server about the tables while the stream runs, in
-    /// place of `ANSWER_LIMIT`.
+    /// Sets how long to ask the server about the slot and the tables before the
+    /// stream starts, and about the tables while it runs, in place of
+    /// `ANSWER_LIMIT`.
     pub fn answer_within(mut self, limit: Duration) -> PostgresSource {
         self.reader.limit = limit;
         self
@@ -354,6 +356,27 @@ impl PostgresSource {
         &self.instance
     }
 
+    /// S20: a slot that moved since startup has another consumer, and the changes
+    /// it took are gone. The fill can take hours, so this checks again.
+    async fn check_slot_again(&mut self) -> Result<(), StreamError> {
+        let now = check_slot(
+            &mut self.client,
+            &self.slot,
+            &self.database,
+            self.version_num,
+        )
+        .await
+        .map_err(StreamError::Check)?;
+        if now > self.identity.confirmed {
+            return Err(StreamError::SlotMoved {
+                slot: self.slot.clone(),
+                startup: self.identity.confirmed,
+                now,
+            });
+        }
+        Ok(())
+    }
+
     /// Compares every table with what the startup checks found. The fill reads by
     /// name, for hours at times, so it read on when a table, a column, or the key
     /// was replaced meanwhile. The stream tells of that only when a row of the
@@ -548,24 +571,23 @@ impl Source for PostgresSource {
     }
 
     async fn start(&mut self, after: Option<Position>) -> Result<(), StreamError> {
-        // S20: a slot that moved since startup has another consumer, and the
-        // changes it took are gone. The fill can take hours, so check again.
-        let confirmed = check_slot(
-            &mut self.client,
-            &self.slot,
-            &self.database,
-            self.version_num,
-        )
-        .await
-        .map_err(StreamError::Check)?;
-        if confirmed > self.identity.confirmed {
-            return Err(StreamError::SlotMoved {
-                slot: self.slot.clone(),
-                startup: self.identity.confirmed,
-                now: confirmed,
-            });
+        // This session was idle through the whole fill. A firewall that forgot it
+        // lets no answer through, and nothing else would end the wait.
+        let limit = self.reader.limit;
+        let checks = async {
+            self.check_slot_again().await?;
+            self.check_tables().await
+        };
+        match tokio::time::timeout(limit, checks).await {
+            Ok(checked) => checked?,
+            Err(_) => {
+                return Err(StreamError::StartUnanswered {
+                    slot: self.slot.clone(),
+                    at: self.endpoint.to_string(),
+                    limit,
+                });
+            }
         }
-        self.check_tables().await?;
         let sent = self.client.start().await;
         self.started = true;
         sent.map_err(|error| self.stream_error(error))?;
