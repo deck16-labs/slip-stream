@@ -24,8 +24,13 @@ pub enum StreamError {
     /// R3
     Decode { position: Position, detail: String },
     /// R4
-    KeyChanged { table: TableName, column: String },
-    /// R6: a column a model reads is no longer as it was at startup.
+    KeyChanged {
+        table: TableName,
+        column: String,
+        slot: String,
+    },
+    /// R6: a column a model reads, in a change the slot holds, is not as it
+    /// was at startup.
     ColumnChanged {
         table: TableName,
         column: String,
@@ -84,9 +89,14 @@ impl fmt::Display for StreamError {
                 f,
                 "cannot decode a change from the replication stream at {position}: {detail}"
             ),
-            StreamError::KeyChanged { table, column } => write!(
+            StreamError::KeyChanged {
+                table,
+                column,
+                slot,
+            } => write!(
                 f,
-                "{table}: key column {column} was dropped or changed while slip-stream was running; this is not supported yet"
+                "{table}: key column {column} was dropped, renamed, given another type, or left out of the table's replica identity, and slot {slot} holds changes from before and after that. slip-stream cannot follow a change of a table's key.{}",
+                start_over_steps(slot)
             ),
             StreamError::ColumnChanged {
                 table,
@@ -94,7 +104,7 @@ impl fmt::Display for StreamError {
                 slot,
             } => write!(
                 f,
-                "{table}: column {column}, which a model reads, was dropped, renamed, or given another type while slip-stream was running. slip-stream follows column changes from slice 4.7.{}",
+                "{table}: column {column}, which a model reads, was added, dropped, renamed, or given another type, and slot {slot} holds changes from before and after that. slip-stream follows column changes from slice 4.7.{}",
                 start_over_steps(slot)
             ),
             StreamError::PublicationMissing { slot, publication } => write!(
@@ -186,8 +196,9 @@ mod tests {
                 StreamError::KeyChanged {
                     table,
                     column: "id".into(),
+                    slot: "slot_a".into(),
                 },
-                "public.orders: key column id was dropped or changed while slip-stream was running; this is not supported yet",
+                "public.orders: key column id was dropped, renamed, given another type, or left out of the table's replica identity, and slot slot_a holds changes from before and after that. slip-stream cannot follow a change of a table's key.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.",
             ),
             (
                 StreamError::ColumnChanged {
@@ -195,7 +206,7 @@ mod tests {
                     column: "total".into(),
                     slot: "slot_a".into(),
                 },
-                "public.orders: column total, which a model reads, was dropped, renamed, or given another type while slip-stream was running. slip-stream follows column changes from slice 4.7.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.",
+                "public.orders: column total, which a model reads, was added, dropped, renamed, or given another type, and slot slot_a holds changes from before and after that. slip-stream follows column changes from slice 4.7.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.",
             ),
             (
                 StreamError::PublicationMissing {

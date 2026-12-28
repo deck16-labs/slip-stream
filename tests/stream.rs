@@ -798,6 +798,44 @@ fn a_large_value_left_out_once_full_is_gone_is_r2() {
     assert!(!text.contains(r#""n":2"#), "{text}");
 }
 
+/// The replica identity moves off the key while running. Old rows then carry
+/// `ref` and a NULL `id`, so the run stops before it writes any of them.
+#[test]
+fn a_replica_identity_changed_while_running_is_r4() {
+    let server = PgServer::shared();
+    let (_slot, f) = table(
+        server,
+        "e2e_r4",
+        "create table e2e_r4 (id int primary key, ref int not null, n int);
+         create unique index e2e_r4_ref on e2e_r4 (ref);",
+    );
+    let running = f.spawn();
+    wait_for(&f, is_filled, TIMEOUT);
+    sql(server, "insert into e2e_r4 values (1, 1, 1)");
+    wait_for(&f, |lines| commits(lines) == 1, TIMEOUT);
+
+    sql(
+        server,
+        "alter table e2e_r4 replica identity using index e2e_r4_ref",
+    );
+    sql(server, "update e2e_r4 set ref = 11, n = -5 where id = 1");
+    let stderr = failed(&running.wait(TIMEOUT));
+
+    assert!(
+        stderr.ends_with(
+            "\nerror: public.e2e_r4: key column id was dropped, renamed, given another type, or left out of the table's replica identity, and slot e2e_r4 holds changes from before and after that. slip-stream cannot follow a change of a table's key.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('e2e_r4');\n    SELECT pg_create_logical_replication_slot('e2e_r4', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.\n"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(
+        lines(&f),
+        [
+            r#"{"table":"public.e2e_r4","op":"upsert","key":{"id":1},"row":{"id":1,"ref":1,"n":1}}"#,
+            "commit",
+        ]
+    );
+}
+
 /// Postgres 14 to 17 read a slot's changes with the catalog as it was when
 /// each change was made, so a publication made after the slot "does not
 /// exist" for the changes before it; 18 skips it with a warning instead.

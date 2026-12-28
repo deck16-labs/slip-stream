@@ -647,7 +647,7 @@ fn a_column_retyped_while_running_is_r6_and_none_of_its_transaction_lands() {
     let stderr = error_of(&failed(&out));
     assert_eq!(
         stderr,
-        "error: public.r6_type: column note, which a model reads, was dropped, renamed, or given another type while slip-stream was running. slip-stream follows column changes from slice 4.7.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('r6_type');\n    SELECT pg_create_logical_replication_slot('r6_type', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.\n"
+        "error: public.r6_type: column note, which a model reads, was added, dropped, renamed, or given another type, and slot r6_type holds changes from before and after that. slip-stream follows column changes from slice 4.7.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('r6_type');\n    SELECT pg_create_logical_replication_slot('r6_type', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.\n"
     );
     let rows = copy_rows(server, "slip_dest", "r6_type.r6_type", "id, note");
     let before = [("1".to_string(), vec![Some("1".into()), Some("one".into())])];

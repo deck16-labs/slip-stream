@@ -236,8 +236,11 @@ fn find(tables: &mut [Tracked], oid: u32) -> Option<&mut Tracked> {
 
 impl Tracked {
     /// Takes the form of the table's later rows from a Relation message,
-    /// which Postgres also repeats. The key's columns, and the others the
-    /// shape names, must be as the catalog had them, and in its order:
+    /// which Postgres also repeats. The key's columns must still be in the
+    /// table's replica identity: an old row holds only the identity's
+    /// columns, so with the key outside it, a change cannot be tied to the
+    /// row it replaces. They, and the others the shape names, must be as the
+    /// catalog had them, and in its order:
     /// renames can swap two columns of one type, and a column can be dropped
     /// and added back, and only the order tells. Other columns may come, go,
     /// and stand anywhere.
@@ -245,13 +248,16 @@ impl Tracked {
         let catalog = |name: &str| self.table.columns.iter().find(|c| c.name == name);
         let place = |name: &str| relation.columns.iter().position(|c| c.name == name);
         for name in &self.table.key {
+            // with `FULL`, Postgres flags every column
             let kept = place(name).is_some_and(|i| {
-                catalog(name).is_some_and(|c| c.type_oid == relation.columns[i].type_oid)
+                let now = &relation.columns[i];
+                now.is_key && catalog(name).is_some_and(|c| c.type_oid == now.type_oid)
             });
             if !kept {
                 return Err(StreamError::KeyChanged {
                     table: self.table.table.clone(),
                     column: name.clone(),
+                    slot: slot.to_string(),
                 });
             }
         }
@@ -518,15 +524,21 @@ mod tests {
         }
     }
 
-    /// A Relation message for `oid` with `columns`.
+    /// A Relation message for `oid` with `columns`, `id` its key.
     fn relation_for(oid: u32, columns: &[(&str, u32)]) -> ReplicationEvent {
+        relation_keyed(oid, columns, &["id"])
+    }
+
+    /// A Relation message that flags the columns in `keys` as the table's
+    /// replica identity.
+    fn relation_keyed(oid: u32, columns: &[(&str, u32)], keys: &[&str]) -> ReplicationEvent {
         let columns: Vec<RelColumn> = columns
             .iter()
             .map(|(name, type_oid)| RelColumn {
                 name: name.to_string(),
                 type_oid: *type_oid,
                 type_mod: -1,
-                is_key: *name == "id",
+                is_key: keys.contains(name),
             })
             .collect();
         xlog(enc::relation(oid, "public", "t", b'f', &columns))
@@ -1146,7 +1158,7 @@ mod tests {
     /// R6 for column `column` of `public.t`.
     fn r6(column: &str) -> String {
         format!(
-            "public.t: column {column}, which a model reads, was dropped, renamed, or given another type while slip-stream was running. slip-stream follows column changes from slice 4.7.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination."
+            "public.t: column {column}, which a model reads, was added, dropped, renamed, or given another type, and slot slot_a holds changes from before and after that. slip-stream follows column changes from slice 4.7.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination."
         )
     }
 
@@ -1225,9 +1237,16 @@ mod tests {
         assert_eq!(show(&events[1..2]), [r#"changes: insert 1 "b""#]);
     }
 
+    /// R4 for key column `column` of `public.t`.
+    fn r4(column: &str) -> String {
+        format!(
+            "public.t: key column {column} was dropped, renamed, given another type, or left out of the table's replica identity, and slot slot_a holds changes from before and after that. slip-stream cannot follow a change of a table's key.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination."
+        )
+    }
+
     #[test]
     fn a_changed_key_column_is_r4() {
-        let expected = "public.t: key column id was dropped or changed while slip-stream was running; this is not supported yet";
+        let expected = r4("id");
         // retyped
         let error = map(
             table(),
@@ -1255,13 +1274,65 @@ mod tests {
         let compound = table_with(&[("a", 23), ("b", 23), ("n", 23)], &["b", "a"]);
         let error = map(
             compound,
-            vec![begin(0x10), relation_for(OID, &[("b", 23), ("n", 23)])],
+            vec![
+                begin(0x10),
+                relation_keyed(OID, &[("b", 23), ("n", 23)], &["b"]),
+            ],
         )
         .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "public.t: key column a was dropped or changed while slip-stream was running; this is not supported yet"
-        );
+        assert_eq!(error.to_string(), r4("a"));
+    }
+
+    /// `alter table ... replica identity using index` on `ref` while
+    /// running: the old tuple then holds `ref`, and its `id` is NULL. Read by
+    /// the old identity, an update would delete a NULL key, an update of `id`
+    /// would leave the old row, and a delete would be lost.
+    #[test]
+    fn a_key_column_left_out_of_the_replica_identity_is_r4() {
+        const COLUMNS: &[(&str, u32)] = &[("id", 23), ("ref", 23), ("n", 23)];
+        let changes = [
+            // an update that keeps both
+            xlog(enc::update(
+                OID,
+                Some((b'K', &[None, Some("1"), None])),
+                &[Some("1"), Some("11"), Some("-5")],
+            )),
+            // an update of id alone sends no old tuple
+            xlog(enc::update(OID, None, &[Some("2"), Some("11"), Some("-5")])),
+            xlog(enc::delete(OID, b'K', &[None, Some("11"), None])),
+        ];
+        for change in changes {
+            let mut mapper = ChangeMapper::new(
+                vec![{
+                    let table = table_with(COLUMNS, &["id"]);
+                    let shape = table.shape(false);
+                    (table, shape)
+                }],
+                "slot_a".to_string(),
+            );
+            let mut out = VecDeque::new();
+            let mut feed = |event| mapper.on_event(event, &mut out);
+            feed(begin(0x10)).unwrap();
+            feed(relation_keyed(OID, COLUMNS, &["id"])).unwrap();
+            let error = feed(relation_keyed(OID, COLUMNS, &["ref"])).and_then(|()| feed(change));
+            let error = error.unwrap_err();
+            assert!(matches!(error, StreamError::KeyChanged { .. }), "{error:?}");
+            assert_eq!(error.to_string(), r4("id"));
+            assert!(out.is_empty(), "{:?}", show(out.make_contiguous()));
+        }
+
+        // every column of the key must be in the identity, and R4 comes
+        // before R6
+        let columns = &[("a", 23), ("b", 23), ("n", 23)];
+        let error = map(
+            table_with(columns, &["b", "a"]),
+            vec![
+                begin(0x10),
+                relation_keyed(OID, &[("a", 23), ("b", 23), ("n", 20)], &["b"]),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), r4("a"));
     }
 
     #[test]
@@ -1271,7 +1342,7 @@ mod tests {
             compound,
             vec![
                 begin(0x10),
-                relation_for(OID, &[("a", 23), ("b", 23), ("n", 23)]),
+                relation_keyed(OID, &[("a", 23), ("b", 23), ("n", 23)], &["a", "b"]),
                 xlog(enc::insert(OID, &[Some("1"), Some("2"), Some("3")])),
                 xlog(enc::delete(OID, b'K', &[Some("1"), Some("2"), None])),
                 commit(0x10, 0x20),

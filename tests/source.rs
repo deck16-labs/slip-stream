@@ -508,6 +508,36 @@ async fn rows_of_inheriting_tables_are_left_out() {
     assert_eq!(rows, ["insert 1 10", "insert 3 30"]);
 }
 
+/// The slot still holds a change from before the column was added, and that
+/// change's Relation message does not have it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_column_added_since_the_slots_changes_is_r6() {
+    let server = blocking(PgServer::shared);
+    sql(
+        server,
+        "create table src_added (id bigint primary key);
+         create publication src_added for table src_added;",
+    );
+    let _slot = Slot::logical(server, "src_added");
+    sql(server, "insert into src_added values (1)");
+    sql(server, "alter table src_added add column extra int");
+    sql(server, "insert into src_added values (2, 5)");
+    let mut source = connect(server, "src_added").await;
+    source.start(None).await.unwrap();
+
+    let error = loop {
+        match tokio::time::timeout(TIMEOUT, source.next()).await {
+            Ok(Ok(Some(SourceEvent::Progress { .. }))) => {}
+            Ok(Err(error)) => break error,
+            other => panic!("expected the stream to stop, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        error.to_string(),
+        "public.src_added: column extra, which a model reads, was added, dropped, renamed, or given another type, and slot src_added holds changes from before and after that. slip-stream follows column changes from slice 4.7.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('src_added');\n    SELECT pg_create_logical_replication_slot('src_added', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination."
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_generated_column_the_publication_leaves_out_is_not_read() {
     let server = blocking(PgServer::shared);
