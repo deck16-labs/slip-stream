@@ -206,6 +206,16 @@ enum Found {
     Existing { header: Header, header_end: u64 },
 }
 
+/// How far the fill of a table has come.
+struct PendingFill {
+    /// The table's index in the plan.
+    table: usize,
+    /// The key of the last row read.
+    after: serde_json::Value,
+    /// The rows of the table read so far, over all runs.
+    table_rows: u64,
+}
+
 /// A change file, locked against other slip-stream processes for as long as
 /// this value lives.
 pub struct JsonlFile {
@@ -220,9 +230,8 @@ pub struct JsonlFile {
     slot: Option<String>,
     /// The rows the fill has read, of every table and over all runs.
     rows_read: u64,
-    /// The table of the last read, by its index in the plan, and the key of its
-    /// last row, until a flush writes its marker.
-    pending_fill: Option<(usize, serde_json::Value)>,
+    /// The last read, until a flush writes its marker.
+    pending_fill: Option<PendingFill>,
     /// Lines being encoded; kept to reuse its memory.
     line: Vec<u8>,
 }
@@ -308,10 +317,16 @@ impl JsonlFile {
     /// rows among them. Nothing is written after a fill marker before this
     /// returns: recovery relies on it.
     fn sync(&mut self) -> Result<(), FileError> {
-        if let Some((table, after)) = self.pending_fill.take() {
-            let table = self.plan().tables[table].table.sql();
+        if let Some(read) = self.pending_fill.take() {
+            let table = self.plan().tables[read.table].table.sql();
             self.line.clear();
-            write_fill_rows(&table, &after, self.rows_read, &mut self.line);
+            write_fill_rows(
+                &table,
+                &read.after,
+                self.rows_read,
+                read.table_rows,
+                &mut self.line,
+            );
             self.append()?;
         }
         self.out.flush().map_err(io_error(&self.path, "flush"))?;
@@ -347,7 +362,7 @@ fn filling(mark: FillMark, plan: &Plan) -> Option<Opened> {
             table,
             after,
             rows_read,
-            rows_before,
+            table_rows,
         } => {
             let done = index(&table)?;
             let after = RowKey::from_json(&after, &plan.tables[done].key_names())?;
@@ -355,7 +370,7 @@ fn filling(mark: FillMark, plan: &Plan) -> Option<Opened> {
                 done,
                 after: Some(after),
                 rows_read,
-                table_rows: rows_read.checked_sub(rows_before)?,
+                table_rows,
             }
         }
         FillMark::Table { table, rows_read } => Opened::Filling {
@@ -506,7 +521,11 @@ impl Destination for JsonlFile {
         }
         self.rows_read = rows.rows_read;
         let key = self.plan().tables[rows.table].key_names();
-        self.pending_fill = Some((rows.table, rows.after.to_json(&key)));
+        self.pending_fill = Some(PendingFill {
+            table: rows.table,
+            after: rows.after.to_json(&key),
+            table_rows: rows.table_rows,
+        });
         Ok(())
     }
 
@@ -954,7 +973,7 @@ mod tests {
         assert_eq!(file.flush(false).await.unwrap(), None);
         expected += &upsert(1);
         expected += &upsert(2);
-        expected += "{\"fill\":\"rows\",\"table\":\"public.orders\",\"after\":{\"id\":2},\"rows_read\":2}\n";
+        expected += "{\"fill\":\"rows\",\"table\":\"public.orders\",\"after\":{\"id\":2},\"rows_read\":2,\"table_rows\":2}\n";
         assert_eq!(fs::read_to_string(&path).unwrap(), expected);
         // rows without their marker are cut by the next start
         fill_row(&mut file, 3, 3).await;
@@ -966,7 +985,7 @@ mod tests {
         fill_row(&mut file, 4, 3).await;
         file.fill_end(Position(0x200)).await.unwrap();
         expected += &upsert(4);
-        expected += "{\"fill\":\"rows\",\"table\":\"public.orders\",\"after\":{\"id\":4},\"rows_read\":3}\n";
+        expected += "{\"fill\":\"rows\",\"table\":\"public.orders\",\"after\":{\"id\":4},\"rows_read\":3,\"table_rows\":3}\n";
         expected += "{\"fill\":\"done\",\"end\":\"0/200\"}\n";
         assert_eq!(fs::read_to_string(&path).unwrap(), expected);
         drop(file);
@@ -1019,7 +1038,7 @@ mod tests {
         // marker, then the table's.
         file.table_filled(0).await.unwrap();
         let markers = concat!(
-            r#"{"fill":"rows","table":"public.orders","after":{"id":7},"rows_read":5}"#,
+            r#"{"fill":"rows","table":"public.orders","after":{"id":7},"rows_read":5,"table_rows":5}"#,
             "\n",
             r#"{"fill":"table","table":"public.orders","rows_read":5}"#,
             "\n",
@@ -1088,9 +1107,9 @@ mod tests {
                 "{{\"model\":\"{model}\",\"op\":\"upsert\",\"key\":{{\"{key}\":{id}}},\"row\":{{\"{key}\":{id}}}}}\n"
             )
         };
-        let marker = |table: &str, id: i64, rows: u64| {
+        let marker = |table: &str, id: i64, (rows, of_table): (u64, u64)| {
             format!(
-                "{{\"fill\":\"rows\",\"table\":{table},\"after\":{{\"id\":{id}}},\"rows_read\":{rows}}}\n"
+                "{{\"fill\":\"rows\",\"table\":{table},\"after\":{{\"id\":{id}}},\"rows_read\":{rows},\"table_rows\":{of_table}}}\n"
             )
         };
         let table_done = |table: &str, rows: u64| {
@@ -1116,7 +1135,7 @@ mod tests {
             expected += &upsert("first", "id", id);
             expected += &upsert("first_too", "id", id);
         }
-        expected += &marker(FIRST, 2, 2);
+        expected += &marker(FIRST, 2, (2, 2));
         assert_eq!(read(), expected);
         drop(file);
 
@@ -1137,7 +1156,7 @@ mod tests {
         file.flush(false).await.unwrap();
         expected += &upsert("second", "id", 7);
         expected += &upsert("second", "id", 8);
-        expected += &marker(SECOND, 8, 4);
+        expected += &marker(SECOND, 8, (4, 2));
         assert_eq!(read(), expected);
         drop(file);
 
@@ -1236,8 +1255,8 @@ mod tests {
         let path = dir.path().join("changes.jsonl");
         let id = identity("public.orders", 1, 0x5);
         for marker in [
-            r#"{"fill":"rows","table":"public.orders","after":{"code":"a7"},"rows_read":1}"#,
-            r#"{"fill":"rows","table":"public.other","after":{"id":1},"rows_read":1}"#,
+            r#"{"fill":"rows","table":"public.orders","after":{"code":"a7"},"rows_read":1,"table_rows":1}"#,
+            r#"{"fill":"rows","table":"public.other","after":{"id":1},"rows_read":1,"table_rows":1}"#,
             r#"{"fill":"table","table":"public.other","rows_read":1}"#,
         ] {
             let mut written = header(&id);

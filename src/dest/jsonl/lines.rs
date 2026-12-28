@@ -30,12 +30,13 @@ pub enum Line {
     Change,
     Commit(Position),
     Progress(Position),
-    /// The fill's rows of `table` up to the key `after` are in the file, and
-    /// `rows_read` rows of every table so far.
+    /// The fill's rows of `table` up to the key `after` are in the file:
+    /// `table_rows` of this table, and `rows_read` of every table so far.
     FillRows {
         table: String,
         after: Value,
         rows_read: u64,
+        table_rows: u64,
     },
     /// Every row of `table` is in the file.
     Table {
@@ -113,10 +114,19 @@ pub fn write_progress(position: Position, out: &mut Vec<u8>) {
     out.extend_from_slice(format!("{{\"progress\":\"{position}\"}}\n").as_bytes());
 }
 
-pub fn write_fill_rows(table: &str, after: &Value, rows_read: u64, out: &mut Vec<u8>) {
+pub fn write_fill_rows(
+    table: &str,
+    after: &Value,
+    rows_read: u64,
+    table_rows: u64,
+    out: &mut Vec<u8>,
+) {
     out.extend_from_slice(b"{\"fill\":\"rows\",");
     name_field("table", table, out);
-    out.extend_from_slice(format!(",\"after\":{after},\"rows_read\":{rows_read}}}\n").as_bytes());
+    out.extend_from_slice(
+        format!(",\"after\":{after},\"rows_read\":{rows_read},\"table_rows\":{table_rows}}}\n")
+            .as_bytes(),
+    );
 }
 
 pub fn write_fill_table(table: &str, rows_read: u64, out: &mut Vec<u8>) {
@@ -305,6 +315,7 @@ pub fn parse_line(line: &[u8]) -> Option<Line> {
                 table: table()?,
                 after: map.get("after")?.clone(),
                 rows_read: rows_read()?,
+                table_rows: map.get("table_rows")?.as_u64()?,
             }),
             "table" => Some(Line::Table {
                 table: table()?,
@@ -502,17 +513,18 @@ mod tests {
     #[test]
     fn fill_lines_are_written_and_read_back() {
         let after = json!({"id": 3072});
-        let line = text(|o| write_fill_rows("public.orders", &after, 3072, o));
+        let line = text(|o| write_fill_rows("public.orders", &after, 4096, 3072, o));
         assert_eq!(
             line,
-            "{\"fill\":\"rows\",\"table\":\"public.orders\",\"after\":{\"id\":3072},\"rows_read\":3072}\n"
+            "{\"fill\":\"rows\",\"table\":\"public.orders\",\"after\":{\"id\":3072},\"rows_read\":4096,\"table_rows\":3072}\n"
         );
         assert_eq!(
             parse_line(line.as_bytes()),
             Some(Line::FillRows {
                 table: "public.orders".into(),
                 after,
-                rows_read: 3072
+                rows_read: 4096,
+                table_rows: 3072
             })
         );
 
@@ -540,9 +552,10 @@ mod tests {
         for other in [
             &b"{\"fill\":\"other\"}"[..],
             b"{\"fill\":5}",
-            b"{\"fill\":\"rows\",\"table\":\"t\",\"after\":{\"id\":1}}",
-            b"{\"fill\":\"rows\",\"table\":\"t\",\"rows_read\":1}",
-            b"{\"fill\":\"rows\",\"after\":{\"id\":1},\"rows_read\":1}",
+            b"{\"fill\":\"rows\",\"table\":\"t\",\"after\":{\"id\":1},\"table_rows\":1}",
+            b"{\"fill\":\"rows\",\"table\":\"t\",\"after\":{\"id\":1},\"rows_read\":1}",
+            b"{\"fill\":\"rows\",\"table\":\"t\",\"rows_read\":1,\"table_rows\":1}",
+            b"{\"fill\":\"rows\",\"after\":{\"id\":1},\"rows_read\":1,\"table_rows\":1}",
             b"{\"fill\":\"table\",\"rows_read\":1}",
             b"{\"fill\":\"table\",\"table\":\"t\"}",
             b"{\"fill\":\"done\"}",

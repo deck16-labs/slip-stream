@@ -1159,7 +1159,7 @@ fn the_rows_a_table_already_holds_are_written_first() {
             r#"{"model":"e2e_held","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
             r#"{"model":"e2e_held","op":"upsert","key":{"id":2},"row":{"id":2,"n":null}}"#,
             r#"{"model":"e2e_held","op":"upsert","key":{"id":3},"row":{"id":3,"n":30}}"#,
-            r#"{"fill":"rows","table":"public.e2e_held","after":{"id":3},"rows_read":3}"#,
+            r#"{"fill":"rows","table":"public.e2e_held","after":{"id":3},"rows_read":3,"table_rows":3}"#,
             r#"{"fill":"table","table":"public.e2e_held","rows_read":3}"#,
             &format!(r#"{{"fill":"done","end":"{end}"}}"#),
         ]

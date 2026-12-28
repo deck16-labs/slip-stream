@@ -30,13 +30,12 @@ pub enum FillMark {
     /// There is no marker at all.
     None,
     /// The last fill marker is of rows of `table`, and the fill did not end.
-    /// `rows_read` counts every table, `rows_before` those filled before this
-    /// one.
+    /// `rows_read` counts every table's rows, `table_rows` this one's.
     Rows {
         table: String,
         after: serde_json::Value,
         rows_read: u64,
-        rows_before: u64,
+        table_rows: u64,
     },
     /// The last fill marker says `table` is filled, after `rows_read` rows of
     /// every table, and the fill did not end. Tables fill in the plan's order,
@@ -64,19 +63,13 @@ impl Recovery {
                 table,
                 after,
                 rows_read,
+                table_rows,
             } => {
-                // 0 also when this is the first marker read: `recover` then
-                // looks further back.
-                let rows_before = match &self.fill {
-                    FillMark::Table { rows_read, .. } => *rows_read,
-                    FillMark::Rows { rows_before, .. } => *rows_before,
-                    _ => 0,
-                };
                 self.fill = FillMark::Rows {
                     table,
                     after,
                     rows_read,
-                    rows_before,
+                    table_rows,
                 };
             }
             Line::Table { table, rows_read } => {
@@ -140,19 +133,6 @@ fn recover_with(
     // marker must still be where it was when the file was made.
     let matched = confirmed == recovery.position.unwrap_or(header.slot_start);
     scan_forward(file, len, &mut recovery)?;
-    // Only a table after the first has rows before it. Its marker may be
-    // further back than the anchor, past the rows of the table being filled.
-    if let FillMark::Rows {
-        table, rows_before, ..
-    } = &mut recovery.fill
-        && *rows_before == 0
-        && header
-            .tables
-            .first()
-            .is_some_and(|first| first.table != *table)
-    {
-        *rows_before = last_table_rows(file, header_end, recovery.cut, chunk)?;
-    }
     if matched {
         return Ok(Ok(recovery));
     }
@@ -176,8 +156,8 @@ enum Back {
     TooMany,
 }
 
-/// Reads lines backward from `len` to `header_end` until a marker that is sure
-/// to be on disk with everything before it:
+/// Reads lines backward from `len` to `header_end`, `chunk` bytes at a time,
+/// until a marker that is sure to be on disk with everything before it:
 ///
 /// - a commit or progress marker at or below `confirmed`, which was confirmed
 ///   only once it was on disk;
@@ -214,41 +194,6 @@ fn scan_back(
             Line::Change => None,
         }
     };
-    let found = lines_back(file, header_end, len, chunk, &mut examine)?;
-    Ok(found.unwrap_or(Back::NoAnchor))
-}
-
-/// The rows every table had read when the last `table` marker before `end` was
-/// written, or 0 when there is none. Everything before `end` is on disk.
-fn last_table_rows(
-    file: &mut (impl Read + Seek),
-    header_end: u64,
-    end: u64,
-    chunk: usize,
-) -> io::Result<u64> {
-    let rows = lines_back(file, header_end, end, chunk, &mut |line, _| {
-        // told by how it starts, which spares parsing the rows
-        if !line.starts_with(br#"{"fill":"table""#) {
-            return None;
-        }
-        match parse_line(line.strip_suffix(b"\n")?)? {
-            Line::Table { rows_read, .. } => Some(rows_read),
-            _ => None,
-        }
-    })?;
-    Ok(rows.unwrap_or(0))
-}
-
-/// Gives `examine` each line between `header_end` and `len`, the last first,
-/// with the offset just past it, until it finds something. Reads `chunk` bytes
-/// at a time.
-fn lines_back<T>(
-    file: &mut (impl Read + Seek),
-    header_end: u64,
-    len: u64,
-    chunk: usize,
-    examine: &mut impl FnMut(&[u8], u64) -> Option<T>,
-) -> io::Result<Option<T>> {
     let mut buf = vec![0; chunk];
     // Bytes from `read_from` on have been read; the line being put together
     // ends at `line_end`, and its bytes read so far are in `later`, the last
@@ -272,7 +217,7 @@ fn lines_back<T>(
             if line_start < line_end {
                 let line = join(&data[newline + 1..unassigned], &mut later, &mut joined);
                 if let Some(found) = examine(line, line_end) {
-                    return Ok(Some(found));
+                    return Ok(found);
                 }
             }
             // The `\n` ends the line before.
@@ -288,9 +233,9 @@ fn lines_back<T>(
     if header_end < line_end
         && let Some(found) = examine(join(&[], &mut later, &mut joined), line_end)
     {
-        return Ok(Some(found));
+        return Ok(found);
     }
-    Ok(None)
+    Ok(Back::NoAnchor)
 }
 
 /// `first` followed by the pieces in `later`, which hold the file's bytes last
@@ -422,13 +367,14 @@ mod tests {
         /// The marker of a fill of the first table that has copied the rows
         /// up to `id`, as many.
         fn fill_rows(&mut self, id: u64) -> &mut Self {
-            write_fill_rows("public.a", &json!({"id": id}), id, &mut self.bytes);
+            write_fill_rows("public.a", &json!({"id": id}), id, id, &mut self.bytes);
             self
         }
 
-        /// The same in the second table, `total` rows into the fill.
+        /// The same in the second table: `id` rows of it, and `total` of
+        /// both.
         fn fill_rows_of_b(&mut self, id: u64, total: u64) -> &mut Self {
-            write_fill_rows("public.b", &json!({"id": id}), total, &mut self.bytes);
+            write_fill_rows("public.b", &json!({"id": id}), total, id, &mut self.bytes);
             self
         }
 
@@ -511,17 +457,17 @@ mod tests {
             table: "public.a".into(),
             after: json!({"id": id}),
             rows_read: id,
-            rows_before: 0,
+            table_rows: id,
         }
     }
 
-    /// What `File::fill_rows_of_b(id, total)` says after `rows_before` rows.
-    fn rows_of_b(id: u64, total: u64, rows_before: u64) -> FillMark {
+    /// What `File::fill_rows_of_b(id, total)` says.
+    fn rows_of_b(id: u64, total: u64) -> FillMark {
         FillMark::Rows {
             table: "public.b".into(),
             after: json!({"id": id}),
             rows_read: total,
-            rows_before,
+            table_rows: id,
         }
     }
 
@@ -788,25 +734,25 @@ mod tests {
         let cut = f.len();
         f.change().change();
         assert_eq!(f.recover(0x5), filling(cut, table_done("public.a", 2)));
-    }
-
-    /// The rows of the tables before are told by the last table's marker,
-    /// which may be far back.
-    #[test]
-    fn a_fill_in_the_second_table_counts_from_the_firsts_marker() {
+        // and in its rows, to their last marker, which holds both counts
         let mut f = file(0x5);
         f.change().fill_rows(1).change().fill_table("public.a", 2);
-        f.change().fill_rows_of_b(7, 3);
-        // the marker at the end, found going forward
-        assert_eq!(f.recover(0x5), filling(f.len(), rows_of_b(7, 3, 2)));
-        f.change().change().fill_rows_of_b(8, 5);
+        f.change().fill_rows_of_b(3, 5);
         let cut = f.len();
         f.change();
-        // the anchor is past the table's marker
-        for chunk in [1, 2, 3, 13, 64, 100, 1000, CHUNK] {
-            let found = f.recover_with(0x5, 0, chunk);
-            assert_eq!(found, filling(cut, rows_of_b(8, 5, 2)), "{chunk}");
-        }
+        assert_eq!(f.recover(0x5), filling(cut, rows_of_b(3, 5)));
+    }
+
+    /// As a marker without any other member is: the line is damaged.
+    #[test]
+    fn a_rows_marker_without_its_tables_count_is_not_kept() {
+        let mut f = file(0x5);
+        f.change().fill_rows(1);
+        let cut = f.len();
+        f.change().raw(
+            b"{\"fill\":\"rows\",\"table\":\"public.a\",\"after\":{\"id\":2},\"rows_read\":2}\n",
+        );
+        assert_eq!(f.recover(0x5), filling(cut, rows(1)));
     }
 
     #[test]

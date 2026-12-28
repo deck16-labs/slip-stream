@@ -537,7 +537,7 @@ fn replay_keeps_only_complete_transactions() {
         // the fill: a row that changes later, and one that does not
         r#"{"model":"t","op":"upsert","key":{"id":1},"row":{"id":1,"n":0,"s":null,"amount":null,"flag":null}}"#,
         r#"{"model":"t","op":"upsert","key":{"id":9},"row":{"id":9,"n":9,"s":null,"amount":null,"flag":null}}"#,
-        r#"{"fill":"rows","table":"public.t","after":{"id":9},"rows_read":2}"#,
+        r#"{"fill":"rows","table":"public.t","after":{"id":9},"rows_read":2,"table_rows":2}"#,
         r#"{"fill":"table","table":"public.t","rows_read":2}"#,
         r#"{"fill":"done","end":"0/18"}"#,
         // another model's change is not this one's
