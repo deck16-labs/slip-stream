@@ -184,11 +184,7 @@ impl Plan {
             .iter()
             .map(|shape| RecordedTable {
                 table: shape.table.to_string(),
-                key: shape
-                    .key
-                    .iter()
-                    .map(|&column| shape.columns[column].name.clone())
-                    .collect(),
+                key: shape.key_names(),
                 columns: shape
                     .columns
                     .iter()
@@ -386,12 +382,40 @@ impl std::fmt::Display for TableChanged {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::path::Path;
+    use std::sync::Arc;
 
     use super::super::check::tests::{catalog, column, table_name};
     use super::*;
     use crate::change::ValueKind;
+
+    /// The plan of `models`, each a name and its SQL, over `tables` in database
+    /// `app`, for the tests of what runs one.
+    pub(crate) fn plan_over(tables: Vec<TableShape>, models: &[(&str, &str)]) -> Arc<Plan> {
+        let tables = tables.into_iter().map(|shape| SourceTable {
+            key: shape.key_names(),
+            name: shape.table,
+            columns: shape
+                .columns
+                .into_iter()
+                .map(|spec| SourceColumn {
+                    uses: match spec.kind {
+                        ValueKind::Text => Uses::NullTest,
+                        _ => Uses::All,
+                    },
+                    spec,
+                    unreadable: None,
+                })
+                .collect(),
+        });
+        let catalog = Catalog {
+            database: "app".into(),
+            tables: tables.collect(),
+            missing: Vec::new(),
+        };
+        Arc::new(plan_in(catalog, models))
+    }
 
     fn plan_in(catalog: Catalog, models: &[(&str, &str)]) -> Plan {
         let models: Vec<Model> = models

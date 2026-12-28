@@ -218,7 +218,7 @@ async fn read_all(source: &mut PostgresSource, limit: usize) -> Vec<ChangeBatch>
     let mut batches = Vec::new();
     let mut after = None;
     for _ in 0..20 {
-        let read = source.read_rows_up_to(after.as_ref(), limit).await;
+        let read = source.read_rows_up_to(0, after.as_ref(), limit).await;
         let Some(batch) = read.unwrap() else {
             return batches;
         };
@@ -340,7 +340,7 @@ async fn the_rows_are_read_in_key_order_in_short_batches() {
     );
     let _slot = Slot::logical(server, "src_keyset");
     let mut source = connect(server, "src_keyset").await;
-    assert_eq!(source.estimated_rows(), Some(5));
+    assert_eq!(source.estimated_rows(0), Some(5));
 
     let batches = read_all(&mut source, 2).await;
     for batch in &batches {
@@ -429,14 +429,14 @@ async fn reading_after_a_key_that_no_longer_exists_continues_after_it() {
     let _slot = Slot::logical(server, "src_gone");
     let mut source = connect(server, "src_gone").await;
 
-    let first = source.read_rows_up_to(None, 2).await.unwrap().unwrap();
+    let first = source.read_rows_up_to(0, None, 2).await.unwrap().unwrap();
     assert_eq!(show_rows(&first), ["insert 1 10", "insert 2 20"]);
     let after = RowKey::last_of(&first).unwrap();
     assert_eq!(after, RowKey(vec![KeyValue::Int(2)]));
 
     sql(server, "delete from src_gone where id in (2, 3)");
     let next = source
-        .read_rows_up_to(Some(&after), 2)
+        .read_rows_up_to(0, Some(&after), 2)
         .await
         .unwrap()
         .unwrap();
@@ -459,7 +459,7 @@ async fn a_key_the_table_no_longer_accepts_is_refused_without_its_value() {
     let _slot = Slot::logical(server, "src_key_rename");
     let mut source = connect(server, "src_key_rename").await;
 
-    let first = source.read_rows_up_to(None, 1).await.unwrap().unwrap();
+    let first = source.read_rows_up_to(0, None, 1).await.unwrap().unwrap();
     assert_eq!(show_rows(&first), [r#"insert "happy""#]);
     let after = RowKey::last_of(&first).unwrap();
 
@@ -467,7 +467,10 @@ async fn a_key_the_table_no_longer_accepts_is_refused_without_its_value() {
         server,
         "alter type src_key_mood rename value 'happy' to 'glad'",
     );
-    let error = source.read_rows_up_to(Some(&after), 1).await.unwrap_err();
+    let error = source
+        .read_rows_up_to(0, Some(&after), 1)
+        .await
+        .unwrap_err();
     assert!(
         matches!(&error, StreamError::KeyRejected { code, .. } if code == "22P02"),
         "{error:?}"
@@ -551,8 +554,8 @@ async fn a_generated_column_the_publication_leaves_out_is_not_read() {
     let _slot = Slot::logical(server, "src_generated");
     let mut source = connect(server, "src_generated").await;
 
-    let batch = source.read_rows(None).await.unwrap().unwrap();
-    assert_eq!(batch.column_specs(), source.shape().columns);
+    let batch = source.read_rows(0, None).await.unwrap().unwrap();
+    assert_eq!(batch.column_specs(), source.plan().tables[0].columns);
     assert_eq!(batch.columns(), ["id", "n"]);
     assert_eq!(show_rows(&batch), ["insert 1 5"]);
 }
@@ -583,7 +586,7 @@ async fn rows_read_carry_the_same_text_as_the_stream() {
     );
     let mut source = connect(server, "src_same").await;
 
-    let read = source.read_rows(None).await.unwrap().unwrap();
+    let read = source.read_rows(0, None).await.unwrap().unwrap();
     source.start(None).await.unwrap();
     let (_, streamed, _) = transaction_batches(&mut source).await;
     let [streamed] = &streamed[..] else {
@@ -610,7 +613,7 @@ async fn the_fill_end_is_at_or_past_every_commit_a_read_saw() {
     sql(server, "insert into src_fill_end values (1)");
     // the insert's commit is flushed by now, and ends at or before this
     let before = wal_lsn(server, "flush");
-    let read = source.read_rows(None).await.unwrap().unwrap();
+    let read = source.read_rows(0, None).await.unwrap().unwrap();
     assert_eq!(show_rows(&read), ["insert 1"]);
     let end = source.fill_end().await.unwrap();
     let after = wal_lsn(server, "insert");
@@ -672,7 +675,7 @@ async fn a_role_with_a_short_idle_session_timeout_keeps_both_sessions() {
     let mut source = PostgresSource::connect(config).await.unwrap();
 
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let read = source.read_rows(None).await.unwrap().unwrap();
+    let read = source.read_rows(0, None).await.unwrap().unwrap();
     assert_eq!(show_rows(&read), ["insert 1"]);
     source.start(None).await.unwrap();
     tokio::time::timeout(TIMEOUT, source.shutdown())
@@ -751,7 +754,7 @@ async fn the_fill_reports_the_slots_room_and_warns_as_it_shrinks() {
         assert_eq!(
             begun.warnings,
             [
-                "idle_replication_slot_timeout is 1d on the source, and nothing reads replication slot fill_room until slip-stream has copied the table (its row count is unknown). If the slot goes unread for longer than that, counted from when it was made or last read, a checkpoint invalidates it and the copy must start over. Turn the timeout off, or raise it to cover the copy too:\n  ALTER SYSTEM SET idle_replication_slot_timeout = 0;\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings. slip-stream keeps going and needs no restart."
+                "idle_replication_slot_timeout is 1d on the source, and nothing reads replication slot fill_room until slip-stream has copied the tables (their row count is unknown). If the slot goes unread for longer than that, counted from when it was made or last read, a checkpoint invalidates it and the copy must start over. Turn the timeout off, or raise it to cover the copy too:\n  ALTER SYSTEM SET idle_replication_slot_timeout = 0;\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings. slip-stream keeps going and needs no restart."
             ]
         );
     } else {
@@ -761,7 +764,7 @@ async fn the_fill_reports_the_slots_room_and_warns_as_it_shrinks() {
     let (start, _) = slot_room(&server, "fill_room");
     let start = start.unwrap();
 
-    let copying = FillStage::Copying { rows_copied: 1 };
+    let copying = FillStage::Copying { rows_read: 1 };
     shrink_until(&server, "fill_room", |room| room * 4 < start);
     let report = source.check_fill(copying).await.unwrap();
     assert!(report.status.contains("can hold"), "{}", report.status);

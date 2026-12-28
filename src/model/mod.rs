@@ -19,6 +19,9 @@ pub use plan::{
     RecordedTable, SourceColumn, SourceTable, TableChanged, Uses,
 };
 
+#[cfg(test)]
+pub(crate) use plan::tests::plan_over;
+
 /// One model: a `.sql` file, parsed and found to hold nothing a model cannot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Model {

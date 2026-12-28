@@ -276,7 +276,7 @@ fn each_kind_of_change_reaches_the_file() {
             ),
             "info: source checks passed for public.e2e_kinds, publication e2e_kinds, slot e2e_kinds".to_string(),
             format!("info: starting at the source's confirmed position {slot_start}"),
-            "info: copying the rows of public.e2e_kinds first: its row count is unknown until it is analyzed".to_string(),
+            "info: copying the rows of public.e2e_kinds, table 1 of 1: its row count is unknown until it is analyzed".to_string(),
             "info: the slot holds .. of WAL; max_slot_wal_keep_size is -1, so the source keeps the slot's WAL on its disk until the catch-up passes it, and its free disk space is the limit".to_string(),
             format!(
                 "info: copied 0 rows in .. s; the fill ended at {}",

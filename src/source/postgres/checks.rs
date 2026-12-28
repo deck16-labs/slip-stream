@@ -19,7 +19,7 @@ use crate::source::TableShape;
 const MIN_VERSION_NUM: u32 = 140000;
 
 /// What each group of catalog queries checks, for `CheckError::Query`.
-const TABLE: &str = "the table";
+pub(super) const TABLE: &str = "the table";
 const PUBLICATION: &str = "the publication";
 pub(super) const SLOT: &str = "the replication slot";
 pub(super) const SERVER: &str = "the server";

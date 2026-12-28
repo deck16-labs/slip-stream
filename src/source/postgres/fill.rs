@@ -1,4 +1,4 @@
-//! The reader: the source's second session, which reads the table in key
+//! The reader: the source's second session, which reads each table in key
 //! order for the fill and says where the fill ends. Error text never holds a
 //! value read from the table, a key's included, because values are customer
 //! data.
@@ -195,12 +195,11 @@ fn row_values<'a>(
         .collect()
 }
 
-/// The source's second session, which reads the table while the
+/// The source's second session, which reads the tables while the
 /// replication session holds the slot.
 pub struct Reader {
     client: Client,
     at: Endpoint,
-    shape: TableShape,
     /// The source's slot, for the start-over steps in messages.
     slot: String,
 }
@@ -209,11 +208,7 @@ impl Reader {
     /// Opens the session with the source's TLS and `application_name`, and
     /// the settings both sides pin plus `READER_OPTIONS`. Failing to connect
     /// is S1 and a rejected login S2. `slot` only goes into messages.
-    pub async fn open(
-        conn: &PostgresConn,
-        shape: &TableShape,
-        slot: &str,
-    ) -> Result<Reader, CheckError> {
+    pub async fn open(conn: &PostgresConn, slot: &str) -> Result<Reader, CheckError> {
         let at = Endpoint::from(conn);
         let client = open_session(conn, &format!("{OPTIONS} {READER_OPTIONS}"))
             .await
@@ -230,23 +225,22 @@ impl Reader {
         Ok(Reader {
             client,
             at,
-            shape: shape.clone(),
             slot: slot.to_string(),
         })
     }
 
-    /// The next rows in key order after `after`, or from the start, at most
-    /// `limit` of them, as one batch of inserts in the shape's columns.
+    /// The next rows of a table in key order after `after`, or from the start,
+    /// at most `limit` of them, as one batch of inserts in the shape's columns.
     /// `None` when there are no more. A read that a standby's replay cancels
     /// is tried again, up to five tries in all (S22). An error of class 22 (data exception)
     /// means the server refused a key value as the key's type, and its
     /// message would quote the value, so it is `KeyRejected` without it.
     pub async fn read(
         &self,
+        shape: &TableShape,
         after: Option<&RowKey>,
         limit: usize,
     ) -> Result<Option<ChangeBatch>, StreamError> {
-        let shape = &self.shape;
         let sql = keyset_sql(&shape.table, &shape.columns, &shape.key, after, limit);
         let conflict = |error: &tokio_postgres::Error| {
             error

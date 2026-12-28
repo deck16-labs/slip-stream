@@ -4,6 +4,8 @@
 
 mod support;
 
+use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use slip_stream::change::{
@@ -13,7 +15,8 @@ use slip_stream::dest::Destination;
 use slip_stream::dest::postgres::PostgresDest;
 use slip_stream::dest::postgres::checks::DestError;
 use slip_stream::dest::postgres::sql::{hidden_name, pkey_name};
-use slip_stream::fill::{KeyValue, Opened, RowKey};
+use slip_stream::fill::{FillRows, KeyValue, Opened, RowKey};
+use slip_stream::model::{Catalog, Model, Plan, SourceColumn, SourceTable, Uses, check_models};
 use slip_stream::position::Position;
 use slip_stream::source::{StreamIdentity, TableShape};
 use support::copy::{Progress, Rows, copy_rows, hidden, progress};
@@ -71,6 +74,33 @@ fn shape_of(columns: Vec<ColumnSpec>, key: Vec<usize>) -> TableShape {
 
 fn shape() -> TableShape {
     shape_of(columns(), vec![0])
+}
+
+/// The plan of one model that copies all of a table of this shape.
+fn plan_of(shape: &TableShape) -> Arc<Plan> {
+    let columns = shape.columns.iter().map(|spec| SourceColumn {
+        spec: spec.clone(),
+        uses: Uses::NullTest,
+        unreadable: None,
+    });
+    let catalog = Catalog {
+        database: "slip".into(),
+        tables: vec![SourceTable {
+            name: shape.table.clone(),
+            columns: columns.collect(),
+            key: shape.key_names(),
+        }],
+        missing: Vec::new(),
+    };
+    let sql = format!("select * from {}", shape.table.sql());
+    let model = Model::parse("t", Path::new("t.sql"), &sql).unwrap();
+    let (models, problems) = check_models(&[model], &catalog);
+    assert_eq!(problems, []);
+    Arc::new(Plan::new(models, catalog))
+}
+
+fn plan() -> Arc<Plan> {
+    plan_of(&shape())
 }
 
 fn identity(confirmed: &str) -> StreamIdentity {
@@ -144,7 +174,10 @@ async fn open_with(
     shape: &TableShape,
 ) -> (PostgresDest, Opened) {
     let mut dest = connect(server, schema).await;
-    let opened = dest.open(&identity(confirmed), shape).await.unwrap();
+    let opened = dest
+        .open(&identity(confirmed), &plan_of(shape))
+        .await
+        .unwrap();
     (dest, opened)
 }
 
@@ -153,10 +186,12 @@ async fn open(server: &PgServer, schema: &str) -> (PostgresDest, Opened) {
 }
 
 /// What `open` finds of a copy that is still filling.
-fn filling(after: Option<i64>, rows_copied: u64) -> Opened {
+fn filling(after: Option<i64>, rows: u64) -> Opened {
     Opened::Filling {
+        done: 0,
         after: after.map(key),
-        rows_copied,
+        rows_read: rows,
+        table_rows: rows,
     }
 }
 
@@ -169,6 +204,19 @@ fn current_at(position: &str) -> Opened {
 /// The key of the row with this id.
 fn key(id: i64) -> RowKey {
     RowKey(vec![KeyValue::Int(id)])
+}
+
+/// A read of the fill that gave `rows`, up to the key `after`; `count` rows are
+/// read by then.
+async fn fill_rows(dest: &mut PostgresDest, rows: &[Row], after: i64, count: u64) {
+    let read = FillRows {
+        table: 0,
+        after: &key(after),
+        rows_read: count,
+        table_rows: count,
+        writes: &[(0, batch(rows))],
+    };
+    dest.fill_rows(&read).await.unwrap();
 }
 
 /// Ends a new copy's fill at `at` and makes it current there.
@@ -236,7 +284,7 @@ fn progress_of(server: &PgServer, schema: &str) -> Progress {
 
 /// A transaction of `rows` ending at `end`.
 async fn transaction(dest: &mut PostgresDest, rows: &[Row], end: &str) {
-    dest.changes(&batch(rows)).await.unwrap();
+    dest.changes(0, &batch(rows)).await.unwrap();
     dest.commit(pos(end), SystemTime::now()).await.unwrap();
 }
 
@@ -344,7 +392,7 @@ fn commit_time() -> SystemTime {
 async fn changes_become_visible_only_at_the_flush() {
     let server = shared();
     let mut dest = current(server, "apply_visible").await;
-    dest.changes(&batch(&[up(1, "a"), up(2, "b"), del(2), up(3, "c")]))
+    dest.changes(0, &batch(&[up(1, "a"), up(2, "b"), del(2), up(3, "c")]))
         .await
         .unwrap();
     dest.commit(pos("0/2000"), commit_time()).await.unwrap();
@@ -446,7 +494,7 @@ async fn a_copy_with_no_position_yet_needs_its_slot_at_or_behind_slot_start() {
 
     // one past it is: changes are missing, during the fill and after it
     let mut dest = connect(server, schema).await;
-    let error = dest.open(&identity("0/1400"), &shape()).await.unwrap_err();
+    let error = dest.open(&identity("0/1400"), &plan()).await.unwrap_err();
     assert!(
         matches!(&error, DestError::SlotPastCopy { position, .. } if *position == pos("0/1000")),
         "{error}"
@@ -470,7 +518,7 @@ async fn a_failure_to_record_the_position_at_open_says_so() {
     });
 
     let mut dest = connect(server, schema).await;
-    let error = dest.open(&identity("0/1000"), &shape()).await.unwrap_err();
+    let error = dest.open(&identity("0/1000"), &plan()).await.unwrap_err();
     let text = error.to_string();
     assert!(
         text.contains(" failed while recording the copy's position: server error: "),
@@ -509,7 +557,7 @@ async fn discard_rolls_back_everything_since_the_last_flush() {
     dest.flush(false).await.unwrap();
 
     transaction(&mut dest, &[up(2, "b")], "0/3000").await;
-    dest.changes(&batch(&[up(3, "c")])).await.unwrap();
+    dest.changes(0, &batch(&[up(3, "c")])).await.unwrap();
     dest.discard().await.unwrap();
 
     assert_eq!(ids(server, schema), ["1"]);
@@ -530,7 +578,7 @@ async fn a_truncate_empties_the_copy_in_the_same_transaction() {
     transaction(&mut dest, &[up(1, "a"), up(2, "b")], "0/2000").await;
     dest.flush(false).await.unwrap();
 
-    dest.truncate(&table()).await.unwrap();
+    dest.truncate(0).await.unwrap();
     transaction(&mut dest, &[up(5, "e")], "0/3000").await;
     // TRUNCATE holds an exclusive lock until the flush, so a reader would
     // wait here instead of seeing the old rows
@@ -547,7 +595,7 @@ async fn a_discarded_truncate_leaves_the_rows_in_place() {
     transaction(&mut dest, &[up(1, "a"), up(2, "b")], "0/2000").await;
     dest.flush(false).await.unwrap();
 
-    dest.truncate(&table()).await.unwrap();
+    dest.truncate(0).await.unwrap();
     dest.discard().await.unwrap();
     assert_eq!(ids(server, schema), ["1", "2"]);
 }
@@ -571,13 +619,13 @@ async fn a_table_of_only_key_columns_takes_upserts_and_deletes() {
         }
         b.finish(&table())
     };
-    dest.changes(&keys(&[(Op::Upsert, 1, "x"), (Op::Upsert, 2, "y")]))
+    dest.changes(0, &keys(&[(Op::Upsert, 1, "x"), (Op::Upsert, 2, "y")]))
         .await
         .unwrap();
     dest.commit(pos("0/2000"), SystemTime::now()).await.unwrap();
     dest.flush(false).await.unwrap();
     // the same key again does nothing; a delete removes only its row
-    dest.changes(&keys(&[(Op::Upsert, 1, "x"), (Op::Delete, 2, "y")]))
+    dest.changes(0, &keys(&[(Op::Upsert, 1, "x"), (Op::Delete, 2, "y")]))
         .await
         .unwrap();
     dest.commit(pos("0/3000"), SystemTime::now()).await.unwrap();
@@ -658,9 +706,7 @@ async fn a_new_copy_fills_hidden_and_resumes_after_its_last_key() {
     assert!(!exists(server, "apply_fill.t"));
     assert!(exists(server, &hidden(schema, "t")));
 
-    dest.fill_rows(&batch(&[up(1, "a"), up(2, "b")]), &key(2))
-        .await
-        .unwrap();
+    fill_rows(&mut dest, &[up(1, "a"), up(2, "b")], 2, 2).await;
     assert_eq!(dest.flush(false).await.unwrap(), None);
     assert_eq!(hidden_ids(server, schema), ["1", "2"]);
     assert_eq!(
@@ -688,10 +734,7 @@ async fn a_new_copy_fills_hidden_and_resumes_after_its_last_key() {
 
     let (mut dest, opened) = open(server, schema).await;
     assert_eq!(opened, filling(Some(2), 2));
-    // the rows of every run are counted, and a row copied again is one row
-    dest.fill_rows(&batch(&[up(3, "c")]), &key(3))
-        .await
-        .unwrap();
+    fill_rows(&mut dest, &[up(3, "c")], 3, 3).await;
     dest.fill_end(pos("0/2000")).await.unwrap();
     assert_eq!(hidden_ids(server, schema), ["1", "2", "3"]);
     let progress = progress_of(server, schema);
@@ -705,17 +748,11 @@ async fn fill_rows_become_durable_only_at_the_flush() {
     let server = shared();
     let schema = "apply_fill_flush";
     let (mut dest, _) = open(server, schema).await;
-    dest.fill_rows(&batch(&[up(1, "a")]), &key(1))
-        .await
-        .unwrap();
+    fill_rows(&mut dest, &[up(1, "a")], 1, 1).await;
     dest.flush(false).await.unwrap();
     // two batches, one flush: they are recorded together
-    dest.fill_rows(&batch(&[up(2, "b")]), &key(2))
-        .await
-        .unwrap();
-    dest.fill_rows(&batch(&[up(3, "c")]), &key(3))
-        .await
-        .unwrap();
+    fill_rows(&mut dest, &[up(2, "b")], 2, 2).await;
+    fill_rows(&mut dest, &[up(3, "c")], 3, 3).await;
     assert_eq!(hidden_ids(server, schema), ["1"]);
     assert_eq!(progress_of(server, schema).rows_copied, 1);
     drop(dest);
@@ -723,12 +760,46 @@ async fn fill_rows_become_durable_only_at_the_flush() {
     let (mut dest, opened) = open(server, schema).await;
     assert_eq!(opened, filling(Some(1), 1));
     assert_eq!(hidden_ids(server, schema), ["1"]);
-    dest.fill_rows(&batch(&[up(2, "b"), up(3, "c")]), &key(3))
-        .await
-        .unwrap();
+    fill_rows(&mut dest, &[up(2, "b"), up(3, "c")], 3, 3).await;
     dest.flush(false).await.unwrap();
     assert_eq!(hidden_ids(server, schema), ["1", "2", "3"]);
     assert_eq!(progress_of(server, schema).rows_copied, 3);
+}
+
+/// Every row the model dropped, and the end of the table, are progress too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_without_rows_to_write_moves_the_fill() {
+    let server = shared();
+    let schema = "apply_fill_nothing";
+    let (mut dest, _) = open(server, schema).await;
+    let read = FillRows {
+        table: 0,
+        after: &key(7),
+        rows_read: 5,
+        table_rows: 5,
+        writes: &[],
+    };
+    dest.fill_rows(&read).await.unwrap();
+    dest.table_filled(0).await.unwrap();
+    assert_eq!(progress_of(server, schema).rows_copied, 5);
+    drop(dest);
+
+    let (_dest, opened) = open(server, schema).await;
+    assert_eq!(opened, filling(Some(7), 5));
+    assert_eq!(hidden_ids(server, schema), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn starting_over_names_every_table_and_the_slot() {
+    let server = shared();
+    let (dest, _) = open(server, "apply_steps").await;
+    assert_eq!(
+        dest.start_over(),
+        format!(
+            "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS apply_steps.t, {}, apply_steps._slip_stream_progress, apply_steps._slip_stream_confirmed;\n  and on the source:\n    SELECT pg_drop_replication_slot('s');\n    SELECT pg_create_logical_replication_slot('s', 'pgoutput');",
+            hidden("apply_steps", "t")
+        )
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -740,9 +811,7 @@ async fn the_copy_goes_live_at_the_first_flush_at_or_past_the_fill_end() {
         position: position.map(pos),
     };
     let (mut dest, _) = open(server, schema).await;
-    dest.fill_rows(&batch(&[up(1, "a"), up(2, "b"), up(3, "c")]), &key(3))
-        .await
-        .unwrap();
+    fill_rows(&mut dest, &[up(1, "a"), up(2, "b"), up(3, "c")], 3, 3).await;
     dest.fill_end(pos("0/2000")).await.unwrap();
     drop(dest);
 
@@ -769,7 +838,7 @@ async fn the_copy_goes_live_at_the_first_flush_at_or_past_the_fill_end() {
     transaction(&mut dest, &[up(5, "e"), del(1)], "0/3000").await;
     dest.flush(false).await.unwrap();
     assert_eq!(ids(server, schema), ["2", "4", "5"]);
-    dest.truncate(&table()).await.unwrap();
+    dest.truncate(0).await.unwrap();
     transaction(&mut dest, &[up(6, "f")], "0/4000").await;
     dest.flush(false).await.unwrap();
     assert_eq!(ids(server, schema), ["6"]);
@@ -823,7 +892,7 @@ async fn a_live_copy_and_its_key_have_the_names_postgres_would_give_them() {
         });
         let schema = format!("apply_names_{i}");
         let mut dest = connect_with(fixture(server, &schema), name).await;
-        dest.open(&identity("0/1000"), &shape()).await.unwrap();
+        dest.open(&identity("0/1000"), &plan()).await.unwrap();
         assert!(exists(
             server,
             &format!("{schema}.\"{}\"", hidden_name(name))
@@ -854,7 +923,7 @@ async fn a_version_1_progress_table_is_d19() {
             .unwrap();
     });
     let mut dest = connect(server, "apply_d19").await;
-    let error = dest.open(&identity("0/2000"), &shape()).await.unwrap_err();
+    let error = dest.open(&identity("0/2000"), &plan()).await.unwrap_err();
     assert!(
         matches!(error, DestError::FromEarlierSlice { .. }),
         "{error}"

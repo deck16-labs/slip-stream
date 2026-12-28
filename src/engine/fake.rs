@@ -11,27 +11,32 @@ use tokio::time::Instant;
 use crate::change::{ChangeBatch, ChangeBatchBuilder, ColumnSpec, Op, ValueKind, ValueRef};
 use crate::config::TableName;
 use crate::dest::Destination;
-use crate::fill::{FillReport, FillStage, KeyValue, Opened, RowKey};
+use crate::fill::{FillReport, FillRows, FillStage, KeyValue, Opened, RowKey};
+use crate::model::{Plan, plan_over};
 use crate::position::Position;
 use crate::source::{Source, SourceEvent, StreamIdentity, TableShape};
 
 /// What the fake source and destination were asked to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Call {
-    /// The start of a fill, with the rows earlier runs copied.
+    /// The start of a fill, with the rows earlier runs read.
     BeginFill(u64),
-    /// A read of the rows after this id, recorded when it starts.
-    Read(Option<i64>),
-    /// A batch of the fill, whose last row has this id.
-    FillRows(i64),
+    /// A read of this table's rows after this id, recorded when it starts.
+    Read(usize, Option<i64>),
+    /// The destination was given a read of this table, whose last row has this
+    /// id. `FakeDest::filled` has the rest of it.
+    FillRows(usize, i64),
+    /// The destination was told that every row of this table is read.
+    TableFilled(usize),
     /// The destination was told where the fill ended.
     FillEnd(u64),
-    /// The source was checked: the rows copied while copying, `None` while
+    /// The source was checked: the rows read while copying, `None` while
     /// catching up.
     Check(Option<u64>),
-    /// A batch holding the row with this id.
-    Changes(i64),
-    Truncate,
+    /// A batch for this model, whose first row has this id.
+    Changes(usize, i64),
+    /// A truncate of this model.
+    Truncate(usize),
     Commit(u64),
     Progress(u64),
     /// A flush, whether it was to be confirmed, and the position it reported durable.
@@ -94,14 +99,14 @@ pub(super) enum ReadStep {
 /// Plays its reads to a fill, then a script of events, then waits forever.
 pub(super) struct FakeSource {
     pub(super) identity: StreamIdentity,
-    pub(super) shape: TableShape,
+    pub(super) plan: Arc<Plan>,
     pub(super) script: VecDeque<Step>,
     /// Kept across cancelled `next` calls, so a wait is never restarted.
     pub(super) until: Option<Instant>,
     /// How long `begin_fill` takes.
     pub(super) begin_takes: Duration,
-    /// Once empty, a read finds no rows.
-    pub(super) reads: VecDeque<ReadStep>,
+    /// Each table's reads. Once they are empty, a read finds no rows.
+    pub(super) reads: Vec<VecDeque<ReadStep>>,
     /// What each check gives, in order; once empty, an empty report.
     pub(super) checks: VecDeque<Result<FillReport, FakeError>>,
     pub(super) fill_end: Position,
@@ -110,7 +115,8 @@ pub(super) struct FakeSource {
 }
 
 impl FakeSource {
-    /// A source confirmed at `confirmed` that has no rows and no events.
+    /// A source of one table and one model, confirmed at `confirmed`, that has
+    /// no rows and no events.
     pub(super) fn new(recorder: &Recorder, confirmed: u64) -> FakeSource {
         FakeSource {
             identity: StreamIdentity {
@@ -119,15 +125,11 @@ impl FakeSource {
                 confirmed: Position(confirmed),
                 head: Position(confirmed),
             },
-            shape: TableShape {
-                table: table(),
-                columns: columns(),
-                key: vec![0],
-            },
+            plan: plan(&["orders"], &[("orders", "select id from orders")]),
             script: VecDeque::new(),
             until: None,
             begin_takes: Duration::ZERO,
-            reads: VecDeque::new(),
+            reads: Vec::new(),
             checks: VecDeque::new(),
             fill_end: Position(0),
             estimate: None,
@@ -143,16 +145,16 @@ impl Source for FakeSource {
         &self.identity
     }
 
-    fn shape(&self) -> &TableShape {
-        &self.shape
+    fn plan(&self) -> &Arc<Plan> {
+        &self.plan
     }
 
-    fn estimated_rows(&self) -> Option<u64> {
+    fn estimated_rows(&self, _table: usize) -> Option<u64> {
         self.estimate
     }
 
-    async fn begin_fill(&mut self, rows_copied: u64) -> Result<FillReport, FakeError> {
-        self.recorder.record(Call::BeginFill(rows_copied));
+    async fn begin_fill(&mut self, rows_read: u64) -> Result<FillReport, FakeError> {
+        self.recorder.record(Call::BeginFill(rows_read));
         if !self.begin_takes.is_zero() {
             tokio::time::sleep(self.begin_takes).await;
         }
@@ -161,12 +163,16 @@ impl Source for FakeSource {
 
     async fn read_rows(
         &mut self,
+        table: usize,
         after: Option<&RowKey>,
     ) -> Result<Option<ChangeBatch>, FakeError> {
-        self.recorder.record(Call::Read(after.map(id_of)));
-        while let Some(step) = self.reads.pop_front() {
+        self.recorder.record(Call::Read(table, after.map(id_of)));
+        while let Some(step) = self.reads.get_mut(table).and_then(VecDeque::pop_front) {
             match step {
-                ReadStep::Rows(ids) => return Ok(Some(batch(&ids))),
+                ReadStep::Rows(ids) => {
+                    let table = &self.plan.tables[table].table;
+                    return Ok(Some(batch(table, Op::Insert, &ids)));
+                }
                 ReadStep::Wait(wait) => tokio::time::sleep(wait).await,
             }
         }
@@ -179,7 +185,7 @@ impl Source for FakeSource {
 
     async fn check_fill(&mut self, stage: FillStage) -> Result<FillReport, FakeError> {
         self.recorder.record(Call::Check(match stage {
-            FillStage::Copying { rows_copied } => Some(rows_copied),
+            FillStage::Copying { rows_read } => Some(rows_read),
             FillStage::CatchingUp => None,
         }));
         self.checks
@@ -224,6 +230,29 @@ pub(super) struct FakeDest {
     pub(super) recorder: Recorder,
     pub(super) last: Option<Position>,
     pub(super) fail: Option<Fail>,
+    /// What each `fill_rows` brought.
+    pub(super) filled: Vec<Filled>,
+}
+
+/// What a `fill_rows` brought besides its table and key.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Filled {
+    pub(super) rows_read: u64,
+    pub(super) table_rows: u64,
+    /// Each model with the ids it was given.
+    pub(super) writes: Vec<(usize, Vec<i64>)>,
+}
+
+impl FakeDest {
+    /// A destination that holds everything up to `last`.
+    pub(super) fn new(recorder: &Recorder, last: Option<Position>) -> FakeDest {
+        FakeDest {
+            recorder: recorder.clone(),
+            last,
+            fail: None,
+            filled: Vec::new(),
+        }
+    }
 }
 
 impl Destination for FakeDest {
@@ -232,16 +261,30 @@ impl Destination for FakeDest {
     async fn open(
         &mut self,
         _identity: &StreamIdentity,
-        _table: &TableShape,
+        _plan: &Arc<Plan>,
     ) -> Result<Opened, FakeError> {
         Ok(Opened::Current {
             position: self.last,
         })
     }
 
-    async fn fill_rows(&mut self, batch: &ChangeBatch, after: &RowKey) -> Result<(), FakeError> {
-        assert_eq!(RowKey::last_of(batch).as_ref(), Some(after));
-        self.recorder.record(Call::FillRows(id_of(after)));
+    async fn fill_rows(&mut self, rows: &FillRows<'_>) -> Result<(), FakeError> {
+        self.recorder
+            .record(Call::FillRows(rows.table, id_of(rows.after)));
+        self.filled.push(Filled {
+            rows_read: rows.rows_read,
+            table_rows: rows.table_rows,
+            writes: rows
+                .writes
+                .iter()
+                .map(|(model, batch)| (*model, ids(batch)))
+                .collect(),
+        });
+        Ok(())
+    }
+
+    async fn table_filled(&mut self, table: usize) -> Result<(), FakeError> {
+        self.recorder.record(Call::TableFilled(table));
         Ok(())
     }
 
@@ -250,16 +293,13 @@ impl Destination for FakeDest {
         Ok(())
     }
 
-    async fn changes(&mut self, batch: &ChangeBatch) -> Result<(), FakeError> {
-        let ValueRef::Int(id) = batch.value(0, 0) else {
-            panic!("the fake batches hold one id");
-        };
-        self.recorder.record(Call::Changes(id));
+    async fn changes(&mut self, model: usize, batch: &ChangeBatch) -> Result<(), FakeError> {
+        self.recorder.record(Call::Changes(model, ids(batch)[0]));
         Ok(())
     }
 
-    async fn truncate(&mut self, _table: &TableName) -> Result<(), FakeError> {
-        self.recorder.record(Call::Truncate);
+    async fn truncate(&mut self, model: usize) -> Result<(), FakeError> {
+        self.recorder.record(Call::Truncate(model));
         Ok(())
     }
 
@@ -291,13 +331,29 @@ impl Destination for FakeDest {
         self.recorder.record(Call::Discard);
         Ok(())
     }
+
+    fn start_over(&self) -> String {
+        String::new()
+    }
 }
 
-pub(super) fn table() -> TableName {
+/// The table the scripts change.
+fn table() -> TableName {
     TableName::parse("public.orders").unwrap()
 }
 
-/// The fake table's one column, which is its key.
+/// The plan of `models`, each a name and its SQL, over `tables` with one column
+/// each.
+pub(super) fn plan(tables: &[&str], models: &[(&str, &str)]) -> Arc<Plan> {
+    let tables = tables.iter().map(|name| TableShape {
+        table: TableName::parse(name).unwrap(),
+        columns: columns(),
+        key: vec![0],
+    });
+    plan_over(tables.collect(), models)
+}
+
+/// A fake table's one column, which is its key.
 fn columns() -> Vec<ColumnSpec> {
     vec![ColumnSpec {
         name: "id".to_string(),
@@ -306,13 +362,22 @@ fn columns() -> Vec<ColumnSpec> {
     }]
 }
 
-/// Upserts of the rows with these ids.
-fn batch(ids: &[i64]) -> ChangeBatch {
+/// `op` for each row of `table` with one of these ids.
+fn batch(table: &TableName, op: Op, ids: &[i64]) -> ChangeBatch {
     let mut builder = ChangeBatchBuilder::new(&columns(), &[0]);
     for id in ids {
-        builder.push(Op::Upsert, &[ValueRef::Int(*id)]);
+        builder.push(op, &[ValueRef::Int(*id)]);
     }
-    builder.finish(&table())
+    builder.finish(table)
+}
+
+/// The ids in a model's batch, whose first column has them.
+fn ids(batch: &ChangeBatch) -> Vec<i64> {
+    let id = |row| match batch.value(0, row) {
+        ValueRef::Int(id) => id,
+        other => panic!("the fake models give an id first, not {other:?}"),
+    };
+    (0..batch.num_rows()).map(id).collect()
 }
 
 /// The key of the row with this id.
@@ -334,8 +399,13 @@ pub(super) fn begin(commit: u64) -> Step {
     })
 }
 
+/// An update of the row with this id.
 pub(super) fn row(id: i64) -> Step {
-    Step::Event(SourceEvent::Changes(batch(&[id])))
+    Step::Event(SourceEvent::Changes(batch(&table(), Op::Upsert, &[id])))
+}
+
+pub(super) fn inserted(id: i64) -> Step {
+    Step::Event(SourceEvent::Changes(batch(&table(), Op::Insert, &[id])))
 }
 
 pub(super) fn truncate() -> Step {

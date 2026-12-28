@@ -69,8 +69,8 @@ impl SlotState {
 pub fn share(stage: FillStage, estimate: Option<u64>) -> Option<f64> {
     match (stage, estimate) {
         (FillStage::CatchingUp, _) => Some(1.0),
-        (FillStage::Copying { rows_copied }, Some(estimate)) if rows_copied > 0 && estimate > 0 => {
-            Some((rows_copied as f64 / estimate as f64).min(1.0))
+        (FillStage::Copying { rows_read }, Some(estimate)) if rows_read > 0 && estimate > 0 => {
+            Some((rows_read as f64 / estimate as f64).min(1.0))
         }
         _ => None,
     }
@@ -111,11 +111,11 @@ pub fn room_level(start_room: Option<i64>, state: &SlotState) -> u8 {
 pub fn progress_text(stage: FillStage, estimate: Option<u64>, past: bool) -> String {
     let (has, is) = if past { ("had", "was") } else { ("has", "is") };
     match (stage, estimate) {
-        (FillStage::Copying { rows_copied }, Some(estimate)) => {
-            format!("slip-stream {has} copied {rows_copied} of about {estimate} rows")
+        (FillStage::Copying { rows_read }, Some(estimate)) => {
+            format!("slip-stream {has} copied {rows_read} of about {estimate} rows")
         }
-        (FillStage::Copying { rows_copied }, None) => {
-            format!("slip-stream {has} copied {rows_copied} rows")
+        (FillStage::Copying { rows_read }, None) => {
+            format!("slip-stream {has} copied {rows_read} rows")
         }
         (FillStage::CatchingUp, _) => {
             format!("slip-stream {has} copied every row and {is} catching up")
@@ -183,10 +183,10 @@ pub fn low_room_warning(
 pub fn idle_timeout_warning(slot: &str, timeout: &str, estimate: Option<u64>) -> String {
     let rows = match estimate {
         Some(estimate) => format!("about {estimate} rows"),
-        None => "its row count is unknown".to_string(),
+        None => "their row count is unknown".to_string(),
     };
     format!(
-        "idle_replication_slot_timeout is {timeout} on the source, and nothing reads replication slot {slot} until slip-stream has copied the table ({rows}). If the slot goes unread for longer than that, counted from when it was made or last read, a checkpoint invalidates it and the copy must start over. Turn the timeout off, or raise it to cover the copy too:\n  ALTER SYSTEM SET idle_replication_slot_timeout = 0;\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings. slip-stream keeps going and needs no restart."
+        "idle_replication_slot_timeout is {timeout} on the source, and nothing reads replication slot {slot} until slip-stream has copied the tables ({rows}). If the slot goes unread for longer than that, counted from when it was made or last read, a checkpoint invalidates it and the copy must start over. Turn the timeout off, or raise it to cover the copy too:\n  ALTER SYSTEM SET idle_replication_slot_timeout = 0;\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings. slip-stream keeps going and needs no restart."
     )
 }
 
@@ -275,7 +275,7 @@ mod tests {
 
     #[test]
     fn the_share_copied_comes_from_the_estimate() {
-        let copying = |rows_copied| FillStage::Copying { rows_copied };
+        let copying = |rows_read| FillStage::Copying { rows_read };
         assert_eq!(share(copying(500), Some(2000)), Some(0.25));
         assert_eq!(share(copying(3000), Some(2000)), Some(1.0));
         assert_eq!(share(copying(0), Some(2000)), None);
@@ -364,7 +364,7 @@ mod tests {
                 "slip_stream_app",
                 &shrinking,
                 Some(9 * GB as i64),
-                FillStage::Copying { rows_copied: 500 },
+                FillStage::Copying { rows_read: 500 },
                 Some(2000)
             ),
             format!(
@@ -389,13 +389,13 @@ mod tests {
         assert_eq!(
             idle_timeout_warning("slip_stream_app", "1d", Some(2000)),
             format!(
-                "idle_replication_slot_timeout is 1d on the source, and nothing reads replication slot slip_stream_app until slip-stream has copied the table (about 2000 rows){w2_tail}"
+                "idle_replication_slot_timeout is 1d on the source, and nothing reads replication slot slip_stream_app until slip-stream has copied the tables (about 2000 rows){w2_tail}"
             )
         );
         assert_eq!(
             idle_timeout_warning("slip_stream_app", "30min", None),
             format!(
-                "idle_replication_slot_timeout is 30min on the source, and nothing reads replication slot slip_stream_app until slip-stream has copied the table (its row count is unknown){w2_tail}"
+                "idle_replication_slot_timeout is 30min on the source, and nothing reads replication slot slip_stream_app until slip-stream has copied the tables (their row count is unknown){w2_tail}"
             )
         );
 
@@ -420,7 +420,7 @@ mod tests {
         );
         assert_eq!(status(&unlimited), "the slot holds 2 MB of WAL");
 
-        let copying = FillStage::Copying { rows_copied: 500 };
+        let copying = FillStage::Copying { rows_read: 500 };
         assert_eq!(
             progress_text(copying, Some(2000), true),
             "slip-stream had copied 500 of about 2000 rows"

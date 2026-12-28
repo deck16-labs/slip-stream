@@ -8,7 +8,7 @@ use crate::dest::Destination;
 use crate::dest::jsonl::JsonlFile;
 use crate::dest::postgres::PostgresDest;
 use crate::dest::postgres::checks::compare_servers;
-use crate::engine::{self, EngineError, Timings};
+use crate::engine::{self, EngineError, FillStart, ModelError, Timings};
 use crate::fill::Opened;
 use crate::position::Position;
 use crate::source::Source;
@@ -20,6 +20,12 @@ pub enum RunError {
     Source(Box<dyn std::error::Error + Send + Sync>),
     /// Any destination's error: opening it, or the stream failing.
     Destination(Box<dyn std::error::Error + Send + Sync>),
+    /// A row that a model cannot compute, and the destination's steps to start
+    /// over.
+    Model {
+        error: Box<ModelError>,
+        start_over: String,
+    },
 }
 
 impl fmt::Display for RunError {
@@ -27,6 +33,7 @@ impl fmt::Display for RunError {
         match self {
             RunError::Source(error) => error.fmt(f),
             RunError::Destination(error) => error.fmt(f),
+            RunError::Model { error, start_over } => write!(f, "{error}{start_over}"),
         }
     }
 }
@@ -130,24 +137,28 @@ pub async fn run_with<S: Source, D: Destination>(
 ) -> Result<(), RunError> {
     let confirmed = source.identity().confirmed;
     let opened = dest
-        .open(source.identity(), source.shape())
+        .open(source.identity(), source.plan())
         .await
         .map_err(|error| RunError::Destination(Box::new(error)))?;
     eprintln!("info: {}", opened_line(&opened, confirmed));
     tokio::pin!(stop);
     let position = opened.position();
     let fill_end = match opened {
-        Opened::Filling { after, rows_copied } => {
-            let filled = engine::fill(
-                &mut source,
-                &mut dest,
+        Opened::Filling {
+            done,
+            after,
+            rows_read,
+            table_rows,
+        } => {
+            let start = FillStart {
+                done,
                 after,
-                rows_copied,
-                timings,
-                stop.as_mut(),
-            )
-            .await
-            .map_err(run_error)?;
+                rows_read,
+                table_rows,
+            };
+            let filled = engine::fill(&mut source, &mut dest, start, timings, stop.as_mut())
+                .await
+                .map_err(|error| run_error(error, &dest))?;
             match filled {
                 Some(end) => Some(end),
                 // Stopped: the next start resumes the fill. Nothing was
@@ -172,7 +183,7 @@ pub async fn run_with<S: Source, D: Destination>(
     let resume = position.unwrap_or(confirmed);
     let stopped = engine::stream(&mut source, &mut dest, resume, fill_end, timings, stop)
         .await
-        .map_err(run_error)?;
+        .map_err(|error| run_error(error, &dest))?;
     eprintln!("info: stopped cleanly at {stopped}");
     // Only after a clean stop. After an error the source is dropped with any
     // confirmation it has not sent: the file is then ahead of the source,
@@ -185,9 +196,16 @@ pub async fn run_with<S: Source, D: Destination>(
 fn opened_line(opened: &Opened, confirmed: Position) -> String {
     match opened {
         Opened::Filling {
-            after: Some(_),
-            rows_copied,
-        } => format!("resuming the fill after {rows_copied} rows"),
+            done: 0,
+            after: None,
+            ..
+        }
+        | Opened::Current { position: None } => {
+            format!("starting at the source's confirmed position {confirmed}")
+        }
+        Opened::Filling { rows_read, .. } => {
+            format!("resuming the fill after {rows_read} rows")
+        }
         Opened::CatchingUp { fill_end, position } => format!(
             "resuming after {}; catching up to the fill end {fill_end}",
             position.unwrap_or(confirmed)
@@ -195,20 +213,22 @@ fn opened_line(opened: &Opened, confirmed: Position) -> String {
         Opened::Current {
             position: Some(position),
         } => format!("resuming after {position}"),
-        Opened::Filling { after: None, .. } | Opened::Current { position: None } => {
-            format!("starting at the source's confirmed position {confirmed}")
-        }
     }
 }
 
-fn run_error<S, D>(error: EngineError<S, D>) -> RunError
+/// What an engine's error says to the user, with the steps `dest` gives.
+fn run_error<S, D>(error: EngineError<S, D::Error>, dest: &D) -> RunError
 where
     S: std::error::Error + Send + Sync + 'static,
-    D: std::error::Error + Send + Sync + 'static,
+    D: Destination,
 {
     match error {
         EngineError::Source(error) => RunError::Source(Box::new(error)),
         EngineError::Destination(error) => RunError::Destination(Box::new(error)),
+        EngineError::Model(error) => RunError::Model {
+            error: Box::new(error),
+            start_over: dest.start_over(),
+        },
     }
 }
 
@@ -221,18 +241,55 @@ fn stopped_before_streaming() -> Result<(), RunError> {
 #[cfg(test)]
 mod tests {
     use std::io;
+    use std::sync::Arc;
     use std::time::Duration;
 
     use super::*;
-    use crate::change::{ChangeBatch, ColumnSpec, ValueKind};
+    use crate::change::{ChangeBatch, ChangeBatchBuilder, ColumnSpec, Op, ValueKind, ValueRef};
     use crate::config::TableName;
     use crate::fill::{FillReport, FillStage, KeyValue, RowKey};
+    use crate::model::{Plan, plan_over};
     use crate::source::{SourceEvent, StreamIdentity, TableShape};
 
-    /// A source of an empty table, whose `start` never finishes.
+    /// A source of one table, whose `start` never finishes.
     struct NeverStarts {
         identity: StreamIdentity,
-        shape: TableShape,
+        plan: Arc<Plan>,
+        /// What the first read gives.
+        rows: Option<ChangeBatch>,
+    }
+
+    impl NeverStarts {
+        /// Table public.orders has the rows with these ids, and `sql` is its
+        /// one model.
+        fn new(sql: &str, ids: &[i64]) -> NeverStarts {
+            let shape = TableShape {
+                table: TableName::parse("public.orders").unwrap(),
+                columns: vec![ColumnSpec {
+                    name: "id".to_string(),
+                    kind: ValueKind::Int64,
+                    source_type: None,
+                }],
+                key: vec![0],
+            };
+            let mut rows = ChangeBatchBuilder::new(&shape.columns, &shape.key);
+            for id in ids {
+                rows.push(Op::Insert, &[ValueRef::Int(*id)]);
+            }
+            NeverStarts {
+                identity: StreamIdentity {
+                    names: vec![
+                        ("table", "public.orders".to_string()),
+                        ("slot", "slot_a".to_string()),
+                    ],
+                    timeline: 1,
+                    confirmed: Position(0x10),
+                    head: Position(0x10),
+                },
+                rows: Some(rows.finish(&shape.table)),
+                plan: plan_over(vec![shape], &[("orders", sql)]),
+            }
+        }
     }
 
     impl Source for NeverStarts {
@@ -242,23 +299,24 @@ mod tests {
             &self.identity
         }
 
-        fn shape(&self) -> &TableShape {
-            &self.shape
+        fn plan(&self) -> &Arc<Plan> {
+            &self.plan
         }
 
-        fn estimated_rows(&self) -> Option<u64> {
+        fn estimated_rows(&self, _table: usize) -> Option<u64> {
             None
         }
 
-        async fn begin_fill(&mut self, _rows_copied: u64) -> Result<FillReport, io::Error> {
+        async fn begin_fill(&mut self, _rows_read: u64) -> Result<FillReport, io::Error> {
             Ok(FillReport::default())
         }
 
         async fn read_rows(
             &mut self,
+            _table: usize,
             _after: Option<&RowKey>,
         ) -> Result<Option<ChangeBatch>, io::Error> {
-            Ok(None)
+            Ok(self.rows.take())
         }
 
         async fn fill_end(&mut self) -> Result<Position, io::Error> {
@@ -289,23 +347,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("changes.jsonl");
         let dest = JsonlFile::lock(&path).unwrap();
-        let source = NeverStarts {
-            identity: StreamIdentity {
-                names: vec![("table", "public.orders".to_string())],
-                timeline: 1,
-                confirmed: Position(0x10),
-                head: Position(0x10),
-            },
-            shape: TableShape {
-                table: TableName::parse("public.orders").unwrap(),
-                columns: vec![ColumnSpec {
-                    name: "id".to_string(),
-                    kind: ValueKind::Int64,
-                    source_type: None,
-                }],
-                key: vec![0],
-            },
-        };
+        let source = NeverStarts::new("select id from orders", &[]);
         // after the fill, which takes no time here
         let stop = tokio::time::sleep(Duration::from_secs(1));
         let run = run_with(source, dest, Timings::default(), stop);
@@ -319,24 +361,54 @@ mod tests {
             "{written}"
         );
     }
+
+    #[tokio::test]
+    async fn a_row_a_model_cannot_compute_ends_with_the_destinations_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("changes.jsonl");
+        let dest = JsonlFile::lock(&path).unwrap();
+        let source = NeverStarts::new("select id, 10 / id as x from orders", &[5, 0]);
+        let error = run_with(source, dest, Timings::default(), std::future::pending())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RunError::Model { .. }), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "model orders cannot compute `x` for a row of public.orders: division by zero, while copying the table. A restart meets the same row again. Make the model guard against it, for example with a / nullif(b, 0), or fix the row on the source. Then start over. Start over with a new slot and a new change file: recreate slot slot_a on the source, then move {} aside.",
+                path.display()
+            )
+        );
+    }
+
     #[test]
     fn what_open_found_reads_as_specified() {
         let line = |opened: Opened| opened_line(&opened, Position(0x10));
         let at = |position: u64| Some(Position(position));
         assert_eq!(
             line(Opened::Filling {
+                done: 0,
                 after: None,
-                rows_copied: 0
+                rows_read: 0,
+                table_rows: 0,
             }),
             "starting at the source's confirmed position 0/10"
         );
-        assert_eq!(
-            line(Opened::Filling {
-                after: Some(RowKey(vec![KeyValue::Int(7)])),
-                rows_copied: 3072
-            }),
-            "resuming the fill after 3072 rows"
-        );
+        // In a table, and between two.
+        for (done, after, table_rows) in [
+            (0, Some(RowKey(vec![KeyValue::Int(7)])), 3072),
+            (1, None, 0),
+        ] {
+            assert_eq!(
+                line(Opened::Filling {
+                    done,
+                    after,
+                    rows_read: 3072,
+                    table_rows,
+                }),
+                "resuming the fill after 3072 rows"
+            );
+        }
         assert_eq!(
             line(Opened::CatchingUp {
                 fill_end: Position(0x200),

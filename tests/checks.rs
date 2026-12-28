@@ -661,7 +661,7 @@ fn passing_checks_give_the_key_and_the_stream_identity() {
     assert_eq!(identity.confirmed, confirmed_flush_lsn(server, "s_ident"));
     assert!(identity.head >= identity.confirmed);
 
-    let shape = source.shape();
+    let shape = &source.plan().tables[0];
     let specs: Vec<(&str, ValueKind, &str, bool)> = shape
         .columns
         .iter()
@@ -695,7 +695,7 @@ fn generated_columns_are_left_out_unless_published_and_other_types_are_not_built
     );
     let _slot = Slot::logical(server, "s_gen");
     let source = connect(&StreamFixture::new(server, "s_gen", "s_gen", "s_gen"));
-    let shape = source.shape();
+    let shape = &source.plan().tables[0];
     let names: Vec<&str> = shape.columns.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["id", "m"]);
     let mood = &shape.columns[1];
@@ -710,8 +710,7 @@ fn generated_columns_are_left_out_unless_published_and_other_types_are_not_built
         );
         let _slot = Slot::logical(server, "s_gen18");
         let source = connect(&StreamFixture::new(server, "s_gen", "s_gen18", "s_gen18"));
-        let names: Vec<&str> = source
-            .shape()
+        let names: Vec<&str> = source.plan().tables[0]
             .columns
             .iter()
             .map(|c| c.name.as_str())

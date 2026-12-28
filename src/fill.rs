@@ -4,7 +4,7 @@ use crate::change::{ChangeBatch, ValueRef};
 use crate::position::Position;
 
 /// One value of a row's key.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum KeyValue {
     Int(i64),
     Bool(bool),
@@ -12,25 +12,27 @@ pub enum KeyValue {
 }
 
 /// A row's key: its values in key order. Keys are never null.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RowKey(pub Vec<KeyValue>);
 
 impl RowKey {
+    /// The key of one row of the batch. `key` holds the key's columns, in key
+    /// order. Panics on a null key value.
+    pub fn of(batch: &ChangeBatch, key: &[usize], row: usize) -> RowKey {
+        let values = key.iter().map(|&column| match batch.value(column, row) {
+            ValueRef::Int(n) => KeyValue::Int(n),
+            ValueRef::Bool(b) => KeyValue::Bool(b),
+            ValueRef::Text(t) => KeyValue::Text(t.to_string()),
+            ValueRef::Null => panic!("a key value is never null"),
+        });
+        RowKey(values.collect())
+    }
+
     /// The key of the batch's last row, from the batch's key metadata; `None`
     /// for an empty batch. Panics on a null key value.
     pub fn last_of(batch: &ChangeBatch) -> Option<RowKey> {
         let row = batch.num_rows().checked_sub(1)?;
-        let values = batch
-            .key()
-            .into_iter()
-            .map(|column| match batch.value(column, row) {
-                ValueRef::Int(n) => KeyValue::Int(n),
-                ValueRef::Bool(b) => KeyValue::Bool(b),
-                ValueRef::Text(t) => KeyValue::Text(t.to_string()),
-                ValueRef::Null => panic!("a key value is never null"),
-            })
-            .collect();
-        Some(RowKey(values))
+        Some(RowKey::of(batch, &batch.key(), row))
     }
 
     /// A JSON object with one member per key column: numbers, booleans, strings.
@@ -70,9 +72,16 @@ impl RowKey {
 /// Where a destination stands, as `open` finds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Opened {
+    /// `done` tables are filled, in plan order; the next one resumes after
+    /// `after`.
     Filling {
+        done: usize,
         after: Option<RowKey>,
-        rows_copied: u64,
+        /// The rows read so far, of every table.
+        rows_read: u64,
+        /// Of those, the rows of the table in progress: none when the next one
+        /// has not begun.
+        table_rows: u64,
     },
     CatchingUp {
         fill_end: Position,
@@ -93,6 +102,22 @@ impl Opened {
     }
 }
 
+/// One read of a source table, as its models see it.
+#[derive(Debug, Clone, Copy)]
+pub struct FillRows<'a> {
+    /// The table's index in the plan.
+    pub table: usize,
+    /// The key of the last row read.
+    pub after: &'a RowKey,
+    /// The rows read so far, of every table, with this read's.
+    pub rows_read: u64,
+    /// Of those, the rows of this table.
+    pub table_rows: u64,
+    /// Each model's index in the plan and its rows. It is empty when no model
+    /// keeps any, and the read counts all the same.
+    pub writes: &'a [(usize, ChangeBatch)],
+}
+
 /// What a source says at the start of a fill and at each progress line,
 /// already worded. `status` may be empty.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -104,7 +129,10 @@ pub struct FillReport {
 /// Where a fill stands, for a progress line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FillStage {
-    Copying { rows_copied: u64 },
+    /// `rows_read` counts the rows of every table.
+    Copying {
+        rows_read: u64,
+    },
     CatchingUp,
 }
 
@@ -148,6 +176,24 @@ mod tests {
     }
 
     #[test]
+    fn a_rows_key_is_told_from_the_columns_that_have_it() {
+        let cols = [
+            spec("name", ValueKind::Text),
+            spec("flag", ValueKind::Boolean),
+        ];
+        let mut b = ChangeBatchBuilder::new(&cols, &[1, 0]);
+        b.push(Op::Delete, &[ValueRef::Text("a"), ValueRef::Bool(true)]);
+        b.push(Op::Insert, &[ValueRef::Text("b"), ValueRef::Bool(false)]);
+        let batch = b.finish(&TableName::parse("public.t").unwrap());
+        for (row, flag, name) in [(0, true, "a"), (1, false, "b")] {
+            assert_eq!(
+                RowKey::of(&batch, &[1, 0], row),
+                RowKey(vec![KeyValue::Bool(flag), KeyValue::Text(name.into())])
+            );
+        }
+    }
+
+    #[test]
     fn a_key_round_trips_through_json_whatever_the_member_order() {
         let names: Vec<String> = ["id", "name", "flag"].map(String::from).to_vec();
         let key = RowKey(vec![
@@ -172,8 +218,10 @@ mod tests {
     #[test]
     fn only_a_filling_copy_has_no_position() {
         let filling = Opened::Filling {
+            done: 1,
             after: None,
-            rows_copied: 5,
+            rows_read: 5,
+            table_rows: 0,
         };
         assert_eq!(filling.position(), None);
         let catching_up = Opened::CatchingUp {

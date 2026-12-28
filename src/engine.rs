@@ -1,10 +1,11 @@
-//! The engine: copies a source's rows into a new destination, then moves the
-//! source's events into it, and confirms positions back to the source only after
-//! the destination has made them durable.
+//! The engine: runs the models over a source's rows to fill a new destination,
+//! then over the source's events, and confirms positions back to the source only
+//! after the destination has made them durable.
 
 #[cfg(test)]
 mod fake;
 mod fill;
+mod models;
 
 use std::future::Future;
 use std::time::Duration;
@@ -16,7 +17,10 @@ use crate::fill::{FillReport, FillStage};
 use crate::position::Position;
 use crate::source::{Source, SourceEvent};
 
-pub use fill::fill;
+use models::Models;
+
+pub use fill::{FillStart, fill};
+pub use models::{ModelError, RowAt};
 
 /// When the engine flushes, confirms, records a quiet stream's progress, and
 /// reports on a fill.
@@ -49,11 +53,13 @@ impl Default for Timings {
     }
 }
 
-/// What stopped the stream: the source's error or the destination's.
+/// What stopped the fill or the stream: the source's error, the destination's,
+/// or a row that a model cannot compute.
 #[derive(Debug)]
 pub enum EngineError<S, D> {
     Source(S),
     Destination(D),
+    Model(ModelError),
 }
 
 /// What the destination holds durably, and what the source was told.
@@ -112,13 +118,18 @@ impl Durability {
     }
 }
 
-/// Streams `source` into `dest` until `stop` resolves or the source ends.
-/// Transactions whose `Begin.commit` is below `resume`, the destination's
-/// position, are skipped. Flushes happen only between source transactions, and a
-/// position is confirmed to the source, at most once per `confirm_every`, only
-/// after `dest.flush` has reported it durable. A stop or the source's end inside
-/// a transaction discards it and confirms nothing. A clean stop returns the last
-/// position the destination reported durable, or `resume`.
+/// Streams `source` through its plan's models into `dest` until `stop` resolves
+/// or the source ends. Transactions whose `Begin.commit` is below `resume`, the
+/// destination's position, are skipped. Flushes happen only between source
+/// transactions, and a position is confirmed to the source, at most once per
+/// `confirm_every`, only after `dest.flush` has reported it durable. A stop or
+/// the source's end inside a transaction discards it and confirms nothing. A
+/// clean stop returns the last position the destination reported durable, or
+/// `resume`.
+///
+/// A row that a model cannot compute stops the stream at its transaction's
+/// commit, before anything of that transaction is committed. Like any error, it
+/// leaves what was already sent unfinished, for the destination to undo.
 ///
 /// `fill_end` is where the fill ended, unless the destination is already past it.
 /// Until that position is durable the destination is catching up: the source is
@@ -133,6 +144,7 @@ pub async fn stream<S: Source, D: Destination>(
     stop: impl Future<Output = ()>,
 ) -> Result<Position, EngineError<S::Error, D::Error>> {
     tokio::pin!(stop);
+    let mut models = Models::new(source.plan().clone());
     let mut state = Durability {
         durable: resume,
         confirmed: resume,
@@ -214,16 +226,23 @@ pub async fn stream<S: Source, D: Destination>(
                     }
                     SourceEvent::Changes(batch) => {
                         if !skipping {
-                            dest.changes(&batch).await.map_err(EngineError::Destination)?;
+                            for (model, writes) in models.changes(&batch) {
+                                dest.changes(model, &writes)
+                                    .await
+                                    .map_err(EngineError::Destination)?;
+                            }
                         }
                     }
                     SourceEvent::Truncate { table } => {
                         if !skipping {
-                            dest.truncate(&table).await.map_err(EngineError::Destination)?;
+                            for model in models.truncate(&table) {
+                                dest.truncate(model).await.map_err(EngineError::Destination)?;
+                            }
                         }
                     }
                     SourceEvent::Commit { end, committed_at } => {
                         if !skipping {
+                            models.commit(end).map_err(EngineError::Model)?;
                             dest.commit(end, committed_at)
                                 .await
                                 .map_err(EngineError::Destination)?;
@@ -341,11 +360,8 @@ mod tests {
     ) -> Outcome {
         let recorder = source.recorder.clone();
         let resume = source.identity.confirmed;
-        let mut dest = FakeDest {
-            recorder: recorder.clone(),
-            last: Some(resume),
-            fail,
-        };
+        let mut dest = FakeDest::new(&recorder, Some(resume));
+        dest.fail = fail;
         let stop = tokio::time::sleep(Duration::from_millis(stop_ms));
         let result = stream(
             &mut source,
@@ -387,9 +403,9 @@ mod tests {
         assert_eq!(
             calls,
             [
-                (0, Changes(3)),
+                (0, Changes(0, 3)),
                 (0, Commit(0x280)),
-                (0, Changes(4)),
+                (0, Changes(0, 4)),
                 (0, Commit(0x380)),
                 (100, Flush(true, Some(0x380))),
                 (100, Confirm(0x380)),
@@ -412,13 +428,13 @@ mod tests {
         assert_eq!(
             calls,
             [
-                (0, Changes(1)),
+                (0, Changes(0, 1)),
                 (0, Commit(0x110)),
-                (50, Changes(2)),
+                (50, Changes(0, 2)),
                 (50, Commit(0x120)),
                 (100, Flush(true, Some(0x120))),
                 (100, Confirm(0x120)),
-                (250, Changes(3)),
+                (250, Changes(0, 3)),
                 (250, Commit(0x130)),
                 (350, Flush(false, Some(0x130))),
                 (1000, Flush(true, Some(0x130))),
@@ -442,7 +458,7 @@ mod tests {
         assert_eq!(
             calls,
             [
-                (0, Changes(1)),
+                (0, Changes(0, 1)),
                 (0, Commit(0x110)),
                 (100, Flush(true, Some(0x110))),
                 (100, Confirm(0x110)),
@@ -466,7 +482,7 @@ mod tests {
         assert_eq!(
             calls,
             [
-                (0, Changes(1)),
+                (0, Changes(0, 1)),
                 (0, Commit(0x110)),
                 (100, Flush(true, Some(0x110))),
                 (100, Confirm(0x110)),
@@ -484,11 +500,11 @@ mod tests {
         assert_eq!(
             calls,
             [
-                (0, Changes(1)),
+                (0, Changes(0, 1)),
                 (0, Commit(0x110)),
                 (100, Flush(true, Some(0x110))),
                 (100, Confirm(0x110)),
-                (5_000, Changes(2)),
+                (5_000, Changes(0, 2)),
                 (5_000, Commit(0x220)),
                 (5_100, Flush(true, Some(0x220))),
                 (5_100, Confirm(0x220)),
@@ -523,7 +539,7 @@ mod tests {
         assert_eq!(
             calls,
             [
-                (0, Changes(1)),
+                (0, Changes(0, 1)),
                 (20_000, Commit(0x200)),
                 (20_100, Flush(true, Some(0x200))),
                 (20_100, Confirm(0x200)),
@@ -541,7 +557,7 @@ mod tests {
         assert_eq!(
             calls,
             [
-                (0, Changes(1)),
+                (0, Changes(0, 1)),
                 (0, Commit(0x110)),
                 (50, Flush(true, Some(0x110))),
                 (50, Confirm(0x110)),
@@ -562,7 +578,7 @@ mod tests {
             matches!(result, Err(EngineError::Destination(FakeError))),
             "{result:?}"
         );
-        assert_eq!(calls, [(0, Changes(1)), (0, Commit(0x110))]);
+        assert_eq!(calls, [(0, Changes(0, 1)), (0, Commit(0x110))]);
 
         // A write fails.
         let (result, calls) =
@@ -571,7 +587,84 @@ mod tests {
             matches!(result, Err(EngineError::Destination(FakeError))),
             "{result:?}"
         );
-        assert_eq!(calls, [(0, Changes(1))]);
+        assert_eq!(calls, [(0, Changes(0, 1))]);
+    }
+
+    /// `run` over table orders with other models.
+    async fn run_models(models: &[(&str, &str)], script: Vec<Step>) -> Outcome {
+        let recorder = Recorder::new();
+        let mut source = FakeSource::new(&recorder, 0x10);
+        source.plan = plan(&["orders"], models);
+        source.script = script.into();
+        play(source, None, 1000, None).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_row_that_cannot_be_computed_stops_the_stream_at_its_commit() {
+        let mut script: Vec<Step> = txn(0x100, 1, 0x110).into();
+        // The row is only held until the commit, whatever comes in between.
+        script.extend([begin(0x110), row(0), row(2), wait(500), commit(0x200)]);
+        script.extend(txn(0x200, 3, 0x300));
+        let model = ("m", "select id, 10 / id as x from orders");
+        let (result, calls) = run_models(&[model], script).await;
+        let Err(EngineError::Model(error)) = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(
+            error.to_string(),
+            "model m cannot compute `x` for a row of public.orders: division by zero, in the transaction that ends at 0/200. A restart meets the same row again. Make the model guard against it, for example with a / nullif(b, 0), or fix the row on the source. Then start over."
+        );
+        assert_eq!(
+            calls,
+            [(0, Changes(0, 1)), (0, Commit(0x110)), (0, Changes(0, 2))]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_row_in_a_skipped_transaction_is_not_computed() {
+        let mut script: Vec<Step> = txn(0x5, 0, 0x8).into();
+        script.extend(txn(0x100, 1, 0x110));
+        let model = ("m", "select id, 10 / id as x from orders");
+        let (result, _) = run_models(&[model], script).await;
+        assert_eq!(position(result), 0x110);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn changes_and_truncates_go_to_every_model_that_wants_them() {
+        let models = [
+            ("a", "select id from orders"),
+            ("b", "select id from orders where id > 5"),
+        ];
+        let script = vec![
+            begin(0x100),
+            inserted(1),
+            inserted(7),
+            // An update to a row the second filter drops: that model deletes it.
+            row(2),
+            truncate(),
+            commit(0x110),
+        ];
+        let (result, calls) = run_models(&models, script).await;
+        assert_eq!(position(result), 0x110);
+        assert_eq!(
+            calls[..8],
+            [
+                (0, Changes(0, 1)),
+                (0, Changes(0, 7)),
+                (0, Changes(1, 7)),
+                (0, Changes(0, 2)),
+                (0, Changes(1, 2)),
+                (0, Truncate(0)),
+                (0, Truncate(1)),
+                (0, Commit(0x110)),
+            ]
+        );
+
+        // A transaction no model wants anything of still moves the position.
+        let script = vec![begin(0x100), inserted(1), commit(0x110)];
+        let (result, calls) = run_models(&models[1..], script).await;
+        assert_eq!(position(result), 0x110);
+        assert_eq!(calls[0], (0, Commit(0x110)));
     }
 
     #[tokio::test(start_paused = true)]
@@ -583,9 +676,9 @@ mod tests {
         assert_eq!(
             calls,
             [
-                (0, Changes(1)),
+                (0, Changes(0, 1)),
                 (0, Commit(0x110)),
-                (50, Changes(2)),
+                (50, Changes(0, 2)),
                 (550, Commit(0x200)),
                 (550, Flush(true, Some(0x200))),
                 (550, Confirm(0x200)),
@@ -604,11 +697,11 @@ mod tests {
         assert_eq!(
             calls,
             [
-                (0, Changes(1)),
+                (0, Changes(0, 1)),
                 (0, Commit(0x110)),
                 (100, Flush(true, Some(0x110))),
                 (100, Confirm(0x110)),
-                (200, Changes(2)),
+                (200, Changes(0, 2)),
                 (300, Discard),
             ]
         );
@@ -626,14 +719,14 @@ mod tests {
         assert_eq!(
             calls,
             [
-                (0, Changes(1)),
+                (0, Changes(0, 1)),
                 (0, Commit(0x110)),
                 (100, Flush(true, Some(0x110))),
                 (100, Confirm(0x110)),
-                (300, Changes(2)),
+                (300, Changes(0, 2)),
                 (300, Commit(0x210)),
                 (400, Flush(false, Some(0x210))),
-                (600, Changes(3)),
+                (600, Changes(0, 3)),
                 (600, Commit(0x310)),
                 (700, Flush(false, Some(0x310))),
                 (1100, Flush(true, Some(0x310))),
@@ -654,7 +747,7 @@ mod tests {
         assert_eq!(
             calls,
             [
-                (0, Changes(1)),
+                (0, Changes(0, 1)),
                 (0, Commit(0x110)),
                 (100, Flush(true, Some(0x110))),
                 (100, Confirm(0x110)),
@@ -699,7 +792,7 @@ mod tests {
                     (0, Progress(0x200)),
                     (0, Flush(true, Some(0x200))),
                     (0, Confirm(0x200)),
-                    (0, Changes(1)),
+                    (0, Changes(0, 1)),
                     (0, Commit(0x210)),
                     (100, Flush(false, Some(0x210))),
                     (1000, Flush(true, Some(0x210))),
@@ -721,7 +814,7 @@ mod tests {
             calls,
             [
                 (10_000, Check(None)),
-                (15_000, Changes(1)),
+                (15_000, Changes(0, 1)),
                 (15_000, Commit(0x310)),
                 (15_100, Flush(true, Some(0x310))),
                 (15_100, Confirm(0x310)),

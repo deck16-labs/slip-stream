@@ -4,44 +4,51 @@ pub mod jsonl;
 pub mod postgres;
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::change::ChangeBatch;
-use crate::config::TableName;
-use crate::fill::{Opened, RowKey};
+use crate::fill::{FillRows, Opened};
+use crate::model::Plan;
 use crate::position::Position;
-use crate::source::{StreamIdentity, TableShape};
+use crate::source::StreamIdentity;
 
-/// Receives the table's rows first, when `open` reports `Filling`: `fill_rows`, then
+/// Receives the models' rows first, when `open` reports `Filling`: for each source table
+/// in the plan's order `fill_rows`, then `table_filled`, and after the last one
 /// `fill_end`. Then a stream's changes in order: change batches and truncates, each
-/// transaction ended by `commit`, and `progress` between transactions.
+/// transaction ended by `commit`, and `progress` between transactions. `table` and
+/// `model` are indices into the plan's tables and models.
 pub trait Destination {
     type Error: std::error::Error + Send + Sync + 'static;
-    /// Checks the destination against the source's stream and table, creates what it
+    /// Checks the destination against the source's stream and the plan, creates what it
     /// needs, and returns where it stands, with the last position it durably holds. The
     /// engine may confirm that position to the source at once.
     fn open(
         &mut self,
         identity: &StreamIdentity,
-        table: &TableShape,
+        plan: &Arc<Plan>,
     ) -> impl Future<Output = Result<Opened, Self::Error>> + Send;
-    /// During the fill: upserts, and `after`, the key of the batch's last row. A flush
-    /// makes them durable together.
+    /// One read of the table being filled: its models' upserts, and how far it has come.
+    /// A flush makes them durable together.
     fn fill_rows(
         &mut self,
-        batch: &ChangeBatch,
-        after: &RowKey,
+        rows: &FillRows<'_>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
-    /// Records the fill end durably, after what `fill_rows` sent.
+    /// Every row of the table is read. Durable when it returns, with what `fill_rows` sent.
+    fn table_filled(
+        &mut self,
+        table: usize,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    /// Every table is filled. Records the fill end durably.
     fn fill_end(&mut self, end: Position) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    /// A model's upserts and deletes, in its columns.
     fn changes(
         &mut self,
+        model: usize,
         batch: &ChangeBatch,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
-    fn truncate(
-        &mut self,
-        table: &TableName,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    /// The model's source table was emptied.
+    fn truncate(&mut self, model: usize) -> impl Future<Output = Result<(), Self::Error>> + Send;
     fn commit(
         &mut self,
         end: Position,
@@ -62,4 +69,7 @@ pub trait Destination {
     /// Instead of a flush, on a stop inside a transaction: nothing received since the last
     /// flush may become durable as a whole transaction.
     fn discard(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    /// How to start over, for the end of a message, with the space or line break before
+    /// it. Only after `open`, which says what stream it belongs to.
+    fn start_over(&self) -> String;
 }

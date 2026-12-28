@@ -6,6 +6,7 @@ pub mod connect;
 pub mod progress;
 pub mod sql;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use tokio_postgres::types::ToSql;
@@ -18,11 +19,12 @@ use checks::{
 };
 use connect::open_client;
 
-use crate::change::ChangeBatch;
+use crate::change::{ChangeBatch, ColumnSpec};
+use crate::config::PostgresDestConfig;
 use crate::config::names::quote_ident;
-use crate::config::{PostgresDestConfig, TableName};
 use crate::dest::Destination;
-use crate::fill::{Opened, RowKey};
+use crate::fill::{FillRows, Opened};
+use crate::model::Plan;
 use crate::pg::{Endpoint, ServerInstance, no_answer, reason};
 use crate::position::Position;
 use crate::source::{StreamIdentity, TableShape};
@@ -71,6 +73,9 @@ pub struct PostgresDest {
     hidden: String,
     state: SchemaState,
     tables: Tables,
+    /// The source's slot, for the start-over steps in messages. `open` learns
+    /// it.
+    slot: Option<String>,
     write: Option<Write>,
 }
 
@@ -78,18 +83,20 @@ pub struct PostgresDest {
 /// prepared statements, and where the copy stands.
 struct Write {
     columns: Vec<CopyColumn>,
-    key: Vec<String>,
     /// The key as indices into `columns`, in key order.
     key_columns: Vec<usize>,
+    /// The source table's key columns, in key order, which name the values of
+    /// `fill_after`.
+    fill_key: Vec<String>,
     /// The table the changes go to: the hidden copy until it is current.
     target: String,
     upsert: Statement,
     delete: Statement,
     phase: Phase,
     fill_end: Option<Position>,
-    /// The rows the fill has written, over all runs.
+    /// The rows the fill has read, over all runs.
     rows_copied: u64,
-    /// The key of the last fill row written, until a commit records it.
+    /// The key of the last row the fill read, until a commit records it.
     pending_fill: Option<serde_json::Value>,
     /// A destination transaction is open on the session.
     in_txn: bool,
@@ -230,6 +237,7 @@ impl PostgresDest {
                 hidden,
                 state: SchemaState::Missing,
                 tables: Tables::default(),
+                slot: None,
                 write: None,
             });
         }
@@ -310,6 +318,7 @@ impl PostgresDest {
                 SchemaState::Empty
             },
             tables,
+            slot: None,
             write: None,
         })
     }
@@ -506,6 +515,16 @@ impl PostgresDest {
         }
     }
 
+    /// How to start over with this schema.
+    fn steps(&self) -> StartOver {
+        StartOver {
+            schema: self.schema.clone(),
+            copy: self.copy.clone(),
+            hidden: self.hidden.clone(),
+            slot: self.slot.clone(),
+        }
+    }
+
     fn qualified(&self, table: &str) -> String {
         format!("{}.{}", quote_ident(&self.schema), quote_ident(table))
     }
@@ -523,9 +542,9 @@ impl PostgresDest {
     async fn recover(
         &self,
         identity: &StreamIdentity,
-        shape: &TableShape,
+        table: &TableShape,
         columns: &[CopyColumn],
-        key: &[String],
+        key: &[usize],
         start_over: &StartOver,
     ) -> Result<(ProgressRow, Opened), DestError> {
         let start_over_box = || Box::new(start_over.clone());
@@ -545,16 +564,13 @@ impl PostgresDest {
                 start_over: start_over_box(),
             });
         }
-        let table = self.table_in(row.phase);
+        let name = self.table_in(row.phase);
         let (exists, copy) = match row.phase {
             Phase::Filling | Phase::CatchingUp => (
                 self.tables.hidden,
-                format!("the hidden copy {}.{table}", self.schema),
+                format!("the hidden copy {}.{name}", self.schema),
             ),
-            Phase::Current => (
-                self.tables.copy,
-                format!("the copy {}.{table}", self.schema),
-            ),
+            Phase::Current => (self.tables.copy, format!("the copy {}.{name}", self.schema)),
         };
         let missing = |what: String| DestError::CopyMissing {
             missing: what,
@@ -566,16 +582,17 @@ impl PostgresDest {
         if !self.tables.confirmed {
             return Err(missing(format!("{}.{CONFIRMED}", self.schema)));
         }
-        let (copy_columns, copy_key) = self.read_copy(table).await?;
-        if let Some(difference) = first_difference(&copy_columns, &copy_key, columns, key) {
+        let (copy_columns, copy_key) = self.read_copy(name).await?;
+        let key: Vec<String> = key.iter().map(|&i| columns[i].name.clone()).collect();
+        if let Some(difference) = first_difference(&copy_columns, &copy_key, columns, &key) {
             return Err(DestError::CopyDiffers {
                 copy,
-                table: shape.table.to_string(),
+                table: table.table.to_string(),
                 difference,
                 start_over: start_over_box(),
             });
         }
-        let opened = row.opened(key, start_over)?;
+        let opened = row.opened(&table.key_names(), start_over)?;
         let position = row.resume();
         self.check_slot(identity, &row, position, start_over)
             .await?;
@@ -583,7 +600,7 @@ impl PostgresDest {
         self.record_and_prune(position, slot).await?;
         let hidden = match row.phase {
             Phase::Filling | Phase::CatchingUp => {
-                format!(", hidden as {}.{table} until it is current", self.schema)
+                format!(", hidden as {}.{name} until it is current", self.schema)
             }
             Phase::Current => String::new(),
         };
@@ -714,8 +731,8 @@ impl PostgresDest {
     async fn create(
         &self,
         identity: &StreamIdentity,
-        shape: &TableShape,
         columns: &[CopyColumn],
+        key: &[usize],
     ) -> Result<(), DestError> {
         const DURING: &str = "while creating the copy";
         let create_schema = self.state == SchemaState::Missing;
@@ -726,7 +743,7 @@ impl PostgresDest {
                 &self.hidden,
                 &self.copy,
                 columns,
-                &shape.key,
+                key,
                 create_schema
             )
         );
@@ -915,33 +932,25 @@ impl Destination for PostgresDest {
     async fn open(
         &mut self,
         identity: &StreamIdentity,
-        shape: &TableShape,
+        plan: &Arc<Plan>,
     ) -> Result<Opened, DestError> {
-        let slot = identity
+        self.slot = identity
             .names
             .iter()
             .find(|(name, _)| *name == "slot")
             .map(|(_, value)| value.clone());
-        let start_over = StartOver {
-            schema: self.schema.clone(),
-            copy: self.copy.clone(),
-            hidden: self.hidden.clone(),
-            slot,
-        };
-        let columns = copy_columns(&shape.columns);
-        let key: Vec<String> = shape
-            .key
-            .iter()
-            .map(|&i| shape.columns[i].name.clone())
-            .collect();
+        let start_over = self.steps();
+        let (model, table) = (&plan.models[0], &plan.tables[0]);
+        let specs: Vec<ColumnSpec> = model.outputs.iter().map(|o| o.spec.clone()).collect();
+        let columns = copy_columns(&specs);
 
         let (row, opened) = if self.state == SchemaState::Ours {
             let (row, opened) = self
-                .recover(identity, shape, &columns, &key, &start_over)
+                .recover(identity, table, &columns, &model.key, &start_over)
                 .await?;
             (Some(row), opened)
         } else {
-            self.create(identity, shape, &columns).await?;
+            self.create(identity, &columns, &model.key).await?;
             eprintln!(
                 "info: created the copy {s}.{}; it fills as {s}.{} and takes its name once it is current",
                 self.copy,
@@ -949,8 +958,10 @@ impl Destination for PostgresDest {
                 s = self.schema
             );
             let opened = Opened::Filling {
+                done: 0,
                 after: None,
-                rows_copied: 0,
+                rows_read: 0,
+                table_rows: 0,
             };
             (None, opened)
         };
@@ -962,11 +973,11 @@ impl Destination for PostgresDest {
         };
         let phase = row.map_or(Phase::Filling, |row| row.phase);
         let target = self.table_in(phase).to_string();
-        let (upsert, delete) = self.prepare(&target, &columns, &shape.key).await?;
+        let (upsert, delete) = self.prepare(&target, &columns, &model.key).await?;
         self.write = Some(Write {
             columns,
-            key,
-            key_columns: shape.key.clone(),
+            key_columns: model.key.clone(),
+            fill_key: table.key_names(),
             target,
             upsert,
             delete,
@@ -983,11 +994,21 @@ impl Destination for PostgresDest {
         Ok(opened)
     }
 
-    async fn fill_rows(&mut self, batch: &ChangeBatch, after: &RowKey) -> Result<(), DestError> {
-        self.apply(batch, "while copying the table's rows").await?;
+    async fn fill_rows(&mut self, rows: &FillRows<'_>) -> Result<(), DestError> {
+        const DURING: &str = "while copying the table's rows";
+        // also without rows to write: the next flush records how far it came
+        self.begin(DURING).await?;
+        for (_, batch) in rows.writes {
+            self.apply(batch, DURING).await?;
+        }
         let write = self.write_mut();
-        write.rows_copied += batch.num_rows() as u64;
-        write.pending_fill = Some(after.to_json(&write.key));
+        write.rows_copied = rows.rows_read;
+        write.pending_fill = Some(rows.after.to_json(&write.fill_key));
+        Ok(())
+    }
+
+    async fn table_filled(&mut self, _table: usize) -> Result<(), DestError> {
+        self.flush(false).await?;
         Ok(())
     }
 
@@ -1016,11 +1037,11 @@ impl Destination for PostgresDest {
         Ok(())
     }
 
-    async fn changes(&mut self, batch: &ChangeBatch) -> Result<(), DestError> {
+    async fn changes(&mut self, _model: usize, batch: &ChangeBatch) -> Result<(), DestError> {
         self.apply(batch, "while applying changes").await
     }
 
-    async fn truncate(&mut self, _table: &TableName) -> Result<(), DestError> {
+    async fn truncate(&mut self, _model: usize) -> Result<(), DestError> {
         const DURING: &str = "while applying changes";
         self.begin(DURING).await?;
         let target = self.write_mut().target.clone();
@@ -1134,6 +1155,10 @@ impl Destination for PostgresDest {
         let write = self.write_mut();
         write.pending = write.durable;
         Ok(())
+    }
+
+    fn start_over(&self) -> String {
+        self.steps().to_string()
     }
 }
 

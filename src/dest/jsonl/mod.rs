@@ -8,14 +8,15 @@ use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::change::ChangeBatch;
-use crate::config::TableName;
 use crate::dest::Destination;
-use crate::fill::{Opened, RowKey};
+use crate::fill::{FillRows, Opened, RowKey};
+use crate::model::Plan;
 use crate::position::Position;
-use crate::source::{StreamIdentity, TableShape};
+use crate::source::StreamIdentity;
 use lines::{
     Header, parse_header, write_change, write_commit, write_fill_done, write_fill_rows,
     write_header, write_progress, write_truncate,
@@ -168,11 +169,15 @@ pub struct JsonlFile {
     found: Found,
     /// The last commit or progress marker written or recovered.
     last: Option<Position>,
+    /// What `open` was given: one model of one table.
+    plan: Option<Arc<Plan>>,
+    /// The source's slot, for the start-over steps in messages.
+    slot: Option<String>,
     /// The table's key columns, in key order.
     key: Vec<String>,
-    /// The rows the fill has written, over all runs.
-    rows_copied: u64,
-    /// The key of the last fill row written, until a flush writes its marker.
+    /// The rows the fill has read, over all runs.
+    rows_read: u64,
+    /// The key of the last row the fill read, until a flush writes its marker.
     pending_fill: Option<serde_json::Value>,
     /// Lines being encoded; kept to reuse its memory.
     line: Vec<u8>,
@@ -218,8 +223,10 @@ impl JsonlFile {
             out: BufWriter::new(file),
             found,
             last: None,
+            plan: None,
+            slot: None,
             key: Vec::new(),
-            rows_copied: 0,
+            rows_read: 0,
             pending_fill: None,
             line: Vec::new(),
         })
@@ -256,7 +263,7 @@ impl JsonlFile {
     fn sync(&mut self) -> Result<(), FileError> {
         if let Some(after) = self.pending_fill.take() {
             self.line.clear();
-            write_fill_rows(&after, self.rows_copied, &mut self.line);
+            write_fill_rows(&after, self.rows_read, &mut self.line);
             self.append()?;
         }
         self.out.flush().map_err(io_error(&self.path, "flush"))?;
@@ -273,6 +280,22 @@ fn folder(path: &Path) -> &Path {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     }
+}
+
+/// A fill of the one table that has read `rows` rows, up to `after`.
+fn filling(after: Option<RowKey>, rows: u64) -> Opened {
+    Opened::Filling {
+        done: 0,
+        after,
+        rows_read: rows,
+        table_rows: rows,
+    }
+}
+
+/// The slot among a stream's names.
+fn slot_name<N: AsRef<str>>(names: &[(N, String)]) -> Option<String> {
+    let slot = names.iter().find(|(name, _)| name.as_ref() == "slot");
+    slot.map(|(_, slot)| slot.clone())
 }
 
 /// The first name the file and the source disagree on: the name, the file's
@@ -302,28 +325,20 @@ impl Destination for JsonlFile {
     async fn open(
         &mut self,
         identity: &StreamIdentity,
-        table: &TableShape,
+        plan: &Arc<Plan>,
     ) -> Result<Opened, FileError> {
-        self.key = table
-            .key
-            .iter()
-            .map(|&i| table.columns[i].name.clone())
-            .collect();
+        self.plan = Some(plan.clone());
+        self.slot = slot_name(&identity.names);
+        self.key = plan.tables[0].key_names();
         let (header, header_end) = match &self.found {
             Found::New => {
                 self.create(identity)?;
-                return Ok(Opened::Filling {
-                    after: None,
-                    rows_copied: 0,
-                });
+                return Ok(filling(None, 0));
             }
             Found::Existing { header, header_end } => (header, *header_end),
         };
         let path = &self.path;
-        let slot = || {
-            let slot = header.names.iter().find(|(name, _)| name == "slot");
-            slot.map(|(_, slot)| slot.clone())
-        };
+        let slot = || slot_name(&header.names);
         if header.version == 1 {
             return Err(FileError::FromEarlierSlice {
                 path: path.clone(),
@@ -369,10 +384,7 @@ impl Destination for JsonlFile {
         };
         let position = recovery.position;
         let opened = match recovery.fill {
-            FillMark::None => Opened::Filling {
-                after: None,
-                rows_copied: 0,
-            },
+            FillMark::None => filling(None, 0),
             FillMark::Rows { after, rows_copied } => {
                 let Some(after) = RowKey::from_json(&after, &self.key) else {
                     return Err(FileError::FillKeyChanged {
@@ -380,10 +392,7 @@ impl Destination for JsonlFile {
                         slot: slot(),
                     });
                 };
-                Opened::Filling {
-                    after: Some(after),
-                    rows_copied,
-                }
+                filling(Some(after), rows_copied)
             }
             FillMark::Done(fill_end) if position < Some(fill_end) => {
                 Opened::CatchingUp { fill_end, position }
@@ -404,17 +413,23 @@ impl Destination for JsonlFile {
         file.seek(SeekFrom::End(0))
             .map_err(io_error(path, "write"))?;
         self.last = position;
-        if let Opened::Filling { rows_copied, .. } = opened {
-            self.rows_copied = rows_copied;
+        if let Opened::Filling { rows_read, .. } = opened {
+            self.rows_read = rows_read;
         }
         Ok(opened)
     }
 
-    async fn fill_rows(&mut self, batch: &ChangeBatch, after: &RowKey) -> Result<(), FileError> {
-        self.changes(batch).await?;
-        self.rows_copied += batch.num_rows() as u64;
-        self.pending_fill = Some(after.to_json(&self.key));
+    async fn fill_rows(&mut self, rows: &FillRows<'_>) -> Result<(), FileError> {
+        for (model, batch) in rows.writes {
+            self.changes(*model, batch).await?;
+        }
+        self.rows_read = rows.rows_read;
+        self.pending_fill = Some(rows.after.to_json(&self.key));
         Ok(())
+    }
+
+    async fn table_filled(&mut self, _table: usize) -> Result<(), FileError> {
+        self.sync()
     }
 
     async fn fill_end(&mut self, end: Position) -> Result<(), FileError> {
@@ -427,7 +442,7 @@ impl Destination for JsonlFile {
         self.sync()
     }
 
-    async fn changes(&mut self, batch: &ChangeBatch) -> Result<(), FileError> {
+    async fn changes(&mut self, _model: usize, batch: &ChangeBatch) -> Result<(), FileError> {
         self.line.clear();
         for row in 0..batch.num_rows() {
             write_change(batch, row, &mut self.line);
@@ -435,9 +450,10 @@ impl Destination for JsonlFile {
         self.append()
     }
 
-    async fn truncate(&mut self, table: &TableName) -> Result<(), FileError> {
+    async fn truncate(&mut self, model: usize) -> Result<(), FileError> {
+        let plan = self.plan.as_ref().expect("changes arrive after open");
         self.line.clear();
-        write_truncate(table, &mut self.line);
+        write_truncate(&plan.models[model].table, &mut self.line);
         self.append()
     }
 
@@ -466,6 +482,10 @@ impl Destination for JsonlFile {
     async fn discard(&mut self) -> Result<(), FileError> {
         Ok(())
     }
+
+    fn start_over(&self) -> String {
+        format!(" {}", start_over(&self.path, self.slot.as_deref()))
+    }
 }
 
 #[cfg(test)]
@@ -475,7 +495,10 @@ mod tests {
 
     use super::*;
     use crate::change::{ChangeBatchBuilder, ColumnSpec, Op, ValueKind, ValueRef};
+    use crate::config::TableName;
     use crate::fill::KeyValue;
+    use crate::model::plan_over;
+    use crate::source::TableShape;
 
     fn identity(table: &str, timeline: u32, confirmed: u64) -> StreamIdentity {
         StreamIdentity {
@@ -503,10 +526,17 @@ mod tests {
         }
     }
 
-    fn filling(after: Option<i64>, rows_copied: u64) -> Opened {
+    /// One model of the whole table.
+    fn plan() -> Arc<Plan> {
+        plan_over(vec![shape()], &[("orders", "select * from orders")])
+    }
+
+    fn filling(after: Option<i64>, rows: u64) -> Opened {
         Opened::Filling {
+            done: 0,
             after: after.map(key),
-            rows_copied,
+            rows_read: rows,
+            table_rows: rows,
         }
     }
 
@@ -522,6 +552,18 @@ mod tests {
             b.push(Op::Upsert, &[ValueRef::Int(*id)]);
         }
         b.finish(&orders())
+    }
+
+    /// A read that gave the row with this id, as the `count`th of the fill.
+    async fn fill_row(file: &mut JsonlFile, id: i64, count: u64) {
+        let rows = FillRows {
+            table: 0,
+            after: &key(id),
+            rows_read: count,
+            table_rows: count,
+            writes: &[(0, rows(&[id]))],
+        };
+        file.fill_rows(&rows).await.unwrap();
     }
 
     fn current(position: Option<u64>) -> Opened {
@@ -588,7 +630,7 @@ mod tests {
         let path = dir.path().join("changes.jsonl");
         let id = identity("public.orders", 1, 0x16B0000);
         let mut file = JsonlFile::lock(&path).unwrap();
-        assert_eq!(file.open(&id, &shape()).await.unwrap(), filling(None, 0));
+        assert_eq!(file.open(&id, &plan()).await.unwrap(), filling(None, 0));
         assert_eq!(fs::read(&path).unwrap(), header(&id));
         assert_eq!(file.flush(true).await.unwrap(), None);
     }
@@ -632,7 +674,7 @@ mod tests {
         fs::write(&path, b"{\"slip_stream\":\"cha").unwrap();
         let id = identity("public.orders", 1, 0x5);
         let mut file = JsonlFile::lock(&path).unwrap();
-        assert_eq!(file.open(&id, &shape()).await.unwrap(), filling(None, 0));
+        assert_eq!(file.open(&id, &plan()).await.unwrap(), filling(None, 0));
         assert_eq!(fs::read(&path).unwrap(), header(&id));
     }
 
@@ -681,7 +723,7 @@ mod tests {
 
         let error = JsonlFile::lock(&path)
             .unwrap()
-            .open(&identity("public.b", 1, 0x10), &shape())
+            .open(&identity("public.b", 1, 0x10), &plan())
             .await
             .err()
             .unwrap();
@@ -699,7 +741,7 @@ mod tests {
         other_slot.names[3].1 = "other_slot".to_string();
         let error = JsonlFile::lock(&path)
             .unwrap()
-            .open(&other_slot, &shape())
+            .open(&other_slot, &plan())
             .await
             .err()
             .unwrap();
@@ -723,7 +765,7 @@ mod tests {
 
         let error = JsonlFile::lock(&path)
             .unwrap()
-            .open(&identity("public.orders", 2, 0x10), &shape())
+            .open(&identity("public.orders", 2, 0x10), &plan())
             .await
             .err()
             .unwrap();
@@ -754,10 +796,10 @@ mod tests {
         let path = dir.path().join("changes.jsonl");
         let id = identity("public.orders", 1, 0x5);
         let mut file = JsonlFile::lock(&path).unwrap();
-        assert_eq!(file.open(&id, &shape()).await.unwrap(), filling(None, 0));
-        file.changes(&batch()).await.unwrap();
+        assert_eq!(file.open(&id, &plan()).await.unwrap(), filling(None, 0));
+        file.changes(0, &batch()).await.unwrap();
         assert_eq!(file.flush(true).await.unwrap(), None);
-        file.truncate(&orders()).await.unwrap();
+        file.truncate(0).await.unwrap();
         file.commit(Position(0x10), at()).await.unwrap();
         file.progress(Position(0x20)).await.unwrap();
         assert_eq!(file.flush(true).await.unwrap(), Some(Position(0x20)));
@@ -775,7 +817,7 @@ mod tests {
         // The slot confirmed 0/10 before the stop: the file is ahead of it.
         let mut file = JsonlFile::lock(&path).unwrap();
         assert_eq!(
-            file.open(&identity("public.orders", 1, 0x10), &shape())
+            file.open(&identity("public.orders", 1, 0x10), &plan())
                 .await
                 .unwrap(),
             current(Some(0x20))
@@ -795,7 +837,7 @@ mod tests {
         let open = async |confirmed: u64| {
             let mut file = JsonlFile::lock(&path).unwrap();
             let id = identity("public.orders", 1, confirmed);
-            let opened = file.open(&id, &shape()).await.unwrap();
+            let opened = file.open(&id, &plan()).await.unwrap();
             (file, opened)
         };
         let upsert = |id| {
@@ -807,8 +849,8 @@ mod tests {
 
         let (mut file, opened) = open(0x5).await;
         assert_eq!(opened, filling(None, 0));
-        file.fill_rows(&rows(&[1]), &key(1)).await.unwrap();
-        file.fill_rows(&rows(&[2]), &key(2)).await.unwrap();
+        fill_row(&mut file, 1, 1).await;
+        fill_row(&mut file, 2, 2).await;
         // one marker for all that the flush makes durable
         assert_eq!(file.flush(false).await.unwrap(), None);
         // and none when there is nothing new
@@ -818,13 +860,13 @@ mod tests {
         expected += "{\"fill\":\"rows\",\"after\":{\"id\":2},\"rows_copied\":2}\n";
         assert_eq!(fs::read_to_string(&path).unwrap(), expected);
         // rows without their marker are cut by the next start
-        file.fill_rows(&rows(&[3]), &key(3)).await.unwrap();
+        fill_row(&mut file, 3, 3).await;
         drop(file);
 
         let (mut file, opened) = open(0x5).await;
         assert_eq!(opened, filling(Some(2), 2));
         assert_eq!(fs::read_to_string(&path).unwrap(), expected);
-        file.fill_rows(&rows(&[4]), &key(4)).await.unwrap();
+        fill_row(&mut file, 4, 3).await;
         file.fill_end(Position(0x200)).await.unwrap();
         expected += &upsert(4);
         expected += "{\"fill\":\"rows\",\"after\":{\"id\":4},\"rows_copied\":3}\n";
@@ -862,6 +904,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_read_without_writes_moves_the_fill() {
+        let dir = dir();
+        let path = dir.path().join("changes.jsonl");
+        let id = identity("public.orders", 1, 0x5);
+        let mut file = JsonlFile::lock(&path).unwrap();
+        file.open(&id, &plan()).await.unwrap();
+        let read = FillRows {
+            table: 0,
+            after: &key(7),
+            rows_read: 5,
+            table_rows: 5,
+            writes: &[],
+        };
+        file.fill_rows(&read).await.unwrap();
+        // durable once the table is filled, without a flush
+        file.table_filled(0).await.unwrap();
+        let marker = b"{\"fill\":\"rows\",\"after\":{\"id\":7},\"rows_copied\":5}\n";
+        let written = [header(&id), marker.to_vec()].concat();
+        assert_eq!(fs::read(&path).unwrap(), written);
+        drop(file);
+
+        let mut file = JsonlFile::lock(&path).unwrap();
+        assert_eq!(file.open(&id, &plan()).await.unwrap(), filling(Some(7), 5));
+    }
+
+    #[tokio::test]
+    async fn starting_over_names_the_slot_and_the_file() {
+        let dir = dir();
+        let path = dir.path().join("changes.jsonl");
+        // For a new file, and one opened again.
+        for _ in 0..2 {
+            let mut file = JsonlFile::lock(&path).unwrap();
+            let id = identity("public.orders", 1, 0x5);
+            file.open(&id, &plan()).await.unwrap();
+            assert_eq!(
+                file.start_over(),
+                format!(
+                    " Start over with a new slot and a new change file: recreate slot slip_stream_app on the source, then move {} aside.",
+                    path.display()
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_version_1_file_is_f8() {
         let dir = dir();
         let path = dir.path().join("changes.jsonl");
@@ -879,7 +966,7 @@ mod tests {
             fs::write(&path, &written).unwrap();
             let error = JsonlFile::lock(&path)
                 .unwrap()
-                .open(&identity("public.orders", 1, 0x10), &shape())
+                .open(&identity("public.orders", 1, 0x10), &plan())
                 .await
                 .err()
                 .unwrap();
@@ -906,7 +993,7 @@ mod tests {
         fs::write(&path, &written).unwrap();
         let error = JsonlFile::lock(&path)
             .unwrap()
-            .open(&id, &shape())
+            .open(&id, &plan())
             .await
             .err()
             .unwrap();
@@ -935,13 +1022,13 @@ mod tests {
 
         let mut file = JsonlFile::lock(&path).unwrap();
         assert_eq!(
-            file.open(&identity("public.orders", 1, 0x10), &shape())
+            file.open(&identity("public.orders", 1, 0x10), &plan())
                 .await
                 .unwrap(),
             current(Some(0x10))
         );
         assert_eq!(fs::read(&path).unwrap(), kept);
-        file.changes(&batch()).await.unwrap();
+        file.changes(0, &batch()).await.unwrap();
         file.commit(Position(0x20), at()).await.unwrap();
         assert_eq!(file.flush(true).await.unwrap(), Some(Position(0x20)));
         kept.extend(changes());
@@ -963,7 +1050,7 @@ mod tests {
         let open = async |confirmed| {
             JsonlFile::lock(&path)
                 .unwrap()
-                .open(&identity("public.orders", 1, confirmed), &shape())
+                .open(&identity("public.orders", 1, confirmed), &plan())
                 .await
                 .err()
                 .unwrap()

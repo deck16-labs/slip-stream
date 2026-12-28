@@ -2,11 +2,13 @@
 
 pub mod postgres;
 
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::change::{ChangeBatch, ColumnSpec};
 use crate::config::TableName;
 use crate::fill::{FillReport, FillStage, RowKey};
+use crate::model::Plan;
 use crate::position::Position;
 
 /// What a change stream belongs to: the names that identify it, the server's
@@ -26,13 +28,23 @@ pub struct StreamIdentity {
     pub head: Position,
 }
 
-/// The columns a source's changes will carry, in table order, as the source's
+/// The columns a table's changes will carry, in table order, as the source's
 /// catalog has them at startup. `key` holds column indices, in key order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableShape {
     pub table: TableName,
     pub columns: Vec<ColumnSpec>,
     pub key: Vec<usize>,
+}
+
+impl TableShape {
+    /// The names of the key's columns, in key order.
+    pub fn key_names(&self) -> Vec<String> {
+        self.key
+            .iter()
+            .map(|&column| self.columns[column].name.clone())
+            .collect()
+    }
 }
 
 /// One step of a source's stream. Transactions arrive whole and in commit order:
@@ -49,9 +61,11 @@ pub enum SourceEvent {
         commit: Position,
         committed_at: SystemTime,
     },
-    /// Rows of the tracked table, at most `BATCH_ROWS`.
+    /// Rows of one of the plan's tables, at most `BATCH_ROWS`, in the columns the plan
+    /// has for it. Changes to one table keep their order.
     Changes(ChangeBatch),
-    /// The tracked table was emptied. Rows sent earlier in the transaction come first.
+    /// One of the plan's tables was emptied. Its rows sent earlier in the transaction
+    /// come first.
     Truncate { table: TableName },
     /// A transaction's last event. `end` values strictly increase, and `end` is the
     /// position the engine confirms once the destination holds the transaction.
@@ -64,26 +78,28 @@ pub enum SourceEvent {
     Progress { position: Position },
 }
 
-/// A source of committed changes for one table.
+/// A source of committed changes to the tables its plan's models read.
 pub trait Source {
     type Error: std::error::Error + Send + Sync + 'static;
     /// What this stream is. The destination compares it with what it holds.
     fn identity(&self) -> &StreamIdentity;
-    /// The columns this source's changes will carry.
-    fn shape(&self) -> &TableShape;
-    /// About how many rows the table holds; `None` when the source cannot say.
-    fn estimated_rows(&self) -> Option<u64>;
-    /// Once, before the first `read_rows` of a run. `rows_copied` is what earlier runs
-    /// copied, for the source's messages.
+    /// The models to run, and the tables this source follows for them. `table` below is
+    /// an index into its tables.
+    fn plan(&self) -> &Arc<Plan>;
+    /// About how many rows a table holds; `None` when the source cannot say.
+    fn estimated_rows(&self, table: usize) -> Option<u64>;
+    /// Once, before the first `read_rows` of a run. `rows_read` is what earlier runs
+    /// read of every table, for the source's messages.
     fn begin_fill(
         &mut self,
-        rows_copied: u64,
+        rows_read: u64,
     ) -> impl Future<Output = Result<FillReport, Self::Error>> + Send;
-    /// Up to `BATCH_ROWS` rows after `after`, or from the start, in key order: one batch
-    /// of inserts with `shape()`'s columns and hints; `None` when none are left. Each call
-    /// is its own short read. The engine drops it only to stop.
+    /// Up to `BATCH_ROWS` rows of a table after `after`, or from the start, in key order:
+    /// one batch of inserts with the plan's columns for it; `None` when none are left.
+    /// Each call is its own short read. The engine drops it only to stop.
     fn read_rows(
         &mut self,
+        table: usize,
         after: Option<&RowKey>,
     ) -> impl Future<Output = Result<Option<ChangeBatch>, Self::Error>> + Send;
     /// At or past the commit of every change an earlier read could have seen.

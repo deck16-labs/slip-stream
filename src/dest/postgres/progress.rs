@@ -78,8 +78,10 @@ impl ProgressRow {
                     })
                     .transpose()?;
                 Ok(Opened::Filling {
+                    done: 0,
                     after,
-                    rows_copied: self.rows_copied,
+                    rows_read: self.rows_copied,
+                    table_rows: self.rows_copied,
                 })
             }
             Phase::CatchingUp => {
@@ -264,8 +266,10 @@ mod tests {
             row.opened(&["id".to_string(), "code".to_string()], &start_over)
         };
         let filling = |after| Opened::Filling {
+            done: 0,
             after,
-            rows_copied: 7,
+            rows_read: 7,
+            table_rows: 7,
         };
         assert_eq!(
             row(Phase::Filling, None, None, None).unwrap(),

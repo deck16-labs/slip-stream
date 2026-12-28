@@ -9,13 +9,15 @@ pub mod pgoutput;
 pub mod slot;
 
 use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pgwire_replication::{Lsn, PgWireError, ReplicationClient};
 
 use checks::{
-    CheckError, SERVER, TableInfo, check_publication, check_readable, check_slot, check_table,
-    check_version, server_instance,
+    CheckError, SERVER, TABLE, TableInfo, check_publication, check_readable, check_slot,
+    check_table, check_version, server_instance,
 };
 use connect::{Endpoint, classify_connect, replication_config, sqlstate};
 use error::StreamError;
@@ -27,9 +29,10 @@ use slot::{
 };
 
 use super::{Source, SourceEvent, StreamIdentity, TableShape};
-use crate::change::{BATCH_ROWS, ChangeBatch};
+use crate::change::{BATCH_ROWS, ChangeBatch, ValueKind};
 use crate::config::PostgresSourceConfig;
 use crate::fill::{FillReport, FillStage, RowKey};
+use crate::model::{Catalog, Model, Plan, SourceColumn, SourceTable, Uses, check_models};
 use crate::pg::{ServerInstance, no_answer};
 use crate::position::Position;
 
@@ -42,14 +45,15 @@ const CONFIRM_POLL: Duration = Duration::from_millis(50);
 const CONNECT_LIMIT: Duration = Duration::from_secs(30);
 
 /// A checked replication session on a Postgres source, and a second session
-/// that reads the table. It holds the client, whose settings hold the
+/// that reads its tables. It holds the client, whose settings hold the
 /// password, so it has no `Debug`.
 pub struct PostgresSource {
     client: ReplicationClient,
     reader: Reader,
     identity: StreamIdentity,
-    shape: TableShape,
-    table: TableInfo,
+    plan: Arc<Plan>,
+    /// The plan's tables as the checks found them, in the plan's order.
+    tables: Vec<TableInfo>,
     endpoint: Endpoint,
     server_version: String,
     /// `server_version_num`, which picks the catalog queries.
@@ -143,8 +147,8 @@ impl PostgresSource {
         .await?;
         let confirmed = check_slot(&mut client, &config.slot, database, version_num).await?;
         check_readable(&mut client, &table, &config.conn.user).await?;
-        let shape = table.shape(stored_generated);
-        let reader = Reader::open(&config.conn, &shape, &config.slot).await?;
+        let plan = whole_table(table.shape(stored_generated), database)?;
+        let reader = Reader::open(&config.conn, &config.slot).await?;
 
         let identity = StreamIdentity {
             names: vec![
@@ -161,9 +165,12 @@ impl PostgresSource {
             client,
             reader,
             identity,
-            mapper: ChangeMapper::new(vec![(table.clone(), shape.clone())], config.slot.clone()),
-            shape,
-            table,
+            mapper: ChangeMapper::new(
+                vec![(table.clone(), plan.tables[0].clone())],
+                config.slot.clone(),
+            ),
+            plan,
+            tables: vec![table],
             endpoint: at,
             server_version,
             version_num,
@@ -186,35 +193,39 @@ impl PostgresSource {
 
     /// The table, as the checks found it.
     pub fn table(&self) -> &TableInfo {
-        &self.table
+        &self.tables[0]
     }
 
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint
     }
 
-    /// The planner's estimate of the table's rows; `None` until the table is
-    /// first vacuumed or analyzed.
-    pub fn estimated_rows(&self) -> Option<u64> {
-        self.table.estimated_rows
+    /// The planner's estimate of the rows of one of the plan's tables; `None`
+    /// until the table is first vacuumed or analyzed.
+    pub fn estimated_rows(&self, table: usize) -> Option<u64> {
+        self.tables[table].estimated_rows
     }
 
-    /// The next rows of the table in key order after `after`, or from the
-    /// start, as one batch of inserts; `None` when there are no more.
+    /// The next rows of one of the plan's tables in key order after `after`,
+    /// or from the start, as one batch of inserts; `None` when there are no
+    /// more.
     pub async fn read_rows(
         &mut self,
+        table: usize,
         after: Option<&RowKey>,
     ) -> Result<Option<ChangeBatch>, StreamError> {
-        self.read_rows_up_to(after, BATCH_ROWS).await
+        self.read_rows_up_to(table, after, BATCH_ROWS).await
     }
 
     /// `read_rows`, with at most `limit` rows in the batch.
     pub async fn read_rows_up_to(
         &mut self,
+        table: usize,
         after: Option<&RowKey>,
         limit: usize,
     ) -> Result<Option<ChangeBatch>, StreamError> {
-        self.reader.read(after, limit).await
+        let shape = &self.plan.tables[table];
+        self.reader.read(shape, after, limit).await
     }
 
     /// Where the fill ends: at or past the commit of every row read so far.
@@ -222,13 +233,13 @@ impl PostgresSource {
         self.reader.fill_end().await
     }
 
-    /// Reads the slot when the fill starts, or resumes after `rows_copied`
+    /// Reads the slot when the fill starts, or resumes after `rows_read`
     /// rows: the WAL it holds and its room, W2 when an idle-slot timeout is
     /// set, and W1 when it is already past its limit. A lost slot is S21.
-    pub async fn begin_fill(&mut self, rows_copied: u64) -> Result<FillReport, StreamError> {
-        let stage = FillStage::Copying { rows_copied };
+    pub async fn begin_fill(&mut self, rows_read: u64) -> Result<FillReport, StreamError> {
+        let stage = FillStage::Copying { rows_read };
         let state = self.watched_slot(stage).await?;
-        let estimate = self.estimated_rows();
+        let estimate = all_rows(&self.tables);
         self.watch = Watch {
             start_room: state.safe_wal_size,
             warned: 0,
@@ -259,7 +270,7 @@ impl PostgresSource {
     /// below a tenth. A lost slot is S21.
     pub async fn check_fill(&mut self, stage: FillStage) -> Result<FillReport, StreamError> {
         let state = self.watched_slot(stage).await?;
-        let estimate = self.estimated_rows();
+        let estimate = all_rows(&self.tables);
         let watch = &mut self.watch;
         if watch.start_room.is_none() {
             watch.start_room = state.safe_wal_size;
@@ -299,7 +310,7 @@ impl PostgresSource {
                 })
             })?;
         if state.lost() {
-            let estimate = self.estimated_rows();
+            let estimate = all_rows(&self.tables);
             return Err(StreamError::SlotLost {
                 slot: self.slot.clone(),
                 loss: loss(&state, self.watch.last_held, share(stage, estimate)),
@@ -323,6 +334,50 @@ impl PostgresSource {
     fn stream_error(&self, error: PgWireError) -> StreamError {
         stream_error(error, &self.endpoint, &self.slot, &self.publication)
     }
+}
+
+/// The plan of one model, named after the table, that copies all of it.
+/// `shape` has the columns its changes carry.
+fn whole_table(shape: TableShape, database: &str) -> Result<Arc<Plan>, CheckError> {
+    let name = &shape.table.name;
+    let sql = format!("select * from {}", shape.table.sql());
+    let columns = shape.columns.iter().map(|spec| SourceColumn {
+        spec: spec.clone(),
+        uses: match spec.kind {
+            // what more a text allows depends on its type, and `*` asks for
+            // no more
+            ValueKind::Text => Uses::NullTest,
+            _ => Uses::All,
+        },
+        unreadable: None,
+    });
+    let catalog = Catalog {
+        database: database.to_string(),
+        tables: vec![SourceTable {
+            name: shape.table.clone(),
+            columns: columns.collect(),
+            key: shape.key_names(),
+        }],
+        missing: Vec::new(),
+    };
+    let (models, problems) = match Model::parse(name, Path::new(name), &sql) {
+        Ok(model) => check_models(&[model], &catalog),
+        Err(problems) => (Vec::new(), problems),
+    };
+    // A name can hold `{{` or `{%`, which a model refuses even in quotes.
+    if let Some(problem) = problems.first() {
+        return Err(CheckError::Query {
+            purpose: TABLE,
+            reason: problem.message.clone(),
+        });
+    }
+    Ok(Arc::new(Plan::new(models, catalog)))
+}
+
+/// About how many rows the tables hold together; `None` when one of them does
+/// not say.
+fn all_rows(tables: &[TableInfo]) -> Option<u64> {
+    tables.iter().map(|table| table.estimated_rows).sum()
 }
 
 /// `PostgresSource::connect`, giving up with S1 after `limit`. Without it, a
@@ -367,23 +422,24 @@ impl Source for PostgresSource {
         &self.identity
     }
 
-    fn shape(&self) -> &TableShape {
-        &self.shape
+    fn plan(&self) -> &Arc<Plan> {
+        &self.plan
     }
 
-    fn estimated_rows(&self) -> Option<u64> {
-        PostgresSource::estimated_rows(self)
+    fn estimated_rows(&self, table: usize) -> Option<u64> {
+        PostgresSource::estimated_rows(self, table)
     }
 
-    async fn begin_fill(&mut self, rows_copied: u64) -> Result<FillReport, StreamError> {
-        PostgresSource::begin_fill(self, rows_copied).await
+    async fn begin_fill(&mut self, rows_read: u64) -> Result<FillReport, StreamError> {
+        PostgresSource::begin_fill(self, rows_read).await
     }
 
     async fn read_rows(
         &mut self,
+        table: usize,
         after: Option<&RowKey>,
     ) -> Result<Option<ChangeBatch>, StreamError> {
-        PostgresSource::read_rows(self, after).await
+        PostgresSource::read_rows(self, table, after).await
     }
 
     async fn fill_end(&mut self) -> Result<Position, StreamError> {
@@ -502,6 +558,7 @@ mod tests {
     use std::net::TcpListener;
 
     use super::*;
+    use crate::change::{ColumnSpec, SourceType};
     use crate::config::{PostgresConn, Secret, SecretFrom, TableName, Tls};
 
     /// A host that takes the connection and never answers, like a stuck
@@ -549,6 +606,79 @@ mod tests {
     #[test]
     fn the_connect_limit_is_30_s() {
         assert_eq!(no_answer(CONNECT_LIMIT), "no answer within 30 s");
+    }
+
+    #[test]
+    fn the_configured_table_is_one_model_of_every_column() {
+        let column = |name: &str, kind, declared: &str| ColumnSpec {
+            name: name.into(),
+            kind,
+            source_type: Some(SourceType {
+                system: "postgres".into(),
+                name: declared.into(),
+                builtin: true,
+            }),
+        };
+        // names that need quotes, and a key that is not in table order
+        for (schema, name) in [
+            ("public", "orders"),
+            ("app", "Order Lines"),
+            ("select", "a\"b.c"),
+            ("public", "back\\slash's"),
+            ("public", "größe"),
+        ] {
+            let shape = TableShape {
+                table: TableName {
+                    schema: schema.into(),
+                    name: name.into(),
+                },
+                columns: vec![
+                    column("Region \"x\"", ValueKind::Text, "character varying(10)"),
+                    column("total", ValueKind::Text, "numeric(10,2)"),
+                    column("id", ValueKind::Int32, "integer"),
+                    column("select", ValueKind::Boolean, "boolean"),
+                ],
+                key: vec![2, 0],
+            };
+            let plan = whole_table(shape.clone(), "app").unwrap();
+            assert_eq!(plan.tables, std::slice::from_ref(&shape));
+            let [model] = &plan.models[..] else {
+                panic!("{:?}", plan.models);
+            };
+            assert_eq!((model.name.as_str(), &model.key), (name, &shape.key));
+            let outputs: Vec<&ColumnSpec> = model.outputs.iter().map(|o| &o.spec).collect();
+            assert_eq!(outputs, shape.columns.iter().collect::<Vec<_>>());
+            assert_eq!(model.conditions, []);
+        }
+
+        let templating = TableShape {
+            table: TableName::parse("a{{b").unwrap(),
+            columns: vec![column("id", ValueKind::Int64, "bigint")],
+            key: vec![0],
+        };
+        let error = whole_table(templating, "app").unwrap_err().to_string();
+        assert!(
+            error.starts_with("cannot check the table: `{{` is templating"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_estimate_is_of_every_table_or_none() {
+        let tables = |estimates: &[Option<u64>]| -> Vec<TableInfo> {
+            let table = |estimated_rows: &Option<u64>| TableInfo {
+                table: TableName::parse("t").unwrap(),
+                oid: 1,
+                columns: Vec::new(),
+                key: Vec::new(),
+                full: false,
+                estimated_rows: *estimated_rows,
+            };
+            estimates.iter().map(table).collect()
+        };
+        assert_eq!(all_rows(&tables(&[Some(5)])), Some(5));
+        assert_eq!(all_rows(&tables(&[Some(5), Some(0), Some(7)])), Some(12));
+        assert_eq!(all_rows(&tables(&[Some(5), None])), None);
     }
 
     fn at() -> Endpoint {

@@ -125,7 +125,7 @@ impl fmt::Display for StreamError {
             ),
             StreamError::SlotMoved { slot, startup, now } => write!(
                 f,
-                "replication slot {slot} moved from {startup} to {now} while slip-stream was copying the table: another program is reading from it. A slot cannot be shared, and the changes in between are lost to slip-stream.{}",
+                "replication slot {slot} moved from {startup} to {now} while slip-stream was copying the tables: another program is reading from it. A slot cannot be shared, and the changes in between are lost to slip-stream.{}",
                 start_over_steps(slot)
             ),
             StreamError::SlotLost {
@@ -147,7 +147,7 @@ impl fmt::Display for StreamError {
                     ),
                     SlotLoss::IdleTimeout { timeout } => write!(
                         f,
-                        "replication slot {slot} was invalidated: it was idle for longer than idle_replication_slot_timeout ({timeout}), and nothing reads it while slip-stream copies the table. {progress}. Turn the timeout off before starting over:\n  ALTER SYSTEM SET idle_replication_slot_timeout = 0;\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings.{steps}"
+                        "replication slot {slot} was invalidated: it was idle for longer than idle_replication_slot_timeout ({timeout}), and nothing reads it while slip-stream copies the tables. {progress}. Turn the timeout off before starting over:\n  ALTER SYSTEM SET idle_replication_slot_timeout = 0;\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings.{steps}"
                     ),
                     SlotLoss::Other { reason } => write!(
                         f,
@@ -259,7 +259,7 @@ mod tests {
         assert_eq!(
             moved.to_string(),
             format!(
-                "replication slot slot_a moved from 0/16B3748 to 0/16B5000 while slip-stream was copying the table: another program is reading from it. A slot cannot be shared, and the changes in between are lost to slip-stream.{STEPS}"
+                "replication slot slot_a moved from 0/16B3748 to 0/16B5000 while slip-stream was copying the tables: another program is reading from it. A slot cannot be shared, and the changes in between are lost to slip-stream.{STEPS}"
             )
         );
 
@@ -285,7 +285,7 @@ mod tests {
         assert_eq!(
             idle.to_string(),
             format!(
-                "replication slot slot_a was invalidated: it was idle for longer than idle_replication_slot_timeout (1d), and nothing reads it while slip-stream copies the table. slip-stream had copied 500 of about 2000 rows. Turn the timeout off before starting over:\n  ALTER SYSTEM SET idle_replication_slot_timeout = 0;\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings.{STEPS}"
+                "replication slot slot_a was invalidated: it was idle for longer than idle_replication_slot_timeout (1d), and nothing reads it while slip-stream copies the tables. slip-stream had copied 500 of about 2000 rows. Turn the timeout off before starting over:\n  ALTER SYSTEM SET idle_replication_slot_timeout = 0;\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings.{STEPS}"
             )
         );
         let other = lost(SlotLoss::Other {
