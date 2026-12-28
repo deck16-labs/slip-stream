@@ -1,7 +1,7 @@
 //! Runs slip-stream on a source that changes, and compares the copy with the
 //! source at checkpoints: it commits a batch, waits until the copy's recorded
-//! position is past it, and compares once. It is given the SQL, the source
-//! query, and the marker, and knows nothing else of the tables.
+//! position is past it, and compares once. It is given the SQL, the models, and
+//! the marker, and knows nothing else of the tables.
 
 use std::fmt;
 use std::process::ExitStatus;
@@ -24,28 +24,31 @@ pub const TIMEOUT: Duration = Duration::from_secs(30);
 /// How often the copy's progress is looked at while waiting.
 const POLL: Duration = Duration::from_millis(5);
 
-/// The source query and the copy it should equal, with a session on each side.
+/// A model: its name, which its copy's table has too, the SQL its copy should
+/// equal on the source, and the columns that tell its rows apart.
+pub struct Side {
+    pub model: String,
+    pub sql: String,
+    pub key: Vec<String>,
+}
+
+/// The models and their copies, with a session on each side.
 pub struct Sides {
     source: postgres::Client,
     copy: postgres::Client,
-    query: String,
     schema: String,
-    table: String,
-    key: Vec<String>,
+    models: Vec<Side>,
 }
 
 impl Sides {
-    /// `query` runs in database `slip`; the copy is `schema.table` in
-    /// `slip_dest`. The query's columns are the copy's, and `key` names those
-    /// that tell its rows apart.
-    pub fn new(server: &PgServer, query: &str, schema: &str, table: &str, key: &[&str]) -> Sides {
+    /// Each model's SQL runs in database `slip`; its copy is `schema.model` in
+    /// `slip_dest`, with the SQL's columns.
+    pub fn new(server: &PgServer, schema: &str, models: Vec<Side>) -> Sides {
         Sides {
             source: server.pinned("slip"),
             copy: server.pinned("slip_dest"),
-            query: query.to_string(),
             schema: schema.to_string(),
-            table: table.to_string(),
-            key: key.iter().map(|name| name.to_string()).collect(),
+            models,
         }
     }
 
@@ -93,26 +96,33 @@ impl Sides {
         }
     }
 
-    /// Compares once. Gives the number of source rows, the marker's included.
+    /// Compares each model once, in order, and stops at the first that differs.
+    /// Gives the number of source rows of them all, the marker's included.
     pub fn compare(&mut self) -> Result<usize, Failure> {
-        let source = read(&mut self.source, &self.query);
-        let columns: Vec<String> = source.columns.iter().map(|c| quote_ident(c)).collect();
-        let copy = read(
-            &mut self.copy,
-            &format!(
-                "select {} from {}.{}",
-                columns.join(", "),
-                quote_ident(&self.schema),
-                quote_ident(&self.table)
-            ),
-        );
-        let key: Vec<&str> = self.key.iter().map(String::as_str).collect();
-        let differences = compare(&copy, &source, &key);
-        if differences.is_empty() {
-            Ok(source.rows.len())
-        } else {
-            Err(Failure::Differs(differences))
+        let mut rows = 0;
+        for Side { model, sql, key } in &self.models {
+            let source = read(&mut self.source, sql);
+            let columns: Vec<String> = source.columns.iter().map(|c| quote_ident(c)).collect();
+            let copy = read(
+                &mut self.copy,
+                &format!(
+                    "select {} from {}.{}",
+                    columns.join(", "),
+                    quote_ident(&self.schema),
+                    quote_ident(model)
+                ),
+            );
+            let key: Vec<&str> = key.iter().map(String::as_str).collect();
+            let differences = compare(&copy, &source, &key);
+            if !differences.is_empty() {
+                return Err(Failure::Differs {
+                    model: model.clone(),
+                    differences,
+                });
+            }
+            rows += source.rows.len();
         }
+        Ok(rows)
     }
 }
 
@@ -128,7 +138,10 @@ pub enum Failure {
     },
     /// slip-stream ended by itself.
     Exited(ExitStatus),
-    Differs(Differences),
+    Differs {
+        model: String,
+        differences: Differences,
+    },
 }
 
 impl fmt::Display for Failure {
@@ -157,7 +170,9 @@ impl fmt::Display for Failure {
                 write!(f, ", and should be current and past {past}")
             }
             Failure::Exited(status) => write!(f, "slip-stream exited by itself: {status}"),
-            Failure::Differs(differences) => differences.fmt(f),
+            Failure::Differs { model, differences } => {
+                write!(f, "model {model}: {differences}")
+            }
         }
     }
 }

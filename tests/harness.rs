@@ -1,5 +1,6 @@
-//! The comparison harness: runs of the real binary under a random workload, with
-//! the copy compared with its source at checkpoints; and tests of the harness
+//! The comparison harness: runs of the real binary under a random workload over
+//! two tables, with each model's copy compared with its SQL on the source at
+//! checkpoints; and tests of the harness
 //! itself, that it tells a wrong copy from a right one, and from a late one.
 //! Prints its seeds; `SLIP_STREAM_TEST_SEED` repeats a run.
 
@@ -10,8 +11,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use support::compare::{self, Difference, Table, compare};
-use support::copy::source_rows;
-use support::harness::{Failure, Harness, Sides, TIMEOUT};
+use support::copy::{copy_rows, source_rows};
+use support::harness::{Failure, Harness, Side, Sides, TIMEOUT};
 use support::pg::PgServer;
 use support::stream::{Rng, Slot, StreamFixture};
 use support::workload::{Batch, COLUMNS, Change, Kind, MARKER_ID, Workload};
@@ -158,7 +159,7 @@ const IDS: i64 = 3000;
 fn a_seed_repeats_the_workload() {
     let run = || {
         let mut rng = Rng::new(7);
-        let mut workload = Workload::half_full(&mut rng, "t", IDS);
+        let mut workload = Workload::half_full(&mut rng, &["t", "t_b"], IDS);
         let setup = workload.setup_sql();
         let batch = workload.batch(&mut rng, 200, true);
         (setup, batch.sql, batch.changes, rng.next_u64())
@@ -173,19 +174,30 @@ fn changed_once_leaves_out_repeated_ids_and_key_changes() {
         sql: Vec::new(),
         changes: vec![
             vec![
-                Insert(1),
-                Update(2),
-                Delete(3),
-                Insert(4),
-                Rekey { from: 5, to: 6 },
+                (0, Insert(1)),
+                (0, Update(2)),
+                (0, Delete(3)),
+                (0, Insert(4)),
+                (0, Rekey { from: 5, to: 6 }),
+                // another table's ids are its own
+                (1, Delete(1)),
+                (1, Insert(2)),
             ],
-            vec![Delete(4), Update(6), Insert(7), Update(8), Update(8)],
-            vec![Rekey { from: 9, to: 3 }, Delete(10)],
+            vec![
+                (0, Delete(4)),
+                (0, Update(6)),
+                (0, Insert(7)),
+                (0, Update(8)),
+                (0, Update(8)),
+            ],
+            vec![(0, Rekey { from: 9, to: 3 }), (0, Delete(10))],
         ],
     };
-    assert_eq!(batch.changed_once(Kind::Insert), [1, 7]);
-    assert_eq!(batch.changed_once(Kind::Update), [2]);
-    assert_eq!(batch.changed_once(Kind::Delete), [10]);
+    assert_eq!(batch.changed_once(0, Kind::Insert), [1, 7]);
+    assert_eq!(batch.changed_once(0, Kind::Update), [2]);
+    assert_eq!(batch.changed_once(0, Kind::Delete), [10]);
+    assert_eq!(batch.changed_once(1, Kind::Insert), [2]);
+    assert_eq!(batch.changed_once(1, Kind::Delete), [1]);
 }
 
 #[test]
@@ -193,42 +205,48 @@ fn the_workloads_account_matches_the_table() {
     let (mut rng, seed) = Rng::from_env();
     let server = PgServer::shared();
     let mut admin = server.admin();
-    let mut workload = Workload::half_full(&mut rng, "account", IDS);
+    const TABLES: [&str; 2] = ["account", "account_b"];
+    let mut workload = Workload::half_full(&mut rng, &TABLES, IDS);
     admin.batch_execute(&workload.setup_sql()).unwrap();
-    let before = source_rows(server, "account", COLUMNS);
-    assert!(
-        (1300..=1700).contains(&before.len()),
-        "seed {seed}: {} rows",
-        before.len()
-    );
+    let before = TABLES.map(|table| source_rows(server, table, COLUMNS));
+    for rows in &before {
+        assert!(
+            (1300..=1700).contains(&rows.len()),
+            "seed {seed}: {} rows",
+            rows.len()
+        );
+    }
 
     let batch = workload.batch(&mut rng, 60, false);
     for sql in &batch.sql {
         admin.batch_execute(sql).unwrap();
     }
-    let after = source_rows(server, "account", COLUMNS);
     let stamp = |row: &Vec<Option<String>>| row[5].clone().unwrap();
-    for kind in [Kind::Insert, Kind::Update, Kind::Delete] {
-        let ids = batch.changed_once(kind);
-        assert!(
-            !ids.is_empty(),
-            "seed {seed}: no id changed once by {kind:?}"
-        );
-        for id in ids {
-            let id = id.to_string();
-            let (old, new) = (before.get(&id), after.get(&id));
-            let right = match kind {
-                Kind::Insert => old.is_none() && new.is_some(),
-                Kind::Update => old.is_some_and(|o| new.is_some_and(|n| stamp(o) != stamp(n))),
-                Kind::Delete => old.is_some() && new.is_none(),
-            };
+    let mut written = Vec::new();
+    for (table, (name, before)) in TABLES.iter().zip(&before).enumerate() {
+        let after = source_rows(server, name, COLUMNS);
+        for kind in [Kind::Insert, Kind::Update, Kind::Delete] {
+            let ids = batch.changed_once(table, kind);
             assert!(
-                right,
-                "seed {seed}: {kind:?} of id {id}: {old:?} became {new:?}"
+                !ids.is_empty(),
+                "seed {seed}: no id of {name} changed once by {kind:?}"
             );
+            for id in ids {
+                let id = id.to_string();
+                let (old, new) = (before.get(&id), after.get(&id));
+                let right = match kind {
+                    Kind::Insert => old.is_none() && new.is_some(),
+                    Kind::Update => old.is_some_and(|o| new.is_some_and(|n| stamp(o) != stamp(n))),
+                    Kind::Delete => old.is_some() && new.is_none(),
+                };
+                assert!(
+                    right,
+                    "seed {seed}: {kind:?} of id {id} in {name}: {old:?} became {new:?}"
+                );
+            }
         }
+        written.extend(after.values().map(stamp).filter(|s| s != "0"));
     }
-    let written: Vec<String> = after.values().map(stamp).filter(|s| s != "0").collect();
     let distinct: BTreeSet<&String> = written.iter().collect();
     assert_eq!(
         distinct.len(),
@@ -239,29 +257,116 @@ fn the_workloads_account_matches_the_table() {
     for sql in &workload.batch(&mut rng, 200, true).sql {
         admin.batch_execute(sql).unwrap();
     }
-    let after = source_rows(server, "account", "id");
-    let ids: BTreeSet<i64> = after.keys().map(|id| id.parse().unwrap()).collect();
-    assert_eq!(&ids, workload.ids(), "seed {seed}");
+    for (table, name) in TABLES.iter().enumerate() {
+        let after = source_rows(server, name, "id");
+        let ids: BTreeSet<i64> = after.keys().map(|id| id.parse().unwrap()).collect();
+        assert_eq!(&ids, workload.ids(table), "seed {seed}: {name}");
+    }
 }
 
-/// A new table `name` with its workload, slot, and harness. Bind them in this
-/// order: the harness must be dropped, and slip-stream with it, before the slot.
+/// The models of the tables `t` and `{t}_b`: a whole table, a filter beside it
+/// on the same table, one reshaped, and one as dbt compiles it.
+fn models(t: &str) -> Vec<Side> {
+    let side = |model: String, sql: String, key: &str| Side {
+        model,
+        sql,
+        key: vec![key.to_string()],
+    };
+    vec![
+        side(t.to_string(), format!("select * from {t}"), "id"),
+        side(
+            format!("{t}_kept"),
+            format!("select id, n, flag from {t} where flag and n > 0"),
+            "id",
+        ),
+        side(
+            format!("{t}_shaped"),
+            format!(
+                "select n * 2 as doubled, id as order_id, coalesce(n, 0) % 7 as bucket, \
+                 case when flag then s else 'none' end as label, amount from {t}_b"
+            ),
+            "order_id",
+        ),
+        side(
+            format!("{t}_dbt"),
+            format!(
+                "with source as (select * from \"slip\".\"public\".\"{t}_b\"), \
+                 renamed as (select id as key, s as note, flag from source where n is not null) \
+                 select * from renamed where note is distinct from 'x'"
+            ),
+            "key",
+        ),
+    ]
+}
+
+/// New tables `name` and `{name}_b` with their workload, a slot, and a harness
+/// over their models. Bind them in this order: the harness must be dropped, and
+/// slip-stream with it, before the slot.
 fn harness(name: &str, rng: &mut Rng, seed: u64, checkpoints: usize) -> (Workload, Slot, Harness) {
     let server = PgServer::shared();
-    let workload = Workload::half_full(rng, name, IDS);
+    let workload = Workload::half_full(rng, &[name, &format!("{name}_b")], IDS);
     server.admin().batch_execute(&workload.setup_sql()).unwrap();
     let slot = Slot::logical(server, name);
-    let fixture = StreamFixture::postgres(server, name, name, name, name);
-    let query = format!("select {COLUMNS} from {name}");
-    let sides = Sides::new(server, &query, name, name, &["id"]);
+    let mut fixture = StreamFixture::postgres(server, name, name, name, name);
+    let models = models(name);
+    let files: Vec<(&str, &str)> = models
+        .iter()
+        .map(|side| (side.model.as_str(), side.sql.as_str()))
+        .collect();
+    fixture.with_models(&files);
+    let sides = Sides::new(server, name, models);
     let harness = Harness::new(fixture, sides, workload.marker(), seed, checkpoints);
     (workload, slot, harness)
+}
+
+/// Records in `{name}_moves` each row of the source's table `name` that enters
+/// or leaves the filter of `{name}_kept`. The table is not published. Rows a
+/// truncate removes are not seen.
+fn count_moves(server: &PgServer, name: &str) {
+    server
+        .admin()
+        .batch_execute(&format!(
+            "create table {name}_moves (op text not null, entered bool not null);
+             create function {name}_moves() returns trigger language plpgsql as $$
+             declare
+               was_kept bool := false;
+               now_kept bool := false;
+             begin
+               if tg_op <> 'INSERT' then was_kept := coalesce(old.flag and old.n > 0, false); end if;
+               if tg_op <> 'DELETE' then now_kept := coalesce(new.flag and new.n > 0, false); end if;
+               if was_kept <> now_kept then
+                 insert into {name}_moves values (tg_op, now_kept);
+               end if;
+               return null;
+             end $$;
+             create trigger moves after insert or update or delete on {name}
+               for each row execute function {name}_moves();"
+        ))
+        .unwrap();
+}
+
+/// How many rows updates moved into the filter, and out of it: an insert or a
+/// delete alone would not test what slip-stream does with a row that moves.
+fn moves(server: &PgServer, name: &str) -> (i64, i64) {
+    let row = server
+        .admin()
+        .query_one(
+            &format!(
+                "select count(*) filter (where entered), count(*) filter (where not entered) \
+                 from {name}_moves where op = 'UPDATE'"
+            ),
+            &[],
+        )
+        .unwrap();
+    (row.get(0), row.get(1))
 }
 
 fn a_whole_copy_passes(name: &str, checkpoints: usize, transactions: usize, truncates: bool) {
     let started = Instant::now();
     let (mut rng, seed) = Rng::from_env();
     let (mut workload, _slot, mut harness) = harness(name, &mut rng, seed, checkpoints);
+    let server = PgServer::shared();
+    count_moves(server, name);
     let (mut changes, mut rows) = (0, 0);
     for _ in 0..checkpoints {
         let batch = workload.batch(&mut rng, transactions, truncates);
@@ -277,20 +382,29 @@ fn a_whole_copy_passes(name: &str, checkpoints: usize, transactions: usize, trun
             .unwrap_or_else(|failed| panic!("{failed}"));
     }
     assert!(changes > 0, "seed {seed}: the whole run changed nothing");
-    let table = source_rows(PgServer::shared(), name, "id");
-    let mut ids: BTreeSet<i64> = table.keys().map(|id| id.parse().unwrap()).collect();
+    for (table, table_name) in [name.to_string(), format!("{name}_b")].iter().enumerate() {
+        let found = source_rows(server, table_name, "id");
+        let mut ids: BTreeSet<i64> = found.keys().map(|id| id.parse().unwrap()).collect();
+        // the marker is on the first table alone
+        assert_eq!(
+            ids.remove(&MARKER_ID),
+            table == 0,
+            "seed {seed}: the marker row in {table_name}"
+        );
+        assert_eq!(
+            &ids,
+            workload.ids(table),
+            "seed {seed}: the workload's account of {table_name} is wrong"
+        );
+    }
+    let (entered, left) = moves(server, name);
     assert!(
-        ids.remove(&MARKER_ID),
-        "seed {seed}: the marker row is gone"
-    );
-    assert_eq!(
-        &ids,
-        workload.ids(),
-        "seed {seed}: the workload's account is wrong"
+        entered > 0 && left > 0,
+        "seed {seed}: {entered} rows were updated into the filter and {left} out of it"
     );
     harness.stop();
     eprintln!(
-        "seed {seed}: {checkpoints} checkpoints, {} transactions, {changes} changes, {rows} rows compared, in {:.2?}",
+        "seed {seed}: {checkpoints} checkpoints, {} transactions, {changes} changes, {entered} rows into the filter and {left} out, {rows} rows compared, in {:.2?}",
         checkpoints * transactions,
         started.elapsed()
     );
@@ -316,7 +430,7 @@ fn an_emptied_table_passes_its_checkpoint() {
     let (mut rng, seed) = Rng::from_env();
     let (_workload, _slot, mut harness) = harness("emptied", &mut rng, seed, 2);
     for _ in 0..2 {
-        let rows = harness.checkpoint(&["truncate emptied".to_string()]);
+        let rows = harness.checkpoint(&["truncate emptied, emptied_b".to_string()]);
         // the marker's
         assert_eq!(rows.unwrap_or_else(|failed| panic!("{failed}")), 1);
     }
@@ -385,9 +499,9 @@ fn an_exit_is_reported_as_an_exit() {
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
-/// Makes the copy `{name}.{name}` skip the first write to `id`, and record it in
-/// `{name}_drop.skipped`. A schema of its own keeps slip-stream's as it was.
-fn skip_first_write(copy: &mut postgres::Client, name: &str, id: i64) {
+/// Makes the copy `{name}.{model}` skip the first write to `id`, and record it
+/// in `{name}_drop.skipped`. A schema of its own keeps slip-stream's as it was.
+fn skip_first_write(copy: &mut postgres::Client, name: &str, model: &str, id: i64) {
     copy.batch_execute(&format!(
         "create schema {name}_drop;
          create table {name}_drop.skipped (op text not null, id bigint not null);
@@ -404,10 +518,18 @@ fn skip_first_write(copy: &mut postgres::Client, name: &str, id: i64) {
            if tg_op = 'DELETE' then return old; end if;
            return new;
          end $$;
-         create trigger skip_first before insert or delete on {name}.{name}
+         create trigger skip_first before insert or delete on {name}.{model}
            for each row execute function {name}_drop.skip_first();"
     ))
     .unwrap();
+}
+
+/// What `skip_first_write` recorded.
+fn skipped(copy: &mut postgres::Client, name: &str) -> Vec<(String, i64)> {
+    let skipped = copy
+        .query(&format!("select op, id from {name}_drop.skipped"), &[])
+        .unwrap();
+    skipped.iter().map(|row| (row.get(0), row.get(1))).collect()
 }
 
 fn a_dropped_change_is_caught(name: &str, kind: Kind) {
@@ -422,14 +544,14 @@ fn a_dropped_change_is_caught(name: &str, kind: Kind) {
     }
 
     let batch = workload.batch(&mut rng, 30, false);
-    let ids = batch.changed_once(kind);
+    let ids = batch.changed_once(0, kind);
     assert!(
         !ids.is_empty(),
         "seed {seed}: no id changed once by {kind:?}"
     );
     let id = ids[rng.below(ids.len() as u64) as usize];
     let mut copy = server.admin_db("slip_dest");
-    skip_first_write(&mut copy, name, id);
+    skip_first_write(&mut copy, name, name, id);
     let old = source_rows(server, name, COLUMNS).remove(&id.to_string());
     let failed = harness.checkpoint(&batch.sql).unwrap_err();
     let new = source_rows(server, name, COLUMNS).remove(&id.to_string());
@@ -441,9 +563,10 @@ fn a_dropped_change_is_caught(name: &str, kind: Kind) {
         Kind::Delete => (true, false),
     };
     assert_eq!(there, expected, "seed {seed}: {kind:?} of id {id}");
-    let Failure::Differs(differences) = &failed.why else {
+    let Failure::Differs { model, differences } = &failed.why else {
         panic!("{failed}")
     };
+    assert_eq!(model, name, "{failed}");
     assert_eq!(
         differences.rows,
         [Difference {
@@ -454,21 +577,21 @@ fn a_dropped_change_is_caught(name: &str, kind: Kind) {
         "{failed}"
     );
     let start = format!(
-        "seed {seed}: checkpoint 3 of 3 (transactions 61 to 90): 1 row differs\n  id {id}: the copy has "
+        "seed {seed}: checkpoint 3 of 3 (transactions 61 to 90): model {name}: 1 row differs\n  id {id}: the copy has "
     );
     assert!(failed.to_string().starts_with(&start), "{failed}");
 
-    let skipped = copy
-        .query(&format!("select op, id from {name}_drop.skipped"), &[])
-        .unwrap();
-    let skipped: Vec<(String, i64)> = skipped.iter().map(|row| (row.get(0), row.get(1))).collect();
     // an upsert is an INSERT .. ON CONFLICT, for an update too
     let op = if kind == Kind::Delete {
         "DELETE"
     } else {
         "INSERT"
     };
-    assert_eq!(skipped, [(op.to_string(), id)], "seed {seed}");
+    assert_eq!(
+        skipped(&mut copy, name),
+        [(op.to_string(), id)],
+        "seed {seed}"
+    );
     harness.stop();
 }
 
@@ -485,4 +608,79 @@ fn a_dropped_update_is_caught() {
 #[test]
 fn a_dropped_delete_is_caught() {
     a_dropped_change_is_caught("drop_delete", Kind::Delete);
+}
+
+/// The row stays in the source's table: only the filter's model loses it.
+#[test]
+fn a_dropped_delete_of_a_row_leaving_a_filter_is_caught() {
+    let name = "drop_leaving";
+    let kept = format!("{name}_kept");
+    let (mut rng, seed) = Rng::from_env();
+    let server = PgServer::shared();
+    let (mut workload, _slot, mut harness) = harness(name, &mut rng, seed, 3);
+    for _ in 0..2 {
+        let batch = workload.batch(&mut rng, 30, false);
+        harness
+            .checkpoint(&batch.sql)
+            .unwrap_or_else(|failed| panic!("{failed}"));
+    }
+
+    let held = copy_rows(
+        server,
+        "slip_dest",
+        &format!("{name}.{kept}"),
+        "id, n, flag",
+    );
+    let batch = workload.batch(&mut rng, 30, false);
+    // a row the batch leaves alone, so that the delete at its end is its first
+    let touched: BTreeSet<i64> = batch
+        .changes
+        .iter()
+        .flatten()
+        .filter(|(table, _)| *table == 0)
+        .flat_map(|(_, change)| match *change {
+            Change::Insert(id) | Change::Update(id) | Change::Delete(id) => vec![id],
+            Change::Rekey { from, to } => vec![from, to],
+            Change::Truncate => panic!("the batch truncates nothing"),
+        })
+        .collect();
+    let ids: Vec<i64> = held
+        .keys()
+        .map(|id| id.parse().unwrap())
+        .filter(|id| !touched.contains(id))
+        .collect();
+    assert!(
+        !ids.is_empty(),
+        "seed {seed}: {kept} holds no untouched row"
+    );
+    let id = ids[rng.below(ids.len() as u64) as usize];
+    let mut copy = server.admin_db("slip_dest");
+    skip_first_write(&mut copy, name, &kept, id);
+    let mut sql = batch.sql;
+    sql.push(format!("update {name} set flag = false where id = {id}"));
+    let failed = harness.checkpoint(&sql).unwrap_err();
+
+    let Failure::Differs { model, differences } = &failed.why else {
+        panic!("{failed}")
+    };
+    assert_eq!(model, &kept, "{failed}");
+    assert_eq!(
+        differences.rows,
+        [Difference {
+            key: vec![Some(id.to_string())],
+            copy: vec![held[&id.to_string()].clone()],
+            source: Vec::new(),
+        }],
+        "{failed}"
+    );
+    assert!(
+        source_rows(server, name, "id").contains_key(&id.to_string()),
+        "seed {seed}: the row left the table, not the filter"
+    );
+    assert_eq!(
+        skipped(&mut copy, name),
+        [("DELETE".to_string(), id)],
+        "seed {seed}"
+    );
+    harness.stop();
 }

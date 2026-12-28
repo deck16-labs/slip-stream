@@ -23,7 +23,7 @@ use slip_stream::position::Position;
 use support::assert_no_secrets;
 use support::compare::{Table, compare, read};
 use support::copy::{Rows, model_status, progress};
-use support::harness::Sides;
+use support::harness::{Side, Sides};
 use support::pg::PgServer;
 use support::stream::{
     Rng, Running, Slot, StreamFixture, complete_lines, replay, wait_for, wait_schema_unlocked,
@@ -359,7 +359,7 @@ fn kill_and_restart(
 /// A new table `name` with its `SEED_ROWS` rows and a publication, then a slot
 /// of the same name, so that the slot knows nothing of the rows.
 fn seeded(server: &PgServer, name: &str) -> (Workload, Slot) {
-    let workload = Workload::full(name, SEED_ROWS, IDS);
+    let workload = Workload::full(&[name], SEED_ROWS, IDS);
     server.admin().batch_execute(&workload.setup_sql()).unwrap();
     (workload, Slot::logical(server, name))
 }
@@ -376,8 +376,8 @@ fn writes(workload: &mut Workload, rng: &mut Rng, truncates: bool) -> Batch {
 
 /// The change lines the file should get from a transaction that makes
 /// `changes`: `upsert 5`, `delete 5`, or `truncate`.
-fn change_lines(changes: &[Change]) -> Vec<String> {
-    let lines = changes.iter().flat_map(|change| match change {
+fn change_lines(changes: &[(usize, Change)]) -> Vec<String> {
+    let lines = changes.iter().flat_map(|(_, change)| match change {
         Change::Insert(id) | Change::Update(id) => vec![format!("upsert {id}")],
         Change::Delete(id) => vec![format!("delete {id}")],
         Change::Rekey { from, to } => vec![format!("delete {from}"), format!("upsert {to}")],
@@ -430,7 +430,7 @@ fn kills_leave_a_complete_file(name: &str, truncates: bool) {
     assert!(ids.remove(&MARKER_ID), "seed {seed}: the last row is gone");
     assert_eq!(
         &ids,
-        workload.ids(),
+        workload.ids(0),
         "seed {seed}: the workload's own account of the table's ids is wrong"
     );
     let (rows, commits) = replay(&path, name);
@@ -508,7 +508,12 @@ fn kills_leave_an_equal_copy(name: &str, truncates: bool) {
     let (mut running, ended) = kill_and_restart(&f, server, name, &dest, sql, &kills, seed);
 
     let query = format!("select {COLUMNS} from {name}");
-    let mut sides = Sides::new(server, &query, name, name, &["id"]);
+    let model = Side {
+        model: name.to_string(),
+        sql: query,
+        key: vec!["id".to_string()],
+    };
+    let mut sides = Sides::new(server, name, vec![model]);
     // before the stop, so that a failure still shows what slip-stream wrote
     let rows = sides
         .catch_up(&workload.marker(), &mut running, TIMEOUT)

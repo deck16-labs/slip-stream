@@ -5,7 +5,10 @@
 mod support;
 
 use std::process::Output;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use support::copy::{
@@ -13,7 +16,8 @@ use support::copy::{
 };
 use support::pg::PgServer;
 use support::stream::{
-    HeldReads, Running, Slot, StreamFixture, complete_lines, replay, wait_for, wait_slot_inactive,
+    HeldReads, Rng, Running, Slot, StreamFixture, complete_lines, replay, wait_for,
+    wait_schema_unlocked, wait_slot_inactive,
 };
 use support::*;
 
@@ -344,6 +348,240 @@ fn several_models_over_two_tables_reach_postgres() {
     );
     let names: Vec<&String> = recorded.keys().collect();
     assert_eq!(names, ["database", "slot", "system_id"]);
+}
+
+/// Which of the copies `models` in `schema` have their names. One query on one
+/// snapshot: `to_regclass` of each could see the commit that names them happen
+/// between two of them.
+fn named(copy: &mut ::postgres::Client, schema: &str, models: &[&str]) -> Vec<String> {
+    copy.query(
+        "select c.relname::text from pg_class c join pg_namespace n on n.oid = c.relnamespace \
+         where n.nspname = $1 and c.relname = any($2) order by 1",
+        &[&schema, &models],
+    )
+    .unwrap()
+    .iter()
+    .map(|row| row.get(0))
+    .collect()
+}
+
+#[test]
+fn all_models_go_live_in_one_commit() {
+    const MODELS: [&str; 4] = ["a", "a_kept", "b", "b_kept"];
+    let pipe = Pipe::new(
+        To::Postgres,
+        "mdl_live",
+        "create table {t} (id bigint primary key, n int);
+         create table {t}_b (id bigint primary key, n int);
+         insert into {t} select g, g from generate_series(1, 3000) g;
+         insert into {t}_b select g, g from generate_series(1, 3000) g",
+        "{t}, {t}_b",
+        &[
+            ("a", "select id, n from {t}"),
+            ("a_kept", "select id from {t} where n > 10"),
+            ("b", "select id, n from {t}_b"),
+            ("b_kept", "select id from {t}_b where n > 10"),
+        ],
+    );
+    let (schema, server) = (pipe.name.clone(), pipe.server);
+    let (looked, first_look) = mpsc::channel();
+    let watcher = thread::spawn(move || {
+        let mut copy = server.admin_db("slip_dest");
+        let deadline = Instant::now() + TIMEOUT;
+        let mut looked = Some(looked);
+        loop {
+            let found = named(&mut copy, &schema, &MODELS);
+            if let Some(looked) = looked.take() {
+                looked.send(found.len()).unwrap();
+            }
+            if found.len() == MODELS.len() {
+                return;
+            }
+            assert!(found.is_empty(), "only some copies went live: {found:?}");
+            assert!(Instant::now() < deadline, "no copy went live");
+        }
+    });
+    assert_eq!(first_look.recv_timeout(TIMEOUT), Ok(0));
+    let running = pipe.f.spawn();
+    watcher.join().unwrap();
+    // and it was one transaction that named them, however quick the watcher
+    let xmins: i64 = server
+        .admin_db("slip_dest")
+        .query_one(
+            "select count(distinct c.xmin::text) from pg_class c join pg_namespace n \
+             on n.oid = c.relnamespace where n.nspname = $1 and c.relname = any($2)",
+            &[&pipe.name, &&MODELS[..]],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(xmins, 1);
+    pipe.stop(running);
+}
+
+/// The fill reads the first table, then waits before it writes what it read.
+/// Meanwhile amounts move, so the second table is read as of later than the
+/// first: the copies are only right together once the stream has passed the
+/// fill's end.
+#[test]
+fn an_amount_moved_between_tables_never_goes_missing() {
+    const TOTAL: i64 = 2 * 100 * 1000;
+    let pipe = Pipe::new(
+        To::Postgres,
+        "mdl_amount",
+        "create table {t} (id bigint primary key, amount int not null);
+         create table {t}_b (id bigint primary key, amount int not null);
+         insert into {t} select g, 1000 from generate_series(1, 100) g;
+         insert into {t}_b select g, 1000 from generate_series(1, 100) g",
+        "{t}, {t}_b",
+        &[
+            ("a", "select id, amount from {t}"),
+            ("b", "select id, amount from {t}_b"),
+        ],
+    );
+    let (mut rng, _seed) = Rng::from_env();
+    let name = pipe.name.clone();
+    let transfers: Vec<String> = (0..2000)
+        .map(|_| {
+            let (mut from, mut to) = (name.clone(), format!("{name}_b"));
+            if rng.one_in(2) {
+                (from, to) = (to, from);
+            }
+            let (amount, x, y) = (rng.range(1, 50), rng.range(1, 100), rng.range(1, 100));
+            format!(
+                "begin;
+                 update {from} set amount = amount - {amount} where id = {x};
+                 update {to} set amount = amount + {amount} where id = {y};
+                 commit"
+            )
+        })
+        .collect();
+    let (during_fill, after) = transfers.split_at(500);
+
+    // hold the source, so that the destination's tables can be held before the
+    // fill writes to them
+    let mut held = HeldReads::of(pipe.server, &format!("public.{name}"));
+    let running = pipe.f.spawn();
+    held.wait_for_the_fill(TIMEOUT);
+    let first = hidden(&name, "a");
+    let mut holder = pipe.server.admin_db("slip_dest");
+    holder
+        .batch_execute(&format!("begin; lock table {first} in share mode"))
+        .unwrap();
+    held.release();
+    let mut watch = pipe.server.admin_db("slip_dest");
+    let deadline = Instant::now() + TIMEOUT;
+    while !watch
+        .query_one(
+            "select exists (select 1 from pg_locks where not granted \
+             and relation = $1::text::regclass)",
+            &[&first],
+        )
+        .unwrap()
+        .get::<_, bool>(0)
+    {
+        assert!(Instant::now() < deadline, "the fill did not write {first}");
+        thread::sleep(Duration::from_millis(5));
+    }
+    for transfer in during_fill {
+        pipe.sql(transfer);
+    }
+    assert!(named(&mut watch, &name, &["a", "b"]).is_empty());
+
+    let done = AtomicBool::new(false);
+    let (schema, server) = (name.clone(), pipe.server);
+    let seen = thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let mut copy = server.admin_db("slip_dest");
+            let deadline = Instant::now() + TIMEOUT;
+            while named(&mut copy, &schema, &["a", "b"]).len() < 2 {
+                assert!(Instant::now() < deadline, "no copy went live");
+                thread::sleep(Duration::from_millis(1));
+            }
+            // each look is one statement, and so one snapshot
+            let query = format!(
+                "select (select sum(amount) from {schema}.a)::bigint, \
+                 (select sum(amount) from {schema}.b)::bigint"
+            );
+            let mut seen = std::collections::BTreeSet::new();
+            // the main thread tells it to end, unless that one panics
+            let deadline = Instant::now() + 2 * TIMEOUT;
+            loop {
+                assert!(Instant::now() < deadline, "the watcher was not told to end");
+                // read before the look, so that there is one after the end
+                let last = done.load(Ordering::Relaxed);
+                let row = copy.query_one(&query, &[]).unwrap();
+                let (a, b): (i64, i64) = (row.get(0), row.get(1));
+                assert_eq!(a + b, TOTAL, "a holds {a} and b holds {b}");
+                seen.insert(a);
+                if last {
+                    return seen.len();
+                }
+            }
+        });
+        holder.batch_execute("rollback").unwrap();
+        for transfer in after {
+            pipe.sql(transfer);
+        }
+        // wait without panicking: the watcher must be told to end
+        let equal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pipe.wait_equal("a", "select id, amount from {t}", "id, amount");
+            pipe.wait_equal("b", "select id, amount from {t}_b", "id, amount");
+        }));
+        done.store(true, Ordering::Relaxed);
+        let seen = watcher.join().unwrap();
+        equal.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        seen
+    });
+    // the looks came while amounts were still moving
+    assert!(seen > 1, "the watcher saw one state of a alone");
+    pipe.stop(running);
+}
+
+#[test]
+fn a_kill_in_the_second_tables_fill_does_not_read_the_first_again() {
+    for to in BOTH {
+        let pipe = Pipe::new(
+            to,
+            "mdl_kill_second",
+            "create table {t} (id bigint primary key, n int);
+             create table {t}_b (id bigint primary key, n int);
+             insert into {t} select g, g % 5 from generate_series(1, 3000) g;
+             insert into {t}_b select g, g % 7 from generate_series(1, 3000) g",
+            "{t}, {t}_b",
+            &[
+                ("a", "select id, n from {t}"),
+                ("a_kept", "select id from {t} where n > 2"),
+                ("b", "select id, n * 2 as doubled from {t}_b"),
+            ],
+        );
+        let mut held = HeldReads::of(pipe.server, &format!("public.{}_b", pipe.name));
+        let running = pipe.f.spawn();
+        held.wait_for_the_fill(TIMEOUT);
+        running.kill();
+        held.release();
+        wait_slot_inactive(pipe.server, &pipe.name);
+        if to == To::Postgres {
+            wait_schema_unlocked(pipe.server, &pipe.name);
+        }
+
+        let running = pipe.live();
+        for (model, query, columns) in [
+            ("a", "select id, n from {t}", "id, n"),
+            ("a_kept", "select id from {t} where n > 2", "id"),
+            ("b", "select id, n * 2 as doubled from {t}_b", "id, doubled"),
+        ] {
+            pipe.wait_equal(model, query, columns);
+        }
+        let stderr = pipe.stop(running);
+        let name = &pipe.name;
+        assert!(
+            stderr.contains(&format!(
+                "info: copying the rows of public.{name}_b, table 2 of 2"
+            )),
+            "{to:?}: {stderr}"
+        );
+        assert!(!stderr.contains("table 1 of 2"), "{to:?}: {stderr}");
+    }
 }
 
 /// The change file has one stream of lines, so a truncate there must not reach
