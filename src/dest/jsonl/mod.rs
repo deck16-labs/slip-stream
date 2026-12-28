@@ -70,12 +70,17 @@ pub enum FileError {
 
 /// How to start over with a new slot and a new file.
 fn start_over(path: &Path, slot: Option<&str>) -> String {
+    format!("Start over {}", with_new_ones(path, slot))
+}
+
+/// The rest of a sentence that says to start over.
+fn with_new_ones(path: &Path, slot: Option<&str>) -> String {
     let slot = match slot {
         Some(slot) => format!("recreate slot {slot} on the source"),
         None => "recreate the source's replication slot".to_string(),
     };
     format!(
-        "Start over with a new slot and a new change file: {slot}, then move {} aside.",
+        "with a new slot and a new change file: {slot}, then move {} aside.",
         path.display()
     )
 }
@@ -484,7 +489,8 @@ impl Destination for JsonlFile {
     }
 
     fn start_over(&self) -> String {
-        format!(" {}", start_over(&self.path, self.slot.as_deref()))
+        let steps = with_new_ones(&self.path, self.slot.as_deref());
+        format!(" Then start over {steps}")
     }
 }
 
@@ -941,7 +947,7 @@ mod tests {
             assert_eq!(
                 file.start_over(),
                 format!(
-                    " Start over with a new slot and a new change file: recreate slot slip_stream_app on the source, then move {} aside.",
+                    " Then start over with a new slot and a new change file: recreate slot slip_stream_app on the source, then move {} aside.",
                     path.display()
                 )
             );

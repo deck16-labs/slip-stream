@@ -22,7 +22,7 @@ use serde_json::Value;
 use slip_stream::position::Position;
 use support::assert_no_secrets;
 use support::compare::{Table, compare, read};
-use support::copy::{Rows, progress};
+use support::copy::{Rows, model_status, progress};
 use support::harness::Sides;
 use support::pg::PgServer;
 use support::stream::{
@@ -116,7 +116,12 @@ impl Dest<'_> {
             Dest::Copy { server, schema } => match progress(server, schema) {
                 None => Phase::Filling(0),
                 Some(progress) => match progress.phase.as_str() {
-                    "filling" => Phase::Filling(progress.rows_copied as u64),
+                    "filling" => {
+                        let [(_, _, rows)] = model_status(server, schema)[..] else {
+                            panic!("not one model in {schema}");
+                        };
+                        Phase::Filling(rows as u64)
+                    }
                     "catching up" => Phase::CatchingUp,
                     _ => Phase::Current,
                 },

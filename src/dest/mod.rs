@@ -69,7 +69,8 @@ pub trait Destination {
     /// Instead of a flush, on a stop inside a transaction: nothing received since the last
     /// flush may become durable as a whole transaction.
     fn discard(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send;
-    /// How to start over, for the end of a message, with the space or line break before
-    /// it. Only after `open`, which says what stream it belongs to.
+    /// How to start over, as the end of a message that has not said so yet: from the
+    /// space before " Then start over" on. Only after `open`, which says what stream it
+    /// belongs to.
     fn start_over(&self) -> String;
 }

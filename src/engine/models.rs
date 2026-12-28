@@ -28,7 +28,8 @@ pub struct ModelError {
     pub at: RowAt,
 }
 
-/// How to start over depends on the destination, so its steps go after this.
+/// The way out ends with starting over, which depends on the destination: its
+/// `start_over` goes after this.
 impl fmt::Display for ModelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "model {} cannot compute ", self.model)?;
@@ -48,7 +49,7 @@ impl fmt::Display for ModelError {
         }
         write!(
             f,
-            ". A restart meets the same row again. Make the model guard against it, for example with a / nullif(b, 0), or fix the row on the source. Then start over."
+            ". A restart meets the same row again. Make the model guard against it, for example with a / nullif(b, 0), or fix the row on the source."
         )
     }
 }
@@ -297,7 +298,7 @@ mod tests {
         );
         assert_eq!(
             error.to_string(),
-            "model m cannot compute `x` for a row of public.t: division by zero, in the transaction that ends at 0/16B3748. A restart meets the same row again. Make the model guard against it, for example with a / nullif(b, 0), or fix the row on the source. Then start over."
+            "model m cannot compute `x` for a row of public.t: division by zero, in the transaction that ends at 0/16B3748. A restart meets the same row again. Make the model guard against it, for example with a / nullif(b, 0), or fix the row on the source."
         );
     }
 
@@ -464,7 +465,7 @@ mod tests {
             }
             .to_string()
         };
-        const REST: &str = " A restart meets the same row again. Make the model guard against it, for example with a / nullif(b, 0), or fix the row on the source. Then start over.";
+        const REST: &str = " A restart meets the same row again. Make the model guard against it, for example with a / nullif(b, 0), or fix the row on the source.";
         let doubled = || Place::Column("doubled".into());
         assert_eq!(
             text(doubled(), FailureKind::OutOfRange, RowAt::Commit(END)),

@@ -1,5 +1,5 @@
-//! Reading a Postgres destination's copy and its progress row, as another
-//! connection sees them.
+//! Reading a Postgres destination's copies, its progress row, and its models'
+//! status rows, as another connection sees them.
 
 use std::collections::BTreeMap;
 use std::thread;
@@ -48,17 +48,16 @@ pub struct Progress {
     pub last_commit_at: Option<String>,
     /// `filling`, `catching up`, or `current`.
     pub phase: String,
-    pub rows_copied: i64,
     pub fill_end: Option<Position>,
 }
 
-/// The table `{schema}.{copy}` is in until it is current. For names that need
-/// no quotes.
-pub fn hidden(schema: &str, copy: &str) -> String {
-    format!("{schema}.{}", hidden_name(copy))
+/// The table a model's copy is in until it is current. For names that need no
+/// quotes.
+pub fn hidden(schema: &str, model: &str) -> String {
+    format!("{schema}.{}", hidden_name(model))
 }
 
-/// The progress row of the copy in `schema` (database `slip_dest`), or `None`
+/// The progress row of the copies in `schema` (database `slip_dest`), or `None`
 /// when the table is missing.
 pub fn progress(server: &PgServer, schema: &str) -> Option<Progress> {
     read_progress(&mut server.admin_db("slip_dest"), schema)
@@ -78,7 +77,7 @@ pub fn read_progress(client: &mut postgres::Client, schema: &str) -> Option<Prog
         .query_one(
             &format!(
                 "select position::text, to_char(last_commit_at at time zone 'UTC', \
-                 'YYYY-MM-DD\"T\"HH24:MI:SS.US'), phase, rows_copied, fill_end::text from {table}"
+                 'YYYY-MM-DD\"T\"HH24:MI:SS.US'), phase, fill_end::text from {table}"
             ),
             &[],
         )
@@ -91,14 +90,31 @@ pub fn read_progress(client: &mut postgres::Client, schema: &str) -> Option<Prog
         position: position(0),
         last_commit_at: row.get(1),
         phase: row.get(2),
-        rows_copied: row.get(3),
-        fill_end: position(4),
+        fill_end: position(3),
     })
 }
 
-/// Polls until the copy in `schema` (database `slip_dest`) is in `phase`:
-/// `filling`, `catching up`, or `current`, when it has its name. Panics on
-/// timeout.
+/// Each model whose copy is in `schema` (database `slip_dest`), its phase, and
+/// how many rows of its table were read, by name.
+pub fn model_status(server: &PgServer, schema: &str) -> Vec<(String, String, i64)> {
+    let rows = server
+        .admin_db("slip_dest")
+        .query(
+            &format!(
+                "select model, phase, rows_read from {schema}._slip_stream_models \
+                 order by model collate \"C\""
+            ),
+            &[],
+        )
+        .unwrap();
+    rows.iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect()
+}
+
+/// Polls until the copies in `schema` (database `slip_dest`) are in `phase`:
+/// `filling`, `catching up`, or `current`, when they have their names. Panics
+/// on timeout.
 pub fn wait_phase(server: &PgServer, schema: &str, phase: &str, timeout: Duration) -> Progress {
     let deadline = Instant::now() + timeout;
     loop {

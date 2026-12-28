@@ -10,7 +10,9 @@ use std::process::{Command, Output};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use support::copy::{Rows, copy_rows, hidden, progress, source_rows, wait_phase, wait_rows};
+use support::copy::{
+    Rows, copy_rows, hidden, model_status, progress, source_rows, wait_phase, wait_rows,
+};
 use support::pg::PgServer;
 use support::stream::{
     HeldReads, Running, Slot, StreamFixture, Writer, dest_url, wait_schema_unlocked,
@@ -521,7 +523,8 @@ fn rows_the_table_already_holds_are_copied_first() {
     let run = f.spawn();
     let rows = wait_equal(server, "held", "id, note");
     assert_eq!(rows.len(), 3);
-    assert_eq!(progress(server, "held").unwrap().rows_copied, 3);
+    let live = ("held".to_string(), "current".to_string(), 3);
+    assert_eq!(model_status(server, "held"), [live]);
     sql(
         server,
         "update held set note = 'changed' where id = 1; insert into held values (4, 'new')",
@@ -627,8 +630,9 @@ fn an_empty_table_goes_live_at_once() {
     let server = PgServer::shared();
     let (_slot, f) = simple(server, "empty");
     let run = f.spawn();
-    let live = wait_phase(server, "empty", "current", TIMEOUT);
-    assert_eq!(live.rows_copied, 0);
+    wait_phase(server, "empty", "current", TIMEOUT);
+    let live = ("empty".to_string(), "current".to_string(), 0);
+    assert_eq!(model_status(server, "empty"), [live]);
     assert!(wait_equal(server, "empty", "id, note").is_empty());
     sql(server, "insert into empty values (1, 'a')");
     assert_eq!(wait_equal(server, "empty", "id, note").len(), 1);

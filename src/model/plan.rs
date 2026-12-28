@@ -33,6 +33,9 @@ pub enum Uses {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceColumn {
+    /// An id its source never gives to another column of the table, so that a
+    /// column can be told from one that took its name. For Postgres, `attnum`.
+    pub id: i64,
     /// Its declared type is `spec.source_type`.
     pub spec: ColumnSpec,
     pub uses: Uses,
@@ -41,14 +44,20 @@ pub struct SourceColumn {
 }
 
 impl SourceColumn {
+    /// Its type as its source writes it.
     pub(super) fn declared(&self) -> &str {
-        declared(&self.spec)
+        match &self.spec.source_type {
+            Some(source) => &source.name,
+            None => kind_name(self.spec.kind),
+        }
     }
 }
 
 /// A table the source has, with every column it has, in table order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceTable {
+    /// An id its source never gives to another table. For Postgres, the oid.
+    pub id: i64,
     pub name: TableName,
     pub columns: Vec<SourceColumn>,
     /// The key's column names, in key order.
@@ -182,14 +191,27 @@ impl Plan {
     pub fn recorded_tables(&self) -> Vec<RecordedTable> {
         self.tables
             .iter()
-            .map(|shape| RecordedTable {
-                table: shape.table.to_string(),
-                key: shape.key_names(),
-                columns: shape
+            .map(|shape| {
+                let mut tables = self.catalog.tables.iter();
+                let source = tables
+                    .find(|table| table.name == shape.table)
+                    .expect("a plan's table is in its catalog");
+                let read = source
                     .columns
                     .iter()
-                    .map(|spec| (spec.name.clone(), declared(spec).to_string()))
-                    .collect(),
+                    .filter(|column| shape.columns.iter().any(|c| c.name == column.spec.name));
+                RecordedTable {
+                    table: shape.table.to_string(),
+                    id: source.id,
+                    key: shape.key_names(),
+                    columns: read
+                        .map(|column| RecordedColumn {
+                            name: column.spec.name.clone(),
+                            source_type: column.declared().to_string(),
+                            id: column.id,
+                        })
+                        .collect(),
+                }
             })
             .collect()
     }
@@ -275,16 +297,11 @@ fn shape(table: &SourceTable, models: &[CheckedModel]) -> TableShape {
     }
 }
 
-/// A column's type as its source writes it.
-fn declared(spec: &ColumnSpec) -> &str {
-    match &spec.source_type {
-        Some(source) => &source.name,
-        None => kind_name(spec.kind),
-    }
-}
-
 /// The first difference between a table as it was recorded and as it is.
 fn difference(before: &RecordedTable, now: &RecordedTable) -> Option<String> {
+    if before.id != now.id {
+        return Some("it was dropped and created again".to_string());
+    }
     if before.key != now.key {
         return Some(format!(
             "its key was ({}) and is now ({})",
@@ -292,34 +309,34 @@ fn difference(before: &RecordedTable, now: &RecordedTable) -> Option<String> {
             now.key.join(", ")
         ));
     }
-    for (name, was) in &before.columns {
-        match now.columns.iter().find(|(column, _)| column == name) {
-            None => return Some(format!("column `{name}` is gone")),
-            Some((_, is)) if is != was => {
-                return Some(format!("column `{name}` was {was} and is now {is}"));
+    for was in &before.columns {
+        match now.column(&was.name) {
+            None => return Some(format!("column `{}` is gone", was.name)),
+            Some(is) if is.source_type != was.source_type => {
+                return Some(format!(
+                    "column `{}` was {} and is now {}",
+                    was.name, was.source_type, is.source_type
+                ));
             }
             Some(_) => {}
         }
     }
-    let new = now
-        .columns
-        .iter()
-        .find(|(name, _)| before.columns.iter().all(|(column, _)| column != name));
-    if let Some((name, _)) = new {
-        return Some(format!("the models now read column `{name}`, which is new"));
+    let mut columns = now.columns.iter();
+    if let Some(new) = columns.find(|column| before.column(&column.name).is_none()) {
+        return Some(format!(
+            "the models now read column `{}`, which is new",
+            new.name
+        ));
     }
-    // The same names and types, so only their order can differ. Postgres never
-    // reorders columns: two have swapped names, or one was dropped and added
-    // again, and the copy holds what they were.
-    let names = |table: &RecordedTable| -> String {
-        let names: Vec<&str> = table.columns.iter().map(|(name, _)| &**name).collect();
-        names.join(", ")
-    };
-    (before.columns != now.columns).then(|| {
+    // The same names and types, and still not the same columns: one was dropped
+    // and another renamed to its name, or two swapped names. The copies hold the
+    // values of what had the name before.
+    let mut columns = before.columns.iter();
+    let replaced = columns.find(|was| now.column(&was.name).is_some_and(|is| is.id != was.id));
+    replaced.map(|was| {
         format!(
-            "its columns were ({}) and are now ({})",
-            names(before),
-            names(now)
+            "column `{}` was replaced by another column of that name",
+            was.name
         )
     })
 }
@@ -336,9 +353,27 @@ pub struct RecordedModel {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedTable {
     pub table: String,
+    /// `SourceTable::id`.
+    pub id: i64,
     pub key: Vec<String>,
-    /// The name and declared type of each column the models read, in table order.
-    pub columns: Vec<(String, String)>,
+    /// The columns the models read and the key's, in table order.
+    pub columns: Vec<RecordedColumn>,
+}
+
+impl RecordedTable {
+    fn column(&self, name: &str) -> Option<&RecordedColumn> {
+        self.columns.iter().find(|column| column.name == name)
+    }
+}
+
+/// A column of a source table as a destination records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedColumn {
+    pub name: String,
+    /// Its declared type, as its source writes it.
+    pub source_type: String,
+    /// `SourceColumn::id`.
+    pub id: i64,
 }
 
 /// How the models differ from the recorded ones, each list in name order.
@@ -393,13 +428,14 @@ pub(super) mod tests {
     /// The plan of `models`, each a name and its SQL, over `tables` in database
     /// `app`, for the tests of what runs one.
     pub(crate) fn plan_over(tables: Vec<TableShape>, models: &[(&str, &str)]) -> Arc<Plan> {
-        let tables = tables.into_iter().map(|shape| SourceTable {
+        let tables = (1..).zip(tables).map(|(id, shape)| SourceTable {
+            id,
             key: shape.key_names(),
             name: shape.table,
-            columns: shape
-                .columns
-                .into_iter()
-                .map(|spec| SourceColumn {
+            columns: (1..)
+                .zip(shape.columns)
+                .map(|(id, spec)| SourceColumn {
+                    id,
                     uses: match spec.kind {
                         ValueKind::Text => Uses::NullTest,
                         _ => Uses::All,
@@ -499,6 +535,14 @@ pub(super) mod tests {
         assert_eq!(plan.models_of(2), [2]);
     }
 
+    fn recorded(name: &str, source_type: &str, id: i64) -> RecordedColumn {
+        RecordedColumn {
+            name: name.into(),
+            source_type: source_type.into(),
+            id,
+        }
+    }
+
     #[test]
     fn what_is_recorded_names_every_model_and_table() {
         let sql = "select id, code as c -- the code\nfrom orders";
@@ -523,15 +567,17 @@ pub(super) mod tests {
             [
                 RecordedTable {
                     table: "public.customers".into(),
+                    id: 502,
                     key: vec!["id".into()],
-                    columns: vec![("id".into(), "bigint".into())],
+                    columns: vec![recorded("id", "bigint", 1)],
                 },
                 RecordedTable {
                     table: "public.orders".into(),
+                    id: 501,
                     key: vec!["id".into()],
                     columns: vec![
-                        ("id".into(), "bigint".into()),
-                        ("code".into(), "character varying(10)".into()),
+                        recorded("id", "bigint", 1),
+                        recorded("code", "character varying(10)", 8),
                     ],
                 },
             ]
@@ -645,19 +691,29 @@ pub(super) mod tests {
         assert_eq!(now.compare_tables(&before.recorded_tables()), Ok(()));
     }
 
-    #[test]
-    fn each_table_difference_is_told() {
-        let plan = plan(&[
+    /// How a table that was as `change` makes it differs from what it is.
+    fn told(plan: &Plan, change: impl Fn(&mut RecordedTable)) -> TableChanged {
+        let mut recorded = plan.recorded_tables();
+        let orders = recorded.last_mut().unwrap();
+        assert_eq!(orders.table, table_name("orders").to_string());
+        change(orders);
+        plan.compare_tables(&recorded).unwrap_err()
+    }
+
+    /// Its models read `id`, `status`, and `quantity` of orders.
+    fn plan_of_two() -> Plan {
+        plan(&[
             ("c", "select id from customers"),
             ("o", "select id, status from orders where quantity > 0"),
-        ]);
-        let told = |change: &dyn Fn(&mut RecordedTable)| {
-            let mut recorded = plan.recorded_tables();
-            assert_eq!(recorded[1].table, table_name("orders").to_string());
-            change(&mut recorded[1]);
-            plan.compare_tables(&recorded).unwrap_err()
-        };
-        let changed = told(&|table| table.columns[2].1 = "bigint".into());
+        ])
+    }
+
+    #[test]
+    fn each_table_difference_is_told() {
+        let plan = plan_of_two();
+        let changed = told(&plan, |table| {
+            table.columns[2].source_type = "bigint".into();
+        });
         assert_eq!(
             changed,
             TableChanged {
@@ -670,35 +726,90 @@ pub(super) mod tests {
             "public.orders changed on the source since the copies were made: column `quantity` \
              was bigint and is now integer"
         );
-        let changed = told(&|table| table.key = vec!["id".into(), "region".into()]);
+        let changed = told(&plan, |table| {
+            table.key = vec!["id".into(), "region".into()];
+        });
         assert_eq!(
             changed.difference,
             "its key was (id, region) and is now (id)"
         );
-        let changed = told(&|table| table.columns.push(("note".into(), "text".into())));
+        let changed = told(&plan, |table| {
+            table.columns.push(recorded("note", "text", 20));
+        });
         assert_eq!(changed.difference, "column `note` is gone");
-        let changed = told(&|table| {
+        let changed = told(&plan, |table| {
             table.columns.remove(1);
         });
         assert_eq!(
             changed.difference,
             "the models now read column `status`, which is new"
         );
-        // Two columns that swapped their names by renames, or one dropped and
-        // added again: Postgres has no other way to reorder them.
-        let changed = told(&|table| table.columns.swap(1, 2));
+        let changed = told(&plan, |table| table.id = 77);
+        assert_eq!(changed.difference, "it was dropped and created again");
+        let changed = told(&plan, |table| table.columns[1].id = 77);
         assert_eq!(
             changed.difference,
-            "its columns were (id, quantity, status) and are now (id, status, quantity)"
+            "column `status` was replaced by another column of that name"
         );
-        // Another difference says more.
-        let changed = told(&|table| {
-            table.columns.swap(1, 2);
-            table.columns[2].1 = "integer".into();
+    }
+
+    /// Another table differs in every way, and another column in its type.
+    #[test]
+    fn the_difference_that_says_most_is_told_first() {
+        let plan = plan_of_two();
+        let changed = told(&plan, |table| {
+            table.id = 77;
+            table.key = vec!["region".into()];
+            table.columns = vec![recorded("region", "text", 1)];
+        });
+        assert_eq!(changed.difference, "it was dropped and created again");
+        let changed = told(&plan, |table| {
+            table.columns[1].id = 77;
+            table.columns[2].source_type = "bigint".into();
         });
         assert_eq!(
             changed.difference,
-            "column `status` was integer and is now text"
+            "column `quantity` was bigint and is now integer"
         );
+    }
+
+    /// Two columns swap their names. Their types may be alike, and then only
+    /// the ids tell.
+    #[test]
+    fn columns_that_swapped_names_were_replaced() {
+        let models = [("m", "select id, c1, c2 from orders")];
+        let before = plan(&models);
+        let mut catalog = catalog();
+        let columns = &mut catalog.tables[0].columns;
+        (columns[10].spec.name, columns[11].spec.name) = ("c2".into(), "c1".into());
+        let now = plan_in(catalog, &models);
+        assert_eq!(now.compare_models(&before.recorded_models()), Ok(()));
+        let changed = now.compare_tables(&before.recorded_tables()).unwrap_err();
+        assert_eq!(
+            changed.to_string(),
+            "public.orders changed on the source since the copies were made: column `c1` was \
+             replaced by another column of that name"
+        );
+    }
+
+    /// A common migration: a new column is filled, the old one is dropped, and
+    /// the new one takes its name. A model that names its columns reads one of
+    /// the same name, type, and place among them.
+    #[test]
+    fn a_column_dropped_for_one_that_took_its_name_was_replaced() {
+        let models = [("m", "select id, email from customers")];
+        let before = plan(&models);
+        let mut catalog = catalog();
+        catalog.tables[1].columns[1].id = 3;
+        let now = plan_in(catalog, &models);
+        let changed = now.compare_tables(&before.recorded_tables()).unwrap_err();
+        assert_eq!(
+            changed.difference,
+            "column `email` was replaced by another column of that name"
+        );
+        // Nothing reads the column: it may change.
+        let models = [("m", "select id from customers")];
+        let (before, now) = (plan(&models), plan_in(now.catalog, &models));
+        assert_eq!(now.compare_tables(&before.recorded_tables()), Ok(()));
     }
 }

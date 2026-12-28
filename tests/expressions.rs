@@ -98,10 +98,10 @@ impl Edge {
             deterministic: true,
         });
         let id = ("id", ValueKind::Int64, "bigint");
-        let columns: Vec<SourceColumn> = [id]
-            .iter()
-            .chain(COLUMNS)
-            .map(|&(name, kind, declared)| SourceColumn {
+        let columns: Vec<SourceColumn> = (1..)
+            .zip([id].iter().chain(COLUMNS))
+            .map(|(number, &(name, kind, declared))| SourceColumn {
+                id: number,
                 spec: ColumnSpec {
                     name: name.into(),
                     kind,
@@ -154,6 +154,7 @@ impl Edge {
         let catalog = Catalog {
             database: "slip".into(),
             tables: vec![SourceTable {
+                id: 1,
                 name: shape.table.clone(),
                 columns,
                 key: vec!["id".into()],

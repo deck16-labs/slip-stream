@@ -3,30 +3,38 @@
 
 use std::fmt;
 
-use super::sql::{CONFIRMED, CopyColumn, PROGRESS};
+use super::sql::{CopyColumn, OWN_TABLES, PROGRESS, TABLES, hidden_name};
 use crate::config::names::quote_ident;
+use crate::model::{ModelsChanged, TableChanged};
 use crate::pg::{Endpoint, ServerInstance};
 use crate::position::Position;
 
-/// How to start over after a problem the copy cannot recover from: what to
+/// How to start over after a problem the copies cannot recover from: what to
 /// drop in the destination, and what to do to the source's slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartOver {
     pub schema: String,
-    pub copy: String,
-    /// The copy's name until it is current. Only one of the two exists.
-    pub hidden: String,
+    /// The models whose copies the schema holds.
+    pub models: Vec<String>,
     pub slot: Option<String>,
 }
 
 impl fmt::Display for StartOver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = quote_ident(&self.schema);
-        let c = quote_ident(&self.copy);
-        let h = quote_ident(&self.hidden);
+        // a copy has one of its two names
+        let copies = self
+            .models
+            .iter()
+            .flat_map(|model| [model.clone(), hidden_name(model)]);
+        let tables: Vec<String> = copies
+            .chain(OWN_TABLES.map(String::from))
+            .map(|table| format!("{s}.{}", quote_ident(&table)))
+            .collect();
         write!(
             f,
-            "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS {s}.{c}, {s}.{h}, {s}.{PROGRESS}, {s}.{CONFIRMED};\n  and "
+            "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS {};\n  and ",
+            tables.join(", ")
         )?;
         match &self.slot {
             Some(slot) => write!(
@@ -119,7 +127,7 @@ pub enum DestError {
     CopyDiffers {
         /// Which of the copy's two names it has, as `CopyMissing` words it.
         copy: String,
-        table: String,
+        model: String,
         difference: String,
         start_over: Box<StartOver>,
     },
@@ -127,8 +135,23 @@ pub enum DestError {
         detail: String,
         start_over: Box<StartOver>,
     },
+    TablesUnreadable {
+        detail: String,
+        start_over: Box<StartOver>,
+    },
     /// D19
     FromEarlierSlice {
+        version: i32,
+        start_over: Box<StartOver>,
+    },
+    /// D20
+    ModelsChanged {
+        changed: ModelsChanged,
+        start_over: Box<StartOver>,
+    },
+    /// D21
+    TableChanged {
+        changed: TableChanged,
         start_over: Box<StartOver>,
     },
     Failed {
@@ -277,22 +300,55 @@ impl fmt::Display for DestError {
             ),
             DestError::CopyDiffers {
                 copy,
-                table,
+                model,
                 difference,
                 start_over,
             } => write!(
                 f,
-                "{copy} does not match the source table {table}: {difference}.{start_over}"
+                "{copy} does not match model {model}: {difference}.{start_over}"
             ),
             DestError::ProgressUnreadable { detail, start_over } => write!(
                 f,
                 "{}.{PROGRESS} does not hold the one row slip-stream wrote: {detail}.{start_over}",
                 start_over.schema
             ),
-            DestError::FromEarlierSlice { start_over } => write!(
+            DestError::TablesUnreadable { detail, start_over } => write!(
                 f,
-                "{}.{PROGRESS} was written by an earlier slip-stream (format version 1), which did not copy the rows the table already held, so the copy is missing every row that has not changed since its slot was made.{start_over}",
+                "{}.{TABLES} does not hold the rows slip-stream wrote: {detail}.{start_over}",
                 start_over.schema
+            ),
+            DestError::FromEarlierSlice {
+                version,
+                start_over,
+            } => {
+                let lacks = match version {
+                    1 => {
+                        "did not copy the rows the table already held, so the copy is missing every row that has not changed since its slot was made"
+                    }
+                    _ => {
+                        "copied one table and recorded no models, so slip-stream cannot tell what its copy should hold"
+                    }
+                };
+                write!(
+                    f,
+                    "{}.{PROGRESS} was written by an earlier slip-stream (format version {version}), which {lacks}.{start_over}",
+                    start_over.schema
+                )
+            }
+            DestError::ModelsChanged {
+                changed,
+                start_over,
+            } => write!(
+                f,
+                "the models are not the ones the copies in schema {} were made from:{changed}\n  Put the model files back as they were, or start over.{start_over}",
+                start_over.schema
+            ),
+            DestError::TableChanged {
+                changed,
+                start_over,
+            } => write!(
+                f,
+                "{changed}. The copies may hold rows that no longer match.{start_over}"
             ),
             DestError::Failed { at, during, reason } => {
                 write!(f, "the destination {at} failed {during}: {reason}")
@@ -380,49 +436,49 @@ pub fn check_slot(c: &SlotCheck) -> Result<(), SlotFault> {
     Ok(())
 }
 
-/// The first way the copy's columns or key differ from the source's.
+/// The first way a copy's columns or key differ from its model's.
 pub fn first_difference(
     copy: &[CopyColumn],
     copy_key: &[String],
-    source: &[CopyColumn],
-    source_key: &[String],
+    model: &[CopyColumn],
+    model_key: &[String],
 ) -> Option<String> {
-    for i in 0..copy.len().max(source.len()) {
-        match (copy.get(i), source.get(i)) {
-            (Some(c), Some(s)) if c.name != s.name => {
+    for i in 0..copy.len().max(model.len()) {
+        match (copy.get(i), model.get(i)) {
+            (Some(c), Some(m)) if c.name != m.name => {
                 return Some(format!(
-                    "column {} is {} in the copy but {} in the source",
+                    "column {} is {} in the copy but {} in the model",
                     i + 1,
                     c.name,
-                    s.name
+                    m.name
                 ));
             }
-            (Some(c), Some(s)) if c.sql_type != s.sql_type => {
+            (Some(c), Some(m)) if c.sql_type != m.sql_type => {
                 return Some(format!(
-                    "column {} is {} in the copy but {} in the source",
-                    c.name, c.sql_type, s.sql_type
+                    "column {} is {} in the copy but {} in the model",
+                    c.name, c.sql_type, m.sql_type
                 ));
             }
             (Some(c), None) => {
                 return Some(format!(
-                    "the copy has column {}, which the source does not",
+                    "the copy has column {}, which the model does not",
                     c.name
                 ));
             }
-            (None, Some(s)) => {
+            (None, Some(m)) => {
                 return Some(format!(
-                    "the source has column {}, which the copy does not",
-                    s.name
+                    "the model has column {}, which the copy does not",
+                    m.name
                 ));
             }
             _ => {}
         }
     }
-    if copy_key != source_key {
+    if copy_key != model_key {
         return Some(format!(
-            "the copy's primary key is ({}) but the source's key is ({})",
+            "the copy's primary key is ({}) but the model's key is ({})",
             copy_key.join(", "),
-            source_key.join(", ")
+            model_key.join(", ")
         ));
     }
     None
@@ -459,13 +515,12 @@ mod tests {
     fn start_over() -> StartOver {
         StartOver {
             schema: "search".into(),
-            copy: "orders".into(),
-            hidden: "_slip_stream_fill_orders_325e96ec".into(),
+            models: vec!["Order Lines".into(), "orders".into()],
             slot: Some("slot_a".into()),
         }
     }
 
-    const DROP: &str = "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS search.orders, search._slip_stream_fill_orders_325e96ec, search._slip_stream_progress, search._slip_stream_confirmed;\n  and on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');";
+    const DROP: &str = "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS search.\"Order Lines\", search.\"_slip_stream_fill_Order Lines_7bf0ae0c\", search.orders, search._slip_stream_fill_orders_325e96ec, search._slip_stream_progress, search._slip_stream_tables, search._slip_stream_models, search._slip_stream_confirmed;\n  and on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');";
 
     #[test]
     fn every_destination_problem_says_what_to_fix() {
@@ -627,7 +682,9 @@ mod tests {
                 start_over: start_over().into()
             }
             .to_string(),
-            "the source's slot has confirmed position 0/10, behind the copy's position 0/20 in schema search, at a position slip-stream never confirmed: the slot was most likely replaced, and continuing could skip changes.\n  To start over, in the destination:\n    DROP TABLE IF EXISTS search.orders, search._slip_stream_fill_orders_325e96ec, search._slip_stream_progress, search._slip_stream_confirmed;\n  and on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');"
+            format!(
+                "the source's slot has confirmed position 0/10, behind the copy's position 0/20 in schema search, at a position slip-stream never confirmed: the slot was most likely replaced, and continuing could skip changes.{DROP}"
+            )
         );
         assert_eq!(
             DestError::CopyMissing {
@@ -652,13 +709,13 @@ mod tests {
         assert_eq!(
             DestError::CopyDiffers {
                 copy: s("the copy search.orders"),
-                table: s("public.orders"),
-                difference: s("column 2 is a in the copy but b in the source"),
+                model: s("orders"),
+                difference: s("column 2 is a in the copy but b in the model"),
                 start_over: start_over().into()
             }
             .to_string(),
             format!(
-                "the copy search.orders does not match the source table public.orders: column 2 is a in the copy but b in the source.{DROP}"
+                "the copy search.orders does not match model orders: column 2 is a in the copy but b in the model.{DROP}"
             )
         );
         assert_eq!(
@@ -672,12 +729,60 @@ mod tests {
             )
         );
         assert_eq!(
+            DestError::TablesUnreadable {
+                detail: s("it has no row for public.orders"),
+                start_over: start_over().into()
+            }
+            .to_string(),
+            format!(
+                "search._slip_stream_tables does not hold the rows slip-stream wrote: it has no row for public.orders.{DROP}"
+            )
+        );
+        assert_eq!(
             DestError::FromEarlierSlice {
+                version: 1,
                 start_over: start_over().into()
             }
             .to_string(),
             format!(
                 "search._slip_stream_progress was written by an earlier slip-stream (format version 1), which did not copy the rows the table already held, so the copy is missing every row that has not changed since its slot was made.{DROP}"
+            )
+        );
+        assert_eq!(
+            DestError::FromEarlierSlice {
+                version: 2,
+                start_over: start_over().into()
+            }
+            .to_string(),
+            format!(
+                "search._slip_stream_progress was written by an earlier slip-stream (format version 2), which copied one table and recorded no models, so slip-stream cannot tell what its copy should hold.{DROP}"
+            )
+        );
+        assert_eq!(
+            DestError::ModelsChanged {
+                changed: ModelsChanged {
+                    edited: vec![s("Order Lines")],
+                    added: vec![s("b"), s("c")],
+                    removed: vec![s("orders")],
+                },
+                start_over: start_over().into()
+            }
+            .to_string(),
+            format!(
+                "the models are not the ones the copies in schema search were made from:\n  edited: Order Lines\n  added: b, c\n  removed: orders\n  Put the model files back as they were, or start over.{DROP}"
+            )
+        );
+        assert_eq!(
+            DestError::TableChanged {
+                changed: TableChanged {
+                    table: s("public.orders"),
+                    difference: s("column `n` was integer and is now bigint"),
+                },
+                start_over: start_over().into()
+            }
+            .to_string(),
+            format!(
+                "public.orders changed on the source since the copies were made: column `n` was integer and is now bigint. The copies may hold rows that no longer match.{DROP}"
             )
         );
         assert_eq!(
@@ -692,13 +797,12 @@ mod tests {
         // StartOver without a slot
         let no_slot = StartOver {
             schema: "search".into(),
-            copy: "orders".into(),
-            hidden: "Hidden".into(),
+            models: vec!["orders".into()],
             slot: None,
         };
         assert_eq!(
             no_slot.to_string(),
-            "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS search.orders, search.\"Hidden\", search._slip_stream_progress, search._slip_stream_confirmed;\n  and drop and recreate the source's replication slot."
+            "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS search.orders, search._slip_stream_fill_orders_325e96ec, search._slip_stream_progress, search._slip_stream_tables, search._slip_stream_models, search._slip_stream_confirmed;\n  and drop and recreate the source's replication slot."
         );
     }
 
@@ -818,7 +922,7 @@ mod tests {
                 &["id"]
             )
             .as_deref(),
-            Some("column 2 is a in the copy but b in the source")
+            Some("column 2 is a in the copy but b in the model")
         );
         assert_eq!(
             diff(
@@ -828,15 +932,15 @@ mod tests {
                 &["id"]
             )
             .as_deref(),
-            Some("column a is text in the copy but integer in the source")
+            Some("column a is text in the copy but integer in the model")
         );
         assert_eq!(
             diff(&[id(), col("a", "text")], &["id"], &[id()], &["id"]).as_deref(),
-            Some("the copy has column a, which the source does not")
+            Some("the copy has column a, which the model does not")
         );
         assert_eq!(
             diff(&[id()], &["id"], &[id(), col("a", "text")], &["id"]).as_deref(),
-            Some("the source has column a, which the copy does not")
+            Some("the model has column a, which the copy does not")
         );
         assert_eq!(
             diff(
@@ -846,7 +950,7 @@ mod tests {
                 &["id"]
             )
             .as_deref(),
-            Some("the copy's primary key is (id, a) but the source's key is (id)")
+            Some("the copy's primary key is (id, a) but the model's key is (id)")
         );
     }
 

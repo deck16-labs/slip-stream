@@ -27,6 +27,9 @@ pub(super) const SERVER: &str = "the server";
 /// A column of the table, as the catalog has it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogColumn {
+    /// Its number (`attnum`), which Postgres never gives to another column of
+    /// the table, not even once this one is dropped.
+    pub number: i16,
     pub name: String,
     pub type_oid: u32,
     /// The type modifier (`atttypmod`); `-1` means none.
@@ -460,7 +463,7 @@ pub async fn check_table(
         });
     }
 
-    // (attnum, column, whether it can hold large values)
+    // each column, and whether it can hold large values
     let rows = select(
         client,
         TABLE,
@@ -481,6 +484,7 @@ pub async fn check_table(
     for row in &rows {
         let row = Row::new(row, TABLE);
         let column = CatalogColumn {
+            number: row.parse(0)?,
             name: row.text(1)?.to_string(),
             type_oid: row.parse(2)?,
             type_mod: row.parse(4)?,
@@ -498,13 +502,13 @@ pub async fn check_table(
                 }
             },
         };
-        columns.push((row.parse::<i16>(0)?, column, row.flag(3)?));
+        columns.push((column, row.flag(3)?));
     }
     let name_of = |attnum: i16| {
         columns
             .iter()
-            .find(|(n, _, _)| *n == attnum)
-            .map(|(_, column, _)| column.name.clone())
+            .find(|(column, _)| column.number == attnum)
+            .map(|(column, _)| column.name.clone())
     };
 
     let rows = select(
@@ -570,8 +574,8 @@ pub async fn check_table(
     let full = identity == "f";
     let large: Vec<String> = columns
         .iter()
-        .filter(|(_, _, large)| *large)
-        .map(|(_, column, _)| column.name.clone())
+        .filter(|(_, large)| *large)
+        .map(|(column, _)| column.name.clone())
         .collect();
     if !large.is_empty() && !full {
         return Err(CheckError::LargeValues {
@@ -588,7 +592,7 @@ pub async fn check_table(
     Ok(TableInfo {
         table: table.clone(),
         oid,
-        columns: columns.into_iter().map(|(_, column, _)| column).collect(),
+        columns: columns.into_iter().map(|(column, _)| column).collect(),
         key,
         full,
         estimated_rows,

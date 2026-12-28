@@ -61,14 +61,14 @@ pub async fn run_pipeline(
             run_with(source, dest, timings, stop).await
         }
         DestinationKind::Postgres(config) => {
-            // the copy is named for the source table, without its schema
-            let copy = match &pipeline.source.kind {
-                SourceKind::Postgres(source) => source.table.name.as_str(),
+            // the source's one model is named after its table
+            let models = match &pipeline.source.kind {
+                SourceKind::Postgres(source) => [source.table.name.clone()],
             };
             let dest = tokio::select! {
                 biased;
                 () = &mut stop => return stopped_before_streaming(),
-                connected = PostgresDest::connect(config, copy) => {
+                connected = PostgresDest::connect(config, &models) => {
                     connected.map_err(|error| RunError::Destination(Box::new(error)))?
                 }
             };
@@ -375,7 +375,7 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!(
-                "model orders cannot compute `x` for a row of public.orders: division by zero, while copying the table. A restart meets the same row again. Make the model guard against it, for example with a / nullif(b, 0), or fix the row on the source. Then start over. Start over with a new slot and a new change file: recreate slot slot_a on the source, then move {} aside.",
+                "model orders cannot compute `x` for a row of public.orders: division by zero, while copying the table. A restart meets the same row again. Make the model guard against it, for example with a / nullif(b, 0), or fix the row on the source. Then start over with a new slot and a new change file: recreate slot slot_a on the source, then move {} aside.",
                 path.display()
             )
         );

@@ -1457,6 +1457,7 @@ pub(super) mod tests {
         uses: Uses,
     ) -> SourceColumn {
         SourceColumn {
+            id: 0,
             spec: ColumnSpec {
                 name: name.into(),
                 kind,
@@ -1468,6 +1469,23 @@ pub(super) mod tests {
             },
             uses,
             unreadable: None,
+        }
+    }
+
+    /// A table whose key is `id`, with its columns numbered from 1.
+    pub(in crate::model) fn source_table(
+        id: i64,
+        name: &str,
+        mut columns: Vec<SourceColumn>,
+    ) -> SourceTable {
+        for (number, column) in (1..).zip(&mut columns) {
+            column.id = number;
+        }
+        SourceTable {
+            id,
+            name: table_name(name),
+            columns,
+            key: vec!["id".into()],
         }
     }
 
@@ -1492,9 +1510,10 @@ pub(super) mod tests {
         Catalog {
             database: "app".into(),
             tables: vec![
-                SourceTable {
-                    name: table_name("orders"),
-                    columns: vec![
+                source_table(
+                    501,
+                    "orders",
+                    vec![
                         column("id", Int64, "bigint", Uses::All),
                         column("status", Text, "text", text),
                         column("total", Text, "numeric(10,2)", Uses::NullTest),
@@ -1509,16 +1528,15 @@ pub(super) mod tests {
                         column("c2", Text, "text", collation(2, true)),
                         column("Mixed Case", Int32, "integer", Uses::All),
                     ],
-                    key: vec!["id".into()],
-                },
-                SourceTable {
-                    name: table_name("customers"),
-                    columns: vec![
+                ),
+                source_table(
+                    502,
+                    "customers",
+                    vec![
                         column("id", Int64, "bigint", Uses::All),
                         column("email", Text, "text", text),
                     ],
-                    key: vec!["id".into()],
-                },
+                ),
             ],
             missing: Vec::new(),
         }

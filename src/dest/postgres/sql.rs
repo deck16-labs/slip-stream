@@ -1,35 +1,55 @@
-//! The SQL text for the Postgres destination's copy and its bookkeeping
+//! The SQL text for the Postgres destination's copies and its bookkeeping
 //! tables. Pure functions: nothing here talks to a server.
 
 use super::checks::fnv1a;
 use crate::change::{ColumnSpec, SourceType, ValueKind};
 use crate::config::names::quote_ident;
 
+/// Whose copies the schema holds, and where they stand: one row.
 pub const PROGRESS: &str = "_slip_stream_progress";
+/// What is recorded of each source table, and how far its fill has come.
+pub const TABLES: &str = "_slip_stream_tables";
+/// The models, each with its phase, for readers and tools too.
+pub const MODELS: &str = "_slip_stream_models";
+/// The positions confirmed to the source.
 pub const CONFIRMED: &str = "_slip_stream_confirmed";
+
+/// Every table slip-stream keeps beside the copies.
+pub const OWN_TABLES: [&str; 4] = [PROGRESS, TABLES, MODELS, CONFIRMED];
 
 /// `name` cut to at most `max_bytes`, at a character boundary.
 pub fn clip(name: &str, max_bytes: usize) -> &str {
     &name[..name.floor_char_boundary(max_bytes)]
 }
 
-/// The copy's name until it is current. Postgres cuts a name longer than 63
-/// bytes without a word; this one never is, and the hash keeps the names of
-/// two copies that begin alike apart.
-pub fn hidden_name(copy: &str) -> String {
-    format!("_slip_stream_fill_{}_{:08x}", clip(copy, 36), fnv1a(copy))
+/// The name of a model's copy until it is current. Postgres cuts a name longer
+/// than 63 bytes without a word; this one never is, and the hash keeps the
+/// names of two copies that begin alike apart.
+pub fn hidden_name(model: &str) -> String {
+    format!("_slip_stream_fill_{}_{:08x}", clip(model, 36), fnv1a(model))
 }
 
-/// The name Postgres would give the key of a table named `copy`, so that
-/// taking that name leaves nothing else to rename. A 63-byte name can end in
-/// `_pkey` itself: its key needs another name, or the rename would fail.
-pub fn pkey_name(copy: &str) -> String {
-    let name = format!("{}_pkey", clip(copy, 58));
-    if name == copy {
-        format!("{}_pkey1", clip(copy, 57))
+/// The name of a model's key: the one Postgres would give it, so that the copy
+/// takes its name with nothing else to rename. Tables and indexes share their
+/// names in a schema, so when that name is another model's, or too long to
+/// stay apart from another's, the key gets one that no model can be called.
+pub fn pkey_name(model: &str, models: &[String]) -> String {
+    let name = format!("{model}_pkey");
+    if name.len() > 63 || models.contains(&name) {
+        format!("_slip_stream_pkey_{}_{:08x}", clip(model, 36), fnv1a(model))
     } else {
         name
     }
+}
+
+/// A model's table in the destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelCopy {
+    /// The model's name, which the table has once it is current.
+    pub name: String,
+    pub columns: Vec<CopyColumn>,
+    /// Indices into `columns`, in key order.
+    pub key: Vec<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,42 +136,62 @@ fn names(columns: &[CopyColumn], indices: impl Iterator<Item = usize>) -> Vec<St
     indices.map(|i| quote_ident(&columns[i].name)).collect()
 }
 
-/// One `;`-separated script: the schema (optionally), the copy under its
-/// `hidden` name, and the progress and confirmed tables.
-pub fn create_sql(
-    schema: &str,
-    hidden: &str,
-    copy: &str,
-    columns: &[CopyColumn],
-    key: &[usize],
-    create_schema: bool,
-) -> String {
+/// One `;`-separated script: the schema (optionally), each copy under its
+/// hidden name, and slip-stream's own tables.
+pub fn create_sql(schema: &str, copies: &[ModelCopy], create_schema: bool) -> String {
     let s = quote_ident(schema);
     let mut statements = Vec::new();
     if create_schema {
         statements.push(format!("CREATE SCHEMA {s}"));
     }
-    let defs: Vec<String> = columns
-        .iter()
-        .map(|c| format!("{} {}", quote_ident(&c.name), c.sql_type))
-        .collect();
-    statements.push(format!(
-        "CREATE TABLE {} ({}, CONSTRAINT {} PRIMARY KEY ({}))",
-        qualified(schema, hidden),
-        defs.join(", "),
-        quote_ident(&pkey_name(copy)),
-        names(columns, key.iter().copied()).join(", ")
-    ));
+    let models: Vec<String> = copies.iter().map(|copy| copy.name.clone()).collect();
+    for copy in copies {
+        let defs: Vec<String> = copy
+            .columns
+            .iter()
+            .map(|c| format!("{} {}", quote_ident(&c.name), c.sql_type))
+            .collect();
+        statements.push(format!(
+            "CREATE TABLE {} ({}, CONSTRAINT {} PRIMARY KEY ({}))",
+            qualified(schema, &hidden_name(&copy.name)),
+            defs.join(", "),
+            quote_ident(&pkey_name(&copy.name, &models)),
+            names(&copy.columns, copy.key.iter().copied()).join(", ")
+        ));
+    }
     statements.push(format!(
         "CREATE TABLE {s}.{PROGRESS} (version integer NOT NULL, source jsonb NOT NULL, \
          source_timeline bigint NOT NULL, slot_start pg_lsn NOT NULL, position pg_lsn, \
-         last_commit_at timestamptz, phase text NOT NULL, rows_copied bigint NOT NULL, \
-         fill_after jsonb, fill_end pg_lsn)"
+         last_commit_at timestamptz, phase text NOT NULL, fill_end pg_lsn)"
+    ));
+    statements.push(format!(
+        "CREATE TABLE {s}.{TABLES} (source_table text PRIMARY KEY, table_id bigint NOT NULL, \
+         key jsonb NOT NULL, columns jsonb NOT NULL, rows_read bigint NOT NULL, \
+         fill_after jsonb, filled boolean NOT NULL)"
+    ));
+    statements.push(format!(
+        "CREATE TABLE {s}.{MODELS} (model text PRIMARY KEY, source_table text NOT NULL, \
+         sql text NOT NULL, phase text NOT NULL, rows_read bigint NOT NULL)"
     ));
     statements.push(format!(
         "CREATE TABLE {s}.{CONFIRMED} (position pg_lsn PRIMARY KEY, recorded_at timestamptz NOT NULL)"
     ));
     statements.join("; ")
+}
+
+/// Gives each hidden copy its name.
+pub fn rename_sql(schema: &str, copies: &[ModelCopy]) -> String {
+    let renames: Vec<String> = copies
+        .iter()
+        .map(|copy| {
+            format!(
+                "ALTER TABLE {} RENAME TO {}",
+                qualified(schema, &hidden_name(&copy.name)),
+                quote_ident(&copy.name)
+            )
+        })
+        .collect();
+    renames.join("; ")
 }
 
 /// One `$n::text[]` per copy column, in copy-column order.
@@ -232,26 +272,63 @@ mod tests {
         .collect()
     }
 
+    fn copy(name: &str, columns: Vec<CopyColumn>, key: &[usize]) -> ModelCopy {
+        ModelCopy {
+            name: name.into(),
+            columns,
+            key: key.to_vec(),
+        }
+    }
+
     #[test]
-    fn the_copy_is_created_with_its_bookkeeping() {
+    fn the_copies_are_created_with_their_bookkeeping() {
+        let copies = [
+            copy("Order Lines", cols(), &[1, 0]),
+            copy("orders", cols()[..1].to_vec(), &[0]),
+        ];
         assert_eq!(
-            create_sql("search", "hidden", "orders", &cols(), &[0], true),
+            create_sql("search", &copies, true),
             "CREATE SCHEMA search; \
-             CREATE TABLE search.hidden (id bigint, \"Note\" text, total numeric(10,2), CONSTRAINT orders_pkey PRIMARY KEY (id)); \
-             CREATE TABLE search._slip_stream_progress (version integer NOT NULL, source jsonb NOT NULL, source_timeline bigint NOT NULL, slot_start pg_lsn NOT NULL, position pg_lsn, last_commit_at timestamptz, phase text NOT NULL, rows_copied bigint NOT NULL, fill_after jsonb, fill_end pg_lsn); \
+             CREATE TABLE search.\"_slip_stream_fill_Order Lines_7bf0ae0c\" (id bigint, \"Note\" text, total numeric(10,2), CONSTRAINT \"Order Lines_pkey\" PRIMARY KEY (\"Note\", id)); \
+             CREATE TABLE search._slip_stream_fill_orders_325e96ec (id bigint, CONSTRAINT orders_pkey PRIMARY KEY (id)); \
+             CREATE TABLE search._slip_stream_progress (version integer NOT NULL, source jsonb NOT NULL, source_timeline bigint NOT NULL, slot_start pg_lsn NOT NULL, position pg_lsn, last_commit_at timestamptz, phase text NOT NULL, fill_end pg_lsn); \
+             CREATE TABLE search._slip_stream_tables (source_table text PRIMARY KEY, table_id bigint NOT NULL, key jsonb NOT NULL, columns jsonb NOT NULL, rows_read bigint NOT NULL, fill_after jsonb, filled boolean NOT NULL); \
+             CREATE TABLE search._slip_stream_models (model text PRIMARY KEY, source_table text NOT NULL, sql text NOT NULL, phase text NOT NULL, rows_read bigint NOT NULL); \
              CREATE TABLE search._slip_stream_confirmed (position pg_lsn PRIMARY KEY, recorded_at timestamptz NOT NULL)"
         );
-        let mixed = create_sql("search", "H", "Order Lines", &cols(), &[0], false);
-        assert!(!mixed.contains("CREATE SCHEMA"));
-        assert!(mixed.contains("CREATE TABLE search.\"H\" ("), "{mixed}");
+        assert!(!create_sql("search", &copies, false).contains("CREATE SCHEMA"));
+
+        // a key's name depends on the other models
+        let copies = [
+            copy("orders", cols(), &[0]),
+            copy("orders_pkey", cols(), &[0]),
+        ];
+        let sql = create_sql("search", &copies, false);
         assert!(
-            mixed.contains("CONSTRAINT \"Order Lines_pkey\" PRIMARY KEY (id)"),
-            "{mixed}"
+            sql.contains("CONSTRAINT _slip_stream_pkey_orders_325e96ec PRIMARY KEY (id)"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("CONSTRAINT orders_pkey_pkey PRIMARY KEY (id)"),
+            "{sql}"
         );
     }
 
     #[test]
-    fn the_hidden_copy_and_its_key_are_named_within_63_bytes() {
+    fn every_copy_is_renamed() {
+        let copies = [
+            copy("Order Lines", cols(), &[0]),
+            copy("orders", cols(), &[0]),
+        ];
+        assert_eq!(
+            rename_sql("search", &copies),
+            "ALTER TABLE search.\"_slip_stream_fill_Order Lines_7bf0ae0c\" RENAME TO \"Order Lines\"; \
+             ALTER TABLE search._slip_stream_fill_orders_325e96ec RENAME TO orders"
+        );
+    }
+
+    #[test]
+    fn a_hidden_copy_is_named_within_63_bytes() {
         assert_eq!(hidden_name("orders"), "_slip_stream_fill_orders_325e96ec");
         assert_eq!(
             hidden_name("Order Lines"),
@@ -272,15 +349,35 @@ mod tests {
             .unwrap_or_else(|| panic!("{accented}"));
         assert_eq!(hash.len(), 8);
         assert!(hash.chars().all(|c| c.is_ascii_hexdigit()), "{hash}");
+    }
 
-        assert_eq!(pkey_name("orders"), "orders_pkey");
-        assert_eq!(pkey_name("orders_pkey"), "orders_pkey_pkey");
-        assert_eq!(pkey_name(&"a".repeat(63)), "a".repeat(58) + "_pkey");
-        // the copy's own name is taken once the copy has it
-        assert_eq!(
-            pkey_name(&("b".repeat(58) + "_pkey")),
-            "b".repeat(57) + "_pkey1"
-        );
+    #[test]
+    fn every_model_gets_its_own_key_name() {
+        let key = |model: &str, models: &[&str]| {
+            let models: Vec<String> = models.iter().map(|name| name.to_string()).collect();
+            pkey_name(model, &models)
+        };
+        assert_eq!(key("orders", &["orders"]), "orders_pkey");
+        // beside a model of that name
+        let beside = ["orders", "orders_pkey"];
+        assert_eq!(key("orders", &beside), "_slip_stream_pkey_orders_325e96ec");
+        assert_eq!(key("orders_pkey", &beside), "orders_pkey_pkey");
+
+        // 63 bytes with `_pkey`, then one more
+        let fits = "a".repeat(58);
+        assert_eq!(key(&fits, &[&fits]), format!("{fits}_pkey"));
+        let long = "a".repeat(59);
+        let name = key(&long, &[&long]);
+        assert!(name.starts_with("_slip_stream_pkey_aaaa"), "{name}");
+        assert_eq!(name.len(), 63);
+        // a name of 63 bytes can end in `_pkey` itself
+        let own = "b".repeat(58) + "_pkey";
+        assert_eq!(key(&own, &[&own]).len(), 63);
+
+        // two that begin alike
+        let (one, two) = ("c".repeat(62) + "1", "c".repeat(62) + "2");
+        let both = [one.as_str(), two.as_str()];
+        assert_ne!(key(&one, &both), key(&two, &both));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! The Postgres destination's startup checks (D1 to D19), each run through
+//! The Postgres destination's startup checks (D1 to D21), each run through
 //! the binary against a throwaway Postgres. The destination is database
 //! `slip_dest` unless a test needs another.
 
@@ -258,6 +258,41 @@ fn missing_table_privileges_are_d8() {
     );
 }
 
+/// The tables that hold what slip-stream records are its own too, and so are a
+/// model's hidden copy.
+#[test]
+fn a_missing_privilege_on_any_of_slip_streams_tables_is_d8() {
+    let server = PgServer::shared();
+    create_role(server, "d8o_user");
+    let hidden = hidden("d8o", "d8o");
+    setup_dest(
+        server,
+        &format!(
+            "create schema d8o;
+             create table {hidden} (x int);
+             create table d8o._slip_stream_progress (x int);
+             create table d8o._slip_stream_tables (x int);
+             create table d8o._slip_stream_models (x int);
+             create table d8o._slip_stream_confirmed (x int);
+             grant usage, create on schema d8o to d8o_user;
+             grant select, insert, update, delete, truncate on all tables in schema d8o to d8o_user;
+             revoke truncate on {hidden} from d8o_user;
+             revoke insert on d8o._slip_stream_tables from d8o_user;
+             revoke update on d8o._slip_stream_models from d8o_user;"
+        ),
+    );
+    let f =
+        dest_only(server, "d8o", "d8o").with_dest_url(&dest_url(server, "d8o_user", "slip_dest"));
+    let stderr = failed(&f.run_binary(TIMEOUT));
+    assert_eq!(
+        stderr,
+        format!(
+            "error: role d8o_user lacks privileges slip-stream needs in schema d8o of the destination {}: TRUNCATE on {hidden}, INSERT on d8o._slip_stream_tables, UPDATE on d8o._slip_stream_models\n  GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA d8o TO d8o_user;\n",
+            at(server, "d8o_user", "slip_dest")
+        )
+    );
+}
+
 #[test]
 fn the_source_database_as_destination_is_d9() {
     let server = PgServer::shared();
@@ -336,7 +371,6 @@ fn wait_copy(server: &PgServer, schema: &str, table: &str) {
     );
 }
 
-/// The start-over text for copy `name` in schema `name` with slot `slot`.
 /// The error line and what follows it: stderr starts with progress lines.
 fn error_of(stderr: &str) -> String {
     let at = if stderr.starts_with("error: ") {
@@ -350,9 +384,10 @@ fn error_of(stderr: &str) -> String {
     stderr[at..].to_string()
 }
 
+/// The start-over text for copy `name` in schema `name` with slot `slot`.
 fn start_over(name: &str, slot: &str) -> String {
     format!(
-        "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS {name}.{name}, {}, {name}._slip_stream_progress, {name}._slip_stream_confirmed;\n  and on the source:\n    SELECT pg_drop_replication_slot('{slot}');\n    SELECT pg_create_logical_replication_slot('{slot}', 'pgoutput');\n",
+        "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS {name}.{name}, {}, {name}._slip_stream_progress, {name}._slip_stream_tables, {name}._slip_stream_models, {name}._slip_stream_confirmed;\n  and on the source:\n    SELECT pg_drop_replication_slot('{slot}');\n    SELECT pg_create_logical_replication_slot('{slot}', 'pgoutput');\n",
         hidden(name, name)
     )
 }
@@ -504,7 +539,7 @@ fn a_changed_copy_is_d17() {
     assert_eq!(
         stderr,
         format!(
-            "error: the copy d17.d17 does not match the source table public.d17: column id is integer in the copy but bigint in the source.{}",
+            "error: the copy d17.d17 does not match model d17: column id is integer in the copy but bigint in the model.{}",
             start_over("d17", "d17")
         )
     );
@@ -552,7 +587,7 @@ fn a_changed_hidden_copy_is_d17() {
     assert_eq!(
         stderr,
         format!(
-            "error: the hidden copy {table} does not match the source table public.d17_hidden: the source has column note, which the copy does not.{}",
+            "error: the hidden copy {table} does not match model d17_hidden: the model has column note, which the copy does not.{}",
             start_over("d17_hidden", "d17_hidden")
         )
     );
@@ -579,6 +614,67 @@ fn a_copy_from_slice_1_3_is_d19() {
         format!(
             "error: d19._slip_stream_progress was written by an earlier slip-stream (format version 1), which did not copy the rows the table already held, so the copy is missing every row that has not changed since its slot was made.{}",
             start_over("d19", "d19")
+        )
+    );
+}
+
+/// Two columns of one type swap their names while slip-stream is stopped. Every
+/// name and type is as it was, and the copy holds each one's values under the
+/// other's name.
+#[test]
+fn columns_that_swap_names_while_stopped_are_d21() {
+    let server = PgServer::shared();
+    server
+        .admin()
+        .batch_execute(
+            "create table public.d21 (id bigint primary key, note text, other text);
+             alter table public.d21 replica identity full;
+             create publication d21 for table public.d21;",
+        )
+        .unwrap();
+    let _slot = Slot::logical(server, "d21");
+    let f = StreamFixture::postgres(server, "public.d21", "d21", "d21", "d21");
+    copy_made(&f, server, "d21");
+    server
+        .admin()
+        .batch_execute(
+            "alter table public.d21 rename note to spare;
+             alter table public.d21 rename other to note;
+             alter table public.d21 rename spare to other;",
+        )
+        .unwrap();
+    let stderr = error_of(&failed(&f.run_binary(TIMEOUT)));
+    assert_eq!(
+        stderr,
+        format!(
+            "error: public.d21 changed on the source since the copies were made: column `note` was replaced by another column of that name. The copies may hold rows that no longer match.{}",
+            start_over("d21", "d21")
+        )
+    );
+}
+
+/// A table dropped and created again has other rows than the copy, though it
+/// looks the same. The publication has to be told of the new one.
+#[test]
+fn a_table_made_again_while_stopped_is_d21() {
+    let server = PgServer::shared();
+    let (f, _slot) = simple(server, "d21_again");
+    copy_made(&f, server, "d21_again");
+    server
+        .admin()
+        .batch_execute(
+            "drop table public.d21_again;
+             create table public.d21_again (id bigint primary key, note text);
+             alter table public.d21_again replica identity full;
+             alter publication d21_again add table public.d21_again;",
+        )
+        .unwrap();
+    let stderr = error_of(&failed(&f.run_binary(TIMEOUT)));
+    assert_eq!(
+        stderr,
+        format!(
+            "error: public.d21_again changed on the source since the copies were made: it was dropped and created again. The copies may hold rows that no longer match.{}",
+            start_over("d21_again", "d21_again")
         )
     );
 }

@@ -612,7 +612,7 @@ mod tests {
         };
         assert_eq!(
             error.to_string(),
-            "model m cannot compute `x` for a row of public.orders: division by zero, in the transaction that ends at 0/200. A restart meets the same row again. Make the model guard against it, for example with a / nullif(b, 0), or fix the row on the source. Then start over."
+            "model m cannot compute `x` for a row of public.orders: division by zero, in the transaction that ends at 0/200. A restart meets the same row again. Make the model guard against it, for example with a / nullif(b, 0), or fix the row on the source."
         );
         assert_eq!(
             calls,

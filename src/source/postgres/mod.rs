@@ -28,7 +28,7 @@ use slot::{
     room_level, share, status,
 };
 
-use super::{Source, SourceEvent, StreamIdentity, TableShape};
+use super::{Source, SourceEvent, StreamIdentity};
 use crate::change::{BATCH_ROWS, ChangeBatch, ValueKind};
 use crate::config::PostgresSourceConfig;
 use crate::fill::{FillReport, FillStage, RowKey};
@@ -147,7 +147,7 @@ impl PostgresSource {
         .await?;
         let confirmed = check_slot(&mut client, &config.slot, database, version_num).await?;
         check_readable(&mut client, &table, &config.conn.user).await?;
-        let plan = whole_table(table.shape(stored_generated), database)?;
+        let plan = whole_table(&table, stored_generated, database)?;
         let reader = Reader::open(&config.conn, &config.slot).await?;
 
         let identity = StreamIdentity {
@@ -336,24 +336,34 @@ impl PostgresSource {
     }
 }
 
-/// The plan of one model, named after the table, that copies all of it.
-/// `shape` has the columns its changes carry.
-fn whole_table(shape: TableShape, database: &str) -> Result<Arc<Plan>, CheckError> {
+/// The plan of one model, named after the table, that copies every column its
+/// changes carry.
+fn whole_table(
+    table: &TableInfo,
+    stored_generated: bool,
+    database: &str,
+) -> Result<Arc<Plan>, CheckError> {
+    let shape = table.shape(stored_generated);
     let name = &shape.table.name;
     let sql = format!("select * from {}", shape.table.sql());
-    let columns = shape.columns.iter().map(|spec| SourceColumn {
-        spec: spec.clone(),
-        uses: match spec.kind {
-            // what more a text allows depends on its type, and `*` asks for
-            // no more
-            ValueKind::Text => Uses::NullTest,
-            _ => Uses::All,
-        },
-        unreadable: None,
+    let columns = table.columns.iter().filter_map(|column| {
+        let spec = shape.columns.iter().find(|spec| spec.name == column.name)?;
+        Some(SourceColumn {
+            id: column.number.into(),
+            spec: spec.clone(),
+            uses: match spec.kind {
+                // what more a text allows depends on its type, and `*` asks for
+                // no more
+                ValueKind::Text => Uses::NullTest,
+                _ => Uses::All,
+            },
+            unreadable: None,
+        })
     });
     let catalog = Catalog {
         database: database.to_string(),
         tables: vec![SourceTable {
+            id: table.oid.into(),
             name: shape.table.clone(),
             columns: columns.collect(),
             key: shape.key_names(),
@@ -557,9 +567,11 @@ fn stream_error(error: PgWireError, at: &Endpoint, slot: &str, publication: &str
 mod tests {
     use std::net::TcpListener;
 
+    use super::checks::{CatalogColumn, Generated};
     use super::*;
-    use crate::change::{ColumnSpec, SourceType};
+    use crate::change::ColumnSpec;
     use crate::config::{PostgresConn, Secret, SecretFrom, TableName, Tls};
+    use Generated::{No, Virtual};
 
     /// A host that takes the connection and never answers, like a stuck
     /// pooler, is S1 once the limit passes, and the run can exit.
@@ -610,14 +622,14 @@ mod tests {
 
     #[test]
     fn the_configured_table_is_one_model_of_every_column() {
-        let column = |name: &str, kind, declared: &str| ColumnSpec {
+        let column = |number, name: &str, type_oid, declared: &str, generated| CatalogColumn {
+            number,
             name: name.into(),
-            kind,
-            source_type: Some(SourceType {
-                system: "postgres".into(),
-                name: declared.into(),
-                builtin: true,
-            }),
+            type_oid,
+            type_mod: -1,
+            declared: declared.into(),
+            builtin: true,
+            generated,
         };
         // names that need quotes, and a key that is not in table order
         for (schema, name) in [
@@ -627,21 +639,32 @@ mod tests {
             ("public", "back\\slash's"),
             ("public", "größe"),
         ] {
-            let shape = TableShape {
+            let table = TableInfo {
                 table: TableName {
                     schema: schema.into(),
                     name: name.into(),
                 },
+                oid: u32::MAX,
+                // column 3 was dropped
                 columns: vec![
-                    column("Region \"x\"", ValueKind::Text, "character varying(10)"),
-                    column("total", ValueKind::Text, "numeric(10,2)"),
-                    column("id", ValueKind::Int32, "integer"),
-                    column("select", ValueKind::Boolean, "boolean"),
+                    column(1, "Region \"x\"", 1043, "character varying(10)", No),
+                    column(2, "total", 1700, "numeric(10,2)", No),
+                    column(4, "id", 23, "integer", No),
+                    column(5, "twice", 23, "integer", Virtual),
+                    column(6, "select", 16, "boolean", No),
                 ],
-                key: vec![2, 0],
+                key: vec!["id".into(), "Region \"x\"".into()],
+                full: true,
+                estimated_rows: None,
             };
-            let plan = whole_table(shape.clone(), "app").unwrap();
+            let shape = table.shape(false);
+            assert_eq!((shape.columns.len(), &shape.key[..]), (4, &[2, 0][..]));
+            let plan = whole_table(&table, false, "app").unwrap();
             assert_eq!(plan.tables, std::slice::from_ref(&shape));
+            let recorded = &plan.recorded_tables()[0];
+            assert_eq!(recorded.id, i64::from(u32::MAX));
+            let ids: Vec<i64> = recorded.columns.iter().map(|column| column.id).collect();
+            assert_eq!(ids, [1, 2, 4, 6]);
             let [model] = &plan.models[..] else {
                 panic!("{:?}", plan.models);
             };
@@ -651,12 +674,17 @@ mod tests {
             assert_eq!(model.conditions, []);
         }
 
-        let templating = TableShape {
+        let templating = TableInfo {
             table: TableName::parse("a{{b").unwrap(),
-            columns: vec![column("id", ValueKind::Int64, "bigint")],
-            key: vec![0],
+            oid: 1,
+            columns: vec![column(1, "id", 20, "bigint", No)],
+            key: vec!["id".into()],
+            full: true,
+            estimated_rows: None,
         };
-        let error = whole_table(templating, "app").unwrap_err().to_string();
+        let error = whole_table(&templating, false, "app")
+            .unwrap_err()
+            .to_string();
         assert!(
             error.starts_with("cannot check the table: `{{` is templating"),
             "{error}"

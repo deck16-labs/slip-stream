@@ -620,7 +620,7 @@ mod tests {
         };
         assert_eq!(
             error.to_string(),
-            "model b_tenths cannot compute `x` for a row of public.b: division by zero, while copying the table. A restart meets the same row again. Make the model guard against it, for example with a / nullif(b, 0), or fix the row on the source. Then start over."
+            "model b_tenths cannot compute `x` for a row of public.b: division by zero, while copying the table. A restart meets the same row again. Make the model guard against it, for example with a / nullif(b, 0), or fix the row on the source."
         );
         assert_eq!(
             made(calls),

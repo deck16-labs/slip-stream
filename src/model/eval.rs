@@ -672,9 +672,9 @@ mod tests {
 
     use super::super::Model;
     use super::super::check::check_models;
-    use super::super::check::tests::{column, table_name};
+    use super::super::check::tests::{column, source_table, table_name};
     use super::super::expr::MAX_DEPTH;
-    use super::super::plan::{Catalog, Collation, SourceTable, Uses};
+    use super::super::plan::{Catalog, Collation, Uses};
     use super::*;
     use crate::change::{ChangeBatchBuilder, ColumnSpec, ValueRef};
     use ValueRef::{Bool, Int, Null, Text};
@@ -688,17 +688,17 @@ mod tests {
         });
         Catalog {
             database: "app".into(),
-            tables: vec![SourceTable {
-                name: table_name("t"),
-                columns: vec![
+            tables: vec![source_table(
+                1,
+                "t",
+                vec![
                     column("id", ValueKind::Int64, "bigint", Uses::All),
                     column("n", ValueKind::Int32, "integer", Uses::All),
                     column("b", ValueKind::Int64, "bigint", Uses::All),
                     column("flag", ValueKind::Boolean, "boolean", Uses::All),
                     column("s", ValueKind::Text, "text", text),
                 ],
-                key: vec!["id".into()],
-            }],
+            )],
             missing: Vec::new(),
         }
     }

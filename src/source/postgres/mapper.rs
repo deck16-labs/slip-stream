@@ -498,9 +498,10 @@ mod tests {
         TableInfo {
             table: TableName::parse("public.t").unwrap(),
             oid: OID,
-            columns: columns
-                .iter()
-                .map(|(name, type_oid)| CatalogColumn {
+            columns: (1..)
+                .zip(columns)
+                .map(|(number, (name, type_oid))| CatalogColumn {
+                    number,
                     name: name.to_string(),
                     type_oid: *type_oid,
                     type_mod: -1,

@@ -15,8 +15,8 @@ pub use eval::{Applied, Evaluator, Failure, FailureKind, Place};
 pub use expr::{Arith, Compare, Expr};
 pub use parse::Parsed;
 pub use plan::{
-    Catalog, CheckedModel, Collation, MissingTable, ModelsChanged, Output, Plan, RecordedModel,
-    RecordedTable, SourceColumn, SourceTable, TableChanged, Uses,
+    Catalog, CheckedModel, Collation, MissingTable, ModelsChanged, Output, Plan, RecordedColumn,
+    RecordedModel, RecordedTable, SourceColumn, SourceTable, TableChanged, Uses,
 };
 
 #[cfg(test)]
