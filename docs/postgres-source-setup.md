@@ -14,6 +14,12 @@ Decide on your models first, because every table they read needs steps 2 to 5.
 order. The slot comes after the rest of the setup, and the order matters (see
 step 6).
 
+Adding, editing, or removing a model later means starting over: slip-stream
+copies the tables of every model again, and readers have no copies until all of
+them are current. So begin with the models you know you need, and give models
+that change often a pipeline of their own ("Several pipelines on one source"
+below).
+
 You need Postgres 14 or later.
 
 The steps use two tables of a database `app` as their example:
@@ -173,10 +179,11 @@ ALTER TABLE public.orders ADD PRIMARY KEY (id);
 ```
 
 If the table has no primary key but has a unique, non-partial, non-deferrable
-index on `NOT NULL` columns, you can name it instead:
+index on `NOT NULL` columns, you can name it instead. For an index
+`orders_id_idx` on `id`:
 
 ```sql
-ALTER TABLE public.orders REPLICA IDENTITY USING INDEX orders_ref_key;
+ALTER TABLE public.orders REPLICA IDENTITY USING INDEX orders_id_idx;
 ```
 
 The index's columns are then the key. Dropping that index later leaves the
@@ -234,17 +241,31 @@ ALTER TABLE public.orders REPLICA IDENTITY FULL;
 ```
 
 `FULL` needs a primary key in slip-stream, because it takes the key from it. If
-your table uses `REPLICA IDENTITY USING INDEX`, turn that unique index into the
-primary key first. The index already qualifies, so it is not rebuilt:
+your table uses `REPLICA IDENTITY USING INDEX`, give it a primary key first. An
+index made by `CREATE UNIQUE INDEX`, in the default sort order, can become the
+primary key, and is not built again:
 
 ```sql
-ALTER TABLE public.orders ADD PRIMARY KEY USING INDEX orders_ref_key;
+ALTER TABLE public.orders ADD PRIMARY KEY USING INDEX orders_id_idx;
+ALTER TABLE public.orders REPLICA IDENTITY FULL;
+```
+
+An index that belongs to a `UNIQUE` constraint cannot. Postgres says that it
+`is already associated with a constraint`. Then add a primary key on the same
+columns. That builds an index of its own, and locks the table meanwhile:
+
+```sql
+ALTER TABLE public.orders ADD PRIMARY KEY (id);
 ALTER TABLE public.orders REPLICA IDENTITY FULL;
 ```
 
 `FULL` makes Postgres write more WAL for updates and deletes.
 
 ## 5. Create the publication
+
+If a table has a generated column, read "Generated columns" below before you run
+this. On Postgres 18 and later, such a table can make the application's own
+updates fail.
 
 One publication holds every table your models read:
 
@@ -269,7 +290,24 @@ ones:
 ALTER PUBLICATION slip_stream SET (publish_generated_columns = stored);
 ```
 
-Postgres 14 to 17 never publish them, and no version publishes virtual ones.
+Do this before you make the slot. The changes a slot already holds lack the
+column, and slip-stream stops at the first of them. Postgres 14 to 17 never
+publish generated columns, and no version publishes virtual ones.
+
+From Postgres 18, a generated column also matters when no model reads it. Once
+its table is `REPLICA IDENTITY FULL` (step 4) and in a publication that leaves
+the column out, Postgres rejects every `UPDATE` and `DELETE` on the table,
+including the application's own. For a stored column, create the publication
+with the setting:
+
+```sql
+CREATE PUBLICATION slip_stream FOR TABLE public.customers, public.orders
+    WITH (publish_generated_columns = stored);
+```
+
+For a virtual column no setting helps. Do not publish a table that has one while
+it is `FULL`. slip-stream can then follow the table only if its key and the
+columns its models read cannot hold large values.
 
 ## 6. Create the slot, last
 
@@ -335,11 +373,12 @@ longest time slip-stream might be stopped.
 ### While the first copy runs
 
 slip-stream copies the tables one after another, and confirms nothing to the
-slot until the last one is copied and it has caught up on the changes. So the
-slot keeps all the WAL written since it was made, by every table on the server,
-for the copies of all your tables together. The cap has to cover that whole
-time, or Postgres invalidates the slot and the copy must start over. Create the
-slot shortly before you start slip-stream.
+slot until the last one is copied. So the slot keeps all the WAL written since
+it was made, by every table on the server, for the copies of all your tables
+together. Then slip-stream catches up on the changes, and confirms them about
+once a second, so that the slot can let go of WAL again. The cap has to cover
+the copies and the catch-up, or Postgres invalidates the slot and the copy must
+start over. Create the slot shortly before you start slip-stream.
 
 You do not have to guess the size. While it copies and catches up, slip-stream
 logs every 10 seconds how much WAL the slot holds, and with a cap how much more
@@ -447,8 +486,10 @@ starts with a lowercase letter, continues with lowercase letters, digits, and
 underscores, and is at most 63 characters long. Files in folders inside
 `models_dir` are not read.
 
-The file holds one `SELECT`, in Postgres's SQL. The model's table holds the
-rows that this `SELECT` gives on the source:
+The file holds one `SELECT`, in Postgres's SQL. That is the language of models
+whatever the source, so a model will mean the same on other kinds of source,
+once slip-stream reads them. The model's table holds the rows that this
+`SELECT` gives on the source:
 
 ```sql
 -- models/paid_orders.sql
@@ -512,12 +553,25 @@ Postgres does:
 
 A text is not a number here: write `quantity = 5`, not `quantity = '5'`.
 
-Every start checks all the models and lists their problems together, each with
-its file and line:
+Every start checks all the models, in two rounds. Each round lists the problems
+of every model, with their files and lines. The first looks only at the SQL,
+before slip-stream connects. It finds syntax errors, and what a model cannot
+have. This is what it says when the example's `orders.sql` gets a third line
+`order by id`:
+
+```
+error: /srv/slip/pipeline.toml has 1 problem
+  /srv/slip/models/orders.sql line 3: ORDER BY is not supported in a model
+```
+
+Once the first finds nothing, the second compares the models with the source's
+tables. It finds missing tables and columns, and types a model cannot compute
+with. This is with `emial` in `customers.sql`, and with a third line
+`where total > 100` in `orders.sql`:
 
 ```
 error: 2 models have problems
-  /srv/slip/models/customers.sql line 1: public.customers has no column `emial` (did you mean `email`?)
+  /srv/slip/models/customers.sql line 2: public.customers has no column `emial` (did you mean `email`?)
   /srv/slip/models/orders.sql line 3: `total` is numeric(10,2); until slice 1.7 a model can only select it, rename it, or test it for NULL
 ```
 
@@ -531,8 +585,8 @@ as dbt writes them, such as `"app"."public"."orders"`, are fine.
 ### When a row cannot be computed
 
 A division by zero, or a result too large for its integer type, fails in
-slip-stream as it does in Postgres. slip-stream then writes nothing of the
-source transaction that holds the row, and stops, for all models:
+slip-stream as it does in Postgres. slip-stream then stops, for all models, and
+commits nothing of the source transaction that holds the row:
 
 ```
 error: model per_item cannot compute `x` for a row of public.orders: division by zero, in the transaction that ends at 0/1A2B3C8. A restart meets the same row again. Make the model guard against it, for example with a / nullif(b, 0), or fix the row on the source. Then start over.
@@ -540,8 +594,12 @@ error: model per_item cannot compute `x` for a row of public.orders: division by
 
 The message names the model, the output column or `WHERE`, and the transaction's
 place in the WAL, or says that the table was being copied. It never holds a
-value from the row. There are two ways on. Both end with starting over, because
-the slot still holds the change that failed:
+value from the row. The steps to start over follow it, and are left out here. A
+change file can end with lines of that transaction, without a `commit` line
+after them ("The change file" below says what to do with such lines).
+
+There are two ways on. Both end with starting over, because the slot still holds
+the change that failed:
 
 - Guard the model, so that it can compute every row.
 - Fix the row on the source.
@@ -630,6 +688,20 @@ underscores.
 Stop slip-stream with SIGTERM or Ctrl-C. It finishes writing and exits with
 code 0. Starting it again resumes from where it stopped, also in the middle of
 the first copy.
+
+### Several pipelines on one source
+
+You can run several pipelines side by side, for example to keep models that
+change often apart from the rest. Starting one over does not touch the others.
+Each is a slip-stream process with a config file of its own, and in it:
+
+- its own `models_dir` and `state_dir`
+- its own `slot`
+- its own `schema` in a Postgres destination, or its own change file
+
+They can share the role and the publication, which must hold the tables of them
+all. Each slot keeps WAL for itself, and Postgres reads the WAL once for each.
+Only the copies of one pipeline show a source transaction at the same moment.
 
 ### What slip-stream asks the source at startup
 
@@ -721,8 +793,8 @@ reached the `end` of the `"fill":"done"` line.
   nothing to take out.
 - After the first copy, a source transaction's changes, of all models, come
   before its one `commit` line. Do not use changes that have no `commit` line
-  after them yet. If slip-stream was killed in the middle, its next start cuts
-  them off and writes them again.
+  after them yet. If slip-stream ended in the middle, its next start cuts them
+  off and reads them again.
 
 ## Changing the source's tables
 
@@ -740,23 +812,35 @@ wrong:
 - The table is renamed or dropped, or another table takes its name. A migration
   that builds `orders_new` and renames it to `orders` does that.
 
-While slip-stream runs, it sees most of this when the next change to the table
-arrives, and the rest when it next starts ("Known limits" below says what). If
-it was stopped, it sees all of it when it starts. The way on is to start over,
-with models that fit the new table: see "Starting over" in
-`docs/postgres-destination-setup.md`. An added, edited, or removed model means
-starting over too.
+If slip-stream was stopped, it sees this when it starts. While it follows the
+source, it sees this when the next change to the table arrives, with these
+exceptions:
+
+- That a table is no longer `FULL` shows at the first update that leaves a large
+  value out, or at the next start.
+- That a table was dropped, or replaced by one that the publication does not
+  hold, shows only at the next start.
+
+During the first copy, slip-stream compares the columns, the keys, and the names
+of the tables only once every table is copied. If one has changed by then, the
+whole copy is lost. So do not alter these tables until the copies are current.
+
+The way on is to start over, with models that fit the new table: see "Starting
+over" in `docs/postgres-destination-setup.md`.
 
 A column that no model reads can be added, dropped, renamed, or given another
 type at any time. A model with `*` reads every column.
 
 ## Known limits
 
+- **Changing the models means starting over.** After a model is added, edited,
+  or removed, slip-stream copies the tables of every model again, and readers
+  have no copies until all of them are current. Models that change often can have
+  a pipeline of their own.
 - **A replaced column or table can go unnoticed for a while.** Postgres tells
   slip-stream nothing when a column or a table is replaced, only when a row
   changes afterwards. Until the table's next change, or slip-stream's next
-  start, the copy keeps the old values. If the new table is not in the
-  publication, its changes never arrive, and only the next start tells.
+  start, the copy keeps the old values.
 - **A key that is changed and changed back can go unnoticed.** slip-stream
   compares the key the table has at that moment. If it was stopped or behind
   during both changes, it finds the same key as before, although two rows may

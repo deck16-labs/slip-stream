@@ -78,7 +78,9 @@ Known limits from slice 1.3, the Postgres destination:
   keeps a column's type (`ALTER COLUMN note TYPE text USING upper(note)`). The
   copy keeps the old values of rows the source has not changed since. From
   slice 1.6, a column that is dropped and added back with the same name and
-  type is caught, at the table's next change or at the next start.
+  type is caught, at the table's next change or at the next start. The rewrite
+  stays unseen, also by the next start, and also when a model only filters by
+  the column. The fix is to start over after one.
 - The slot check (D15) lets a replaced slot through when its position is
   older than both the copy's `slot_start` and every position in
   `_slip_stream_confirmed`. It can also stop a pipeline that is fine: after a
@@ -129,6 +131,12 @@ Known limits from slice 1.6, SQL models:
   copy. Naming the columns avoids it.
 - A delete can name a row the copy never had, until slice 2.1.
 - A table that other tables inherit from is not supported.
+- A table with a deferrable primary key is not supported.
+- A few filters that Postgres runs, because it skips a part that would fail,
+  stop slip-stream. `NULLIF` around the divisor avoids it.
+- A reader of several copies can deadlock with slip-stream when the copies go
+  live or the source truncates. If Postgres ends slip-stream's side, it exits
+  with an error, and the next start resumes.
 - Copies and change files made by earlier slices must start over.
 
 Connection strings: the plan to hand them to the client library's parser was

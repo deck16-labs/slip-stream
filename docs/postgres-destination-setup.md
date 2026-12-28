@@ -6,6 +6,12 @@ except creating that schema if it is missing. Whoever owns the destination
 database does the setup below, once. slip-stream checks it at startup and
 refuses to run on a mistake, with a message saying what to fix.
 
+Adding, editing, or removing a model later means starting over: slip-stream
+copies the tables of every model again, and readers have no copies until all of
+them are current. So begin with the models you know you need, and give models
+that change often a pipeline of their own, with its own slot and schema
+("Several pipelines on one source" in the source guide).
+
 You need Postgres 14 or later on the destination. The destination must be a
 different database from the source, with encoding `UTF8` (or the same encoding
 as the source). Another database on the same server is fine.
@@ -217,10 +223,11 @@ short, or run long reports against a copy of your own.
 ### Deadlocks
 
 slip-stream locks several copies, one after another, when they go live, and when
-the source truncates several tables in one transaction. A transaction that
-reads several copies locks them one after another too, also when it is a single
-query that joins them. If the order differs, each can wait for the other.
-Postgres notices, and ends one of the two with `deadlock detected`:
+the source truncates several tables in one transaction, or one table that
+several models read. A transaction that reads several copies locks them one
+after another too, also when it is a single query that joins them. If the order
+differs, each can wait for the other. Postgres notices, and ends one of the two
+with `deadlock detected`:
 
 - If it was your query, run it again.
 - If it was slip-stream, it stops with an error. Nothing is lost. Start it
@@ -275,7 +282,8 @@ the source guide).
 
 slip-stream records the models it copied and the tables they read. At every
 start it compares them with the model files and with the source, and does not
-go on when they differ:
+go on when they differ. This message and the next go on with the SQL to start
+over, which is left out here:
 
 ```
 error: the models are not the ones the copies in schema search were made from:
@@ -312,9 +320,18 @@ model could not compute a row, the source failed over or was restored, the slot
 was replaced or invalidated, a copy was dropped or changed, or the copies were
 made by an earlier slip-stream. The error message says so. Then:
 
-1. Stop slip-stream, and drop your views on the copies (step 5).
-2. In the destination, as `slip_stream` (the tables' owner) or a member of
-   it, drop every model's copy, under its real name and its hidden one, and
+1. Make your changes first, while readers still have the old copies. Edit the
+   models. If they now read another table or column, do steps 2 to 5 of the
+   source guide for it.
+2. Stop slip-stream if it runs, and start it once with the old copies still
+   there. It checks the models, the tables, the publication, and the grants
+   before it looks at the copies. Fix what it reports and start it again, until
+   what it refuses is the copies themselves, as above, or the slot. The copies
+   stay as they are, and the message about them has the SQL for steps 3 and 4
+   with your names filled in. If slip-stream runs instead, stop it again.
+3. Drop your views on the copies (step 5 of the setup). Then, in the
+   destination, as `slip_stream` (the tables' owner) or a member of it, drop
+   every model's copy, under its real name and its hidden one, and
    slip-stream's four tables:
 
    ```sql
@@ -328,33 +345,36 @@ made by an earlier slip-stream. The error message says so. Then:
    SELECT tablename FROM pg_tables WHERE schemaname = 'search';
    ```
 
-3. On the source, drop the slot and create it again:
+4. On the source, drop the slot and create it again:
 
    ```sql
    SELECT pg_drop_replication_slot('slip_stream_app');
    SELECT pg_create_logical_replication_slot('slip_stream_app', 'pgoutput');
    ```
 
-4. Start slip-stream. It copies every table again. Readers have none of the
-   copies until all of them are current. Then run step 3's grants again unless
-   a default privilege covers them, and create your indexes and views again.
+5. Start slip-stream. It copies every table again. Readers have none of the
+   copies until all of them are current. Then run the grants of the setup's step
+   3 again unless a default privilege covers them, and create your indexes and
+   views again.
 
 The slot has to be replaced. Its backlog would otherwise replay the changes
-that caused the problem.
+that caused the problem. Make the new one after you change the publication, not
+before: a slot gives each change as the publication was at that time.
 
-Most of these error messages print this SQL with your names filled in. Use that
-text when you have it. After you removed or renamed a model file, it still names
-the old copies, which the schema holds.
+Use the SQL from the message when you have it. After you removed or renamed a
+model file, it still names the old copies, which the schema holds.
 
 ### With a change file
 
 A change file starts over in the same way, with a new file in place of new
 tables:
 
-1. Stop slip-stream.
-2. On the source, drop the slot and create it again, as in step 3 above.
+1. Make your changes first, as in step 1 above.
+2. Stop slip-stream if it runs, and start it once, as in step 2 above. It
+   refuses the old file and leaves it as it is.
 3. Move the change file aside, or delete it.
-4. Start slip-stream. It writes a new file.
+4. On the source, drop the slot and create it again, as in step 4 above.
+5. Start slip-stream. It writes a new file.
 
 A crash of the machine right after slip-stream made the file can lose its first
 line. The next start then says that the file
