@@ -232,6 +232,19 @@ arrays, and `numeric`. Only the columns your models read count, in the select
 list or in `WHERE`, and the key's columns. A table whose models read only
 integers and dates, for example, needs nothing here.
 
+First check whether another program already publishes the table. No rows is fine:
+
+```sql
+SELECT pubname, tablename FROM pg_publication_tables
+WHERE schemaname = 'public' AND tablename IN ('customers', 'orders');
+```
+
+Once the table is `FULL`, Postgres rejects every `UPDATE` and `DELETE` on it,
+including the application's own, if any publication that has it lists only some
+of its columns (Postgres 15 and later) or leaves out one of its generated
+columns (18 and later; see step 5). When slip-stream asks for `FULL` at startup,
+it looks for this and says what to do.
+
 Both tables of the example need it: `customers` for `name` and `email`, and
 `orders` for `total`:
 

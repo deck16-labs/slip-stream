@@ -433,10 +433,18 @@ async fn check_plan(
     let mut tables = Vec::with_capacity(plan.tables.len());
     for shape in &plan.tables {
         let info = found.iter().find(|info| info.table == shape.table);
-        let info = info.expect("a plan's table is in the catalog").clone();
-        problems.extend(check_large_values(&info, shape, slot).err());
-        tables.push(info);
+        tables.push(info.expect("a plan's table is in the catalog").clone());
     }
+    let large = check_large_values(
+        client,
+        &tables,
+        &plan.tables,
+        publication,
+        &published,
+        slot,
+        version_num,
+    );
+    problems.append(&mut large.await?);
     CheckError::from_problems(refused, problems)?;
     match published.fault {
         Some(fault) => Err(fault),
