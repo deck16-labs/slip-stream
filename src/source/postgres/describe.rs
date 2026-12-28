@@ -106,9 +106,9 @@ fn line_at(sql: &str, position: u32) -> usize {
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 
 /// What a model is read under: its bare names mean `public`'s, and a backslash
-/// in its texts is one. Only for asking about the models, since the fill's reads
-/// compare keys with the operators the role's own `search_path` finds, and a
-/// key's type may be outside `public`. Preparing takes a lock on the table, which
+/// in its texts is one. Only for asking about the models: some values, such as a
+/// `regclass`, are written according to the `search_path`, and the fill must
+/// write them as the stream does, under the role's own. Preparing takes a lock on the table, which
 /// a commit that waits for slip-stream may hold, so no wait for it is endless.
 fn settings() -> String {
     format!(
@@ -296,6 +296,7 @@ mod tests {
             collation: None,
             generated: Generated::No,
             operators: Default::default(),
+            operator_schemas: Vec::new(),
         }
     }
 

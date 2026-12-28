@@ -24,7 +24,7 @@ fn citext() {
     MADE.call_once(|| {
         sql(
             PgServer::shared(),
-            "create schema ext; create extension citext schema ext; grant usage on schema ext to public",
+            "create schema ext; create extension citext schema ext",
         );
     });
 }
@@ -1291,9 +1291,10 @@ fn a_domain_column_passes_through() {
     }
 }
 
-/// The fill goes on after a key with the operators the role's `search_path`
-/// finds. Without the key type's, its texts compare by byte, and rows are left
-/// out without a word.
+/// The models are asked about under `public` alone, which lacks this key's type.
+/// The fill names the type's operators, so it reads every row all the same: by
+/// name alone it would compare the texts by byte and leave rows out without a
+/// word.
 #[test]
 fn a_key_of_a_type_outside_public_is_filled_whole() {
     citext();
@@ -1310,6 +1311,7 @@ fn a_key_of_a_type_outside_public_is_filled_whole() {
         &[("m", query)],
     );
     as_own_role(&mut pipe, &["search_path = public, ext"]);
+    pipe.sql("grant usage on schema ext to {t}_role");
     let running = pipe.live();
     assert_eq!(pipe.wait_equal("m", query, "id, n").len(), 3000);
     pipe.stop(running);
@@ -1409,6 +1411,60 @@ fn keys_of_every_kind_of_type_are_filled_whole() {
         };
         let query = format!("select * from {{t}}_{name}");
         assert_eq!(pipe.wait_equal(name, &query, columns).len(), 2500, "{name}");
+    }
+    pipe.stop(running);
+}
+
+/// Comparing a key needs `USAGE` on the schema of its type's operators, which
+/// selecting it does not: the startup says so, before a read fails for it.
+#[test]
+fn a_role_that_may_not_use_a_key_operators_schema_is_s26() {
+    citext();
+    let mut pipe = Pipe::new(
+        To::Postgres,
+        "mdl_usage",
+        // two key columns over the schema are one report, of the key's first
+        "create table {t} (a ext.citext, b ext.citext, n int, primary key (b, a));
+         create table {t}_b (id ext.citext primary key, n int);
+         alter table {t} replica identity full;
+         alter table {t}_b replica identity full;
+         insert into {t} select 'a' || g, case when g % 2 = 0 then 'b' else 'C' end || g, g
+           from generate_series(1, 3000) g;
+         insert into {t}_b select case when g % 2 = 0 then 'a' else 'B' end || g, g
+           from generate_series(1, 3000) g",
+        "{t}, {t}_b",
+        &[
+            ("pairs", "select * from {t}"),
+            ("singles", "select * from {t}_b"),
+        ],
+    );
+    as_own_role(&mut pipe, &[]);
+    pipe.sql("grant select on {t}_b to {t}_role");
+    let name = pipe.name.clone();
+    let report = |column: &str, table: &str| {
+        format!(
+            "  {name}_role may not use schema ext, which holds the operators that compare key column {column} of public.{table}\n    GRANT USAGE ON SCHEMA ext TO {name}_role;\n"
+        )
+    };
+    let error = error_of(&pipe.f.run_binary(TIMEOUT));
+    assert_eq!(
+        error,
+        format!(
+            "error: 2 tables have problems\n{}{}",
+            report("b", &name),
+            report("id", &format!("{name}_b"))
+        )
+    );
+
+    for line in error.lines().filter(|line| line.contains("GRANT ")) {
+        pipe.sql(line.trim());
+    }
+    let running = pipe.live();
+    for (model, query, columns) in [
+        ("pairs", "select * from {t}", "n, a, b"),
+        ("singles", "select * from {t}_b", "n, id"),
+    ] {
+        assert_eq!(pipe.wait_equal(model, query, columns).len(), 3000);
     }
     pipe.stop(running);
 }

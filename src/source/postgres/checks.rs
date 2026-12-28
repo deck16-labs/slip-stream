@@ -64,6 +64,8 @@ pub struct CatalogColumn {
     pub generated: Generated,
     /// What the fill compares it with, when it is in the key.
     pub operators: KeyOperators,
+    /// The schemas that hold them, which a role needs `USAGE` on to name them.
+    pub operator_schemas: Vec<String>,
 }
 
 /// Whether a column is generated, from `attgenerated`.
@@ -205,6 +207,15 @@ pub enum CheckError {
     },
     /// S19
     RowSecurity { table: TableName, user: String },
+    /// S26: the role lacks `USAGE` on the schema of the operators that compare
+    /// a key column.
+    OperatorsHidden {
+        table: TableName,
+        user: String,
+        /// Boxed, as `column` is, to keep the enum small.
+        schema: Box<str>,
+        column: Box<str>,
+    },
     /// S23: `children` are named as SQL names them.
     Inherited {
         table: TableName,
@@ -411,6 +422,17 @@ impl fmt::Display for CheckError {
                 "{table} has row-level security that applies to role {user}, so copying its rows would miss the rows its policies hide. A superuser can let the role bypass it:\n  ALTER ROLE {} BYPASSRLS;\n  Managed Postgres services grant this their own way: see docs/postgres-source-setup.md",
                 quote_ident(user)
             ),
+            CheckError::OperatorsHidden {
+                table,
+                user,
+                schema,
+                column,
+            } => write!(
+                f,
+                "{user} may not use schema {schema}, which holds the operators that compare key column {column} of {table}\n  GRANT USAGE ON SCHEMA {} TO {};",
+                quote_ident(schema),
+                quote_ident(user)
+            ),
             CheckError::Inherited { table, children } => {
                 write!(
                     f,
@@ -514,6 +536,7 @@ impl CheckError {
             | CheckError::Filtered { table, .. }
             | CheckError::CannotRead { table, .. }
             | CheckError::RowSecurity { table, .. }
+            | CheckError::OperatorsHidden { table, .. }
             | CheckError::Inherited { table, .. }
             | CheckError::DeferrableKey { table, .. } => Some((&table.schema, &table.name)),
             _ => None,
@@ -815,8 +838,15 @@ async fn read_columns(
             (Some(greater), Some(equal)) => KeyOperators { equal, greater },
             _ => KeyOperators::default(),
         };
+        let mut operator_schemas = Vec::new();
+        for schema in [row.get(13)?, row.get(15)?].into_iter().flatten() {
+            if !operator_schemas.iter().any(|known| known == schema) {
+                operator_schemas.push(schema.to_string());
+            }
+        }
         let column = CatalogColumn {
             operators,
+            operator_schemas,
             number: row.parse(1)?,
             name: row.text(2)?.to_string(),
             type_oid: row.parse(3)?,
@@ -1298,8 +1328,8 @@ pub async fn check_slot(
     }
 }
 
-/// S18 and S19: the role can read each table, and no row-level security
-/// hides rows from it. The reader turns `row_security` off, so a policy that
+/// S18, S19, and S26: the role can read each table, no row-level security
+/// hides rows from it, and it may name the operators that compare each key. The reader turns `row_security` off, so a policy that
 /// applies to the role makes a read fail rather than come back short; this
 /// says so up front. `user` only goes into messages.
 pub async fn check_readable(
@@ -1323,8 +1353,10 @@ pub async fn check_readable(
         ),
     )
     .await?;
+    let usable = usable_schemas(client, tables).await?;
     let mut problems = Vec::new();
-    for TableInfo { table, oid, .. } in tables {
+    for info in tables {
+        let TableInfo { table, oid, .. } = info;
         let row = row_of(&rows, *oid, TABLES)?.ok_or_else(|| CheckError::Query {
             purpose: TABLES,
             reason: format!("the server's answer has no row for {table}"),
@@ -1343,8 +1375,59 @@ pub async fn check_readable(
                 user: user.to_string(),
             });
         }
+        let mut reported = BTreeSet::new();
+        for (column, schema) in key_operator_schemas(info) {
+            if !usable.contains(schema) && reported.insert(schema) {
+                problems.push(CheckError::OperatorsHidden {
+                    table: table.clone(),
+                    user: user.to_string(),
+                    schema: schema.into(),
+                    column: column.into(),
+                });
+            }
+        }
     }
     CheckError::from_problems(Vec::new(), problems)
+}
+
+/// Each schema that holds operators of a key column, with the column, in key
+/// order. `pg_catalog` is left out: every role can use it.
+fn key_operator_schemas(info: &TableInfo) -> impl Iterator<Item = (&str, &str)> {
+    let key = info.key.iter();
+    key.filter_map(|name| info.columns.iter().find(|column| column.name == *name))
+        .flat_map(|column| {
+            let schemas = column.operator_schemas.iter();
+            schemas.map(|schema| (column.name.as_str(), schema.as_str()))
+        })
+        .filter(|(_, schema)| *schema != "pg_catalog")
+}
+
+/// Those of the keys' operator schemas that the role has `USAGE` on.
+async fn usable_schemas(
+    client: &mut ReplicationClient,
+    tables: &[TableInfo],
+) -> Result<BTreeSet<String>, CheckError> {
+    let schemas: BTreeSet<&str> = tables
+        .iter()
+        .flat_map(key_operator_schemas)
+        .map(|(_, schema)| schema)
+        .collect();
+    if schemas.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let schemas: Vec<String> = schemas.into_iter().map(sql_literal).collect();
+    let rows = select(
+        client,
+        TABLES,
+        &format!(
+            "select nspname from pg_catalog.pg_namespace \
+             where nspname in ({}) and pg_catalog.has_schema_privilege(oid, 'USAGE')",
+            schemas.join(", ")
+        ),
+    )
+    .await?;
+    let name = |row| Ok(Row::new(row, TABLES).text(0)?.to_string());
+    rows.iter().map(name).collect()
 }
 
 /// Which server, database, and encoding this is, for comparing with the
@@ -1566,6 +1649,15 @@ mod tests {
                     user: "replicator".into(),
                 },
                 "public.orders has row-level security that applies to role replicator, so copying its rows would miss the rows its policies hide. A superuser can let the role bypass it:\n  ALTER ROLE replicator BYPASSRLS;\n  Managed Postgres services grant this their own way: see docs/postgres-source-setup.md",
+            ),
+            (
+                CheckError::OperatorsHidden {
+                    table: spaced.clone(),
+                    user: "Rep".into(),
+                    schema: "My Types".into(),
+                    column: "Line No".into(),
+                },
+                "Rep may not use schema My Types, which holds the operators that compare key column Line No of Sales.Order Lines\n  GRANT USAGE ON SCHEMA \"My Types\" TO \"Rep\";",
             ),
             (
                 CheckError::CannotConnect {
@@ -1838,6 +1930,7 @@ mod tests {
             collation: None,
             generated: Generated::No,
             operators: KeyOperators::default(),
+            operator_schemas: Vec::new(),
         }
     }
 

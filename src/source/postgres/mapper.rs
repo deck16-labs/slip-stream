@@ -611,6 +611,7 @@ mod tests {
                     collation: None,
                     generated: Generated::No,
                     operators: Default::default(),
+                    operator_schemas: Vec::new(),
                 })
                 .collect(),
             key: key.iter().map(|name| name.to_string()).collect(),

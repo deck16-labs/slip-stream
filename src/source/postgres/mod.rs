@@ -244,7 +244,8 @@ impl PostgresSource {
             .map(|&i| {
                 let name = &shape.columns[i].name;
                 let column = columns.iter().find(|column| column.name == *name);
-                column.map(|c| c.operators.clone()).unwrap_or_default()
+                let column = column.expect("a key column is among its table's columns");
+                column.operators.clone()
             })
             .collect();
         self.reader.read(shape, &operators, after, limit).await
