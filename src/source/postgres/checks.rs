@@ -894,7 +894,8 @@ pub async fn read_tables(
 
     let oids = oids(&tables.found);
     read_columns(client, &oids, &mut tables.found).await?;
-    let indexes = key_indexes(&select(client, TABLES, &indexes_sql(&oids)).await?)?;
+    let indexes = select(client, TABLES, &indexes_sql(&oids)).await?;
+    let indexes = key_indexes(&indexes, 0)?;
     read_children(client, &oids, &mut tables.found).await?;
     for (info, identity) in tables.found.iter_mut().zip(identities) {
         let mut own = indexes.iter().filter(|index| index.table == info.oid);
@@ -938,6 +939,9 @@ pub async fn read_tables(
 pub struct TableNow {
     /// Its columns by name; none when the table was dropped.
     pub columns: Vec<(String, ColumnId)>,
+    /// The collations of `columns`, by oid. The stream does not depend on them,
+    /// but the fill does: it reads in the key's order.
+    pub collations: Vec<u32>,
     /// `None` when its replica identity is `NOTHING`, or the index that gave the
     /// key is gone.
     pub key: Option<KeyNow>,
@@ -954,43 +958,56 @@ pub struct KeyNow {
     pub deferrable: bool,
 }
 
-/// The queries `tables_now` reads the answers to. There is at least one table.
-pub fn tables_now_sql(tables: &[TableInfo]) -> [String; 2] {
+/// The query `tables_now` reads the answer to. There is at least one table.
+///
+/// It is one statement, and so sees one moment. The replica identity and the
+/// index that it names are in two catalogs: read one after the other, they could
+/// be from before and after a change, and the key would seem to be gone.
+pub fn tables_now_sql(tables: &[TableInfo]) -> String {
     let oids = oids(tables);
     let names: Vec<String> = tables
         .iter()
         .map(|info| sql_literal(&info.table.name))
         .collect();
-    [
-        // by the name alone, which an index finds; `tables_now` looks at the schema
-        format!(
-            "select c.oid, n.nspname, c.relname, c.relreplident, \
-             a.attname, a.attnum, a.atttypid, a.atttypmod \
-             from pg_catalog.pg_class c \
-             join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
-             left join pg_catalog.pg_attribute a \
-               on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped \
-             where c.oid in ({oids}) or c.relname in ({})",
-            names.join(", ")
-        ),
-        indexes_sql(&oids),
-    ]
+    // The indexes come as rows of their own, after `INDEXES_AT` columns that are
+    // NULL. The tables are found by the name alone, which an index finds;
+    // `tables_now` looks at the schema.
+    format!(
+        "select c.oid, n.nspname, c.relname, c.relreplident, \
+         a.attname, a.attnum, a.atttypid, a.atttypmod, a.attcollation, \
+         null, null, null, null, null, null, null \
+         from pg_catalog.pg_class c \
+         join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
+         left join pg_catalog.pg_attribute a \
+           on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped \
+         where c.oid in ({oids}) or c.relname in ({}) \
+         union all \
+         select null, null, null, null, null, null, null, null, null, i.* from ({}) i",
+        names.join(", "),
+        indexes_sql(&oids)
+    )
 }
 
+/// How many columns `tables_now_sql` gives before an index's.
+const INDEXES_AT: usize = 9;
+
 /// What became of `tables` since `read_tables` read them, in their order, from
-/// the answers to `tables_now_sql`. `None` is for a table that no longer has its
-/// name, or whose name another one has. It fails when a key has a column that
-/// came between the two queries. Asking again then answers.
+/// the answer to `tables_now_sql`. `None` is for a table that no longer has its
+/// name, or whose name another one has.
 pub fn tables_now(
     tables: &[TableInfo],
-    [columns, indexes]: &[Vec<QueryRow>; 2],
+    rows: &[QueryRow],
 ) -> Result<Vec<Option<TableNow>>, CheckError> {
-    let indexes = key_indexes(indexes)?;
+    let (indexes, columns): (Vec<&QueryRow>, Vec<_>) = rows
+        .iter()
+        .partition(|row| matches!(row.first(), Some(None)));
+    let indexes = key_indexes(indexes, INDEXES_AT)?;
     let now = |info: &TableInfo| {
         let mut own_columns = Vec::new();
+        let mut collations = Vec::new();
         // a dropped table has no key either
         let mut identity = "n";
-        for row in columns {
+        for row in &columns {
             let row = Row::new(row, TABLES);
             let own = row.parse::<u32>(0)? == info.oid;
             let named = row.text(1)? == info.table.schema && row.text(2)? == info.table.name;
@@ -1009,6 +1026,7 @@ pub fn tables_now(
                     type_mod: row.parse(7)?,
                 };
                 own_columns.push((name.to_string(), id));
+                collations.push(row.parse(8)?);
             }
         }
         let key = match key_index(identity, info.oid, &indexes) {
@@ -1024,6 +1042,7 @@ pub fn tables_now(
         };
         Ok(Some(TableNow {
             columns: own_columns,
+            collations,
             key,
         }))
     };
@@ -1039,10 +1058,21 @@ pub async fn read_tables_again(
     if tables.is_empty() {
         return Ok(Vec::new());
     }
-    let [columns, indexes] = tables_now_sql(tables);
-    let columns = select(client, TABLES, &columns).await?;
-    let indexes = select(client, TABLES, &indexes).await?;
-    tables_now(tables, &[columns, indexes])
+    let rows = select(client, TABLES, &tables_now_sql(tables)).await?;
+    tables_now(tables, &rows)
+}
+
+/// The first column of a table's key whose collation is not the one it had.
+pub fn recollated<'t>(info: &'t TableInfo, now: &TableNow) -> Option<&'t String> {
+    let changed = |name: &&String| {
+        let mut columns = info.columns.iter();
+        let before = columns.find(|column| column.name == **name);
+        let before = before.map(|column| column.collation.map_or(0, |c| c.id));
+        let mut columns = now.columns.iter().zip(&now.collations);
+        let now = columns.find(|((column, _), _)| column == *name);
+        before != now.map(|(_, collation)| *collation)
+    };
+    info.key.iter().find(changed)
 }
 
 /// Tables' schemas and names as an SQL list of pairs. There is at least one.
@@ -1266,26 +1296,30 @@ fn indexes_sql(oids: &str) -> String {
     )
 }
 
-fn key_indexes(rows: &[QueryRow]) -> Result<Vec<KeyIndex>, CheckError> {
+/// `at` is the first of the columns that `indexes_sql` gives.
+fn key_indexes<'r>(
+    rows: impl IntoIterator<Item = &'r QueryRow>,
+    at: usize,
+) -> Result<Vec<KeyIndex>, CheckError> {
     let index = |row| {
         let row = Row::new(row, TABLES);
         // `indkey` is the index's attnums, separated by spaces: its key
         // columns, the first `indnkeyatts`, then any INCLUDE columns, which
         // Postgres leaves out of a row's identity
-        let key_columns: usize = row.parse(3)?;
-        let numbers = row.text(2)?.split_whitespace().take(key_columns);
+        let key_columns: usize = row.parse(at + 3)?;
+        let numbers = row.text(at + 2)?.split_whitespace().take(key_columns);
         Ok(KeyIndex {
-            table: row.parse(0)?,
-            name: row.text(1)?.to_string(),
+            table: row.parse(at)?,
+            name: row.text(at + 1)?.to_string(),
             columns: numbers
                 .map(|number| parse(number, TABLES))
                 .collect::<Result<_, _>>()?,
-            primary: row.flag(4)?,
-            identity: row.flag(5)?,
-            immediate: row.flag(6)?,
+            primary: row.flag(at + 4)?,
+            identity: row.flag(at + 5)?,
+            immediate: row.flag(at + 6)?,
         })
     };
-    rows.iter().map(index).collect()
+    rows.into_iter().map(index).collect()
 }
 
 /// Fills in the tables that inherit from `tables`, whose oids are `oids`.

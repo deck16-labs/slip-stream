@@ -1452,6 +1452,7 @@ mod tests {
                 .iter()
                 .map(|c| (c.name.clone(), c.id()))
                 .collect(),
+            collations: vec![0; table.columns.len()],
             key: Some(key_of(table, &key)),
         }
     }
@@ -1542,6 +1543,7 @@ mod tests {
             });
             let now = TableNow {
                 columns: columns.collect(),
+                collations: Vec::new(),
                 key: Some(key_of(&table, &["id"])),
             };
             checked(&table, reading(&table, read), Some(&now))

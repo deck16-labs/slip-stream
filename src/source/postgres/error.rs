@@ -39,6 +39,12 @@ pub enum StreamError {
         now: NewKey,
         slot: String,
     },
+    /// The fill read a table in the order of its key, and that order changed.
+    KeyRecollated {
+        table: TableName,
+        column: String,
+        slot: String,
+    },
     /// R6: a column a model reads, in a change the slot holds, is not as it
     /// was at startup.
     ColumnChanged {
@@ -53,8 +59,8 @@ pub enum StreamError {
     /// was dropped, or the slot was created before it. Postgres 14 to 17
     /// fail so; 18 and later skip such changes with a warning.
     PublicationMissing { slot: String, publication: String },
-    /// The columns a model reads could not be compared with the catalog's
-    /// after a Relation message.
+    /// A table's key and the columns the models read could not be compared with
+    /// the catalog after a Relation message.
     ColumnsUnchecked {
         table: TableName,
         at: String,
@@ -172,6 +178,15 @@ impl fmt::Display for StreamError {
                 before.join(", "),
                 start_over_steps(slot)
             ),
+            StreamError::KeyRecollated {
+                table,
+                column,
+                slot,
+            } => write!(
+                f,
+                "{table}: the collation of key column {column} changed while its rows were copied, so rows may be missing.{}",
+                start_over_steps(slot)
+            ),
             StreamError::ColumnChanged {
                 table,
                 column,
@@ -192,7 +207,7 @@ impl fmt::Display for StreamError {
             ),
             StreamError::ColumnsUnchecked { table, at, reason } => write!(
                 f,
-                "{table} may have changed, and slip-stream cannot read its columns from {at}: {reason}. It does not go on unchecked, because a column it copies could be another one of that name by now. The next start resumes the copy."
+                "{table} may have changed, and slip-stream cannot read its columns and key from {at}: {reason}. It does not go on unchecked, because its key or a column it copies could be another one by now. The next start resumes the copy."
             ),
             StreamError::TransactionUnfinished {
                 table,
@@ -202,7 +217,7 @@ impl fmt::Display for StreamError {
                 limit,
             } => write!(
                 f,
-                "{table}: transaction {xid} on the source {at} locked this table, as ALTER TABLE and TRUNCATE do, and wrote rows to it. The stream has them, but after {} s the transaction is still not finished there. Until it is, slip-stream cannot tell whether the table's columns are the same ones, and it does not go on without knowing. A commit waits like this for a synchronous standby. If synchronous_standby_names covers slip-stream's own connection (application_name {application_name}), as '*' does, the commit waits for slip-stream while slip-stream waits for the commit. Leave slip-stream out of that setting on the source:\n  SHOW synchronous_standby_names;\n  ALTER SYSTEM SET synchronous_standby_names = '<the standbys, without slip-stream>';\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings.",
+                "{table}: transaction {xid} on the source {at} locked this table, as ALTER TABLE and TRUNCATE do, and wrote rows to it. The stream has them, but after {} s the transaction is still not finished there. Until it is, slip-stream cannot tell whether the table's columns and key are the same ones, and it does not go on without knowing. A commit waits like this for a synchronous standby. If synchronous_standby_names covers slip-stream's own connection (application_name {application_name}), as '*' does, the commit waits for slip-stream while slip-stream waits for the commit. Leave slip-stream out of that setting on the source:\n  SHOW synchronous_standby_names;\n  ALTER SYSTEM SET synchronous_standby_names = '<the standbys, without slip-stream>';\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings.",
                 limit.as_secs()
             ),
             StreamError::Read { table, at, reason } => {
@@ -315,6 +330,14 @@ mod tests {
                 "public.orders: its key was (id, region) and is now (region, id), and slot slot_a holds changes from before and after that. slip-stream cannot follow a change of a table's key.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.",
             ),
             (
+                StreamError::KeyRecollated {
+                    table: orders(),
+                    column: "code".into(),
+                    slot: "slot_a".into(),
+                },
+                "public.orders: the collation of key column code changed while its rows were copied, so rows may be missing.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.",
+            ),
+            (
                 StreamError::ColumnChanged {
                     table: orders(),
                     column: "total".into(),
@@ -342,7 +365,7 @@ mod tests {
                     at: "rep@db:5432/app".into(),
                     reason: "connection closed".into(),
                 },
-                "public.orders may have changed, and slip-stream cannot read its columns from rep@db:5432/app: connection closed. It does not go on unchecked, because a column it copies could be another one of that name by now. The next start resumes the copy.",
+                "public.orders may have changed, and slip-stream cannot read its columns and key from rep@db:5432/app: connection closed. It does not go on unchecked, because its key or a column it copies could be another one by now. The next start resumes the copy.",
             ),
             (
                 StreamError::TransactionUnfinished {
@@ -352,7 +375,7 @@ mod tests {
                     xid: 742,
                     limit: Duration::from_secs(30),
                 },
-                "public.orders: transaction 742 on the source rep@db:5432/app locked this table, as ALTER TABLE and TRUNCATE do, and wrote rows to it. The stream has them, but after 30 s the transaction is still not finished there. Until it is, slip-stream cannot tell whether the table's columns are the same ones, and it does not go on without knowing. A commit waits like this for a synchronous standby. If synchronous_standby_names covers slip-stream's own connection (application_name slip-stream), as '*' does, the commit waits for slip-stream while slip-stream waits for the commit. Leave slip-stream out of that setting on the source:\n  SHOW synchronous_standby_names;\n  ALTER SYSTEM SET synchronous_standby_names = '<the standbys, without slip-stream>';\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings.",
+                "public.orders: transaction 742 on the source rep@db:5432/app locked this table, as ALTER TABLE and TRUNCATE do, and wrote rows to it. The stream has them, but after 30 s the transaction is still not finished there. Until it is, slip-stream cannot tell whether the table's columns and key are the same ones, and it does not go on without knowing. A commit waits like this for a synchronous standby. If synchronous_standby_names covers slip-stream's own connection (application_name slip-stream), as '*' does, the commit waits for slip-stream while slip-stream waits for the commit. Leave slip-stream out of that setting on the source:\n  SHOW synchronous_standby_names;\n  ALTER SYSTEM SET synchronous_standby_names = '<the standbys, without slip-stream>';\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings.",
             ),
             (
                 StreamError::Read {

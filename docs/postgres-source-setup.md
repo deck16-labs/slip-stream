@@ -859,6 +859,9 @@ type at any time. A model with `*` reads every column.
   during both changes, it finds the same key as before, although two rows may
   have had the same value there in between. The copy can then miss a row. Start
   over after that.
+- **A key column's collation must not change while the first copy is stopped.**
+  slip-stream reads the rows in the key's order and refuses a new `COLLATE` only
+  while it runs, so a copy that it resumes after such a change can miss rows.
 - **New values under the same type are never noticed.** This statement gives
   every row a new `quantity`, and Postgres does not send any of them. The column
   looks the same afterwards, so no check can see it. Start over after a

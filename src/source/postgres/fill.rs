@@ -582,11 +582,8 @@ async fn read_table(
         }
     }
     let table = std::slice::from_ref(table);
-    let [columns, indexes] = tables_now_sql(table);
-    // sent together, so that they take one round trip
-    let answers = tokio::try_join!(text_rows(client, &columns), text_rows(client, &indexes));
-    let (columns, indexes) = answers.map_err(failed)?;
-    let now = tables_now(table, &[columns, indexes]).map_err(|error| error.to_string())?;
+    let rows = text_rows(client, &tables_now_sql(table)).await;
+    let now = tables_now(table, &rows.map_err(failed)?).map_err(|error| error.to_string())?;
     Ok(Answer::Now(now.into_iter().next().flatten()))
 }
 

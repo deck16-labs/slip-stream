@@ -18,7 +18,7 @@ use pgwire_replication::{Lsn, PgWireError, ReplicationClient};
 use checks::{
     CheckError, SERVER, TableInfo, Tables, catalog, check_large_values, check_left_out,
     check_publication, check_readable, check_slot, check_version, read_tables, read_tables_again,
-    server_instance,
+    recollated, server_instance,
 };
 use connect::{Endpoint, classify_connect, replication_config, sqlstate};
 use describe::describe;
@@ -357,13 +357,21 @@ impl PostgresSource {
     /// Compares every table with what the startup checks found. The fill reads by
     /// name, for hours at times, so it read on when a table, a column, or the key
     /// was replaced meanwhile. The stream tells of that only when a row of the
-    /// table changes later, and none may.
+    /// table changes later, and none may. It never tells of a key in another
+    /// order, in which the fill skipped rows.
     async fn check_tables(&mut self) -> Result<(), StreamError> {
         let now = read_tables_again(&mut self.client, &self.tables)
             .await
             .map_err(StreamError::Check)?;
         for (info, now) in self.tables.iter().zip(&now) {
             self.mapper.check(info.oid, now.as_ref())?;
+            if let Some(column) = now.as_ref().and_then(|now| recollated(info, now)) {
+                return Err(StreamError::KeyRecollated {
+                    table: info.table.clone(),
+                    column: column.clone(),
+                    slot: self.slot.clone(),
+                });
+            }
         }
         Ok(())
     }

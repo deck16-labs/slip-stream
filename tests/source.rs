@@ -992,7 +992,7 @@ async fn a_reader_whose_session_ended_is_opened_again() {
             assert_eq!(
                 stream_error(&mut source).await.to_string(),
                 format!(
-                    "public.{name} may have changed, and slip-stream cannot read its columns from {at}: it rejected the login: role \"{name}\" is not permitted to log in. It does not go on unchecked, because a column it copies could be another one of that name by now. The next start resumes the copy."
+                    "public.{name} may have changed, and slip-stream cannot read its columns and key from {at}: it rejected the login: role \"{name}\" is not permitted to log in. It does not go on unchecked, because its key or a column it copies could be another one by now. The next start resumes the copy."
                 )
             );
         }
@@ -1058,7 +1058,7 @@ async fn a_server_that_stops_answering_ends_the_run_at_the_limit() {
     assert_eq!(
         next,
         format!(
-            "public.src_hung may have changed, and slip-stream cannot read its columns from {at}: no answer within 2 s. It does not go on unchecked, because a column it copies could be another one of that name by now. The next start resumes the copy."
+            "public.src_hung may have changed, and slip-stream cannot read its columns and key from {at}: no answer within 2 s. It does not go on unchecked, because its key or a column it copies could be another one by now. The next start resumes the copy."
         )
     );
     assert!(took < Duration::from_secs(5), "took {took:?}");
@@ -1216,4 +1216,114 @@ async fn a_key_changed_before_the_stream_starts_is_r4() {
     let error = source.start(None).await.unwrap_err();
     source.shutdown().await;
     assert_eq!(error.to_string(), r4(name, "(c) and is now gone"));
+}
+
+/// The fill asks for the rows after the last key, in the key column's own order.
+/// In another order, rows that were not read yet can come before that key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_whose_collation_changed_during_the_fill_stops_before_the_stream() {
+    let server = blocking(PgServer::shared);
+    let table = |t: &str| {
+        sql(
+            server,
+            &format!(
+                "create table {t} (code text collate \"en-x-icu\" primary key, note text);
+                 alter table {t} replica identity full;
+                 insert into {t} (code) values ('a'), ('A'), ('b'), ('B');
+                 create publication {t} for table {t};"
+            ),
+        );
+        Slot::logical(server, t)
+    };
+    let recollate = |t: &str, column: &str| {
+        let change = format!("alter table {t} alter {column} type text collate \"C\"");
+        sql(server, &change);
+    };
+
+    let t = "src_collation";
+    let _slot = table(t);
+    let mut source = connect(server, t).await;
+    let page = source.read_rows_up_to(0, None, 3).await.unwrap().unwrap();
+    assert_eq!(
+        show_rows(&page),
+        [
+            r#"insert "a" null"#,
+            r#"insert "A" null"#,
+            r#"insert "b" null"#
+        ]
+    );
+    recollate(t, "code");
+    // the row with key B is not after b any more
+    let after = RowKey(vec![KeyValue::Text("b".into())]);
+    let rest = source.read_rows_up_to(0, Some(&after), 3).await.unwrap();
+    assert!(rest.is_none(), "{:?}", rest.as_ref().map(show_rows));
+    let error = source.start(None).await.unwrap_err();
+    source.shutdown().await;
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "public.{t}: the collation of key column code changed while its rows were copied, so rows may be missing.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('{t}');\n    SELECT pg_create_logical_replication_slot('{t}', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination."
+        )
+    );
+
+    // The order of another column does not matter, nor does the key's once the
+    // stream has started: it tells rows apart by equality.
+    let t = "src_collation_other";
+    let _slot = table(t);
+    let mut source = connect(server, t).await;
+    recollate(t, "note");
+    source.start(None).await.unwrap();
+    recollate(t, "code");
+    sql(server, &format!("insert into {t} (code) values ('c')"));
+    let (_, batches, _) = transaction_batches(&mut source).await;
+    assert_eq!(show_rows(&batches[0]), [r#"insert "c" null"#]);
+    source.shutdown().await;
+}
+
+/// The key comes from the replica identity's index, or with `FULL` from the
+/// primary key. Here both are the same one, so changing over is no change,
+/// whenever slip-stream looks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_identity_that_changes_while_it_is_read_is_no_other_key() {
+    const TIMES: usize = 1500;
+    let server = blocking(PgServer::shared);
+    let t = "src_flips";
+    sql(
+        server,
+        &format!(
+            "create table {t} (id int primary key); create unique index {t}_i on {t} (id);
+             create publication {t} for table {t};"
+        ),
+    );
+    let _slot = Slot::logical(server, t);
+    let mut source = connect(server, t).await;
+    source.start(None).await.unwrap();
+    let mut session = blocking(|| server.admin());
+    let writer = thread::spawn(move || {
+        for i in 0..TIMES {
+            let identity = match i % 2 {
+                0 => format!("using index {t}_i"),
+                _ => "full".to_string(),
+            };
+            let change = format!("alter table {t} replica identity {identity}");
+            session.batch_execute(&change).unwrap();
+            let row = format!("insert into {t} values ({i})");
+            session.batch_execute(&row).unwrap();
+        }
+    });
+    let mut rows = 0;
+    let stopped = loop {
+        match tokio::time::timeout(TIMEOUT, source.next()).await {
+            Ok(Ok(Some(SourceEvent::Changes(batch)))) => rows += batch.num_rows(),
+            Ok(Ok(Some(_))) => {}
+            Ok(ended) => break Some(format!("after {rows} rows: {ended:?}")),
+            Err(_) => break Some(format!("no event after {rows} rows")),
+        }
+        if rows == TIMES {
+            break None;
+        }
+    };
+    blocking(|| writer.join().unwrap());
+    source.shutdown().await;
+    assert_eq!(stopped, None);
 }
