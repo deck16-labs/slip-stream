@@ -9,7 +9,7 @@ use super::checks::{DestError, StartOver};
 use super::sql::{MODELS, PROGRESS, TABLES};
 use crate::config::TableName;
 use crate::fill::{Opened, RowKey};
-use crate::model::{Plan, RecordedColumn, RecordedModel, RecordedTable};
+use crate::model::{Plan, RecordedModel, RecordedTable, columns_from_json, key_from_json};
 use crate::position::Position;
 
 /// The format these tables are written in. Version 1 had no fill, and version 2
@@ -137,37 +137,6 @@ fn tables_unreadable(detail: String, start_over: &StartOver) -> DestError {
         detail,
         start_over: Box::new(start_over.clone()),
     }
-}
-
-/// A table's columns as `_slip_stream_tables` holds them:
-/// `[{"name": "id", "type": "bigint", "id": 1}]`.
-pub(super) fn columns_to_json(columns: &[RecordedColumn]) -> serde_json::Value {
-    let columns = columns.iter().map(|column| {
-        serde_json::json!({
-            "name": column.name,
-            "type": column.source_type,
-            "id": column.id,
-        })
-    });
-    columns.collect()
-}
-
-/// Reads `columns_to_json`'s form.
-fn columns_from_json(value: &serde_json::Value) -> Option<Vec<RecordedColumn>> {
-    let column = |value: &serde_json::Value| {
-        Some(RecordedColumn {
-            name: value.get("name")?.as_str()?.to_string(),
-            source_type: value.get("type")?.as_str()?.to_string(),
-            id: value.get("id")?.as_i64()?,
-        })
-    };
-    value.as_array()?.iter().map(column).collect()
-}
-
-/// A table's key as `_slip_stream_tables` holds it: `["id"]`.
-fn key_from_json(value: &serde_json::Value) -> Option<Vec<String>> {
-    let name = |value: &serde_json::Value| Some(value.as_str()?.to_string());
-    value.as_array()?.iter().map(name).collect()
 }
 
 impl PostgresDest {
@@ -312,7 +281,7 @@ impl PostgresDest {
         plan.tables
             .iter()
             .map(|shape| {
-                let table = shape.table.to_string();
+                let table = shape.table.sql();
                 let unreadable = |detail| tables_unreadable(detail, start_over);
                 let mut rows = rows.iter();
                 let row = rows
@@ -501,33 +470,5 @@ mod tests {
             "{error}"
         );
         assert!(!error.to_string().contains("s3cret"), "{error}");
-    }
-
-    #[test]
-    fn columns_are_recorded_with_their_types_and_ids() {
-        let columns = [
-            RecordedColumn {
-                name: "id".into(),
-                source_type: "bigint".into(),
-                id: 1,
-            },
-            RecordedColumn {
-                name: "Mixed \"Case\"".into(),
-                source_type: "character varying(10)".into(),
-                id: 7,
-            },
-        ];
-        let json = columns_to_json(&columns);
-        assert_eq!(
-            json,
-            serde_json::json!([
-                {"name": "id", "type": "bigint", "id": 1},
-                {"name": "Mixed \"Case\"", "type": "character varying(10)", "id": 7},
-            ])
-        );
-        assert_eq!(columns_from_json(&json).unwrap(), columns);
-        let without = serde_json::json!([{"name": "id", "type": "bigint"}]);
-        assert_eq!(columns_from_json(&without), None);
-        assert_eq!(columns_from_json(&serde_json::json!({})), None);
     }
 }

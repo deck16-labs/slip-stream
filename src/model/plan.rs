@@ -10,6 +10,7 @@ use super::expr::{Expr, kind_name};
 use crate::change::ColumnSpec;
 use crate::config::TableName;
 use crate::source::TableShape;
+use serde_json::Value;
 
 /// The collation of a text column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,7 +183,7 @@ impl Plan {
             .iter()
             .map(|model| RecordedModel {
                 name: model.name.clone(),
-                table: model.table.to_string(),
+                table: model.table.sql(),
                 sql: model.sql.clone(),
             })
             .collect()
@@ -201,7 +202,7 @@ impl Plan {
                     .iter()
                     .filter(|column| shape.columns.iter().any(|c| c.name == column.spec.name));
                 RecordedTable {
-                    table: shape.table.to_string(),
+                    table: shape.table.sql(),
                     id: source.id,
                     key: shape.key_names(),
                     columns: read
@@ -345,6 +346,8 @@ fn difference(before: &RecordedTable, now: &RecordedTable) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedModel {
     pub name: String,
+    /// The table's name as SQL writes it (`TableName::sql`), so that no two
+    /// tables share one.
     pub table: String,
     pub sql: String,
 }
@@ -352,6 +355,7 @@ pub struct RecordedModel {
 /// A source table as a destination records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedTable {
+    /// The table's name as SQL writes it (`TableName::sql`).
     pub table: String,
     /// `SourceTable::id`.
     pub id: i64,
@@ -374,6 +378,42 @@ pub struct RecordedColumn {
     pub source_type: String,
     /// `SourceColumn::id`.
     pub id: i64,
+}
+
+/// A table's columns as a destination records them, in this form:
+/// `[{"name":"id","type":"bigint","id":1}]`.
+pub fn columns_to_json(columns: &[RecordedColumn]) -> String {
+    // Written by hand to keep the members in this order.
+    let columns: Vec<String> = columns
+        .iter()
+        .map(|column| {
+            format!(
+                "{{\"name\":{},\"type\":{},\"id\":{}}}",
+                Value::from(column.name.as_str()),
+                Value::from(column.source_type.as_str()),
+                column.id
+            )
+        })
+        .collect();
+    format!("[{}]", columns.join(","))
+}
+
+/// Reads `columns_to_json`'s form.
+pub fn columns_from_json(value: &Value) -> Option<Vec<RecordedColumn>> {
+    let column = |value: &Value| {
+        Some(RecordedColumn {
+            name: value.get("name")?.as_str()?.to_string(),
+            source_type: value.get("type")?.as_str()?.to_string(),
+            id: value.get("id")?.as_i64()?,
+        })
+    };
+    value.as_array()?.iter().map(column).collect()
+}
+
+/// A table's key as a destination records it: `["id"]`.
+pub fn key_from_json(value: &Value) -> Option<Vec<String>> {
+    let name = |value: &Value| Some(value.as_str()?.to_string());
+    value.as_array()?.iter().map(name).collect()
 }
 
 /// How the models differ from the recorded ones, each list in name order.
@@ -811,5 +851,55 @@ pub(super) mod tests {
         let models = [("m", "select id from customers")];
         let (before, now) = (plan(&models), plan_in(now.catalog, &models));
         assert_eq!(now.compare_tables(&before.recorded_tables()), Ok(()));
+    }
+
+    #[test]
+    fn columns_are_recorded_with_their_types_and_ids() {
+        let columns = [
+            recorded("id", "bigint", 1),
+            recorded("Mixed \"Case\"", "character varying(10)", 7),
+        ];
+        let json = columns_to_json(&columns);
+        assert_eq!(
+            json,
+            r#"[{"name":"id","type":"bigint","id":1},{"name":"Mixed \"Case\"","type":"character varying(10)","id":7}]"#
+        );
+        let read = |text: &str| columns_from_json(&serde_json::from_str(text).unwrap());
+        assert_eq!(read(&json).unwrap(), columns);
+        assert_eq!(read(r#"[{"name":"id","type":"bigint"}]"#), None);
+        assert_eq!(read("{}"), None);
+    }
+
+    /// Without their quotes, `"a.b".c` and `a."b.c"` would share a name.
+    #[test]
+    fn tables_are_recorded_by_their_names_as_sql_writes_them() {
+        let mut catalog = catalog();
+        for (table, (schema, name)) in catalog.tables.iter_mut().zip([("a.b", "c"), ("a", "b.c")]) {
+            table.name = TableName {
+                schema: schema.into(),
+                name: name.into(),
+            };
+        }
+        let plan = plan_in(
+            catalog,
+            &[
+                ("x", "select id from \"a.b\".c"),
+                ("y", "select id from a.\"b.c\""),
+            ],
+        );
+        let models: Vec<String> = plan
+            .recorded_models()
+            .into_iter()
+            .map(|m| m.table)
+            .collect();
+        assert_eq!(models, ["\"a.b\".c", "a.\"b.c\""]);
+        let mut recorded = plan.recorded_tables();
+        let tables: Vec<&str> = recorded.iter().map(|t| t.table.as_str()).collect();
+        assert_eq!(tables, ["a.\"b.c\"", "\"a.b\".c"]);
+        assert_eq!(plan.compare_tables(&recorded), Ok(()));
+        // Each is compared with its own record.
+        recorded[1].id = 77;
+        let changed = plan.compare_tables(&recorded).unwrap_err();
+        assert_eq!(changed.table, "\"a.b\".c");
     }
 }

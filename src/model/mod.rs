@@ -16,7 +16,8 @@ pub use expr::{Arith, Compare, Expr};
 pub use parse::Parsed;
 pub use plan::{
     Catalog, CheckedModel, Collation, MissingTable, ModelsChanged, Output, Plan, RecordedColumn,
-    RecordedModel, RecordedTable, SourceColumn, SourceTable, TableChanged, Uses,
+    RecordedModel, RecordedTable, SourceColumn, SourceTable, TableChanged, Uses, columns_from_json,
+    columns_to_json, key_from_json,
 };
 
 #[cfg(test)]

@@ -5,18 +5,24 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use crate::change::{ChangeBatch, Op, ValueRef};
-use crate::config::TableName;
+use crate::model::{
+    Plan, RecordedModel, RecordedTable, columns_from_json, columns_to_json, key_from_json,
+};
 use crate::position::Position;
 use crate::source::StreamIdentity;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Header {
-    /// 2, or 1 for a file from a slip-stream that did not copy the rows the
-    /// table already held.
+    /// 3; or 2 for a file from a slip-stream that followed one table, and 1
+    /// for one that also did not copy the rows the table already held.
     pub version: u32,
     pub names: Vec<(String, String)>,
     pub timeline: u32,
     pub slot_start: Position,
+    /// The source tables and the models the file was made from. Version 3
+    /// records them; the earlier versions have none.
+    pub tables: Vec<RecordedTable>,
+    pub models: Vec<RecordedModel>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,10 +30,17 @@ pub enum Line {
     Change,
     Commit(Position),
     Progress(Position),
-    /// The fill's rows up to the key `after` are in the file.
+    /// The fill's rows of `table` up to the key `after` are in the file, and
+    /// `rows_read` rows of every table so far.
     FillRows {
+        table: String,
         after: Value,
-        rows_copied: u64,
+        rows_read: u64,
+    },
+    /// Every row of `table` is in the file.
+    Table {
+        table: String,
+        rows_read: u64,
     },
     /// Every row is in the file, as the table was at some time up to here.
     FillDone(Position),
@@ -48,17 +61,17 @@ fn value(v: ValueRef<'_>, out: &mut Vec<u8>) {
     }
 }
 
-fn table_prefix(table: &TableName, op: &str, out: &mut Vec<u8>) {
-    out.extend_from_slice(b"{\"table\":");
-    string(&table.to_string(), out);
+fn change_prefix(model: &str, op: &str, out: &mut Vec<u8>) {
+    out.extend_from_slice(b"{\"model\":");
+    string(model, out);
     out.extend_from_slice(b",\"op\":\"");
     out.extend_from_slice(op.as_bytes());
     out.push(b'"');
 }
 
-pub fn write_change(batch: &ChangeBatch, row: usize, out: &mut Vec<u8>) {
+pub fn write_change(model: &str, batch: &ChangeBatch, row: usize, out: &mut Vec<u8>) {
     let upsert = batch.op(row) != Op::Delete;
-    table_prefix(&batch.table, if upsert { "upsert" } else { "delete" }, out);
+    change_prefix(model, if upsert { "upsert" } else { "delete" }, out);
     let columns = batch.columns();
     out.extend_from_slice(b",\"key\":{");
     for (i, column) in batch.key().into_iter().enumerate() {
@@ -85,8 +98,8 @@ pub fn write_change(batch: &ChangeBatch, row: usize, out: &mut Vec<u8>) {
     out.extend_from_slice(b"}\n");
 }
 
-pub fn write_truncate(table: &TableName, out: &mut Vec<u8>) {
-    table_prefix(table, "truncate", out);
+pub fn write_truncate(model: &str, out: &mut Vec<u8>) {
+    change_prefix(model, "truncate", out);
     out.extend_from_slice(b"}\n");
 }
 
@@ -100,11 +113,16 @@ pub fn write_progress(position: Position, out: &mut Vec<u8>) {
     out.extend_from_slice(format!("{{\"progress\":\"{position}\"}}\n").as_bytes());
 }
 
-pub fn write_fill_rows(after: &Value, rows_copied: u64, out: &mut Vec<u8>) {
-    out.extend_from_slice(
-        format!("{{\"fill\":\"rows\",\"after\":{after},\"rows_copied\":{rows_copied}}}\n")
-            .as_bytes(),
-    );
+pub fn write_fill_rows(table: &str, after: &Value, rows_read: u64, out: &mut Vec<u8>) {
+    out.extend_from_slice(b"{\"fill\":\"rows\",");
+    name_field("table", table, out);
+    out.extend_from_slice(format!(",\"after\":{after},\"rows_read\":{rows_read}}}\n").as_bytes());
+}
+
+pub fn write_fill_table(table: &str, rows_read: u64, out: &mut Vec<u8>) {
+    out.extend_from_slice(b"{\"fill\":\"table\",");
+    name_field("table", table, out);
+    out.extend_from_slice(format!(",\"rows_read\":{rows_read}}}\n").as_bytes());
 }
 
 pub fn write_fill_done(end: Position, out: &mut Vec<u8>) {
@@ -117,8 +135,40 @@ fn name_field(name: &str, v: &str, out: &mut Vec<u8>) {
     string(v, out);
 }
 
-pub fn write_header(identity: &StreamIdentity, out: &mut Vec<u8>) {
-    out.extend_from_slice(b"{\"slip_stream\":\"changes\",\"version\":2,");
+/// `items` as a JSON array, each written by `item`.
+fn array<T>(items: &[T], out: &mut Vec<u8>, item: impl Fn(&T, &mut Vec<u8>)) {
+    out.push(b'[');
+    for (i, value) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        item(value, out);
+    }
+    out.push(b']');
+}
+
+fn recorded_table(table: &RecordedTable, out: &mut Vec<u8>) {
+    out.push(b'{');
+    name_field("table", &table.table, out);
+    out.extend_from_slice(format!(",\"id\":{},\"key\":", table.id).as_bytes());
+    array(&table.key, out, |name, out| string(name, out));
+    out.extend_from_slice(b",\"columns\":");
+    out.extend_from_slice(columns_to_json(&table.columns).as_bytes());
+    out.push(b'}');
+}
+
+fn recorded_model(model: &RecordedModel, out: &mut Vec<u8>) {
+    out.push(b'{');
+    name_field("model", &model.name, out);
+    out.push(b',');
+    name_field("table", &model.table, out);
+    out.push(b',');
+    name_field("sql", &model.sql, out);
+    out.push(b'}');
+}
+
+pub fn write_header(identity: &StreamIdentity, plan: &Plan, out: &mut Vec<u8>) {
+    out.extend_from_slice(b"{\"slip_stream\":\"changes\",\"version\":3,");
     let mut names = identity.names.iter();
     if let Some((name, v)) = names.next() {
         name_field(name, v, out);
@@ -129,7 +179,32 @@ pub fn write_header(identity: &StreamIdentity, out: &mut Vec<u8>) {
         name_field(name, v, out);
         out.push(b',');
     }
-    out.extend_from_slice(format!("\"slot_start\":\"{}\"}}\n", identity.confirmed).as_bytes());
+    out.extend_from_slice(format!("\"slot_start\":\"{}\",", identity.confirmed).as_bytes());
+    out.extend_from_slice(b"\"tables\":");
+    array(&plan.recorded_tables(), out, recorded_table);
+    out.extend_from_slice(b",\"models\":");
+    array(&plan.recorded_models(), out, recorded_model);
+    out.extend_from_slice(b"}\n");
+}
+
+/// Reads an entry of the header's `tables`.
+fn table_from_json(value: &Value) -> Option<RecordedTable> {
+    Some(RecordedTable {
+        table: value.get("table")?.as_str()?.to_string(),
+        id: value.get("id")?.as_i64()?,
+        key: key_from_json(value.get("key")?)?,
+        columns: columns_from_json(value.get("columns")?)?,
+    })
+}
+
+/// Reads an entry of the header's `models`.
+fn model_from_json(value: &Value) -> Option<RecordedModel> {
+    let text = |name| Some(value.get(name)?.as_str()?.to_string());
+    Some(RecordedModel {
+        name: text("model")?,
+        table: text("table")?,
+        sql: text("sql")?,
+    })
 }
 
 /// The members of a JSON object in file order, which `serde_json::Map` does not
@@ -175,12 +250,20 @@ pub fn parse_header(line: &[u8]) -> Option<Header> {
     let mut timeline = None;
     let mut slot_start = None;
     let mut names = Vec::new();
+    let mut tables: Option<Vec<RecordedTable>> = None;
+    let mut models: Option<Vec<RecordedModel>> = None;
     for (key, v) in members {
         match (key.as_str(), v) {
             ("slip_stream", Value::String(s)) => marker = s == "changes",
-            ("version", v) => version = v.as_u64().filter(|v| (1..=2).contains(v)),
+            ("version", v) => version = v.as_u64().filter(|v| (1..=3).contains(v)),
             ("timeline", v) => timeline = Some(u32::try_from(v.as_u64()?).ok()?),
             ("slot_start", Value::String(s)) => slot_start = Some(s.parse().ok()?),
+            ("tables", Value::Array(entries)) => {
+                tables = Some(entries.iter().map(table_from_json).collect::<Option<_>>()?);
+            }
+            ("models", Value::Array(entries)) => {
+                models = Some(entries.iter().map(model_from_json).collect::<Option<_>>()?);
+            }
             (_, Value::String(s)) => names.push((key, s)),
             _ => {}
         }
@@ -188,11 +271,18 @@ pub fn parse_header(line: &[u8]) -> Option<Header> {
     if !marker {
         return None;
     }
+    let version = version? as u32;
+    let (tables, models) = match version {
+        3 => (tables?, models?),
+        _ => (Vec::new(), Vec::new()),
+    };
     Some(Header {
-        version: version? as u32,
+        version,
         names,
         timeline: timeline?,
         slot_start: slot_start?,
+        tables,
+        models,
     })
 }
 
@@ -208,16 +298,23 @@ pub fn parse_line(line: &[u8]) -> Option<Line> {
         return position("progress").map(Line::Progress);
     }
     if let Some(fill) = map.get("fill") {
+        let table = || Some(map.get("table")?.as_str()?.to_string());
+        let rows_read = || map.get("rows_read")?.as_u64();
         return match fill.as_str()? {
             "rows" => Some(Line::FillRows {
+                table: table()?,
                 after: map.get("after")?.clone(),
-                rows_copied: map.get("rows_copied")?.as_u64()?,
+                rows_read: rows_read()?,
+            }),
+            "table" => Some(Line::Table {
+                table: table()?,
+                rows_read: rows_read()?,
             }),
             "done" => position("end").map(Line::FillDone),
             _ => None,
         };
     }
-    (map.get("table")?.is_string() && map.get("op")?.is_string()).then_some(Line::Change)
+    (map.get("model")?.is_string() && map.get("op")?.is_string()).then_some(Line::Change)
 }
 
 /// UTC, microsecond precision, from Unix microseconds (days-to-civil).
@@ -250,12 +347,16 @@ pub fn rfc3339_micros(t: SystemTime) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::{Duration, UNIX_EPOCH};
 
     use serde_json::json;
 
     use super::*;
     use crate::change::{ChangeBatchBuilder, ColumnSpec, Op, ValueKind, ValueRef};
+    use crate::config::TableName;
+    use crate::model::{RecordedColumn, plan_over};
+    use crate::source::TableShape;
 
     fn table() -> TableName {
         TableName::parse("public.orders").unwrap()
@@ -267,6 +368,16 @@ mod tests {
             kind,
             source_type: None,
         }
+    }
+
+    /// One model, `sql`, over public.orders, which has `id` and `note`.
+    fn plan(sql: &str) -> Arc<Plan> {
+        let shape = TableShape {
+            table: table(),
+            columns: vec![spec("id", ValueKind::Int64), spec("note", ValueKind::Text)],
+            key: vec![0],
+        };
+        plan_over(vec![shape], &[("paid_orders", sql)])
     }
 
     fn text(f: impl FnOnce(&mut Vec<u8>)) -> String {
@@ -314,21 +425,28 @@ mod tests {
         );
         let batch = b.finish(&table());
         assert_eq!(
-            text(|o| write_change(&batch, 2, o)),
-            text(|o| write_change(&batch, 0, o))
+            text(|o| write_change("paid_orders", &batch, 2, o)),
+            text(|o| write_change("paid_orders", &batch, 0, o))
         );
         assert_eq!(
-            text(|o| write_change(&batch, 0, o)),
-            "{\"table\":\"public.orders\",\"op\":\"upsert\",\"key\":{\"id\":42},\"row\":{\"id\":42,\"customer_id\":7,\"total\":\"129.50\",\"note\":null}}\n"
+            text(|o| write_change("paid_orders", &batch, 0, o)),
+            "{\"model\":\"paid_orders\",\"op\":\"upsert\",\"key\":{\"id\":42},\"row\":{\"id\":42,\"customer_id\":7,\"total\":\"129.50\",\"note\":null}}\n"
         );
         assert_eq!(
-            text(|o| write_change(&batch, 1, o)),
-            "{\"table\":\"public.orders\",\"op\":\"delete\",\"key\":{\"id\":17}}\n"
+            text(|o| write_change("paid_orders", &batch, 1, o)),
+            "{\"model\":\"paid_orders\",\"op\":\"delete\",\"key\":{\"id\":17}}\n"
         );
         assert_eq!(
-            text(|o| write_truncate(&table(), o)),
-            "{\"table\":\"public.orders\",\"op\":\"truncate\"}\n"
+            text(|o| write_truncate("paid_orders", o)),
+            "{\"model\":\"paid_orders\",\"op\":\"truncate\"}\n"
         );
+        for line in [
+            text(|o| write_change("paid_orders", &batch, 0, o)),
+            text(|o| write_change("paid_orders", &batch, 1, o)),
+            text(|o| write_truncate("paid_orders", o)),
+        ] {
+            assert_eq!(parse_line(line.as_bytes()), Some(Line::Change), "{line}");
+        }
     }
 
     #[test]
@@ -353,13 +471,24 @@ mod tests {
             confirmed: Position(0x16B0000),
             head: Position(0x16B0000),
         };
-        let line = text(|o| write_header(&identity, o));
+        let plan = plan("select id from orders");
+        let line = text(|o| write_header(&identity, &plan, o));
         assert_eq!(
             line,
-            "{\"slip_stream\":\"changes\",\"version\":2,\"system_id\":\"7381234567890123456\",\"timeline\":1,\"database\":\"app\",\"table\":\"public.orders\",\"slot\":\"slip_stream_app\",\"slot_start\":\"0/16B0000\"}\n"
+            "{\"slip_stream\":\"changes\",\"version\":3,\"system_id\":\"7381234567890123456\",\"timeline\":1,\"database\":\"app\",\"table\":\"public.orders\",\"slot\":\"slip_stream_app\",\"slot_start\":\"0/16B0000\",\"tables\":[{\"table\":\"public.orders\",\"id\":1,\"key\":[\"id\"],\"columns\":[{\"name\":\"id\",\"type\":\"bigint\",\"id\":1}]}],\"models\":[{\"model\":\"paid_orders\",\"table\":\"public.orders\",\"sql\":\"select id from orders\"}]}\n"
         );
         let header = parse_header(line.as_bytes()).unwrap();
-        assert_eq!(header.version, 2);
+        assert_eq!(header.version, 3);
+        assert_eq!(header.tables, plan.recorded_tables());
+        assert_eq!(header.models, plan.recorded_models());
+        assert_eq!(
+            header.tables[0].columns,
+            [RecordedColumn {
+                name: "id".into(),
+                source_type: "bigint".into(),
+                id: 1,
+            }]
+        );
         assert_eq!(header.timeline, 1);
         assert_eq!(header.slot_start, Position(0x16B0000));
         let expected: Vec<(String, String)> = identity
@@ -373,16 +502,31 @@ mod tests {
     #[test]
     fn fill_lines_are_written_and_read_back() {
         let after = json!({"id": 3072});
-        let line = text(|o| write_fill_rows(&after, 3072, o));
+        let line = text(|o| write_fill_rows("public.orders", &after, 3072, o));
         assert_eq!(
             line,
-            "{\"fill\":\"rows\",\"after\":{\"id\":3072},\"rows_copied\":3072}\n"
+            "{\"fill\":\"rows\",\"table\":\"public.orders\",\"after\":{\"id\":3072},\"rows_read\":3072}\n"
         );
         assert_eq!(
             parse_line(line.as_bytes()),
             Some(Line::FillRows {
+                table: "public.orders".into(),
                 after,
-                rows_copied: 3072
+                rows_read: 3072
+            })
+        );
+
+        // A name that SQL quotes is quoted in the JSON string too.
+        let line = text(|o| write_fill_table("public.\"Order Lines\"", 4000, o));
+        assert_eq!(
+            line,
+            "{\"fill\":\"table\",\"table\":\"public.\\\"Order Lines\\\"\",\"rows_read\":4000}\n"
+        );
+        assert_eq!(
+            parse_line(line.as_bytes()),
+            Some(Line::Table {
+                table: "public.\"Order Lines\"".into(),
+                rows_read: 4000
             })
         );
 
@@ -396,12 +540,15 @@ mod tests {
         for other in [
             &b"{\"fill\":\"other\"}"[..],
             b"{\"fill\":5}",
-            b"{\"fill\":\"rows\",\"after\":{\"id\":1}}",
-            b"{\"fill\":\"rows\",\"rows_copied\":1}",
+            b"{\"fill\":\"rows\",\"table\":\"t\",\"after\":{\"id\":1}}",
+            b"{\"fill\":\"rows\",\"table\":\"t\",\"rows_read\":1}",
+            b"{\"fill\":\"rows\",\"after\":{\"id\":1},\"rows_read\":1}",
+            b"{\"fill\":\"table\",\"rows_read\":1}",
+            b"{\"fill\":\"table\",\"table\":\"t\"}",
             b"{\"fill\":\"done\"}",
             b"{\"fill\":\"done\",\"end\":\"nope\"}",
             // a fill marker is never a change, whatever else it says
-            b"{\"fill\":\"other\",\"table\":\"t\",\"op\":\"truncate\"}",
+            b"{\"fill\":\"other\",\"model\":\"m\",\"op\":\"truncate\"}",
         ] {
             let shown = String::from_utf8_lossy(other);
             assert_eq!(parse_line(other), None, "{shown}");
@@ -409,17 +556,30 @@ mod tests {
     }
 
     #[test]
-    fn headers_of_both_versions_parse_and_no_other() {
-        let version = |version: &str| {
+    fn headers_of_every_version_parse_and_no_other() {
+        let version = |version: &str, records: &str| {
             let line = format!(
-                "{{\"slip_stream\":\"changes\",\"version\":{version},\"timeline\":1,\"slot_start\":\"0/5\"}}"
+                "{{\"slip_stream\":\"changes\",\"version\":{version},\"timeline\":1,\"slot_start\":\"0/5\"{records}}}"
             );
             parse_header(line.as_bytes()).map(|header| header.version)
         };
-        assert_eq!(version("1"), Some(1));
-        assert_eq!(version("2"), Some(2));
-        for other in ["0", "3", "-1", "1.5", "\"2\"", "null", "4294967298"] {
-            assert_eq!(version(other), None, "{other}");
+        assert_eq!(version("1", ""), Some(1));
+        assert_eq!(version("2", ""), Some(2));
+        let records = ",\"tables\":[],\"models\":[]";
+        assert_eq!(version("3", records), Some(3));
+        for other in ["0", "4", "-1", "1.5", "\"3\"", "null", "4294967299"] {
+            assert_eq!(version(other, records), None, "{other}");
+        }
+        // Version 3 records both, each entry whole.
+        for records in [
+            "",
+            ",\"tables\":[]",
+            ",\"models\":[]",
+            ",\"tables\":{},\"models\":[]",
+            ",\"tables\":[{\"table\":\"public.a\",\"key\":[\"id\"],\"columns\":[]}],\"models\":[]",
+            ",\"tables\":[],\"models\":[{\"model\":\"m\",\"table\":\"public.a\"}]",
+        ] {
+            assert_eq!(version("3", records), None, "{records}");
         }
     }
 
@@ -431,10 +591,11 @@ mod tests {
         let mut b = ChangeBatchBuilder::new(&cols, &[0]);
         b.push(Op::Upsert, &[ValueRef::Int(1), ValueRef::Text(value)]);
         let batch = b.finish(&table());
-        let line = text(|o| write_change(&batch, 0, o));
+        let line = text(|o| write_change(name, &batch, 0, o));
         assert_eq!(line.matches('\n').count(), 1);
         assert!(line.ends_with('\n'));
         let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed["model"], name);
         assert_eq!(parsed["row"][name], value);
         assert_eq!(parse_line(line.as_bytes()), Some(Line::Change));
 
@@ -444,18 +605,21 @@ mod tests {
             confirmed: Position(0),
             head: Position(0),
         };
-        let header = text(|o| write_header(&identity, o));
+        // A model's SQL with quotes and line breaks, on the header's one line.
+        let sql = "select id,\n  note as \"Say \"\"hi\"\"\" -- it's a \\ note\r\nfrom orders\n";
+        let plan = plan(sql);
+        let header = text(|o| write_header(&identity, &plan, o));
         assert_eq!(header.matches('\n').count(), 1);
-        assert_eq!(
-            parse_header(header.as_bytes()).unwrap().names[1],
-            ("table".to_string(), name.to_string())
-        );
+        assert!(!header.contains('\r'), "{header}");
+        let parsed = parse_header(header.as_bytes()).unwrap();
+        assert_eq!(parsed.names[1], ("table".to_string(), name.to_string()));
+        assert_eq!(parsed.models[0].sql, sql);
     }
 
     #[test]
     fn parse_line_classifies_and_rejects() {
         assert_eq!(
-            parse_line(b"{\"table\":\"public.orders\",\"op\":\"truncate\"}\n"),
+            parse_line(b"{\"model\":\"paid_orders\",\"op\":\"truncate\"}\n"),
             Some(Line::Change)
         );
         assert_eq!(
@@ -473,12 +637,13 @@ mod tests {
         assert_eq!(parse_line(b"{}"), None);
         assert_eq!(parse_line(b"{\"commit\":\"nope\"}"), None);
         assert_eq!(parse_line(b"{\"commit\":5}"), None);
-        assert_eq!(parse_line(b"{\"table\":\"t\"}"), None);
+        assert_eq!(parse_line(b"{\"model\":\"m\"}"), None);
+        assert_eq!(parse_line(b"{\"table\":\"t\",\"op\":\"truncate\"}"), None);
         assert_eq!(parse_line(b"[1]"), None);
         assert_eq!(parse_line(&[0xff, 0xfe, b'{']), None);
         assert_eq!(parse_header(&[0xff, 0xfe]), None);
         assert_eq!(
-            parse_header(b"{\"slip_stream\":\"changes\",\"version\":2}"),
+            parse_header(b"{\"slip_stream\":\"changes\",\"version\":3}"),
             None
         );
         assert_eq!(parse_header(b"{\"slip_stream\":\"changes\""), None);

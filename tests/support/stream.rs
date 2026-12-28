@@ -670,12 +670,12 @@ pub fn complete_lines(path: &Path) -> Vec<String> {
     lines
 }
 
-/// Replays the change file's copied rows and complete transactions onto an
-/// empty table.
+/// Replays `model`'s copied rows and complete transactions in the change file
+/// onto an empty table.
 /// Returns the rows by key, and the commit markers' positions in file order.
 /// A row's values are in table order, each as `::text` gives it, `None` for
 /// NULL; a key is its columns' values joined by `,`.
-pub fn replay(path: &Path) -> (BTreeMap<String, Vec<Option<String>>>, Vec<Position>) {
+pub fn replay(path: &Path, model: &str) -> (BTreeMap<String, Vec<Option<String>>>, Vec<Position>) {
     let mut rows = BTreeMap::new();
     let mut commits = Vec::new();
     for line in complete_lines(path) {
@@ -693,6 +693,10 @@ pub fn replay(path: &Path) -> (BTreeMap<String, Vec<Option<String>>>, Vec<Positi
             continue;
         }
         if value.get("progress").is_some() || value.get("fill").is_some() {
+            continue;
+        }
+        let named = value["model"].as_str();
+        if named.unwrap_or_else(|| panic!("a change line without its model: {line}")) != model {
             continue;
         }
         let fields = members(&line);

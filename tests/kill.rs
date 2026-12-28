@@ -134,16 +134,16 @@ fn file_phase(path: &Path) -> Phase {
     let position = |line: &Value, field: &str| -> Option<Position> {
         Some(line.get(field)?.as_str().unwrap().parse().unwrap())
     };
-    let mut rows_copied = 0;
+    let mut rows_read = 0;
     let mut fill_end = None;
     for line in complete_lines(path) {
         // a row, which is most lines, says nothing here
-        if line.starts_with(r#"{"table":"#) {
+        if line.starts_with(r#"{"model":"#) {
             continue;
         }
         let line: Value = serde_json::from_str(&line).unwrap();
-        if let Some(rows) = line["rows_copied"].as_u64() {
-            rows_copied = rows;
+        if let Some(rows) = line["rows_read"].as_u64() {
+            rows_read = rows;
         } else if line["fill"] == "done" {
             fill_end = position(&line, "end");
         } else if position(&line, "commit").or(position(&line, "progress")) >= fill_end {
@@ -151,7 +151,7 @@ fn file_phase(path: &Path) -> Phase {
         }
     }
     match fill_end {
-        None => Phase::Filling(rows_copied),
+        None => Phase::Filling(rows_read),
         Some(_) => Phase::CatchingUp,
     }
 }
@@ -433,7 +433,7 @@ fn kills_leave_a_complete_file(name: &str, truncates: bool) {
         workload.ids(),
         "seed {seed}: the workload's own account of the table's ids is wrong"
     );
-    let (rows, commits) = replay(&path);
+    let (rows, commits) = replay(&path, name);
     let replayed = Table {
         columns: table.columns.clone(),
         rows: rows.into_values().collect(),
@@ -533,25 +533,28 @@ fn replay_keeps_only_complete_transactions() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("changes.jsonl");
     let lines = [
-        r#"{"slip_stream":"changes","version":2}"#,
+        r#"{"slip_stream":"changes","version":3}"#,
         // the fill: a row that changes later, and one that does not
-        r#"{"table":"public.t","op":"upsert","key":{"id":1},"row":{"id":1,"n":0,"s":null,"amount":null,"flag":null}}"#,
-        r#"{"table":"public.t","op":"upsert","key":{"id":9},"row":{"id":9,"n":9,"s":null,"amount":null,"flag":null}}"#,
-        r#"{"fill":"rows","after":{"id":9},"rows_copied":2}"#,
+        r#"{"model":"t","op":"upsert","key":{"id":1},"row":{"id":1,"n":0,"s":null,"amount":null,"flag":null}}"#,
+        r#"{"model":"t","op":"upsert","key":{"id":9},"row":{"id":9,"n":9,"s":null,"amount":null,"flag":null}}"#,
+        r#"{"fill":"rows","table":"public.t","after":{"id":9},"rows_read":2}"#,
+        r#"{"fill":"table","table":"public.t","rows_read":2}"#,
         r#"{"fill":"done","end":"0/18"}"#,
-        r#"{"table":"public.t","op":"upsert","key":{"id":1},"row":{"id":1,"n":-5,"s":"a\"b","amount":"1.50","flag":true}}"#,
-        r#"{"table":"public.t","op":"upsert","key":{"id":2},"row":{"id":2,"n":null,"s":null,"amount":null,"flag":false}}"#,
+        // another model's change is not this one's
+        r#"{"model":"u","op":"truncate"}"#,
+        r#"{"model":"t","op":"upsert","key":{"id":1},"row":{"id":1,"n":-5,"s":"a\"b","amount":"1.50","flag":true}}"#,
+        r#"{"model":"t","op":"upsert","key":{"id":2},"row":{"id":2,"n":null,"s":null,"amount":null,"flag":false}}"#,
         r#"{"commit":"0/10","committed_at":"2026-12-10T00:00:00.000000Z"}"#,
-        r#"{"table":"public.t","op":"delete","key":{"id":2}}"#,
+        r#"{"model":"t","op":"delete","key":{"id":2}}"#,
         r#"{"commit":"0/20","committed_at":"2026-12-10T00:00:01.000000Z"}"#,
         r#"{"progress":"0/30"}"#,
         // a transaction cut short: no marker, then a line without its `\n`
-        r#"{"table":"public.t","op":"truncate"}"#,
-        r#"{"table":"public.t","op":"upsert","key":{"id":3},"row":{"id""#,
+        r#"{"model":"t","op":"truncate"}"#,
+        r#"{"model":"t","op":"upsert","key":{"id":3},"row":{"id""#,
     ];
     std::fs::write(&path, lines.join("\n")).unwrap();
 
-    let (rows, commits) = replay(&path);
+    let (rows, commits) = replay(&path, "t");
     let row: Vec<Option<String>> = [
         Some("1"),
         Some("-5"),

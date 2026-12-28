@@ -1778,3 +1778,77 @@ async fn a_bookkeeping_table_that_is_gone_or_changed_is_told() {
         );
     }
 }
+
+/// Without their quotes, `"a.b".c` and `a."b.c"` would share a name, and so a
+/// row of `_slip_stream_tables`.
+#[tokio::test(flavor = "multi_thread")]
+async fn tables_whose_names_need_their_quotes_keep_their_own_rows() {
+    let server = shared();
+    let schema = "apply_quoted_tables";
+    let named = |schema: &str, name: &str| TableShape {
+        table: TableName {
+            schema: schema.into(),
+            name: name.into(),
+        },
+        ..shape()
+    };
+    let plan = plan_over(
+        vec![
+            source_table(1, &named("a", "b.c")),
+            source_table(2, &named("a.b", "c")),
+        ],
+        &[
+            ("one", r#"select id from a."b.c""#),
+            ("two", r#"select id from "a.b".c"#),
+        ],
+    );
+    let mut dest = connect_with(fixture(server, schema), &plan).await;
+    dest.open(&identity("0/1000"), &plan).await.unwrap();
+    let after = RowKey(vec![KeyValue::Int(5)]);
+    for (table, rows_read, table_rows) in [(0, 2, 2), (1, 3, 1)] {
+        let read = FillRows {
+            table,
+            after: &after,
+            rows_read,
+            table_rows,
+            writes: &[],
+        };
+        dest.fill_rows(&read).await.unwrap();
+        if table == 0 {
+            dest.table_filled(table).await.unwrap();
+        }
+    }
+    dest.flush(false).await.unwrap();
+    drop(dest);
+
+    let recorded = |query: &str| -> Vec<String> {
+        let query = query.replace("{s}", schema);
+        let rows = blocking(|| server.admin_db("slip_dest").query(&query, &[]).unwrap());
+        rows.iter().map(|row| row.get(0)).collect()
+    };
+    assert_eq!(
+        recorded(
+            "select format('%s %s %s', source_table, rows_read, filled) \
+             from {s}._slip_stream_tables order by table_id"
+        ),
+        [r#"a."b.c" 2 t"#, r#""a.b".c 1 f"#]
+    );
+    assert_eq!(
+        recorded(
+            "select format('%s %s %s', model, source_table, phase) \
+             from {s}._slip_stream_models order by model"
+        ),
+        [r#"one a."b.c" catching up"#, r#"two "a.b".c filling"#]
+    );
+    let mut dest = connect_with(fixture(server, schema), &plan).await;
+    let opened = dest.open(&identity("0/1000"), &plan).await.unwrap();
+    assert_eq!(
+        opened,
+        Opened::Filling {
+            done: 1,
+            after: Some(after),
+            rows_read: 3,
+            table_rows: 1,
+        }
+    );
+}

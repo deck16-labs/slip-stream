@@ -14,12 +14,12 @@ use std::time::SystemTime;
 use crate::change::ChangeBatch;
 use crate::dest::Destination;
 use crate::fill::{FillRows, Opened, RowKey};
-use crate::model::Plan;
+use crate::model::{ModelsChanged, Plan, TableChanged};
 use crate::position::Position;
 use crate::source::StreamIdentity;
 use lines::{
     Header, parse_header, write_change, write_commit, write_fill_done, write_fill_rows,
-    write_header, write_progress, write_truncate,
+    write_fill_table, write_header, write_progress, write_truncate,
 };
 use recover::{Fault, FillMark, recover};
 
@@ -62,10 +62,24 @@ pub enum FileError {
         file: u32,
         source: u32,
     },
-    /// F8
-    FromEarlierSlice { path: PathBuf, slot: Option<String> },
-    /// The key the fill resumes after is not one of the table's key columns.
-    FillKeyChanged { path: PathBuf, slot: Option<String> },
+    /// F8. `version` is 1 or 2.
+    FromEarlierSlice {
+        path: PathBuf,
+        version: u32,
+        slot: Option<String>,
+    },
+    /// F9
+    ModelsChanged {
+        path: PathBuf,
+        changed: ModelsChanged,
+        slot: Option<String>,
+    },
+    /// F10
+    TableChanged {
+        path: PathBuf,
+        changed: TableChanged,
+        slot: Option<String>,
+    },
 }
 
 /// How to start over with a new slot and a new file.
@@ -132,15 +146,41 @@ impl fmt::Display for FileError {
                 "the source is on timeline {source}, but {} was written on timeline {file}: the source failed over or was restored, and the file may hold changes the source no longer has. Start over with a new slot and a new change file.",
                 path.display()
             ),
-            FileError::FromEarlierSlice { path, slot } => write!(
+            FileError::FromEarlierSlice {
+                path,
+                version,
+                slot,
+            } => {
+                let lacks = match version {
+                    1 => {
+                        "did not copy the rows the table already held, so the file is missing every row that has not changed since its slot was made"
+                    }
+                    _ => "followed one table and recorded no models",
+                };
+                write!(
+                    f,
+                    "{} was written by an earlier slip-stream (format version {version}), which {lacks}. {}",
+                    path.display(),
+                    start_over(path, slot.as_deref())
+                )
+            }
+            FileError::ModelsChanged {
+                path,
+                changed,
+                slot,
+            } => write!(
                 f,
-                "{} was written by an earlier slip-stream (format version 1), which did not copy the rows the table already held, so the file is missing every row that has not changed since its slot was made. {}",
+                "the models are not the ones {} was made from:{changed}\n  Put the model files back as they were, or start over. {}",
                 path.display(),
                 start_over(path, slot.as_deref())
             ),
-            FileError::FillKeyChanged { path, slot } => write!(
+            FileError::TableChanged {
+                path,
+                changed,
+                slot,
+            } => write!(
                 f,
-                "{} was being filled in the order of a key the table no longer has: the table's key changed while slip-stream was stopped. {}",
+                "{changed}. {} may hold rows that no longer match. {}",
                 path.display(),
                 start_over(path, slot.as_deref())
             ),
@@ -174,16 +214,15 @@ pub struct JsonlFile {
     found: Found,
     /// The last commit or progress marker written or recovered.
     last: Option<Position>,
-    /// What `open` was given: one model of one table.
+    /// What `open` was given.
     plan: Option<Arc<Plan>>,
     /// The source's slot, for the start-over steps in messages.
     slot: Option<String>,
-    /// The table's key columns, in key order.
-    key: Vec<String>,
-    /// The rows the fill has read, over all runs.
+    /// The rows the fill has read, of every table and over all runs.
     rows_read: u64,
-    /// The key of the last row the fill read, until a flush writes its marker.
-    pending_fill: Option<serde_json::Value>,
+    /// The table of the last read, by its index in the plan, and the key of its
+    /// last row, until a flush writes its marker.
+    pending_fill: Option<(usize, serde_json::Value)>,
     /// Lines being encoded; kept to reuse its memory.
     line: Vec<u8>,
 }
@@ -230,7 +269,6 @@ impl JsonlFile {
             last: None,
             plan: None,
             slot: None,
-            key: Vec::new(),
             rows_read: 0,
             pending_fill: None,
             line: Vec::new(),
@@ -238,11 +276,11 @@ impl JsonlFile {
     }
 
     /// Starts the file over with `identity`'s header, durably.
-    fn create(&mut self, identity: &StreamIdentity) -> Result<(), FileError> {
+    fn create(&mut self, identity: &StreamIdentity, plan: &Plan) -> Result<(), FileError> {
         let path = &self.path;
         let file = self.out.get_mut();
         let mut header = Vec::new();
-        write_header(identity, &mut header);
+        write_header(identity, plan, &mut header);
         file.set_len(0).map_err(io_error(path, "write"))?;
         file.seek(SeekFrom::Start(0))
             .map_err(io_error(path, "write"))?;
@@ -256,6 +294,10 @@ impl JsonlFile {
         Ok(())
     }
 
+    fn plan(&self) -> &Plan {
+        self.plan.as_ref().expect("lines follow open")
+    }
+
     fn append(&mut self) -> Result<(), FileError> {
         self.out
             .write_all(&self.line)
@@ -266,9 +308,10 @@ impl JsonlFile {
     /// rows among them. Nothing is written after a fill marker before this
     /// returns: recovery relies on it.
     fn sync(&mut self) -> Result<(), FileError> {
-        if let Some(after) = self.pending_fill.take() {
+        if let Some((table, after)) = self.pending_fill.take() {
+            let table = self.plan().tables[table].table.sql();
             self.line.clear();
-            write_fill_rows(&after, self.rows_read, &mut self.line);
+            write_fill_rows(&table, &after, self.rows_read, &mut self.line);
             self.append()?;
         }
         self.out.flush().map_err(io_error(&self.path, "flush"))?;
@@ -287,14 +330,42 @@ fn folder(path: &Path) -> &Path {
     }
 }
 
-/// A fill of the one table that has read `rows` rows, up to `after`.
-fn filling(after: Option<RowKey>, rows: u64) -> Opened {
-    Opened::Filling {
-        done: 0,
-        after,
-        rows_read: rows,
-        table_rows: rows,
-    }
+/// A fill that has read no row.
+const NOTHING_FILLED: Opened = Opened::Filling {
+    done: 0,
+    after: None,
+    rows_read: 0,
+    table_rows: 0,
+};
+
+/// Where the fill stands after `mark`, a fill marker's, if it is one that was
+/// written for `plan`'s tables.
+fn filling(mark: FillMark, plan: &Plan) -> Option<Opened> {
+    let index = |name: &str| plan.tables.iter().position(|t| t.table.sql() == name);
+    Some(match mark {
+        FillMark::Rows {
+            table,
+            after,
+            rows_read,
+            rows_before,
+        } => {
+            let done = index(&table)?;
+            let after = RowKey::from_json(&after, &plan.tables[done].key_names())?;
+            Opened::Filling {
+                done,
+                after: Some(after),
+                rows_read,
+                table_rows: rows_read.checked_sub(rows_before)?,
+            }
+        }
+        FillMark::Table { table, rows_read } => Opened::Filling {
+            done: index(&table)? + 1,
+            after: None,
+            rows_read,
+            table_rows: 0,
+        },
+        FillMark::None | FillMark::Done(_) | FillMark::Ended => NOTHING_FILLED,
+    })
 }
 
 /// The slot among a stream's names.
@@ -334,19 +405,19 @@ impl Destination for JsonlFile {
     ) -> Result<Opened, FileError> {
         self.plan = Some(plan.clone());
         self.slot = slot_name(&identity.names);
-        self.key = plan.tables[0].key_names();
         let (header, header_end) = match &self.found {
             Found::New => {
-                self.create(identity)?;
-                return Ok(filling(None, 0));
+                self.create(identity, plan)?;
+                return Ok(NOTHING_FILLED);
             }
             Found::Existing { header, header_end } => (header, *header_end),
         };
         let path = &self.path;
         let slot = || slot_name(&header.names);
-        if header.version == 1 {
+        if header.version < 3 {
             return Err(FileError::FromEarlierSlice {
                 path: path.clone(),
+                version: header.version,
                 slot: slot(),
             });
         }
@@ -366,6 +437,18 @@ impl Destination for JsonlFile {
                 source: identity.timeline,
             });
         }
+        plan.compare_models(&header.models)
+            .map_err(|changed| FileError::ModelsChanged {
+                path: path.clone(),
+                changed,
+                slot: slot(),
+            })?;
+        plan.compare_tables(&header.tables)
+            .map_err(|changed| FileError::TableChanged {
+                path: path.clone(),
+                changed,
+                slot: slot(),
+            })?;
         let confirmed = identity.confirmed;
         let file = self.out.get_mut();
         let len = file.metadata().map_err(io_error(path, "read"))?.len();
@@ -389,22 +472,15 @@ impl Destination for JsonlFile {
         };
         let position = recovery.position;
         let opened = match recovery.fill {
-            FillMark::None => filling(None, 0),
-            FillMark::Rows { after, rows_copied } => {
-                let Some(after) = RowKey::from_json(&after, &self.key) else {
-                    return Err(FileError::FillKeyChanged {
-                        path: path.clone(),
-                        slot: slot(),
-                    });
-                };
-                filling(Some(after), rows_copied)
-            }
             FillMark::Done(fill_end) if position < Some(fill_end) => {
                 Opened::CatchingUp { fill_end, position }
             }
             // Past the fill's end, or with changes after it whose replay the
             // slot has confirmed: a file has nothing left to do for either.
             FillMark::Done(_) | FillMark::Ended => Opened::Current { position },
+            // The tables are the recorded ones, so a marker that does not fit
+            // them is not one slip-stream wrote.
+            mark => filling(mark, plan).ok_or_else(|| FileError::NotOurs { path: path.clone() })?,
         };
         if recovery.cut < len {
             file.set_len(recovery.cut)
@@ -429,11 +505,20 @@ impl Destination for JsonlFile {
             self.changes(*model, batch).await?;
         }
         self.rows_read = rows.rows_read;
-        self.pending_fill = Some(rows.after.to_json(&self.key));
+        let key = self.plan().tables[rows.table].key_names();
+        self.pending_fill = Some((rows.table, rows.after.to_json(&key)));
         Ok(())
     }
 
-    async fn table_filled(&mut self, _table: usize) -> Result<(), FileError> {
+    async fn table_filled(&mut self, table: usize) -> Result<(), FileError> {
+        // the last read's marker first, durable before anything follows it
+        if self.pending_fill.is_some() {
+            self.sync()?;
+        }
+        let table = self.plan().tables[table].table.sql();
+        self.line.clear();
+        write_fill_table(&table, self.rows_read, &mut self.line);
+        self.append()?;
         self.sync()
     }
 
@@ -447,10 +532,11 @@ impl Destination for JsonlFile {
         self.sync()
     }
 
-    async fn changes(&mut self, _model: usize, batch: &ChangeBatch) -> Result<(), FileError> {
+    async fn changes(&mut self, model: usize, batch: &ChangeBatch) -> Result<(), FileError> {
+        let plan = self.plan.as_ref().expect("changes arrive after open");
         self.line.clear();
         for row in 0..batch.num_rows() {
-            write_change(batch, row, &mut self.line);
+            write_change(&plan.models[model].name, batch, row, &mut self.line);
         }
         self.append()
     }
@@ -458,7 +544,7 @@ impl Destination for JsonlFile {
     async fn truncate(&mut self, model: usize) -> Result<(), FileError> {
         let plan = self.plan.as_ref().expect("changes arrive after open");
         self.line.clear();
-        write_truncate(&plan.models[model].table, &mut self.line);
+        write_truncate(&plan.models[model].name, &mut self.line);
         self.append()
     }
 
@@ -538,11 +624,15 @@ mod tests {
     }
 
     fn filling(after: Option<i64>, rows: u64) -> Opened {
+        filling_at(0, after, rows, rows)
+    }
+
+    fn filling_at(done: usize, after: Option<i64>, rows_read: u64, table_rows: u64) -> Opened {
         Opened::Filling {
-            done: 0,
+            done,
             after: after.map(key),
-            rows_read: rows,
-            table_rows: rows,
+            rows_read,
+            table_rows,
         }
     }
 
@@ -607,7 +697,7 @@ mod tests {
 
     fn header(identity: &StreamIdentity) -> Vec<u8> {
         let mut out = Vec::new();
-        write_header(identity, &mut out);
+        write_header(identity, &plan(), &mut out);
         out
     }
 
@@ -621,7 +711,7 @@ mod tests {
         let batch = batch();
         let mut out = Vec::new();
         for row in 0..batch.num_rows() {
-            write_change(&batch, row, &mut out);
+            write_change("orders", &batch, row, &mut out);
         }
         out
     }
@@ -655,8 +745,9 @@ mod tests {
         for bytes in [
             &b"hello\n"[..],
             b"hello",
-            b"{\"table\":\"public.orders\",\"op\":\"truncate\"}\n",
+            b"{\"model\":\"orders\",\"op\":\"truncate\"}\n",
             b"{\"slip_stream\":\"changes\",\"version\":3,\"timeline\":1,\"slot_start\":\"0/5\"}\n",
+            b"{\"slip_stream\":\"changes\",\"version\":4,\"timeline\":1,\"slot_start\":\"0/5\"}\n",
             b"\n{\"slip_stream\":",
         ] {
             fs::write(&path, bytes).unwrap();
@@ -814,7 +905,7 @@ mod tests {
 
         let mut expected = header(&id);
         expected.extend(changes());
-        write_truncate(&orders(), &mut expected);
+        write_truncate("orders", &mut expected);
         expected.extend(commit(0x10));
         write_progress(Position(0x20), &mut expected);
         assert_eq!(fs::read(&path).unwrap(), expected);
@@ -848,7 +939,7 @@ mod tests {
         };
         let upsert = |id| {
             format!(
-                "{{\"table\":\"public.orders\",\"op\":\"upsert\",\"key\":{{\"id\":{id}}},\"row\":{{\"id\":{id}}}}}\n"
+                "{{\"model\":\"orders\",\"op\":\"upsert\",\"key\":{{\"id\":{id}}},\"row\":{{\"id\":{id}}}}}\n"
             )
         };
         let mut expected = String::from_utf8(header(&identity("public.orders", 1, 0x5))).unwrap();
@@ -863,7 +954,7 @@ mod tests {
         assert_eq!(file.flush(false).await.unwrap(), None);
         expected += &upsert(1);
         expected += &upsert(2);
-        expected += "{\"fill\":\"rows\",\"after\":{\"id\":2},\"rows_copied\":2}\n";
+        expected += "{\"fill\":\"rows\",\"table\":\"public.orders\",\"after\":{\"id\":2},\"rows_read\":2}\n";
         assert_eq!(fs::read_to_string(&path).unwrap(), expected);
         // rows without their marker are cut by the next start
         fill_row(&mut file, 3, 3).await;
@@ -875,7 +966,7 @@ mod tests {
         fill_row(&mut file, 4, 3).await;
         file.fill_end(Position(0x200)).await.unwrap();
         expected += &upsert(4);
-        expected += "{\"fill\":\"rows\",\"after\":{\"id\":4},\"rows_copied\":3}\n";
+        expected += "{\"fill\":\"rows\",\"table\":\"public.orders\",\"after\":{\"id\":4},\"rows_read\":3}\n";
         expected += "{\"fill\":\"done\",\"end\":\"0/200\"}\n";
         assert_eq!(fs::read_to_string(&path).unwrap(), expected);
         drop(file);
@@ -924,15 +1015,165 @@ mod tests {
             writes: &[],
         };
         file.fill_rows(&read).await.unwrap();
-        // durable once the table is filled, without a flush
+        // Durable once the table is filled, without a flush: the read's
+        // marker, then the table's.
         file.table_filled(0).await.unwrap();
-        let marker = b"{\"fill\":\"rows\",\"after\":{\"id\":7},\"rows_copied\":5}\n";
-        let written = [header(&id), marker.to_vec()].concat();
+        let markers = concat!(
+            r#"{"fill":"rows","table":"public.orders","after":{"id":7},"rows_read":5}"#,
+            "\n",
+            r#"{"fill":"table","table":"public.orders","rows_read":5}"#,
+            "\n",
+        );
+        let written = [header(&id), markers.into()].concat();
         assert_eq!(fs::read(&path).unwrap(), written);
         drop(file);
 
         let mut file = JsonlFile::lock(&path).unwrap();
-        assert_eq!(file.open(&id, &plan()).await.unwrap(), filling(Some(7), 5));
+        let opened = file.open(&id, &plan()).await.unwrap();
+        assert_eq!(opened, filling_at(1, None, 5, 0));
+    }
+
+    /// Tables `a."b.c"` and `"a.b".c`, which share a name without their
+    /// quotes, with two models on the first and one on the second.
+    fn two_tables() -> Arc<Plan> {
+        let table = |schema: &str, name: &str| TableShape {
+            table: TableName {
+                schema: schema.into(),
+                name: name.into(),
+            },
+            ..shape()
+        };
+        plan_over(
+            vec![table("a", "b.c"), table("a.b", "c")],
+            &[
+                ("first", "select id from a.\"b.c\""),
+                ("first_too", "select id as k from a.\"b.c\""),
+                ("second", "select id from \"a.b\".c"),
+            ],
+        )
+    }
+
+    /// A read of `table` that gave the row with this id to its models.
+    async fn fill_table_row(file: &mut JsonlFile, table: usize, id: i64, read: (u64, u64)) {
+        let plan = two_tables();
+        let writes: Vec<(usize, ChangeBatch)> = plan
+            .models_of(table)
+            .into_iter()
+            .map(|model| (model, rows(&[id])))
+            .collect();
+        let read = FillRows {
+            table,
+            after: &key(id),
+            rows_read: read.0,
+            table_rows: read.1,
+            writes: &writes,
+        };
+        file.fill_rows(&read).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_new_file_fills_two_tables_resumes_and_streams() {
+        const FIRST: &str = r#""a.\"b.c\"""#;
+        const SECOND: &str = r#""\"a.b\".c""#;
+        let dir = dir();
+        let path = dir.path().join("changes.jsonl");
+        let open = async |confirmed: u64| {
+            let mut file = JsonlFile::lock(&path).unwrap();
+            let id = identity("public.orders", 1, confirmed);
+            let opened = file.open(&id, &two_tables()).await.unwrap();
+            (file, opened)
+        };
+        let upsert = |model: &str, key: &str, id: i64| {
+            format!(
+                "{{\"model\":\"{model}\",\"op\":\"upsert\",\"key\":{{\"{key}\":{id}}},\"row\":{{\"{key}\":{id}}}}}\n"
+            )
+        };
+        let marker = |table: &str, id: i64, rows: u64| {
+            format!(
+                "{{\"fill\":\"rows\",\"table\":{table},\"after\":{{\"id\":{id}}},\"rows_read\":{rows}}}\n"
+            )
+        };
+        let table_done = |table: &str, rows: u64| {
+            format!("{{\"fill\":\"table\",\"table\":{table},\"rows_read\":{rows}}}\n")
+        };
+        let read = || fs::read_to_string(&path).unwrap();
+
+        let (mut file, opened) = open(0x5).await;
+        assert_eq!(opened, filling(None, 0));
+        let mut expected = read();
+        assert!(
+            expected.ends_with(
+                r#""models":[{"model":"first","table":"a.\"b.c\"","sql":"select id from a.\"b.c\""},{"model":"first_too","table":"a.\"b.c\"","sql":"select id as k from a.\"b.c\""},{"model":"second","table":"\"a.b\".c","sql":"select id from \"a.b\".c"}]}
+"#
+            ),
+            "{expected}"
+        );
+        // the batch's column is `id` for each model here
+        fill_table_row(&mut file, 0, 1, (1, 1)).await;
+        fill_table_row(&mut file, 0, 2, (2, 2)).await;
+        file.flush(false).await.unwrap();
+        for id in [1, 2] {
+            expected += &upsert("first", "id", id);
+            expected += &upsert("first_too", "id", id);
+        }
+        expected += &marker(FIRST, 2, 2);
+        assert_eq!(read(), expected);
+        drop(file);
+
+        let (mut file, opened) = open(0x5).await;
+        assert_eq!(opened, filling(Some(2), 2));
+        file.table_filled(0).await.unwrap();
+        expected += &table_done(FIRST, 2);
+        assert_eq!(read(), expected);
+        // rows of the second table without their marker are cut
+        fill_table_row(&mut file, 1, 7, (3, 1)).await;
+        drop(file);
+
+        let (mut file, opened) = open(0x5).await;
+        assert_eq!(opened, filling_at(1, None, 2, 0));
+        assert_eq!(read(), expected);
+        fill_table_row(&mut file, 1, 7, (3, 1)).await;
+        fill_table_row(&mut file, 1, 8, (4, 2)).await;
+        file.flush(false).await.unwrap();
+        expected += &upsert("second", "id", 7);
+        expected += &upsert("second", "id", 8);
+        expected += &marker(SECOND, 8, 4);
+        assert_eq!(read(), expected);
+        drop(file);
+
+        let (mut file, opened) = open(0x5).await;
+        assert_eq!(opened, filling_at(1, Some(8), 4, 2));
+        file.table_filled(1).await.unwrap();
+        expected += &table_done(SECOND, 4);
+        drop(file);
+
+        // every table is filled, and the end is not recorded
+        let (mut file, opened) = open(0x5).await;
+        assert_eq!(opened, filling_at(2, None, 4, 0));
+        file.fill_end(Position(0x200)).await.unwrap();
+        expected += "{\"fill\":\"done\",\"end\":\"0/200\"}\n";
+        assert_eq!(read(), expected);
+        drop(file);
+
+        let (mut file, opened) = open(0x5).await;
+        assert_eq!(
+            opened,
+            Opened::CatchingUp {
+                fill_end: Position(0x200),
+                position: None
+            }
+        );
+        file.changes(2, &rows(&[9])).await.unwrap();
+        file.truncate(1).await.unwrap();
+        file.commit(Position(0x250), at()).await.unwrap();
+        assert_eq!(file.flush(true).await.unwrap(), Some(Position(0x250)));
+        expected += &upsert("second", "id", 9);
+        expected += "{\"model\":\"first_too\",\"op\":\"truncate\"}\n";
+        expected += &String::from_utf8(commit(0x250)).unwrap();
+        assert_eq!(read(), expected);
+        drop(file);
+        assert_eq!(open(0x250).await.1, current(Some(0x250)));
+        assert_eq!(read(), expected);
     }
 
     #[tokio::test]
@@ -987,30 +1228,115 @@ mod tests {
         }
     }
 
+    /// The compared tables have the source's own names, so a marker that does
+    /// not fit them is not one slip-stream wrote.
     #[tokio::test]
-    async fn a_fill_marker_for_another_key_is_refused() {
+    async fn a_fill_marker_that_does_not_decode_is_f1() {
         let dir = dir();
         let path = dir.path().join("changes.jsonl");
         let id = identity("public.orders", 1, 0x5);
-        let mut written = header(&id);
-        write_fill_rows(&serde_json::json!({"code": "a7"}), 1, &mut written);
-        // what a crash left behind stays too
-        written.extend(b"{\"tab");
-        fs::write(&path, &written).unwrap();
-        let error = JsonlFile::lock(&path)
+        for marker in [
+            r#"{"fill":"rows","table":"public.orders","after":{"code":"a7"},"rows_read":1}"#,
+            r#"{"fill":"rows","table":"public.other","after":{"id":1},"rows_read":1}"#,
+            r#"{"fill":"table","table":"public.other","rows_read":1}"#,
+        ] {
+            let mut written = header(&id);
+            written.extend(format!("{marker}\n").into_bytes());
+            // what a crash left behind stays too
+            written.extend(b"{\"tab");
+            fs::write(&path, &written).unwrap();
+            let error = JsonlFile::lock(&path)
+                .unwrap()
+                .open(&id, &plan())
+                .await
+                .err()
+                .unwrap();
+            assert!(matches!(error, FileError::NotOurs { .. }), "{error:?}");
+            assert_eq!(fs::read(&path).unwrap(), written);
+        }
+    }
+
+    /// Opens a file holding `written` for `plan`, and gives the refusal. The
+    /// file is left as it was.
+    async fn refused(written: &str, path: &Path, plan: &Arc<Plan>) -> String {
+        fs::write(path, written).unwrap();
+        let error = JsonlFile::lock(path)
             .unwrap()
-            .open(&id, &plan())
+            .open(&identity("public.orders", 1, 0x10), plan)
             .await
             .err()
             .unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), written);
+        error.to_string()
+    }
+
+    /// The steps the messages end with.
+    fn steps(path: &Path) -> String {
+        format!(
+            "Start over with a new slot and a new change file: recreate slot slip_stream_app on the source, then move {} aside.",
+            path.display()
+        )
+    }
+
+    /// A file for `plan()` with a transaction and a torn line after it.
+    fn written_for_plan() -> String {
+        let id = identity("public.orders", 1, 0x5);
+        let lines = [header(&id), changes(), commit(0x10), b"{\"tab".to_vec()];
+        String::from_utf8(lines.concat()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_version_2_file_is_f8() {
+        let dir = dir();
+        let path = dir.path().join("changes.jsonl");
+        // for another table too: F8 comes first
+        let written = "{\"slip_stream\":\"changes\",\"version\":2,\"timeline\":1,\"table\":\"public.other\",\"slot\":\"slip_stream_app\",\"slot_start\":\"0/5\"}\n{\"progress\":\"0/10\"}\n{\"tab";
         assert_eq!(
-            error.to_string(),
+            refused(written, &path, &plan()).await,
             format!(
-                "{path} was being filled in the order of a key the table no longer has: the table's key changed while slip-stream was stopped. Start over with a new slot and a new change file: recreate slot slip_stream_app on the source, then move {path} aside.",
-                path = path.display()
+                "{} was written by an earlier slip-stream (format version 2), which followed one table and recorded no models. {}",
+                path.display(),
+                steps(&path)
             )
         );
-        assert_eq!(fs::read(&path).unwrap(), written);
+    }
+
+    #[tokio::test]
+    async fn other_models_are_f9() {
+        let dir = dir();
+        let path = dir.path().join("changes.jsonl");
+        let changed = plan_over(
+            vec![shape()],
+            &[
+                ("orders", "select id from orders where id > 0"),
+                ("more", "select id from orders"),
+            ],
+        );
+        assert_eq!(
+            refused(&written_for_plan(), &path, &changed).await,
+            format!(
+                "the models are not the ones {} was made from:\n  edited: orders\n  added: more\n  Put the model files back as they were, or start over. {}",
+                path.display(),
+                steps(&path)
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_changed_table_is_f10() {
+        let dir = dir();
+        let path = dir.path().join("changes.jsonl");
+        let mut retyped = shape();
+        retyped.columns[0].kind = ValueKind::Int32;
+        let changed = plan_over(vec![retyped], &[("orders", "select * from orders")]);
+        assert_eq!(
+            refused(&written_for_plan(), &path, &changed).await,
+            format!(
+                "public.orders changed on the source since the copies were made: column `id` was bigint and is now integer. {} may hold rows that no longer match. {}",
+                path.display(),
+                steps(&path)
+            )
+        );
     }
 
     #[tokio::test]
@@ -1023,7 +1349,7 @@ mod tests {
         kept.extend(commit(0x10));
         let mut written = kept.clone();
         written.extend(changes());
-        written.extend(b"{\"table\":\"public.ord");
+        written.extend(b"{\"model\":\"ord");
         fs::write(&path, &written).unwrap();
 
         let mut file = JsonlFile::lock(&path).unwrap();

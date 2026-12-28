@@ -24,11 +24,11 @@ use crate::config::PostgresDestConfig;
 use crate::config::names::quote_ident;
 use crate::dest::Destination;
 use crate::fill::{FillRows, Opened};
-use crate::model::{Plan, RecordedTable};
+use crate::model::{Plan, RecordedTable, columns_to_json};
 use crate::pg::{Endpoint, ServerInstance, no_answer, reason};
 use crate::position::Position;
 use crate::source::StreamIdentity;
-use progress::{Phase, ProgressRow, VERSION, WAITING, columns_to_json, other_name};
+use progress::{Phase, ProgressRow, VERSION, WAITING, other_name};
 use sql::{
     CONFIRMED, CopyColumn, MODELS, ModelCopy, OWN_TABLES, PROGRESS, TABLES, copy_columns,
     create_sql, delete_sql, hidden_name, rename_sql, upsert_sql,
@@ -849,7 +849,7 @@ impl PostgresDest {
                         &table.table,
                         &table.id,
                         &serde_json::Value::from(table.key).to_string(),
-                        &columns_to_json(&table.columns).to_string(),
+                        &columns_to_json(&table.columns),
                     ],
                 )
                 .await?;
@@ -993,7 +993,7 @@ impl PostgresDest {
         let Some(read) = write.pending_fill.take() else {
             return Ok(());
         };
-        let table = write.plan.tables[read.table].table.to_string();
+        let table = write.plan.tables[read.table].table.sql();
         let rows_read = i64::try_from(read.rows_read).unwrap_or(i64::MAX);
         self.client
             .execute(
@@ -1135,7 +1135,7 @@ impl Destination for PostgresDest {
         self.begin(DURING).await?;
         self.record_fill(DURING).await?;
         let tables = self.write_mut().plan.tables.iter().skip(table).take(2);
-        let names: Vec<String> = tables.map(|shape| shape.table.to_string()).collect();
+        let names: Vec<String> = tables.map(|shape| shape.table.sql()).collect();
         self.client
             .execute(
                 &format!(

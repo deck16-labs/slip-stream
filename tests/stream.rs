@@ -174,6 +174,48 @@ fn lines(f: &StreamFixture) -> Vec<String> {
     out
 }
 
+/// The header's `tables` and `models` for one whole table keyed by `id`, as
+/// the binary names it in its config; empty when the server has no such table.
+fn records(server: &PgServer, table: &str) -> (String, String) {
+    let (schema, name) = table.split_once('.').expect("schema.table");
+    let columns = server
+        .admin()
+        .query(
+            "select c.oid::bigint, a.attname::text, \
+             pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnum::bigint \
+             from pg_catalog.pg_class c \
+             join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
+             join pg_catalog.pg_attribute a on a.attrelid = c.oid \
+             where n.nspname = $1 and c.relname = $2 and a.attnum > 0 and not a.attisdropped \
+             order by a.attnum",
+            &[&schema, &name],
+        )
+        .unwrap();
+    let Some(first) = columns.first() else {
+        return (String::new(), String::new());
+    };
+    let oid: i64 = first.get(0);
+    let columns: Vec<String> = columns
+        .iter()
+        .map(|column| {
+            format!(
+                "{{\"name\":{},\"type\":{},\"id\":{}}}",
+                json!(column.get::<_, String>(1)),
+                json!(column.get::<_, String>(2)),
+                column.get::<_, i64>(3)
+            )
+        })
+        .collect();
+    let table = format!(
+        "{{\"table\":\"{table}\",\"id\":{oid},\"key\":[\"id\"],\"columns\":[{}]}}",
+        columns.join(",")
+    );
+    let model = format!(
+        "{{\"model\":\"{name}\",\"table\":\"{schema}.{name}\",\"sql\":\"select * from {schema}.{name}\"}}"
+    );
+    (table, model)
+}
+
 /// A header slip-stream would write for `table` and `slot` on `server`.
 fn header(
     server: &PgServer,
@@ -182,8 +224,9 @@ fn header(
     timeline: u32,
     slot_start: Position,
 ) -> String {
+    let (tables, models) = records(server, table);
     format!(
-        "{{\"slip_stream\":\"changes\",\"version\":2,\"system_id\":\"{}\",\"timeline\":{timeline},\"database\":\"slip\",\"table\":\"{table}\",\"slot\":\"{slot}\",\"slot_start\":\"{slot_start}\"}}\n",
+        "{{\"slip_stream\":\"changes\",\"version\":3,\"system_id\":\"{}\",\"timeline\":{timeline},\"database\":\"slip\",\"table\":\"{table}\",\"slot\":\"{slot}\",\"slot_start\":\"{slot_start}\",\"tables\":[{tables}],\"models\":[{models}]}}\n",
         server.system_id()
     )
 }
@@ -226,18 +269,18 @@ fn each_kind_of_change_reaches_the_file() {
     assert_eq!(
         lines(&f),
         [
-            r#"{"table":"public.e2e_kinds","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
+            r#"{"model":"e2e_kinds","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
             "commit",
-            r#"{"table":"public.e2e_kinds","op":"upsert","key":{"id":1},"row":{"id":1,"n":11}}"#,
+            r#"{"model":"e2e_kinds","op":"upsert","key":{"id":1},"row":{"id":1,"n":11}}"#,
             "commit",
-            r#"{"table":"public.e2e_kinds","op":"delete","key":{"id":1}}"#,
-            r#"{"table":"public.e2e_kinds","op":"upsert","key":{"id":2},"row":{"id":2,"n":11}}"#,
+            r#"{"model":"e2e_kinds","op":"delete","key":{"id":1}}"#,
+            r#"{"model":"e2e_kinds","op":"upsert","key":{"id":2},"row":{"id":2,"n":11}}"#,
             "commit",
-            r#"{"table":"public.e2e_kinds","op":"delete","key":{"id":2}}"#,
+            r#"{"model":"e2e_kinds","op":"delete","key":{"id":2}}"#,
             "commit",
-            r#"{"table":"public.e2e_kinds","op":"upsert","key":{"id":3},"row":{"id":3,"n":null}}"#,
+            r#"{"model":"e2e_kinds","op":"upsert","key":{"id":3},"row":{"id":3,"n":null}}"#,
             "commit",
-            r#"{"table":"public.e2e_kinds","op":"truncate"}"#,
+            r#"{"model":"e2e_kinds","op":"truncate"}"#,
             "commit",
         ]
     );
@@ -316,9 +359,9 @@ fn typed_and_text_values_are_written_as_specified() {
     wait_for(&f, |lines| commits(lines) == 3, TIMEOUT);
     clean_exit(&running.stop());
 
-    let first = r#"{"table":"public.e2e_types","op":"upsert","key":{"id":9223372036854775807},"row":{"id":9223372036854775807,"s":-32768,"i":2147483647,"b":true,"n":"12.50","ts":"2026-01-02 03:04:05.123456+00","j":"{\"a\": [1, \"x\"]}","by":"\\x0102","t":"line1\nline2 \"q\" \\ é 😀"}}"#;
-    let second = r#"{"table":"public.e2e_types","op":"upsert","key":{"id":-9223372036854775808},"row":{"id":-9223372036854775808,"s":0,"i":-1,"b":false,"n":"-0.001","ts":null,"j":"null","by":"\\x","t":""}}"#;
-    let third = r#"{"table":"public.e2e_types","op":"upsert","key":{"id":0},"row":{"id":0,"s":null,"i":null,"b":null,"n":null,"ts":null,"j":null,"by":null,"t":null}}"#;
+    let first = r#"{"model":"e2e_types","op":"upsert","key":{"id":9223372036854775807},"row":{"id":9223372036854775807,"s":-32768,"i":2147483647,"b":true,"n":"12.50","ts":"2026-01-02 03:04:05.123456+00","j":"{\"a\": [1, \"x\"]}","by":"\\x0102","t":"line1\nline2 \"q\" \\ é 😀"}}"#;
+    let second = r#"{"model":"e2e_types","op":"upsert","key":{"id":-9223372036854775808},"row":{"id":-9223372036854775808,"s":0,"i":-1,"b":false,"n":"-0.001","ts":null,"j":"null","by":"\\x","t":""}}"#;
+    let third = r#"{"model":"e2e_types","op":"upsert","key":{"id":0},"row":{"id":0,"s":null,"i":null,"b":null,"n":null,"ts":null,"j":null,"by":null,"t":null}}"#;
     // the fill copies them in key order, and the stream brings the inserts:
     // both write a value the same way
     assert_eq!(
@@ -354,7 +397,7 @@ fn unchanged_large_values_are_filled_from_the_old_row() {
     clean_exit(&running.stop());
 
     let big = "x".repeat(5000);
-    let updated = json!({"table": "public.e2e_toast", "op": "upsert", "key": {"id": 1},
+    let updated = json!({"model": "e2e_toast", "op": "upsert", "key": {"id": 1},
                          "row": {"id": 1, "n": 2, "big": big}});
     // the fill's row, then the insert and the update
     assert_eq!(found[0], updated);
@@ -385,12 +428,12 @@ fn interleaved_transactions_arrive_in_commit_order() {
         lines(&f),
         [
             // the fill, in key order
-            r#"{"table":"public.e2e_interleaved","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
-            r#"{"table":"public.e2e_interleaved","op":"upsert","key":{"id":2},"row":{"id":2}}"#,
+            r#"{"model":"e2e_interleaved","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
+            r#"{"model":"e2e_interleaved","op":"upsert","key":{"id":2},"row":{"id":2}}"#,
             // the stream, in commit order
-            r#"{"table":"public.e2e_interleaved","op":"upsert","key":{"id":2},"row":{"id":2}}"#,
+            r#"{"model":"e2e_interleaved","op":"upsert","key":{"id":2},"row":{"id":2}}"#,
             "commit",
-            r#"{"table":"public.e2e_interleaved","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
+            r#"{"model":"e2e_interleaved","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
             "commit",
         ]
     );
@@ -431,8 +474,8 @@ fn rolled_back_and_other_tables_never_appear() {
     assert_eq!(
         lines(&f),
         [
-            r#"{"table":"public.e2e_rollback","op":"upsert","key":{"id":3},"row":{"id":3}}"#,
-            r#"{"table":"public.e2e_rollback","op":"upsert","key":{"id":3},"row":{"id":3}}"#,
+            r#"{"model":"e2e_rollback","op":"upsert","key":{"id":3},"row":{"id":3}}"#,
+            r#"{"model":"e2e_rollback","op":"upsert","key":{"id":3},"row":{"id":3}}"#,
             "commit",
         ]
     );
@@ -465,7 +508,7 @@ fn a_large_transaction_streams_in_batches() {
     assert_eq!(rows.len() as i64, 2 * ROWS);
     assert_eq!(
         *rows[0],
-        json!({"table": "public.e2e_large", "op": "upsert", "key": {"id": 1},
+        json!({"model": "e2e_large", "op": "upsert", "key": {"id": 1},
                "row": {"id": 1, "note": "row 1"}})
     );
     for (i, line) in rows.iter().enumerate() {
@@ -515,7 +558,7 @@ fn a_stop_and_restart_resume_without_duplicates() {
     );
     let row = |id| {
         format!(
-            r#"{{"table":"public.e2e_restart","op":"upsert","key":{{"id":{id}}},"row":{{"id":{id}}}}}"#
+            r#"{{"model":"e2e_restart","op":"upsert","key":{{"id":{id}}},"row":{{"id":{id}}}}}"#
         )
     };
     // the rows the first start found, copied once, then every insert
@@ -566,13 +609,13 @@ fn a_new_file_starts_at_the_slots_position() {
         [
             // every row the table holds, then the changes since the slot's
             // position
-            r#"{"table":"public.e2e_newfile","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
-            r#"{"table":"public.e2e_newfile","op":"upsert","key":{"id":2},"row":{"id":2}}"#,
-            r#"{"table":"public.e2e_newfile","op":"upsert","key":{"id":3},"row":{"id":3}}"#,
-            r#"{"table":"public.e2e_newfile","op":"upsert","key":{"id":4},"row":{"id":4}}"#,
-            r#"{"table":"public.e2e_newfile","op":"upsert","key":{"id":3},"row":{"id":3}}"#,
+            r#"{"model":"e2e_newfile","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
+            r#"{"model":"e2e_newfile","op":"upsert","key":{"id":2},"row":{"id":2}}"#,
+            r#"{"model":"e2e_newfile","op":"upsert","key":{"id":3},"row":{"id":3}}"#,
+            r#"{"model":"e2e_newfile","op":"upsert","key":{"id":4},"row":{"id":4}}"#,
+            r#"{"model":"e2e_newfile","op":"upsert","key":{"id":3},"row":{"id":3}}"#,
             "commit",
-            r#"{"table":"public.e2e_newfile","op":"upsert","key":{"id":4},"row":{"id":4}}"#,
+            r#"{"model":"e2e_newfile","op":"upsert","key":{"id":4},"row":{"id":4}}"#,
             "commit",
         ]
     );
@@ -645,8 +688,8 @@ fn a_quiet_tables_slot_moves_forward() {
     assert_eq!(
         lines(&f),
         [
-            r#"{"table":"public.e2e_quiet","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
-            r#"{"table":"public.e2e_quiet","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
+            r#"{"model":"e2e_quiet","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
+            r#"{"model":"e2e_quiet","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
             "commit",
         ]
     );
@@ -684,10 +727,10 @@ fn a_killed_walsender_exits_1_and_a_restart_resumes() {
     assert_eq!(
         lines(&f),
         [
-            r#"{"table":"public.e2e_killed","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
-            r#"{"table":"public.e2e_killed","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
+            r#"{"model":"e2e_killed","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
+            r#"{"model":"e2e_killed","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
             "commit",
-            r#"{"table":"public.e2e_killed","op":"upsert","key":{"id":2},"row":{"id":2}}"#,
+            r#"{"model":"e2e_killed","op":"upsert","key":{"id":2},"row":{"id":2}}"#,
             "commit",
         ]
     );
@@ -717,11 +760,15 @@ fn a_table_whose_name_needs_quoting_streams() {
     );
     let header: Value = serde_json::from_str(&header_line(&f)).unwrap();
     assert_eq!(header["table"], "public.Order Lines");
+    // the records name the table as SQL writes it
+    assert_eq!(header["tables"][0]["table"], r#"public."Order Lines""#);
+    assert_eq!(header["models"][0]["model"], "Order Lines");
+    assert_eq!(header["models"][0]["table"], r#"public."Order Lines""#);
     assert_eq!(
         lines(&f),
         [
-            r#"{"table":"public.Order Lines","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
-            r#"{"table":"public.Order Lines","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
+            r#"{"model":"Order Lines","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
+            r#"{"model":"Order Lines","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
             "commit",
         ]
     );
@@ -748,12 +795,12 @@ fn a_new_column_is_ignored_while_running() {
     assert_eq!(
         lines(&f),
         [
-            r#"{"table":"public.e2e_newcol","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
-            r#"{"table":"public.e2e_newcol","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
+            r#"{"model":"e2e_newcol","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
+            r#"{"model":"e2e_newcol","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
             "commit",
-            r#"{"table":"public.e2e_newcol","op":"upsert","key":{"id":2},"row":{"id":2,"n":20}}"#,
+            r#"{"model":"e2e_newcol","op":"upsert","key":{"id":2},"row":{"id":2,"n":20}}"#,
             "commit",
-            r#"{"table":"public.e2e_newcol","op":"upsert","key":{"id":1},"row":{"id":1,"n":11}}"#,
+            r#"{"model":"e2e_newcol","op":"upsert","key":{"id":1},"row":{"id":1,"n":11}}"#,
             "commit",
         ]
     );
@@ -830,7 +877,7 @@ fn a_replica_identity_changed_while_running_is_r4() {
     assert_eq!(
         lines(&f),
         [
-            r#"{"table":"public.e2e_r4","op":"upsert","key":{"id":1},"row":{"id":1,"ref":1,"n":1}}"#,
+            r#"{"model":"e2e_r4","op":"upsert","key":{"id":1},"row":{"id":1,"ref":1,"n":1}}"#,
             "commit",
         ]
     );
@@ -1105,14 +1152,15 @@ fn the_rows_a_table_already_holds_are_written_first() {
 
     let end = fill_end(&found).unwrap();
     let text = fs::read_to_string(f.changes_path()).unwrap();
-    let first: Vec<&str> = text.lines().skip(1).take(5).collect();
+    let first: Vec<&str> = text.lines().skip(1).take(6).collect();
     assert_eq!(
         first,
         [
-            r#"{"table":"public.e2e_held","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
-            r#"{"table":"public.e2e_held","op":"upsert","key":{"id":2},"row":{"id":2,"n":null}}"#,
-            r#"{"table":"public.e2e_held","op":"upsert","key":{"id":3},"row":{"id":3,"n":30}}"#,
-            r#"{"fill":"rows","after":{"id":3},"rows_copied":3}"#,
+            r#"{"model":"e2e_held","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
+            r#"{"model":"e2e_held","op":"upsert","key":{"id":2},"row":{"id":2,"n":null}}"#,
+            r#"{"model":"e2e_held","op":"upsert","key":{"id":3},"row":{"id":3,"n":30}}"#,
+            r#"{"fill":"rows","table":"public.e2e_held","after":{"id":3},"rows_read":3}"#,
+            r#"{"fill":"table","table":"public.e2e_held","rows_read":3}"#,
             &format!(r#"{{"fill":"done","end":"{end}"}}"#),
         ]
     );
@@ -1120,7 +1168,7 @@ fn the_rows_a_table_already_holds_are_written_first() {
     assert_eq!(
         lines(&f)[3..],
         [
-            r#"{"table":"public.e2e_held","op":"upsert","key":{"id":1},"row":{"id":1,"n":11}}"#,
+            r#"{"model":"e2e_held","op":"upsert","key":{"id":1},"row":{"id":1,"n":11}}"#,
             "commit",
         ]
     );
@@ -1163,7 +1211,7 @@ fn a_table_written_to_during_the_start_is_copied_without_gaps_or_repeats() {
         clean_exit(&running.stop());
 
         assert_eq!(
-            replay(&f.changes_path()).0,
+            replay(&f.changes_path(), name).0,
             source_rows(server, name, "id, note"),
             "{name}"
         );
@@ -1205,7 +1253,7 @@ fn a_stop_during_the_fill_exits_0_and_the_next_start_resumes() {
     clean_exit(&running.stop());
     let table = source_rows(server, "e2e_stopped", "id");
     assert_eq!(table.len(), 3);
-    assert_eq!(replay(&f.changes_path()).0, table);
+    assert_eq!(replay(&f.changes_path(), "e2e_stopped").0, table);
 }
 
 #[test]
@@ -1218,14 +1266,15 @@ fn an_empty_table_is_filled_at_once_and_streams() {
     );
     let running = f.spawn();
     let found = wait_for(&f, is_filled, TIMEOUT);
-    assert_eq!(found[0]["fill"], "done", "{found:?}");
+    assert_eq!(found[0]["fill"], "table", "{found:?}");
+    assert_eq!(found[1]["fill"], "done", "{found:?}");
     sql(server, "insert into e2e_empty values (1)");
     wait_for(&f, |lines| commits(lines) == 1, TIMEOUT);
     clean_exit(&running.stop());
     assert_eq!(
         lines(&f),
         [
-            r#"{"table":"public.e2e_empty","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
+            r#"{"model":"e2e_empty","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
             "commit",
         ]
     );
@@ -1241,7 +1290,7 @@ fn a_change_file_from_slice_1_2_is_f8() {
     );
     let slot_start = confirmed_flush_lsn(server, "e2e_f8");
     let written = header(server, "public.e2e_f8", "e2e_f8", 1, slot_start)
-        .replace("\"version\":2", "\"version\":1");
+        .replace("\"version\":3", "\"version\":1");
     assert!(written.contains("\"version\":1,"), "{written}");
     fs::write(f.changes_path(), &written).unwrap();
 
