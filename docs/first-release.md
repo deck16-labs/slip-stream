@@ -27,7 +27,7 @@ how we know it is done. How it is built is decided in that slice's brainstorm.
 | 1.3 | Postgres destination | The engine creates the destination table and applies keyed upserts and deletes to a second Postgres. The copy lives in a schema slip-stream owns there. Readers see whole source transactions, never part of one. Built-in types keep their declared type. | Live changes to the source table show up in the destination table. Applying the same changes twice gives the same result. |
 | 1.4 | Initial snapshot and handoff | Rows that already exist are copied first. Live changes then follow without a gap. The slot already exists before the snapshot, because slip-stream does not create slots, so changes are replayed from the slot's position over the snapshot. The snapshot reads the table in key-ordered batches, each a short read, so it holds no long transaction on the source and resumes after a crash. The copy fills under a hidden name and takes its real name in the same commit that makes it current, so readers never see a partial or stale copy. The WAL the slot holds during the fill is reported, and every warning about it gives the steps to fix it. A standby source is supported. | Starting against a table that is being written to gives a destination with no missing rows and no duplicates. |
 | 1.5 | Comparison test harness | A repeatable test that runs random inserts, updates, and deletes against the source, and compares the destination with the source at checkpoints during the run, not only at the end. The kill tests share its workload and comparison. | The harness passes for a whole-table copy. It fails when a change is deliberately dropped. |
-| 1.6 | SQL models on one table | Model files replace the configured table list. A model selects columns, computes expressions, and filters with `WHERE` over one table, and different models may read different tables. Expressions cover integers, booleans, and equality on text; other types pass through until slice 1.7. DataFusion parses and checks the SQL. The output key comes from the table's key: its primary key, or its replica identity index. A pipeline can hold several models, which share one position and go live together. | The harness passes for filtered and reshaped models, including rows that move into and out of a filter. Unsupported SQL is refused at startup with a message naming the model and the construct. |
+| 1.6 | SQL models on one table | Model files replace the configured table list. A model selects columns, computes expressions, and filters with `WHERE` over one table, and different models may read different tables. Expressions cover integers, booleans, and equality on text; other types pass through until slice 1.7. DataFusion parses the SQL and computes the rows; slip-stream checks names and types itself. The output key comes from the table's key: its primary key, or its replica identity index. A pipeline can hold several models, which share one position and go live together. | The harness passes for filtered and reshaped models, including rows that move into and out of a filter. Unsupported SQL is refused at startup with a message naming the model and the construct. |
 | 1.7 | Postgres type coverage | A defined mapping from Postgres types to Arrow and back. Common types are covered fully. All other types travel as text and are restored at a Postgres destination. Since slice 1.3, built-in types already keep their declared type at a Postgres destination. This slice widens the Arrow mapping and restores the remaining types: enums, domains, composite types, and extension types. Models can then compute and compare with the types it maps, and use text functions and text ordering. | A table with a column of every listed type arrives with identical values, including NULLs and extreme values. Expressions over the mapped types give what Postgres gives. |
 | 1.8 | Restart and crash recovery | A local state store (redb behind the storage interface) for engine state, saved together with the source position. Since slice 1.2, each destination already reports the position it durably holds, and progress is confirmed to the source only after that. This slice adds the state store that later slices need for mirrors. It also makes positions opaque to everything but the source, takes the Postgres timeline out of the shared stream identity, and moves the resume checks (the file's F4, F6, and F7, and the destination's D12 to D15, with their start-over steps) from the destinations to the source side, before mirrors save positions too. | The harness passes with the process killed at random points and restarted, with checkpoints between the kills. |
 | 1.9 | Lag measurement | Lag per model, measured from source commit to destination commit, reported in the logs. | Reported lag matches the lag the harness measures independently. |
@@ -63,8 +63,8 @@ still wrong. The fix is to start over.
 Known limits from slice 1.3, the Postgres destination:
 
 - A source column change stops a pipeline with a `postgres` destination until
-  slice 4.7. From slice 1.6, only a change to a column a model reads does. The
-  fix is to start over.
+  slice 4.7. From slice 1.6, only a change to a column a model reads does, with
+  either kind of destination. The fix is to start over.
 - Enums, domains, composite types, and extension types arrive as `text` until
   slice 1.7.
 - Generated columns the publication does not publish are missing from the
@@ -75,10 +75,10 @@ Known limits from slice 1.3, the Postgres destination:
   such columns makes creating the copy fail. Slice 1.6 refuses a model that
   reads such a column instead.
 - A change the replication stream does not show is not caught: a rewrite that
-  keeps a column's type (`ALTER COLUMN note TYPE text USING upper(note)`), or
-  dropping the table's last column and adding it back with the same name and
-  type. The copy keeps the old values of rows the source has not changed
-  since.
+  keeps a column's type (`ALTER COLUMN note TYPE text USING upper(note)`). The
+  copy keeps the old values of rows the source has not changed since. From
+  slice 1.6, a column that is dropped and added back with the same name and
+  type is caught, at the table's next change or at the next start.
 - The slot check (D15) lets a replaced slot through when its position is
   older than both the copy's `slot_start` and every position in
   `_slip_stream_confirmed`. It can also stop a pipeline that is fine: after a

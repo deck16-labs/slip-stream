@@ -39,7 +39,7 @@ Decided in the first design session:
 | State | On disk and indexed for join lookups, because tables hold millions of rows. |
 | State store | redb. |
 | Destinations | Not locked to Postgres. Other destinations must be possible later. |
-| Engine approach | DataFusion understands the SQL (parsing, type checking, column pruning) and evaluates expressions. Its execution engine is not used. Arrow is the data format in flight. Everything stateful is ours: incremental joins, on-disk state, reading sources, writing destinations, recovery, and backfill. |
+| Engine approach | DataFusion's parser reads the SQL, and its expressions compute the rows. slip-stream checks names and types itself on the parsed tree, and works out which columns a model reads. DataFusion's planner and execution engine are not used. (Revised in slice 1.6.) Arrow is the data format in flight. Everything stateful is ours: incremental joins, on-disk state, reading sources, writing destinations, recovery, and backfill. |
 
 Working assumptions. These are Claude's calls. Each is confirmed or revisited
 in the slice that first depends on it.
