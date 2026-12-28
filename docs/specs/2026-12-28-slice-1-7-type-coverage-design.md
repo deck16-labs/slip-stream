@@ -4,8 +4,9 @@ Status: design, 2026-12-28, revised the same day. Written by Claude. The first
 version was built without a design discussion. The project owner then decided how
 values travel: as native Arrow types between sources, the engine, and destinations,
 which revises "How a value travels", "What computes", and "What has to match
-Postgres" below. They approved that revision as it is summarized there. Every other
-decision here is Claude's call, and none of those has been approved.
+Postgres" below. They approved that revision as it is summarized there, and later two
+more decisions: that domains arrive without their constraints, and that extension types
+need their extension on the destination. The other decisions here are Claude's calls.
 
 From `docs/first-release.md`:
 
