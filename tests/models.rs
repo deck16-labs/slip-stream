@@ -8,7 +8,9 @@ use std::process::Output;
 use std::time::Duration;
 
 use serde_json::Value;
-use support::copy::{Rows, copy_rows, hidden, model_status, source_rows, wait_phase, wait_rows};
+use support::copy::{
+    Rows, copy_rows, hidden, model_status, progress, source_rows, wait_phase, wait_rows,
+};
 use support::pg::PgServer;
 use support::stream::{
     HeldReads, Running, Slot, StreamFixture, complete_lines, replay, wait_for, wait_slot_inactive,
@@ -452,7 +454,7 @@ fn a_generated_column_nothing_publishes_is_refused() {
         "{t}",
         &[
             ("by_name", "select id,\n  twice + 1 as more\nfrom {t}"),
-            ("by_star", "select id, n from {t} where\ntwice > 0"),
+            ("by_filter", "select id, n from {t} where\ntwice > 0"),
             ("star", "select\n*\nfrom {t}"),
         ],
     );
@@ -467,7 +469,7 @@ fn a_generated_column_nothing_publishes_is_refused() {
     assert_eq!(
         error_of(&pipe.f.run_binary(TIMEOUT)),
         format!(
-            "error: 3 models have problems\n  {models}/by_name.sql line 2: {why}\n  {models}/by_star.sql line 2: {why}\n  {models}/star.sql line 2: {why}\n"
+            "error: 3 models have problems\n  {models}/by_filter.sql line 2: {why}\n  {models}/by_name.sql line 2: {why}\n  {models}/star.sql line 2: {why}\n"
         )
     );
 
@@ -906,5 +908,110 @@ fn an_unread_column_replaced_while_running_does_nothing() {
         pipe.sql("delete from {t} where id = 1");
         pipe.wait_equal("m", query, "id, n");
         pipe.stop(running);
+    }
+}
+
+/// R7 for the pipeline's table.
+fn r7(pipe: &Pipe) -> String {
+    let name = &pipe.name;
+    format!(
+        "error: public.{name}: it was renamed, or another table took its name, and slot {name} holds changes from before and after that. slip-stream cannot follow that.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('{name}');\n    SELECT pg_create_logical_replication_slot('{name}', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.\n"
+    )
+}
+
+/// A migration to a new table that takes the old one's name. Every change from
+/// then on is another table's, and the copy would go stale without a word.
+#[test]
+fn a_table_replaced_by_another_while_running_is_r7() {
+    let query = "select id, n from {t}";
+    for to in BOTH {
+        for (name, change) in [
+            ("mdl_taken", "insert into {t} values (3, 30)"),
+            // a last change to the old table is enough too
+            ("mdl_given_up", "insert into {t}_old values (3, 30)"),
+        ] {
+            let pipe = Pipe::new(
+                to,
+                name,
+                "create table {t} (id bigint primary key, n int); insert into {t} values (1, 10);
+                 create table {t}_new (id bigint primary key, n int)",
+                "{t}, {t}_new",
+                &[("m", query)],
+            );
+            let running = pipe.live();
+            pipe.sql("insert into {t} values (2, 20)");
+            // what the other table gets before it has the name is ignored
+            pipe.sql("insert into {t}_new select id, -n from {t}");
+            let before = pipe.wait_equal("m", query, "id, n");
+            pipe.sql("alter table {t} rename to {t}_old; alter table {t}_new rename to {t}");
+            pipe.sql(change);
+            assert_eq!(pipe.error(running), r7(&pipe), "{to:?} {name}");
+            assert_eq!(pipe.rows("m", "id, n"), before, "{to:?} {name}");
+        }
+    }
+}
+
+/// The fill reads by name, for hours at times. What is replaced meanwhile is read
+/// on without a word, and if no row changes after that, the stream has nothing to
+/// tell either.
+#[test]
+fn what_is_replaced_during_the_fill_stops_it_before_the_copies_go_live() {
+    let changes = [
+        (
+            "mdl_fill_column",
+            "alter table {t} add a_new int default 7; alter table {t} drop a;
+             alter table {t} rename a_new to a",
+            r6 as fn(&Pipe) -> String,
+            "column `a` was replaced by another column of that name",
+        ),
+        (
+            "mdl_fill_type",
+            "alter table {t} alter a type bigint using -a",
+            r6,
+            "column `a` was integer and is now bigint",
+        ),
+        (
+            "mdl_fill_table",
+            "alter table {t} rename to {t}_old; alter table {t}_new rename to {t}",
+            r7,
+            "it was dropped and created again",
+        ),
+    ];
+    for to in BOTH {
+        for (name, change, error, refused) in changes {
+            let pipe = Pipe::new(
+                to,
+                name,
+                "create table {t} (id bigint primary key, a int);
+                 insert into {t} select g, g from generate_series(1, 5000) g;
+                 create table {t}_new (id bigint primary key, a int);
+                 insert into {t}_new select g, -g from generate_series(1, 5000) g",
+                "{t}, {t}_new",
+                &[("m", "select id, a from {t}")],
+            );
+            let held = HeldReads::of(pipe.server, &format!("public.{}", pipe.name));
+            let running = pipe.f.spawn();
+            held.wait_for_the_fill(TIMEOUT);
+            held.release_to(&change.replace("{t}", &pipe.name));
+            assert_eq!(pipe.error(running), error(&pipe), "{to:?} {name}");
+            // filled, and not live
+            match to {
+                To::File => {
+                    let last = complete_lines(&pipe.f.changes_path()).pop();
+                    let last = last.unwrap_or_default();
+                    assert!(last.starts_with(r#"{"fill":"done""#), "{name}: {last}");
+                }
+                To::Postgres => {
+                    let phase = progress(pipe.server, &pipe.name).unwrap().phase;
+                    assert_eq!(phase, "catching up", "{name}");
+                }
+            }
+            let again = pipe.error(pipe.f.spawn());
+            let expected = format!(
+                "error: public.{} changed on the source since the copies were made: {refused}. ",
+                pipe.name
+            );
+            assert!(again.starts_with(&expected), "{to:?}: {again}");
+        }
     }
 }

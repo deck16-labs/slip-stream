@@ -495,18 +495,35 @@ impl<'a> HeldReads<'a> {
     /// holds the one after it: a fill then has read one batch.
     pub fn release_one_read(self) -> HeldReads<'a> {
         let (server, table) = (self.server, self.table.clone());
+        self.release_before(|| HeldReads::of(server, &table))
+    }
+
+    /// Lets the read that waits go on, once `wait_for_the_fill` has seen it, and
+    /// runs `sql` before the one after it. `sql` must start by altering the table.
+    pub fn release_to(self, sql: &str) {
+        let server = self.server;
+        self.release_before(|| server.admin().batch_execute(sql).unwrap());
+    }
+
+    /// Postgres gives a lock in the order it was asked for: `next`, which asks
+    /// for the table for itself, gets it after the read that waits now, and before
+    /// any read to come.
+    fn release_before<T: Send>(self, next: impl FnOnce() -> T + Send) -> T {
+        let mut admin = self.server.admin();
         thread::scope(|scope| {
-            // Postgres gives a lock in the order it was asked for: after the read
-            // that waits now, and before any read to come.
-            let next = scope.spawn(|| HeldReads::of(server, &table));
-            let mut admin = server.admin();
+            let next = scope.spawn(next);
             let deadline = Instant::now() + Duration::from_secs(10);
             let asked = "select exists (select 1 from pg_locks where not granted \
                          and relation = $1::text::regclass and mode = 'AccessExclusiveLock')";
-            while !admin.query_one(asked, &[&table]).unwrap().get::<_, bool>(0) {
+            while !admin
+                .query_one(asked, &[&self.table])
+                .unwrap()
+                .get::<_, bool>(0)
+            {
                 assert!(
                     Instant::now() < deadline,
-                    "the lock on {table} was not asked for"
+                    "the lock on {} was not asked for",
+                    self.table
                 );
                 thread::sleep(POLL);
             }

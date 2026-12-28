@@ -543,16 +543,6 @@ pub async fn read_tables(
     if names.is_empty() {
         return Ok(tables);
     }
-    let literals: Vec<String> = names
-        .iter()
-        .map(|table| {
-            format!(
-                "({}, {})",
-                sql_literal(&table.schema),
-                sql_literal(&table.name)
-            )
-        })
-        .collect();
     let rows = select(
         client,
         TABLES,
@@ -562,7 +552,7 @@ pub async fn read_tables(
              from pg_catalog.pg_class c \
              join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
              where (n.nspname, c.relname) in ({})",
-            literals.join(", ")
+            name_pairs(names)
         ),
     )
     .await?;
@@ -656,6 +646,58 @@ pub async fn read_tables(
         }
     }
     Ok(tables)
+}
+
+/// Reads the columns of `tables` once more, long after `read_tables` did: none
+/// for a table that was dropped, and `None` for one that no longer has its name,
+/// or whose name another one has. The answers are in the order of `tables`.
+pub async fn read_columns_again(
+    client: &mut ReplicationClient,
+    tables: &[TableInfo],
+) -> Result<Vec<Option<Vec<CatalogColumn>>>, CheckError> {
+    if tables.is_empty() {
+        return Ok(Vec::new());
+    }
+    let oids = oids(tables);
+    let names: Vec<TableName> = tables.iter().map(|info| info.table.clone()).collect();
+    let rows = select(
+        client,
+        TABLES,
+        &format!(
+            "select c.oid, n.nspname, c.relname \
+             from pg_catalog.pg_class c \
+             join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
+             where c.oid in ({oids}) or (n.nspname, c.relname) in ({})",
+            name_pairs(&names)
+        ),
+    )
+    .await?;
+    let mut now = tables.to_vec();
+    for info in &mut now {
+        info.columns.clear();
+    }
+    read_columns(client, &oids, &mut now).await?;
+    now.into_iter()
+        .map(|info| {
+            for row in &rows {
+                let row = Row::new(row, TABLES);
+                let named = row.text(1)? == info.table.schema && row.text(2)? == info.table.name;
+                if named != (row.parse::<u32>(0)? == info.oid) {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(info.columns))
+        })
+        .collect()
+}
+
+/// Tables' schemas and names as an SQL list of pairs. There is at least one.
+fn name_pairs(tables: &[TableName]) -> String {
+    let pairs = tables.iter().map(|table| {
+        let (schema, name) = (sql_literal(&table.schema), sql_literal(&table.name));
+        format!("({schema}, {name})")
+    });
+    pairs.collect::<Vec<_>>().join(", ")
 }
 
 /// The tables' oids as an SQL list. There is at least one.

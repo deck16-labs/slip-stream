@@ -205,6 +205,29 @@ impl ChangeMapper {
         Ok(())
     }
 
+    /// The models read tables by name, and the stream follows them by relation
+    /// id. A migration can part the two: `ALTER TABLE orders RENAME TO
+    /// orders_old`, then `ALTER TABLE orders_new RENAME TO orders`. The copy
+    /// would go on with the old table's changes, and miss the new one's.
+    fn check_name(&self, relation: &Relation) -> Result<(), StreamError> {
+        let replaced = self
+            .tables
+            .iter()
+            .map(|tracked| &tracked.table)
+            .find(|info| {
+                let TableName { schema, name } = &info.table;
+                let named = *schema == relation.namespace && *name == relation.name;
+                named != (info.oid == relation.id)
+            });
+        match replaced {
+            None => Ok(()),
+            Some(info) => Err(StreamError::TableReplaced {
+                table: info.table.clone(),
+                slot: self.slot.clone(),
+            }),
+        }
+    }
+
     /// A pgoutput message. `at` is where errors place it: the transaction's
     /// commit, or the message's own position outside a transaction.
     fn on_message(
@@ -214,10 +237,13 @@ impl ChangeMapper {
         out: &mut VecDeque<SourceEvent>,
     ) -> Result<(), StreamError> {
         match message {
-            Message::Relation(relation) => match find(&mut self.tables, relation.id) {
-                Some(table) => table.follow(&relation, &self.slot),
-                None => Ok(()),
-            },
+            Message::Relation(relation) => {
+                self.check_name(&relation)?;
+                match find(&mut self.tables, relation.id) {
+                    Some(table) => table.follow(&relation, &self.slot),
+                    None => Ok(()),
+                }
+            }
             Message::Insert { rel, new } => {
                 let Some(table) = find(&mut self.tables, rel) else {
                     return Ok(());
@@ -547,6 +573,8 @@ mod tests {
     const COMMIT_TIME: i64 = 850_140_191_204_517;
     /// The same time, in microseconds since 1970-01-01.
     const COMMIT_TIME_UNIX: u64 = 1_796_824_991_204_517;
+    /// A table nobody follows.
+    const UNFOLLOWED: u32 = 16999;
     /// Table `t`'s columns: `id int8` (the key), `name text`, `n int4`.
     const COLUMNS: &[(&str, u32)] = &[("id", 20), ("name", 25), ("n", 23)];
 
@@ -628,7 +656,12 @@ mod tests {
                 is_key: keys.contains(name),
             })
             .collect();
-        xlog(enc::relation(oid, "public", "t", b'f', &columns))
+        let name = match oid {
+            OID => "t",
+            OTHER => "u",
+            _ => "x",
+        };
+        xlog(enc::relation(oid, "public", name, b'f', &columns))
     }
 
     fn relation() -> ReplicationEvent {
@@ -1391,7 +1424,7 @@ mod tests {
         assert_eq!(mapper.unchecked(), None);
         feed(&mut mapper, begin(0x10));
         // a table nobody follows
-        feed(&mut mapper, relation_for(16999, COLUMNS));
+        feed(&mut mapper, relation_for(UNFOLLOWED, COLUMNS));
         assert_eq!(mapper.unchecked(), None);
         // the first message, and one that says the same again
         for _ in 0..2 {
@@ -1448,6 +1481,64 @@ mod tests {
         let key = &[("id", 4), ("name", 2), ("n", 3)];
         assert_eq!(check(&["id", "n"], key), Err(r6("id")));
         assert_eq!(check(all, &[]), Err(r6("id")));
+    }
+
+    /// R7 for `public.t`.
+    const R7: &str = "public.t: it was renamed, or another table took its name, and slot slot_a holds changes from before and after that. slip-stream cannot follow that.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.";
+
+    /// `alter table t rename to t_old; alter table t_new rename to t`: the models
+    /// read `t`, and from then on another table's changes are the ones they want.
+    #[test]
+    fn a_table_that_gave_up_its_name_is_r7() {
+        let named = |oid, schema: &str, name: &str| {
+            let columns: Vec<RelColumn> = COLUMNS
+                .iter()
+                .map(|(name, type_oid)| RelColumn {
+                    name: name.to_string(),
+                    type_oid: *type_oid,
+                    type_mod: -1,
+                    is_key: *name == "id",
+                })
+                .collect();
+            xlog(enc::relation(oid, schema, name, b'f', &columns))
+        };
+        for renamed in [
+            // the followed table goes by another name
+            named(OID, "public", "t_old"),
+            named(OID, "archive", "t"),
+            // another table has its name
+            named(UNFOLLOWED, "public", "t"),
+        ] {
+            let (t, u) = (table(), second_table());
+            let followed = vec![(t.clone(), shape_of(&t)), (u.clone(), shape_of(&u))];
+            let mut mapper = ChangeMapper::new(followed, "slot_a".to_string());
+            let mut out = VecDeque::new();
+            for event in [
+                begin(0x10),
+                relation(),
+                insert(&[Some("1"), None, None]),
+                commit(0x10, 0x20),
+                begin(0x30),
+            ] {
+                mapper.on_event(event, &mut out).unwrap();
+            }
+            let before = out.len();
+            let error = mapper.on_event(renamed, &mut out).unwrap_err();
+            assert_eq!(error.to_string(), R7);
+            assert_eq!(out.len(), before);
+        }
+
+        // a name nobody follows is nobody's business, in any schema
+        let events = map(
+            table(),
+            vec![
+                begin(0x10),
+                named(UNFOLLOWED, "archive", "t"),
+                named(OTHER, "public", "t_old"),
+                commit(0x10, 0x20),
+            ],
+        );
+        assert_eq!(show(&events.unwrap()), ["progress 0/20"]);
     }
 
     /// Two columns of one type can swap names by renames, and a column can be

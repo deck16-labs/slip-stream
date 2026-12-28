@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 use pgwire_replication::{Lsn, PgWireError, ReplicationClient};
 
 use checks::{
-    CheckError, SERVER, TableInfo, Tables, catalog, check_large_values, check_publication,
-    check_readable, check_slot, check_version, read_tables, server_instance,
+    CatalogColumn, CheckError, SERVER, TableInfo, Tables, catalog, check_large_values,
+    check_publication, check_readable, check_slot, check_version, read_columns_again, read_tables,
+    server_instance,
 };
 use connect::{Endpoint, classify_connect, replication_config, sqlstate};
 use error::StreamError;
@@ -331,8 +332,41 @@ impl PostgresSource {
         &self.instance
     }
 
+    /// Compares every table with what the startup checks found. The fill reads by
+    /// name, for hours at times, so it read on when a table or a column was
+    /// replaced meanwhile. The stream tells of that only when a row of the table
+    /// changes later, and none may.
+    async fn check_tables(&mut self) -> Result<(), StreamError> {
+        let now = read_columns_again(&mut self.client, &self.tables)
+            .await
+            .map_err(StreamError::Check)?;
+        for ((info, shape), now) in self.tables.iter().zip(&self.plan.tables).zip(now) {
+            let (table, slot) = (info.table.clone(), self.slot.clone());
+            let Some(now) = now else {
+                return Err(StreamError::TableReplaced { table, slot });
+            };
+            let changed = shape.columns.iter().find(|column| {
+                let one = |columns: &[CatalogColumn]| {
+                    let found = columns.iter().find(|c| c.name == column.name);
+                    found.map(|c| (c.number, c.type_oid, c.type_mod))
+                };
+                one(&now) != one(&info.columns)
+            });
+            if let Some(column) = changed {
+                let column = column.name.clone();
+                return Err(StreamError::ColumnChanged {
+                    table,
+                    column,
+                    slot,
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Compares a table's columns with the catalog's when the mapper asks for
-    /// it. It asks until it has an answer, so dropping this loses nothing.
+    /// it. The mapper goes on asking until it has an answer, and the reader knows
+    /// since when, so dropping this loses nothing.
     async fn check_columns(&mut self) -> Result<(), StreamError> {
         while let Some(unchecked) = self.mapper.unchecked() {
             let oid = unchecked.oid;
@@ -502,6 +536,7 @@ impl Source for PostgresSource {
                 now: confirmed,
             });
         }
+        self.check_tables().await?;
         let sent = self.client.start().await;
         self.started = true;
         sent.map_err(|error| self.stream_error(error))?;
