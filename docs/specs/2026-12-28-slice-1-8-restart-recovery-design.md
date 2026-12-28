@@ -2,8 +2,9 @@
 
 Status: design, 2026-12-28. Not yet approved. Written by Claude. The project owner
 decided three things: a lost state folder means starting over, the state stays on local
-disk for now, and everything the engine needs to resume moves into the state file. The
-other decisions here are Claude's calls.
+disk for now, and everything the engine needs to resume moves into the state file. In
+review they also objected to a destination that knows how its rows were made, which led to
+"What a destination knows". The other decisions here are Claude's calls.
 
 From `docs/first-release.md`:
 
@@ -23,8 +24,9 @@ From slice 2.1 on, slip-stream keeps table mirrors on disk. They are only right 
 are saved together with the position they are at. This slice builds that saved state and
 the rules for resuming from it while the state is still small.
 
-It also ends the arrangement where each destination knows what a Postgres slot or
-timeline is. A new destination should not have to.
+It also ends the arrangement where each destination knows what a Postgres slot or timeline
+is, and how its copies are made: from which source tables, by which SQL. A new destination
+should not have to.
 
 ## Goals
 
@@ -33,6 +35,7 @@ timeline is. A new destination should not have to.
 - Only the source knows what a position means, and only the source judges whether its
   stream can go on.
 - The checks on models, tables, and the slot exist once, for every kind of destination.
+- A destination knows its copies, and nothing of how their rows come about.
 - An ordinary crash of the source stops neither kind of destination.
 
 ## Non-goals
@@ -88,6 +91,24 @@ Decided by the project owner.
   exist once.
 - **Only the position and the source's own records.** A smaller change. But 2.1 needs
   the tables' columns in the state, and 3.1 the models, so the rest would move soon.
+
+### What a destination knows
+
+Raised by the project owner in the review of this design: a destination that keeps a table
+of models, their source tables, and their progress mixes concerns. What follows from it is
+Claude's proposal.
+
+- **Only its copies (chosen).** The engine gives it, for each copy, a name, the columns with
+  their types, and the key; and then rows, deletes, and truncates of a copy. It never sees a
+  model's SQL, a source table, or a source row's key. The numbered flushes under "Saving and
+  confirming" make this possible: they are all it has to remember of the fill.
+- **A status table of models beside the copies,** as since slice 1.6. Readers could follow the
+  first copy in SQL, table by table. But it is the engine's progress, written into a place
+  that belongs to the destination, and each new kind of destination would have to do the same.
+
+What readers lose is `phase` and `rows_read` for each model. The log has the same progress,
+and the metrics endpoint of slice 4.8 will. What they keep is what a destination can say of
+itself: a copy that has its real name is live, and `last_commit_at` tells how fresh it is.
 
 ### Which is saved first
 
@@ -167,20 +188,21 @@ implementation knows redb. It has what this slice uses and nothing more.
 **Postgres:** the copies, and
 
 - `_slip_stream_progress`: the format version, the pairing ID, the stream's names, the
-  destination's position, `last_commit_at`, the phase, and the number of the last fill
-  flush.
-- `_slip_stream_models`: a row per model with its source table, phase, and `rows_read`.
-- `_slip_stream_types`: the types it made, as today.
+  destination's position, `last_commit_at`, whether the copies are live, and the number of
+  the last fill flush.
+- The names of the copies and of the types it made, so that the steps to start over can name
+  what to drop, also when the state is lost. The types keep their definitions, as today.
 
-`_slip_stream_tables` and `_slip_stream_confirmed` go. The columns the guide tells readers
-to use stay as they are.
+`_slip_stream_models`, `_slip_stream_tables`, and `_slip_stream_confirmed` go.
 
-The stream's names stay so that a message can say whose copies these are.
+The stream's names are there so that a message can say whose copies these are. The
+destination stores them and does not look inside.
 
-**Change file:** the header has the pairing ID and the stream's names. It keeps the tables
-and the models too, because the guide documents them for readers, but slip-stream no longer
-checks anything against those. `timeline` and `slot_start` go. The markers stay, with
-positions in the new form.
+**Change file:** the header has the format version, the pairing ID, the stream's names, and
+each copy's name, columns with their types, and key, for whoever reads the file. The source
+tables, the SQL, `timeline`, and `slot_start` go. The markers of the fill have the flush's
+number in place of a source table and a key. The one that ends the fill, `commit`, and
+`progress` stay, with positions in the new form. Change lines stay as they are.
 
 Both get a new format version. Earlier copies and files are refused with the steps to
 start over, as in slices 1.4, 1.6, and 1.7.
@@ -219,12 +241,13 @@ follows:
 
 A destination can also have less than the state file says, for example after a failover to
 a replica that was behind. During the fill there is no position to tell. So the engine
-numbers the flushes of the fill, and goes on counting after a restart from the higher of
-the two numbers. The destination makes the number durable with the rows, and the state file
-saves it after. A destination whose number is lower than the saved one has lost rows, and
-is refused (T7), during the fill and after it. In a change file, the marker that the state
-file names is missing then. Without this, the fill would go on after rows the copy no
-longer has. Claude's call: refusing, and not resuming from where the destination is,
+numbers the flushes of the fill, the end of each table included, and goes on counting
+after a restart from the higher of the two numbers. The destination makes the number
+durable with the rows, and the state file saves it after, together with the table and the
+key it stands for. A destination whose number is lower than the saved one has lost rows,
+and is refused (T7), during the fill and after it. In a change file, the marker that the
+state file names is missing then. Without this, the fill would go on after rows the copy
+no longer has. Claude's call: refusing, and not resuming from where the destination is,
 because the mirrors of 2.1 would be past it.
 
 The change file's recovery starts from the saved position in place of the slot's. It reads
@@ -337,11 +360,16 @@ Their shape in code is the builder's call.
   is made, and with each saved position. At a start it is given its own records, the
   saved position, and the destination's position, and says whether the stream can go on.
   And it writes a position the way a person knows it.
-- **The destination** is told, when it opens, the pairing ID and where the state stands:
-  new, filling and from where, catching up and to which position, or current. It returns
-  how far it is itself: its position, and the number of its last fill flush. It no longer
-  gets the stream's position or timeline, and is no longer told whether a flush will be
+- **The destination** no longer gets the plan. When it opens, it is told the pairing ID, the
+  copies it is to hold, and where the state stands: new, filling and after which flush,
+  catching up and to which position, or current. It returns how far it is itself: its
+  position, and the number of its last fill flush. During the fill it gets rows for its
+  copies and numbered flushes, and is not told which source table they come from. It no
+  longer gets the stream's position or timeline, and is not told whether a flush will be
   confirmed.
+- **Messages** that need both sides are put together by the engine. D22 is one: the
+  destination knows which extension it lacks, and the engine that the model could select the
+  column as `text`.
 - **The engine** owns the state file. It alone decides what to skip, what to save, and
   when to confirm.
 
@@ -351,7 +379,8 @@ Their shape in code is the builder's call.
   killed while a batch is being written or caught up with. Every checkpoint must still
   pass, for all of its models, with and without truncates.
 - **The kill tests** go on as they are, for both kinds of destination. What they ask of a
-  change file stays: every transaction and every copied row once, in order.
+  change file stays: every transaction and every copied row once, in order. They read how
+  far the fill was from the state file of the run that was killed.
 - **Dying between two steps.** A random kill rarely falls between the destination's commit
   and the save. So a test ends the run at each point on purpose: before and after the
   destination's flush, the save, and the confirmation, while streaming, during the fill,
@@ -384,8 +413,10 @@ Everything below holds on Postgres 14 to 19.
 
 - The tests above pass, with every existing test that still applies.
 - No module outside the Postgres source mentions a timeline, an LSN, or a slot's position.
+- No destination's code mentions the plan, a model's SQL, or a source table.
 - Both setup guides describe the state folder, the new step in starting over, slip-stream's
-  tables as they are now, and the new form of positions in a change file.
+  tables as they are now, how to see that the copies are live, and the new header and markers
+  of a change file.
 - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` pass.
 - The builder reports how long a save takes, the binary's size, and the suite's duration,
   before and after. If the harness's test binary takes more than about 10 s, the project
@@ -406,6 +437,7 @@ Everything below holds on Postgres 14 to 19.
   the destination from a backup, or a destination that fails over to a replica that was
   behind.
 - Copies and change files made by earlier slices must start over.
+- Until slice 4.8, only the log tells how far the first copy is.
 - S30 has D15's limit: it lets a replaced slot through when its position is older than every
   one in the source's records. It can also stop a pipeline that is fine, when a source crash
   brings the slot back to a position it left more than 7 days before.
@@ -418,6 +450,7 @@ Everything below holds on Postgres 14 to 19.
 | 2.1 | Mirrors are saved with the position, and see the replayed changes. It also decides how redb repairs a big file after a kill: by default it reads all of it, and its quick repair avoids that for slower saves. |
 | 3.1 | The recorded models. |
 | 4.6 | Nothing is left of F6. A failover is judged in one place. |
+| 4.8 | The state file has each model's progress for the metrics endpoint. A dbt adapter, which the design of slice 1.6 had watching a status table, uses that endpoint. |
 
 None of this is built now. It is here to check that the design holds.
 
@@ -445,7 +478,8 @@ discussion:
 - How the pairing ID is made. It must not need a new dependency.
 - How a save runs without holding up the async runtime.
 - Which of several faults is reported first.
-- The names and columns of slip-stream's own tables, beyond those the guide documents.
+- The names and columns of slip-stream's own tables, apart from `last_commit_at`, which the
+  guide documents.
 - The exact wording of messages, each pinned by a test.
 - How often the harness kills, within the time above.
 
@@ -455,5 +489,6 @@ Made together with this design, in `docs/first-release.md`:
 
 - **1.8:** says what this slice does with the state, and that the state never gets ahead.
 - **4.6:** no longer changes F6.
+- **4.8:** the backfill progress is per model.
 - **Known limits:** the ones above. F6's goes when this slice is built.
 - **Decisions waiting:** where the state can be kept besides local disk, before 4.10.
