@@ -322,13 +322,25 @@ made by an earlier slip-stream. The error message says so. Then:
 
 1. Make your changes first, while readers still have the old copies. Edit the
    models. If they now read another table or column, do steps 2 to 5 of the
-   source guide for it.
+   source guide for it. The role and the publication are there already, so a new
+   table needs only the grants of step 2, and in step 5 this:
+
+   ```sql
+   ALTER PUBLICATION slip_stream ADD TABLE public.items;
+   ```
+
 2. Stop slip-stream if it runs, and start it once with the old copies still
-   there. It checks the models, the tables, the publication, and the grants
-   before it looks at the copies. Fix what it reports and start it again, until
-   what it refuses is the copies themselves, as above, or the slot. The copies
-   stay as they are, and the message about them has the SQL for steps 3 and 4
-   with your names filled in. If slip-stream runs instead, stop it again.
+   there. It checks the models, the tables, the publication, the slot, and the
+   grants before it looks at the copies. Fix what it reports and start it again,
+   until what it refuses is the slot or the copies themselves: as above, or
+   because a copy is gone, was made by an earlier slip-stream, or belongs to
+   another server or slot. If it stops at the same error as before, go on to the
+   next step. The copies stay as they are, and the message about them has the SQL
+   for steps 3 and 4 with your names filled in. If slip-stream runs instead,
+   stop it again.
+
+   When it refuses the slot, it has not checked the grants yet. Then check
+   yourself that the role may read every table (step 2 of the source guide).
 3. Drop your views on the copies (step 5 of the setup). Then, in the
    destination, as `slip_stream` (the tables' owner) or a member of it, drop
    every model's copy, under its real name and its hidden one, and
@@ -371,7 +383,8 @@ tables:
 
 1. Make your changes first, as in step 1 above.
 2. Stop slip-stream if it runs, and start it once, as in step 2 above. It
-   refuses the old file and leaves it as it is.
+   refuses the old file and leaves it as it is, or it stops at the same error as
+   before.
 3. Move the change file aside, or delete it.
 4. On the source, drop the slot and create it again, as in step 4 above.
 5. Start slip-stream. It writes a new file.

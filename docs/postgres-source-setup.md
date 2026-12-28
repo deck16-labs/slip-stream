@@ -232,18 +232,21 @@ arrays, and `numeric`. Only the columns your models read count, in the select
 list or in `WHERE`, and the key's columns. A table whose models read only
 integers and dates, for example, needs nothing here.
 
-First check whether another program already publishes the table. No rows is fine:
+On Postgres 15 and later, first check whether another program already publishes
+the table. No rows is fine:
 
 ```sql
-SELECT pubname, tablename FROM pg_publication_tables
+SELECT pubname, tablename, attnames, rowfilter FROM pg_publication_tables
 WHERE schemaname = 'public' AND tablename IN ('customers', 'orders');
 ```
 
-Once the table is `FULL`, Postgres rejects every `UPDATE` and `DELETE` on it,
-including the application's own, if any publication that has it lists only some
-of its columns (Postgres 15 and later) or leaves out one of its generated
-columns (18 and later; see step 5). When slip-stream asks for `FULL` at startup,
-it looks for this and says what to do.
+Look for a column of the table that `attnames` leaves out. Once the table is
+`FULL`, Postgres rejects every `UPDATE` and `DELETE` on it, including the
+application's own, if any publication that has it lists only some of its
+columns, or from Postgres 18 leaves out one of its generated columns (see step
+5). Before 18, a generated column can be missing there without harm. A
+`rowfilter` does no harm to a `FULL` table. When slip-stream asks for `FULL` at
+startup, it looks for all this and says what to do.
 
 Both tables of the example need it: `customers` for `name` and `email`, and
 `orders` for `total`:
@@ -291,6 +294,21 @@ delete, and truncate. slip-stream needs all four, and refuses a publication
 that leaves one out. On Postgres 15 and later, publish whole tables:
 slip-stream refuses a publication with a row filter or a column list on one of
 them. Other tables in the publication are ignored.
+
+If you use a publication that exists already, check every table in it before you
+let it publish updates and deletes. It may publish only inserts because some of
+its tables have no key. Once it publishes updates and deletes, Postgres rejects
+them, including the application's own, on a table
+
+- that has no replica identity (see step 3),
+- whose row filter or column list does not fit its replica identity: the filter
+  may use only the identity's columns, and the list must have them all (Postgres
+  15 and later), or
+- that is `REPLICA IDENTITY FULL` with a generated column left out (18 and
+  later, see below).
+
+A publication of slip-stream's own, for the tables your models read, touches no
+other table.
 
 ### Generated columns
 
