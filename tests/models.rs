@@ -17,6 +17,18 @@ use support::stream::{
 };
 use support::*;
 
+/// The schema of the shared server's `citext`, which no role's own
+/// `search_path` has. A database holds one, so the tests share it.
+fn citext() {
+    static MADE: std::sync::Once = std::sync::Once::new();
+    MADE.call_once(|| {
+        sql(
+            PgServer::shared(),
+            "create schema ext; create extension citext schema ext; grant usage on schema ext to public",
+        );
+    });
+}
+
 /// The most any wait takes; a passing test is done long before.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -1284,24 +1296,119 @@ fn a_domain_column_passes_through() {
 /// out without a word.
 #[test]
 fn a_key_of_a_type_outside_public_is_filled_whole() {
+    citext();
     let query = "select id, n from {t}";
     let mut pipe = Pipe::new(
         To::Postgres,
         "mdl_key_type",
         // by byte every `B` comes before every `a`, and by the type after it
-        "create schema {t}_types;
-         create extension citext schema {t}_types;
-         grant usage on schema {t}_types to public;
-         create table {t} (id {t}_types.citext primary key, n int);
+        "create table {t} (id ext.citext primary key, n int);
          alter table {t} replica identity full;
          insert into {t} select case when g % 2 = 0 then 'a' else 'B' end || lpad(g::text, 5, '0'), g
            from generate_series(1, 3000) g",
         "{t}",
         &[("m", query)],
     );
-    let path = format!("search_path = public, {}_types", pipe.name);
-    as_own_role(&mut pipe, &[&path]);
+    as_own_role(&mut pipe, &["search_path = public, ext"]);
     let running = pipe.live();
     assert_eq!(pipe.wait_equal("m", query, "id, n").len(), 3000);
+    pipe.stop(running);
+}
+
+/// The role need not find the key type's operators by name: the fill names them.
+#[test]
+fn a_key_type_the_roles_search_path_lacks_is_filled_whole() {
+    citext();
+    let query = "select id, n from {t}";
+    let pipe = Pipe::new(
+        To::Postgres,
+        "mdl_hidden_key",
+        "create table {t} (id ext.citext primary key, n int);
+         alter table {t} replica identity full;
+         insert into {t} select case when g % 2 = 0 then 'a' else 'B' end || lpad(g::text, 5, '0'), g
+           from generate_series(1, 3000) g",
+        "{t}",
+        &[("m", query)],
+    );
+    let running = pipe.live();
+    assert_eq!(pipe.wait_equal("m", query, "id, n").len(), 3000);
+    pipe.stop(running);
+}
+
+/// Each finds its class another way, and a key of several columns mixes them:
+/// its own type's (`citext`, `uuid`), a type it is stored as (`varchar`), one
+/// for every enum or array, the type under a domain, and two columns whose
+/// operators are in different schemas, or in one.
+#[test]
+fn keys_of_every_kind_of_type_are_filled_whole() {
+    citext();
+    // each with its columns, its key, and the key of row `g`
+    const TABLES: [(&str, &str, &str, &str); 7] = [
+        (
+            "vc",
+            "k varchar(20)",
+            "k",
+            "case when g % 2 = 0 then 'a' else 'B' end || g",
+        ),
+        (
+            "en",
+            "k {t}_types.colour",
+            "k, n",
+            "(array['red', 'green', 'blue'])[g % 3 + 1]::{t}_types.colour",
+        ),
+        ("arr", "k int[]", "k", "array[g % 7, g]"),
+        (
+            "dom",
+            "k {t}_types.code",
+            "k",
+            "case when g % 2 = 0 then 'a' else 'B' end || g",
+        ),
+        ("uid", "k uuid", "k", "md5(g::text)::uuid"),
+        (
+            "mixed",
+            "k ext.citext",
+            "k, n",
+            "case when g % 2 = 0 then 'a' else 'B' end",
+        ),
+        (
+            "same",
+            "k ext.citext, j ext.citext",
+            "k, j",
+            "case when g % 2 = 0 then 'a' else 'B' end || (g % 40), 'J' || g",
+        ),
+    ];
+    let mut setup = "create schema {t}_types;
+         create type {t}_types.colour as enum ('red', 'green', 'blue');
+         create domain {t}_types.code as ext.citext;"
+        .to_string();
+    let mut published = Vec::new();
+    let mut models = Vec::new();
+    for (name, columns, key, values) in TABLES {
+        setup += &format!(
+            "create table {{t}}_{name} ({columns}, n int, primary key ({key}));
+             alter table {{t}}_{name} replica identity full;
+             insert into {{t}}_{name} select {values}, g from generate_series(1, 2500) g;"
+        );
+        published.push(format!("{{t}}_{name}"));
+        models.push((name, format!("select * from {{t}}_{name}")));
+    }
+    let models: Vec<(&str, &str)> = models.iter().map(|(m, s)| (*m, s.as_str())).collect();
+    let pipe = Pipe::new(
+        To::Postgres,
+        "mdl_key_kinds",
+        &setup,
+        &published.join(", "),
+        &models,
+    );
+    let running = pipe.live();
+    for (name, ..) in TABLES {
+        // `n` tells the rows apart
+        let columns = match name {
+            "same" => "n, k, j",
+            _ => "n, k",
+        };
+        let query = format!("select * from {{t}}_{name}");
+        assert_eq!(pipe.wait_equal(name, &query, columns).len(), 2500, "{name}");
+    }
     pipe.stop(running);
 }

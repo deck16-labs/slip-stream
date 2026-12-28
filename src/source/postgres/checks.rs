@@ -9,6 +9,7 @@ use std::time::Duration;
 use pgwire_replication::{QueryRow, ReplicationClient};
 
 use super::connect::Endpoint;
+use super::fill::KeyOperators;
 use super::mapper::kind;
 use crate::change::{ColumnSpec, SourceType};
 use crate::config::TableName;
@@ -61,6 +62,8 @@ pub struct CatalogColumn {
     /// `None` when its type has none.
     pub collation: Option<Collation>,
     pub generated: Generated,
+    /// What the fill compares it with, when it is in the key.
+    pub operators: KeyOperators,
 }
 
 /// Whether a column is generated, from `attgenerated`.
@@ -753,7 +756,9 @@ async fn read_columns(
                     t.typnamespace = 'pg_catalog'::pg_catalog.regnamespace \
                       and coalesce(e.typtype, t.typtype) in ('b', 'r', 'm'), \
                     a.attlen = -1 and a.attstorage <> 'p', \
-                    base.oid, base.typtype = 'c', a.attcollation, l.collisdeterministic \
+                    base.oid, base.typtype = 'c', a.attcollation, l.collisdeterministic, \
+                    ordered.greater_schema, ordered.greater, \
+                    ordered.equal_schema, ordered.equal \
              from pg_catalog.pg_attribute a \
              join pg_catalog.pg_type t on t.oid = a.atttypid \
              left join pg_catalog.pg_type e on e.oid = t.typelem and t.typcategory = 'A' \
@@ -766,6 +771,30 @@ async fn read_columns(
                  from under join pg_catalog.pg_type b on b.oid = under.typbasetype \
                  where under.typtype = 'd') \
                select under.oid, under.typtype from under where under.typtype <> 'd') base \
+             left join lateral ( \
+               select gn.nspname as greater_schema, g.oprname as greater, \
+                      en.nspname as equal_schema, e.oprname as equal \
+               from pg_catalog.pg_type u \
+               join pg_catalog.pg_opclass c on c.opcdefault \
+               join pg_catalog.pg_am m on m.oid = c.opcmethod and m.amname = 'btree' \
+               join pg_catalog.pg_type i on i.oid = c.opcintype \
+               join pg_catalog.pg_amop ga on ga.amopfamily = c.opcfamily and ga.amopstrategy = 5 \
+                 and ga.amoplefttype = c.opcintype and ga.amoprighttype = c.opcintype \
+               join pg_catalog.pg_operator g on g.oid = ga.amopopr \
+               join pg_catalog.pg_namespace gn on gn.oid = g.oprnamespace \
+               join pg_catalog.pg_amop ea on ea.amopfamily = c.opcfamily and ea.amopstrategy = 3 \
+                 and ea.amoplefttype = c.opcintype and ea.amoprighttype = c.opcintype \
+               join pg_catalog.pg_operator e on e.oid = ea.amopopr \
+               join pg_catalog.pg_namespace en on en.oid = e.oprnamespace \
+               where u.oid = base.oid and (c.opcintype = u.oid \
+                 or exists (select 1 from pg_catalog.pg_cast k where k.castsource = u.oid \
+                   and k.casttarget = c.opcintype and k.castmethod = 'b' and k.castcontext = 'i') \
+                 or c.opcintype = case when u.typcategory = 'A' then 2277 \
+                   when u.typtype = 'e' then 3500 when u.typtype = 'r' then 3831 \
+                   when u.typtype = 'm' then 4537 when u.typtype = 'c' then 2249 end) \
+               order by c.opcintype = u.oid desc, \
+                 i.typispreferred and i.typcategory = u.typcategory desc \
+               limit 1) ordered on true \
              where a.attrelid in ({oids}) and a.attnum > 0 and not a.attisdropped \
              order by a.attrelid, a.attnum"
         ),
@@ -774,7 +803,20 @@ async fn read_columns(
     for row in &rows {
         let row = Row::new(row, TABLES);
         let collation: u32 = row.parse(11)?;
+        let operator = |schema: usize, name: usize| -> Result<Option<String>, CheckError> {
+            match (row.get(schema)?, row.get(name)?) {
+                (Some(schema), Some(name)) => {
+                    Ok(Some(format!("OPERATOR({}.{name})", quote_ident(schema))))
+                }
+                _ => Ok(None),
+            }
+        };
+        let operators = match (operator(13, 14)?, operator(15, 16)?) {
+            (Some(greater), Some(equal)) => KeyOperators { equal, greater },
+            _ => KeyOperators::default(),
+        };
         let column = CatalogColumn {
+            operators,
             number: row.parse(1)?,
             name: row.text(2)?.to_string(),
             type_oid: row.parse(3)?,
@@ -1795,6 +1837,7 @@ mod tests {
             composite: false,
             collation: None,
             generated: Generated::No,
+            operators: KeyOperators::default(),
         }
     }
 

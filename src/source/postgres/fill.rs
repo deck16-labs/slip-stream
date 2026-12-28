@@ -138,14 +138,61 @@ fn slot_state_sql(version_num: u32) -> String {
     )
 }
 
+/// What a key column is compared with after a row: "equal" and "greater than"
+/// of its type's default btree operator class, whose order `ORDER BY` follows.
+/// Each names the operator's schema, since the role's `search_path` need not
+/// find the operators of a key's type, and would find others in their place,
+/// such as text's for a `citext`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyOperators {
+    pub equal: String,
+    pub greater: String,
+}
+
+/// For a type without such a class, which `ORDER BY` refuses too.
+impl Default for KeyOperators {
+    fn default() -> KeyOperators {
+        KeyOperators {
+            equal: "=".to_string(),
+            greater: ">".to_string(),
+        }
+    }
+}
+
+/// The conditions whose rows together are those after `values` in the order of
+/// `keys`, each a range of the key's index, and the ranges in that order. One row
+/// comparison says it all, but has one operator for all its columns: where they
+/// are in different schemas, there is a range for each column.
+fn after_conditions(keys: &[&str], operators: &[KeyOperators], values: &[String]) -> Vec<String> {
+    let greater = &operators[0].greater;
+    if operators.iter().all(|one| one.greater == *greater) {
+        return vec![match (keys, values) {
+            ([key], [value]) => format!("{key} {greater} {value}"),
+            _ => format!("({}) {greater} ({})", keys.join(", "), values.join(", ")),
+        }];
+    }
+    let range = |last: usize| {
+        let terms: Vec<String> = (0..=last)
+            .map(|i| {
+                let KeyOperators { equal, greater } = &operators[i];
+                let operator = if i < last { equal } else { greater };
+                format!("{} {operator} {}", keys[i], values[i])
+            })
+            .collect();
+        terms.join(" AND ")
+    };
+    (0..keys.len()).rev().map(range).collect()
+}
+
 /// The next read of `table`: at most `limit` rows after `after` in key
-/// order, or from the start. `columns` are in table order and `key` holds
-/// column indices in key order. `ONLY` leaves out the rows of tables that
+/// order, or from the start. `columns` are in table order, `key` holds column
+/// indices in key order, and `operators` what compares each of those. `ONLY` leaves out the rows of tables that
 /// inherit from it, which a publication of the table would include.
 pub fn keyset_sql(
     table: &TableName,
     columns: &[ColumnSpec],
     key: &[usize],
+    operators: &[KeyOperators],
     after: Option<&RowKey>,
     limit: usize,
 ) -> String {
@@ -154,17 +201,25 @@ pub fn keyset_sql(
         .map(|column| quote_ident(&column.name))
         .collect();
     let keys: Vec<&str> = key.iter().map(|&i| names[i].as_str()).collect();
-    let mut sql = format!("SELECT {} FROM ONLY {}", names.join(", "), table.sql());
-    if let Some(after) = after {
-        let values: Vec<String> = after.0.iter().map(literal).collect();
-        let condition = match (&keys[..], &values[..]) {
-            ([key], [value]) => format!(" WHERE {key} > {value}"),
-            _ => format!(" WHERE ({}) > ({})", keys.join(", "), values.join(", ")),
-        };
-        sql.push_str(&condition);
+    let names = names.join(", ");
+    let select = format!("SELECT {names} FROM ONLY {}", table.sql());
+    let order = format!("ORDER BY {} LIMIT {limit}", keys.join(", "));
+    let Some(after) = after else {
+        return format!("{select} {order}");
+    };
+    let values: Vec<String> = after.0.iter().map(literal).collect();
+    let mut reads: Vec<String> = after_conditions(&keys, operators, &values)
+        .iter()
+        .map(|condition| format!("{select} WHERE {condition} {order}"))
+        .collect();
+    match reads.len() {
+        1 => reads.remove(0),
+        // each range gives at most `limit` rows, so what is sorted stays small
+        _ => format!(
+            "SELECT {names} FROM (({})) AS rest {order}",
+            reads.join(") UNION ALL (")
+        ),
     }
-    sql.push_str(&format!(" ORDER BY {} LIMIT {limit}", keys.join(", ")));
-    sql
 }
 
 /// A key value as a quoted literal, which Postgres resolves to the type of
@@ -252,6 +307,7 @@ impl Reader {
     pub async fn read(
         &self,
         shape: &TableShape,
+        operators: &[KeyOperators],
         after: Option<&RowKey>,
         limit: usize,
     ) -> Result<Option<ChangeBatch>, StreamError> {
@@ -261,7 +317,7 @@ impl Reader {
             at: self.at.to_string(),
             reason,
         };
-        let sql = keyset_sql(table, &shape.columns, &shape.key, after, limit);
+        let sql = keyset_sql(table, &shape.columns, &shape.key, operators, after, limit);
         let conflict = |error: &tokio_postgres::Error| {
             error
                 .as_db_error()
@@ -566,25 +622,59 @@ mod tests {
         assert_eq!(end(0), 0);
     }
 
+    fn operators_in(schema: &str) -> KeyOperators {
+        KeyOperators {
+            greater: format!("OPERATOR({schema}.>)"),
+            equal: format!("OPERATOR({schema}.=)"),
+        }
+    }
+
+    /// The operators of a key of `columns` built-in types.
+    fn catalog(columns: usize) -> Vec<KeyOperators> {
+        vec![operators_in("pg_catalog"); columns]
+    }
+
     #[test]
     fn keyset_reads_are_built_as_specified() {
         let orders = TableName::parse("public.orders").unwrap();
         assert_eq!(
-            keyset_sql(&orders, &cols(&["id", "note"]), &[0], None, 1024),
+            keyset_sql(
+                &orders,
+                &cols(&["id", "note"]),
+                &[0],
+                &catalog(1),
+                None,
+                1024
+            ),
             "SELECT id, note FROM ONLY public.orders ORDER BY id LIMIT 1024"
         );
 
-        // one key column compares as itself; each value is a quoted literal
-        // that Postgres resolves to the column's type
+        // one key column compares as itself, by the operator named with its
+        // schema; each value is a quoted literal that Postgres resolves to the
+        // column's type
         let after = RowKey(vec![KeyValue::Int(42)]);
         assert_eq!(
-            keyset_sql(&orders, &cols(&["id", "note"]), &[0], Some(&after), 1024),
-            "SELECT id, note FROM ONLY public.orders WHERE id > '42' ORDER BY id LIMIT 1024"
+            keyset_sql(
+                &orders,
+                &cols(&["id", "note"]),
+                &[0],
+                &catalog(1),
+                Some(&after),
+                1024
+            ),
+            "SELECT id, note FROM ONLY public.orders WHERE id OPERATOR(pg_catalog.>) '42' ORDER BY id LIMIT 1024"
         );
         let after = RowKey(vec![KeyValue::Bool(true)]);
         assert_eq!(
-            keyset_sql(&orders, &cols(&["id", "flag"]), &[1], Some(&after), 5),
-            "SELECT id, flag FROM ONLY public.orders WHERE flag > 'true' ORDER BY flag LIMIT 5"
+            keyset_sql(
+                &orders,
+                &cols(&["id", "flag"]),
+                &[1],
+                &catalog(1),
+                Some(&after),
+                5
+            ),
+            "SELECT id, flag FROM ONLY public.orders WHERE flag OPERATOR(pg_catalog.>) 'true' ORDER BY flag LIMIT 5"
         );
 
         let lines = TableName {
@@ -597,10 +687,38 @@ mod tests {
                 &lines,
                 &cols(&["Region", "select", "note"]),
                 &[1, 0],
+                &catalog(2),
                 Some(&after),
                 2
             ),
-            "SELECT \"Region\", \"select\", note FROM ONLY app.\"Order Lines\" WHERE (\"select\", \"Region\") > ('7', E'O''Brien\\\\x') ORDER BY \"select\", \"Region\" LIMIT 2"
+            "SELECT \"Region\", \"select\", note FROM ONLY app.\"Order Lines\" WHERE (\"select\", \"Region\") OPERATOR(pg_catalog.>) ('7', E'O''Brien\\\\x') ORDER BY \"select\", \"Region\" LIMIT 2"
+        );
+    }
+
+    /// A row comparison has one operator for all its columns.
+    #[test]
+    fn a_key_whose_operators_are_in_several_schemas_compares_column_by_column() {
+        let orders = TableName::parse("public.orders").unwrap();
+        let after = RowKey(vec![
+            KeyValue::Text("a".into()),
+            KeyValue::Int(2),
+            KeyValue::Int(3),
+        ]);
+        let operators = [
+            operators_in("x"),
+            operators_in("pg_catalog"),
+            operators_in("pg_catalog"),
+        ];
+        assert_eq!(
+            keyset_sql(
+                &orders,
+                &cols(&["a", "b", "c"]),
+                &[0, 1, 2],
+                &operators,
+                Some(&after),
+                9
+            ),
+            "SELECT a, b, c FROM ((SELECT a, b, c FROM ONLY public.orders WHERE a OPERATOR(x.=) 'a' AND b OPERATOR(pg_catalog.=) '2' AND c OPERATOR(pg_catalog.>) '3' ORDER BY a, b, c LIMIT 9) UNION ALL (SELECT a, b, c FROM ONLY public.orders WHERE a OPERATOR(x.=) 'a' AND b OPERATOR(pg_catalog.>) '2' ORDER BY a, b, c LIMIT 9) UNION ALL (SELECT a, b, c FROM ONLY public.orders WHERE a OPERATOR(x.>) 'a' ORDER BY a, b, c LIMIT 9)) AS rest ORDER BY a, b, c LIMIT 9"
         );
     }
 

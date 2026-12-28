@@ -23,7 +23,7 @@ use checks::{
 use connect::{Endpoint, classify_connect, replication_config, sqlstate};
 use describe::describe;
 use error::StreamError;
-use fill::Reader;
+use fill::{KeyOperators, Reader};
 use mapper::ChangeMapper;
 use slot::{
     SlotState, fill_start_status, idle_timeout_warning, loss, low_room_warning, progress_text,
@@ -237,7 +237,17 @@ impl PostgresSource {
         limit: usize,
     ) -> Result<Option<ChangeBatch>, StreamError> {
         let shape = &self.plan.tables[table];
-        self.reader.read(shape, after, limit).await
+        let columns = &self.tables[table].columns;
+        let operators: Vec<KeyOperators> = shape
+            .key
+            .iter()
+            .map(|&i| {
+                let name = &shape.columns[i].name;
+                let column = columns.iter().find(|column| column.name == *name);
+                column.map(|c| c.operators.clone()).unwrap_or_default()
+            })
+            .collect();
+        self.reader.read(shape, &operators, after, limit).await
     }
 
     /// Where the fill ends: at or past the commit of every row read so far.

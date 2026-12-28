@@ -295,6 +295,7 @@ mod tests {
             composite: false,
             collation: None,
             generated: Generated::No,
+            operators: Default::default(),
         }
     }
 

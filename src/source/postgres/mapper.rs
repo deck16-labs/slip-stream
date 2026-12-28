@@ -610,6 +610,7 @@ mod tests {
                     composite: false,
                     collation: None,
                     generated: Generated::No,
+                    operators: Default::default(),
                 })
                 .collect(),
             key: key.iter().map(|name| name.to_string()).collect(),
