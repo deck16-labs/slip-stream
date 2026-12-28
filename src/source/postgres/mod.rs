@@ -2,6 +2,7 @@
 
 pub mod checks;
 pub mod connect;
+pub mod describe;
 pub mod error;
 pub mod fill;
 pub mod mapper;
@@ -20,6 +21,7 @@ use checks::{
     server_instance,
 };
 use connect::{Endpoint, classify_connect, replication_config, sqlstate};
+use describe::describe;
 use error::StreamError;
 use fill::Reader;
 use mapper::ChangeMapper;
@@ -33,7 +35,7 @@ use crate::change::{BATCH_ROWS, ChangeBatch};
 use crate::config::{PostgresSourceConfig, TableName};
 use crate::fill::{FillReport, FillStage, RowKey};
 use crate::model::{Model, Plan, check_models};
-use crate::pg::{ServerInstance, no_answer};
+use crate::pg::{APPLICATION_NAME, ServerInstance, no_answer};
 use crate::position::Position;
 
 /// How long `shutdown` waits for the last confirmation to reach the server,
@@ -88,9 +90,10 @@ struct Watch {
 impl PostgresSource {
     /// Connects and runs the startup checks over the replication session, in the
     /// order server, tables, publication, models, slot, readable, then opens the
-    /// reader. What is wrong with the tables, the publication, and `models` is
+    /// reader and asks the server on it what the models mean. What is wrong with the tables, the publication, and `models` is
     /// reported together. The replication session runs only `IDENTIFY_SYSTEM`,
-    /// `SHOW`, `SET idle_session_timeout`, and `SELECT`s on the catalog. Gives
+    /// `SHOW`, `SET idle_session_timeout`, and `SELECT`s on the catalog. A model's
+    /// SQL is only ever prepared, on the reader. Gives
     /// up with S1 if all of it takes longer than 30 s.
     pub async fn connect(
         config: &PostgresSourceConfig,
@@ -148,10 +151,18 @@ impl PostgresSource {
         }
 
         let database = &config.conn.database;
-        let (plan, tables) = check_plan(&mut client, config, models, version_num).await?;
+        let (mut plan, tables) = check_plan(&mut client, config, models, version_num).await?;
         let confirmed = check_slot(&mut client, &config.slot, database, version_num).await?;
         check_readable(&mut client, &tables, &config.conn.user).await?;
         let reader = Reader::open(&config.conn, &config.slot).await?;
+        let application_name = config.conn.application_name.as_deref();
+        describe(
+            reader.session(),
+            &mut plan.models,
+            &tables,
+            application_name.unwrap_or(APPLICATION_NAME),
+        )
+        .await?;
 
         let identity = StreamIdentity {
             names: vec![

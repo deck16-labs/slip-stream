@@ -465,22 +465,30 @@ impl<'a> HeldReads<'a> {
         }
     }
 
-    /// Polls until slip-stream waits to read the table.
-    pub fn wait_for_the_fill(&self, timeout: Duration) {
+    /// Polls until slip-stream's fill waits to read the table. Before the fill,
+    /// the startup waits there too, to ask what a model means: that is let
+    /// through, and the table held again behind it.
+    pub fn wait_for_the_fill(&mut self, timeout: Duration) {
         let mut admin = self.server.admin();
         let deadline = Instant::now() + timeout;
         loop {
-            let waiting: bool = admin
-                .query_one(
-                    "select exists (select 1 from pg_locks l join pg_stat_activity a using (pid) \
+            let waiting = admin
+                .query_opt(
+                    "select a.query like 'SELECT % FROM ONLY %' from pg_locks l \
+                     join pg_stat_activity a using (pid) \
                      where not l.granted and l.relation = $1::text::regclass \
-                     and a.application_name = 'slip-stream')",
+                     and a.application_name = 'slip-stream'",
                     &[&self.table],
                 )
-                .unwrap()
-                .get(0);
-            if waiting {
-                return;
+                .unwrap();
+            match waiting.map(|row| row.get(0)) {
+                Some(true) => return,
+                Some(false) => {
+                    let (server, table) = (self.server, self.table.clone());
+                    let next = HeldReads::of_after(server, &table, &mut self.session);
+                    self.session = next;
+                }
+                None => {}
             }
             assert!(
                 Instant::now() < deadline,
@@ -505,36 +513,54 @@ impl<'a> HeldReads<'a> {
         self.release_before(|| server.admin().batch_execute(sql).unwrap());
     }
 
-    /// Postgres gives a lock in the order it was asked for: `next`, which asks
-    /// for the table for itself, gets it after the read that waits now, and before
-    /// any read to come.
-    fn release_before<T: Send>(self, next: impl FnOnce() -> T + Send) -> T {
-        let mut admin = self.server.admin();
-        thread::scope(|scope| {
-            let next = scope.spawn(next);
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let asked = "select exists (select 1 from pg_locks where not granted \
-                         and relation = $1::text::regclass and mode = 'AccessExclusiveLock')";
-            while !admin
-                .query_one(asked, &[&self.table])
-                .unwrap()
-                .get::<_, bool>(0)
-            {
-                assert!(
-                    Instant::now() < deadline,
-                    "the lock on {} was not asked for",
-                    self.table
-                );
-                thread::sleep(POLL);
-            }
-            self.release();
-            next.join().unwrap()
+    /// Releases the table and runs `next`, which asks for it, before any read
+    /// to come.
+    fn release_before<T: Send>(mut self, next: impl FnOnce() -> T + Send) -> T {
+        release_for(self.server, &self.table, &mut self.session, next)
+    }
+
+    /// The session of a new hold on `table`, taken once what waits now on the
+    /// one `session` holds has had it.
+    fn of_after(
+        server: &PgServer,
+        table: &str,
+        session: &mut postgres::Client,
+    ) -> postgres::Client {
+        release_for(server, table, session, || {
+            HeldReads::of(server, table).session
         })
     }
 
     pub fn release(mut self) {
         self.session.batch_execute("commit").unwrap();
     }
+}
+
+/// Commits `session`, which holds `table`, once `next` has asked for the table.
+/// Postgres gives a lock in the order it was asked for: `next`, which asks for it
+/// for itself, gets it after what waits now, and before anything that asks later.
+fn release_for<T: Send>(
+    server: &PgServer,
+    table: &str,
+    session: &mut postgres::Client,
+    next: impl FnOnce() -> T + Send,
+) -> T {
+    let mut admin = server.admin();
+    thread::scope(|scope| {
+        let next = scope.spawn(next);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let asked = "select exists (select 1 from pg_locks where not granted \
+                     and relation = $1::text::regclass and mode = 'AccessExclusiveLock')";
+        while !admin.query_one(asked, &[&table]).unwrap().get::<_, bool>(0) {
+            assert!(
+                Instant::now() < deadline,
+                "the lock on {table} was not asked for"
+            );
+            thread::sleep(POLL);
+        }
+        session.batch_execute("commit").unwrap();
+        next.join().unwrap()
+    })
 }
 
 /// Changes a source table from its own session, one row at a time: inserts,

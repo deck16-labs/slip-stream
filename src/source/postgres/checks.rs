@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::time::Duration;
 
 use pgwire_replication::{QueryRow, ReplicationClient};
 
@@ -211,6 +212,17 @@ pub enum CheckError {
         table: TableName,
         constraint: String,
         columns: Vec<String>,
+    },
+    /// S25: a model's table stayed locked while the server was asked what the
+    /// model means.
+    TableLocked {
+        model: String,
+        table: TableName,
+        /// slip-stream's `application_name`, which can make it a synchronous
+        /// standby.
+        application_name: String,
+        /// How long the lock was waited for.
+        limit: Duration,
     },
     /// Everything wrong with the models and with the tables they read, each
     /// table's problems together.
@@ -443,6 +455,17 @@ impl fmt::Display for CheckError {
                 }
                 Ok(())
             }
+            CheckError::TableLocked {
+                model,
+                table,
+                application_name,
+                limit,
+            } => write!(
+                f,
+                "model {model}: another session holds a lock on {table}, as ALTER TABLE and TRUNCATE do, so Postgres could not say what the model means within {} s. Wait until that session is done. To see which session it is and what it runs, on the source:\n  SELECT a.pid, a.application_name, a.state, a.wait_event, l.mode, l.granted, a.query FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_stat_activity a USING (pid) WHERE l.relation = {}::regclass;\nA commit waits for a synchronous standby while it holds its locks. If synchronous_standby_names covers slip-stream's own connection (application_name {application_name}), as '*' does, that session may be waiting for slip-stream itself. Then leave slip-stream out of that setting on the source:\n  SHOW synchronous_standby_names;\n  ALTER SYSTEM SET synchronous_standby_names = '<the standbys, without slip-stream>';\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings.",
+                limit.as_secs(),
+                sql_literal(&table.sql())
+            ),
             CheckError::Query { purpose, reason } => {
                 write!(f, "cannot check {purpose}: {reason}")
             }
@@ -1669,6 +1692,15 @@ mod tests {
                     columns: vec!["id".into(), "Line No".into()],
                 },
                 "Sales.Order Lines has a deferrable primary key, which slip-stream cannot follow: within one statement two rows can have the same key, and the changes no longer say which one is left\n  ALTER TABLE \"Sales\".\"Order Lines\" DROP CONSTRAINT \"Lines_pkey\", ADD PRIMARY KEY (id, \"Line No\");",
+            ),
+            (
+                CheckError::TableLocked {
+                    model: "big_orders".into(),
+                    table: spaced.clone(),
+                    application_name: "slip-stream".into(),
+                    limit: Duration::from_secs(10),
+                },
+                "model big_orders: another session holds a lock on Sales.Order Lines, as ALTER TABLE and TRUNCATE do, so Postgres could not say what the model means within 10 s. Wait until that session is done. To see which session it is and what it runs, on the source:\n  SELECT a.pid, a.application_name, a.state, a.wait_event, l.mode, l.granted, a.query FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_stat_activity a USING (pid) WHERE l.relation = '\"Sales\".\"Order Lines\"'::regclass;\nA commit waits for a synchronous standby while it holds its locks. If synchronous_standby_names covers slip-stream's own connection (application_name slip-stream), as '*' does, that session may be waiting for slip-stream itself. Then leave slip-stream out of that setting on the source:\n  SHOW synchronous_standby_names;\n  ALTER SYSTEM SET synchronous_standby_names = '<the standbys, without slip-stream>';\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings.",
             ),
             (
                 CheckError::Query {

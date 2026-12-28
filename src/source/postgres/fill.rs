@@ -238,6 +238,11 @@ impl Reader {
         })
     }
 
+    /// The session, for asking what the models mean.
+    pub(super) fn session(&self) -> &Client {
+        &self.client
+    }
+
     /// The next rows of a table in key order after `after`, or from the start,
     /// at most `limit` of them, as one batch of inserts in the shape's columns.
     /// `None` when there are no more. A read that a standby's replay cancels

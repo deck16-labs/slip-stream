@@ -1247,7 +1247,7 @@ fn a_stop_during_the_fill_exits_0_and_the_next_start_resumes() {
         "create table e2e_stopped (id bigint primary key);
          insert into e2e_stopped values (1), (2), (3);",
     );
-    let held = HeldReads::of(server, "e2e_stopped");
+    let mut held = HeldReads::of(server, "e2e_stopped");
     let running = f.spawn();
     held.wait_for_the_fill(TIMEOUT);
     let stderr = clean_exit(&running.stop());
@@ -1367,6 +1367,13 @@ fn slip_stream_as_a_synchronous_standby_does_not_hold_up_commits() {
     {
         let running = f.spawn();
         wait_for(&f, is_filled, TIMEOUT);
+        // the startup locks the table too, to ask what its model means
+        wait_until(
+            &server,
+            "select exists (select 1 from pg_stat_replication \
+             where application_name = 'slip-stream' and state = 'streaming')",
+            "slip-stream did not start streaming",
+        );
         for (i, change) in changes.into_iter().enumerate() {
             committing(&server, change)
                 .recv_timeout(TIMEOUT)
@@ -1392,6 +1399,54 @@ fn slip_stream_as_a_synchronous_standby_does_not_hold_up_commits() {
             r#"{"model":"e2e_sync","op":"delete","key":{"id":2}}"#,
             "commit",
         ]
+    );
+}
+
+/// Polls until `query` gives true.
+fn wait_until(server: &PgServer, query: &str, otherwise: &str) {
+    let mut admin = server.admin();
+    let deadline = Instant::now() + TIMEOUT;
+    while !admin.query_one(query, &[]).unwrap().get::<_, bool>(0) {
+        assert!(Instant::now() < deadline, "{otherwise}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Whether some commit waits for a synchronous standby.
+const COMMIT_WAITS: &str =
+    "select exists (select 1 from pg_stat_activity where wait_event = 'SyncRep')";
+
+/// The commit holds its lock on the table until slip-stream confirms it, and the
+/// startup needs a lock there before the stream can start.
+#[test]
+fn a_start_while_a_truncate_waits_for_slip_stream_is_s25() {
+    let (server, f) = own_server("e2e_sync_start");
+    let running = f.spawn();
+    wait_for(&f, is_filled, TIMEOUT);
+    clean_exit(&running.stop());
+    wait_slot_inactive(&server, "e2e_sync_start");
+
+    server.commits_wait_for("*");
+    let through = committing(&server, "truncate e2e_sync_start");
+    wait_until(&server, COMMIT_WAITS, "the commit did not wait");
+    let stderr = failed(&f.run_binary(TIMEOUT));
+    assert!(
+        stderr.ends_with("error: model e2e_sync_start: another session holds a lock on public.e2e_sync_start, as ALTER TABLE and TRUNCATE do, so Postgres could not say what the model means within 10 s. Wait until that session is done. To see which session it is and what it runs, on the source:\n  SELECT a.pid, a.application_name, a.state, a.wait_event, l.mode, l.granted, a.query FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_stat_activity a USING (pid) WHERE l.relation = 'public.e2e_sync_start'::regclass;\nA commit waits for a synchronous standby while it holds its locks. If synchronous_standby_names covers slip-stream's own connection (application_name slip-stream), as '*' does, that session may be waiting for slip-stream itself. Then leave slip-stream out of that setting on the source:\n  SHOW synchronous_standby_names;\n  ALTER SYSTEM SET synchronous_standby_names = '<the standbys, without slip-stream>';\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings.\n"),
+        "{stderr}"
+    );
+    wait_slot_inactive(&server, "e2e_sync_start");
+
+    server.commits_wait_no_more();
+    through
+        .recv_timeout(TIMEOUT)
+        .expect("the commit goes through");
+    let running = f.spawn();
+    wait_for(&f, |lines| commits(lines) > 0, TIMEOUT);
+    let stderr = clean_exit(&running.stop());
+    assert!(stderr.contains("\ninfo: resuming after "), "{stderr}");
+    assert_eq!(
+        lines(&f),
+        [r#"{"model":"e2e_sync_start","op":"truncate"}"#, "commit"]
     );
 }
 
@@ -1479,7 +1534,7 @@ fn the_limit_holds_while_the_catch_up_reports() {
     };
     // the first table is filled, and the second is not: what commits now is
     // before the fill's end
-    let held = HeldReads::of(&server, "public.e2e_limit_z");
+    let mut held = HeldReads::of(&server, "public.e2e_limit_z");
     let error = error_within(&f, timings, Duration::from_secs(12), || {
         held.wait_for_the_fill(TIMEOUT);
         committing(

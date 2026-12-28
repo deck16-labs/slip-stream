@@ -548,7 +548,7 @@ fn a_changed_copy_is_d17() {
 /// Runs until the fill waits to read the table, and stops there: the copy
 /// is left hidden, in phase `filling`.
 fn stopped_during_the_fill(f: &StreamFixture, server: &PgServer, table: &str) {
-    let held = HeldReads::of(server, &format!("public.{table}"));
+    let mut held = HeldReads::of(server, &format!("public.{table}"));
     let run = f.spawn();
     held.wait_for_the_fill(TIMEOUT);
     let out = run.stop();

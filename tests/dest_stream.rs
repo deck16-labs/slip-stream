@@ -571,7 +571,7 @@ fn a_table_written_to_during_the_start_ends_equal_to_its_copy() {
 fn the_copy_takes_its_name_in_the_commit_that_makes_it_current() {
     let server = PgServer::shared();
     let (_slot, f) = holding(server, "atomic", 3000);
-    let held = HeldReads::of(server, "public.atomic");
+    let mut held = HeldReads::of(server, "public.atomic");
     let writer = Writer::start(server, "atomic", 3000, false);
     let run = f.spawn();
     held.wait_for_the_fill(TIMEOUT);
@@ -645,7 +645,7 @@ fn an_empty_table_goes_live_at_once() {
 fn a_stop_during_the_fill_exits_0_and_resumes() {
     let server = PgServer::shared();
     let (_slot, f) = holding(server, "stop_fill", 10);
-    let held = HeldReads::of(server, "public.stop_fill");
+    let mut held = HeldReads::of(server, "public.stop_fill");
     let run = f.spawn();
     held.wait_for_the_fill(TIMEOUT);
     let stderr = clean_exit(&run.stop());
@@ -673,7 +673,7 @@ fn a_stop_during_the_fill_exits_0_and_resumes() {
 fn a_kill_during_the_fill_then_a_restart_ends_equal() {
     let server = PgServer::shared();
     let (_slot, f) = holding(server, "kill_fill", 3000);
-    let held = HeldReads::of(server, "public.kill_fill");
+    let mut held = HeldReads::of(server, "public.kill_fill");
     let writer = Writer::start(server, "kill_fill", 3000, false);
     let run = f.spawn();
     held.wait_for_the_fill(TIMEOUT);
@@ -694,7 +694,7 @@ fn a_kill_during_the_fill_then_a_restart_ends_equal() {
 fn a_kill_during_the_catch_up_then_a_restart_ends_equal() {
     let server = PgServer::shared();
     let (_slot, f) = holding(server, "kill_catch_up", 3000);
-    let held = HeldReads::of(server, "public.kill_catch_up");
+    let mut held = HeldReads::of(server, "public.kill_catch_up");
     let writer = Writer::start(server, "kill_catch_up", 3000, false);
     let run = f.spawn();
     held.wait_for_the_fill(TIMEOUT);

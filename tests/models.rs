@@ -414,10 +414,10 @@ fn a_filter_that_keeps_nothing_still_fills_resumes_and_goes_live() {
     );
     let status = || model_status(pipe.server, &pipe.name);
     let table = format!("public.{}", pipe.name);
-    let held = HeldReads::of(pipe.server, &table);
+    let mut held = HeldReads::of(pipe.server, &table);
     let running = pipe.f.spawn();
     held.wait_for_the_fill(TIMEOUT);
-    let held = held.release_one_read();
+    let mut held = held.release_one_read();
     held.wait_for_the_fill(TIMEOUT);
     let stderr = pipe.stop(running);
     assert!(
@@ -989,7 +989,7 @@ fn what_is_replaced_during_the_fill_stops_it_before_the_copies_go_live() {
                 "{t}, {t}_new",
                 &[("m", "select id, a from {t}")],
             );
-            let held = HeldReads::of(pipe.server, &format!("public.{}", pipe.name));
+            let mut held = HeldReads::of(pipe.server, &format!("public.{}", pipe.name));
             let running = pipe.f.spawn();
             held.wait_for_the_fill(TIMEOUT);
             held.release_to(&change.replace("{t}", &pipe.name));
@@ -1014,4 +1014,294 @@ fn what_is_replaced_during_the_fill_stops_it_before_the_copies_go_live() {
             assert!(again.starts_with(&expected), "{to:?}: {again}");
         }
     }
+}
+
+// What Postgres reads each model as, asked before anything is written.
+
+/// Our parser reads all of these, and Postgres none.
+#[test]
+fn what_only_postgres_refuses_is_reported_with_its_line() {
+    let refused = [
+        (
+            "a_equals",
+            "select id,\n  n = 1 = true as x from {t}",
+            2,
+            r#"syntax error at or near "=""#,
+        ),
+        (
+            "b_cte_twice",
+            "with x as (select id from {t}),\n  x as (select id from {t}) select id from x",
+            2,
+            r#"WITH query name "x" specified more than once"#,
+        ),
+        (
+            "c_alias_twice",
+            "select a as id,\n  b from {t} o(a, a, b)",
+            1,
+            r#"column reference "a" is ambiguous"#,
+        ),
+        (
+            "d_less_less",
+            "select id,\n  n < 1 < true as x from {t}",
+            2,
+            r#"syntax error at or near "<""#,
+        ),
+        (
+            "e_not_null",
+            "select id,\n  n not null as x from {t}",
+            2,
+            r#"syntax error at or near "null""#,
+        ),
+        // Postgres reads `!=-` as one operator
+        (
+            "f_not_equal_minus",
+            "select id,\n  n!=-1 as x from {t}",
+            2,
+            "operator does not exist: integer !=- integer",
+        ),
+        // the line is counted in characters, and these take more than one byte
+        (
+            "g_after_two_bytes",
+            "-- ééééééééééééé\nselect id, n = 1 = true as x\nfrom {t}\n-- the end",
+            2,
+            r#"syntax error at or near "=""#,
+        ),
+    ];
+    let models = refused.map(|(name, sql, _, _)| (name, sql));
+    let pipe = Pipe::new(
+        To::File,
+        "mdl_pg_refuses",
+        "create table {t} (id bigint primary key, n int, flag boolean)",
+        "{t}",
+        &models,
+    );
+    let folder = pipe.f.path("models").display().to_string();
+    let mut expected = "error: 7 models have problems\n".to_string();
+    for (name, _, line, message) in refused {
+        expected += &format!("  {folder}/{name}.sql line {line}: Postgres refuses it: {message}\n");
+    }
+    assert_eq!(error_of(&pipe.f.run_binary(TIMEOUT)), expected);
+    // nothing was written
+    assert_eq!(
+        std::fs::read_to_string(pipe.f.changes_path()).unwrap_or_default(),
+        ""
+    );
+}
+
+/// The server cannot store the character, not even in a comment.
+#[test]
+fn a_character_the_servers_encoding_lacks_is_the_models_problem() {
+    let server = PgServer::start(&["--encoding=LATIN1", "--locale=C"], &[]);
+    let name = "mdl_latin1";
+    sql(
+        &server,
+        &format!(
+            "create table {name} (id bigint primary key); create publication {name} for table {name}"
+        ),
+    );
+    let _slot = Slot::logical(&server, name);
+    let mut f = StreamFixture::new(&server, name, name, name);
+    let fine = format!("select id from {name}");
+    let euro = format!("select id from {name}\n-- in €");
+    f.with_models(&[("fine", &fine), ("priced", &euro)]);
+    let folder = f.path("models").display().to_string();
+    assert_eq!(
+        error_of(&f.run_binary(TIMEOUT)),
+        format!(
+            "error: 1 model has problems\n  {folder}/priced.sql line 1: Postgres refuses it: character with byte sequence 0xe2 0x82 0xac in encoding \"UTF8\" has no equivalent in encoding \"LATIN1\"\n"
+        )
+    );
+}
+
+/// Logs the pipeline in as a role of its own, with `settings` set on it.
+fn as_own_role(pipe: &mut Pipe, settings: &[&str]) {
+    let role = format!("{}_role", pipe.name);
+    pipe.sql(&format!(
+        "create role {role} login replication password '{}';
+         grant select on {{t}} to {role}",
+        support::pg::PG_PASSWORD
+    ));
+    for setting in settings {
+        pipe.sql(&format!("alter role {role} set {setting}"));
+    }
+    pipe.f
+        .replace("user = \"postgres\"", &format!("user = \"{role}\""));
+}
+
+/// Holds `pipe`'s table locked against every read while it runs, and gives the
+/// error the run ends with.
+fn error_while_locked(pipe: &Pipe) -> String {
+    let mut other = pipe.server.admin();
+    let mut locked = other.transaction().unwrap();
+    locked
+        .batch_execute(&format!(
+            "lock table {} in access exclusive mode",
+            pipe.name
+        ))
+        .unwrap();
+    error_of(&pipe.f.run_binary(TIMEOUT))
+}
+
+#[test]
+fn a_table_that_stays_locked_is_s25() {
+    let pipe = Pipe::new(
+        To::File,
+        "mdl_locked",
+        "create table {t} (id bigint primary key)",
+        "{t}",
+        &[("m", "select id from {t}")],
+    );
+    let error = error_while_locked(&pipe);
+    let expected = format!(
+        "error: model m: another session holds a lock on public.{name}, as ALTER TABLE and TRUNCATE do, so Postgres could not say what the model means within 10 s. Wait until that session is done. To see which session it is and what it runs, on the source:\n  SELECT a.pid, a.application_name, a.state, a.wait_event, l.mode, l.granted, a.query FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_stat_activity a USING (pid) WHERE l.relation = 'public.{name}'::regclass;\n",
+        name = pipe.name
+    );
+    assert!(error.starts_with(&expected), "{error}");
+}
+
+#[test]
+fn a_failure_that_is_not_the_models_is_not_reported_as_its_problem() {
+    let mut pipe = Pipe::new(
+        To::File,
+        "mdl_cancelled",
+        "create table {t} (id bigint primary key)",
+        "{t}",
+        &[("m", "select id from {t}")],
+    );
+    // shorter than slip-stream waits for the lock
+    as_own_role(&mut pipe, &["statement_timeout = '2s'"]);
+    assert_eq!(
+        error_while_locked(&pipe),
+        "error: cannot check the models: server error: canceling statement due to statement timeout (SQLSTATE 57014)\n"
+    );
+}
+
+/// The model means `public`'s table, whatever the role would find by its name.
+#[test]
+fn the_roles_own_search_path_does_not_matter() {
+    let query = "select id, n from {t}";
+    let mut pipe = Pipe::new(
+        To::File,
+        "mdl_path",
+        "create schema {t}_other;
+         create table {t}_other.{t} (id int, n text);
+         create table {t} (id bigint primary key, n int);
+         insert into {t} values (1, 5)",
+        "{t}",
+        &[("m", query)],
+    );
+    let other = format!("search_path = {}_other", pipe.name);
+    let schema = format!("grant usage on schema {}_other to public", pipe.name);
+    pipe.sql(&schema);
+    as_own_role(&mut pipe, &[&other]);
+    let running = pipe.live();
+    pipe.sql("insert into {t} values (2, 6)");
+    assert_eq!(pipe.wait_equal("m", query, "id, n").len(), 2);
+    pipe.stop(running);
+}
+
+#[test]
+fn computed_columns_get_the_types_postgres_reports() {
+    let query = "select id, n + 1 as more, case when flag then code end as picked, \
+                 coalesce(s, 1) as or_one, \
+                 case when flag then code else code end as kept, note = 'x' as is_x, coalesce(note, code) as label from {t}";
+    let columns = "id, more, picked, or_one, kept, is_x, label";
+    for to in BOTH {
+        let pipe = Pipe::new(
+            to,
+            "mdl_types",
+            "create table {t} (id bigint primary key, n int, flag boolean, code varchar(10),
+               s smallint, note text);
+             alter table {t} replica identity full;
+             insert into {t} values (1, 5, true, 'a', 2, 'x'), (2, null, false, 'b', null, null)",
+            "{t}",
+            &[("m", query)],
+        );
+        let running = pipe.live();
+        pipe.sql("insert into {t} values (3, 7, true, 'c', 4, 'y')");
+        assert_eq!(pipe.wait_equal("m", query, columns).len(), 3);
+        pipe.stop(running);
+        if to == To::Postgres {
+            let types: Vec<String> = pipe
+                .server
+                .admin_db("slip_dest")
+                .query(
+                    "select pg_catalog.format_type(atttypid, atttypmod) from pg_catalog.pg_attribute \
+                     where attrelid = $1::text::regclass and attnum > 0 order by attnum",
+                    &[&format!("{}.m", pipe.name)],
+                )
+                .unwrap()
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
+            assert_eq!(
+                types,
+                [
+                    "bigint",
+                    "integer",
+                    // without an `ELSE` there is a NULL of no length
+                    "character varying",
+                    "integer",
+                    "character varying(10)",
+                    "boolean",
+                    "text"
+                ]
+            );
+        }
+
+        // the types the server gave are no change to the models
+        let running = pipe.f.spawn();
+        pipe.sql("update {t} set n = n + 1, flag = not flag");
+        pipe.wait_equal("m", query, columns);
+        let stderr = pipe.stop(running);
+        assert!(stderr.contains("\ninfo: resuming after "), "{stderr}");
+    }
+}
+
+/// Postgres reports a domain as the type under it, and ours is the domain.
+#[test]
+fn a_domain_column_passes_through() {
+    let query = "select id, d, d is null as unset from {t} where d is not null or id > 2";
+    for to in BOTH {
+        let pipe = Pipe::new(
+            to,
+            "mdl_domain",
+            "create domain {t}_d as int check (value > 0);
+             create table {t} (id bigint primary key, d {t}_d);
+             insert into {t} values (1, 5), (2, null)",
+            "{t}",
+            &[("m", query)],
+        );
+        let running = pipe.live();
+        pipe.sql("insert into {t} values (3, null), (4, 8); update {t} set d = 6 where id = 2");
+        assert_eq!(pipe.wait_equal("m", query, "id, d, unset").len(), 4);
+        pipe.stop(running);
+    }
+}
+
+/// The fill goes on after a key with the operators the role's `search_path`
+/// finds. Without the key type's, its texts compare by byte, and rows are left
+/// out without a word.
+#[test]
+fn a_key_of_a_type_outside_public_is_filled_whole() {
+    let query = "select id, n from {t}";
+    let mut pipe = Pipe::new(
+        To::Postgres,
+        "mdl_key_type",
+        // by byte every `B` comes before every `a`, and by the type after it
+        "create schema {t}_types;
+         create extension citext schema {t}_types;
+         grant usage on schema {t}_types to public;
+         create table {t} (id {t}_types.citext primary key, n int);
+         alter table {t} replica identity full;
+         insert into {t} select case when g % 2 = 0 then 'a' else 'B' end || lpad(g::text, 5, '0'), g
+           from generate_series(1, 3000) g",
+        "{t}",
+        &[("m", query)],
+    );
+    let path = format!("search_path = public, {}_types", pipe.name);
+    as_own_role(&mut pipe, &[&path]);
+    let running = pipe.live();
+    assert_eq!(pipe.wait_equal("m", query, "id, n").len(), 3000);
+    pipe.stop(running);
 }
