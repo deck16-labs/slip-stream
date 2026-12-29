@@ -40,7 +40,7 @@ A trial of redb 5.0.1 settled the first three.
 5. **The state also holds the position the pipeline began at.** A destination without a position is only right while the saved position is still that one. Otherwise it lost its first transactions (T7).
 6. **The source files its confirmed positions by day,** so that dropping old ones reads none of them. It keeps today and the 7 days before.
 7. **T1 prints no steps when the file is damaged,** because nobody can tell whose it is. It says to delete the file and start again. That start gives T4, with all the steps.
-8. **An error while connecting gets the steps only if the state and the copies carry this stream's names.** A copied config could otherwise meet a lost slot (S17) and print steps for the other pipeline.
+8. **An error while connecting gets the steps only if the state and the copies carry this stream's names.** A copied config could otherwise meet a lost slot (S17) and print steps for the other pipeline. The server is one of the names: staging and production often share the others.
 9. **The change file's step is `mv {path} {path}.old`,** or the first of `.old2`, `.old3`, and so on that is free.
 
 ## Review Focus
@@ -451,7 +451,7 @@ pub async fn stream<S, D>(source: &mut S, dest: &mut D, state: &mut State, held:
 5. `source.check_resume`, unless the pipeline is new.
 6. New: `source.begin`, `State::make`, `dest.open`, `state.destination_made`. Otherwise `dest.open`, and `destination_made` if the state does not say so yet.
 
-An error that starts over gets the steps, except from `look` itself: whose copies those are is not known. When `PostgresSource::connect` gives one, `run_pipeline` looks at the destination and asks `steps_if_ours` with the config's database and slot. If it cannot look, there are none.
+An error that starts over gets the steps, except from `look` itself: whose copies those are is not known. When `PostgresSource::connect` gives one, `run_pipeline` looks at the destination and asks `steps_if_ours` with all of the stream's names, the server's too, which the source knows by then. There are none when it cannot look, when the names are not known, or when the state and the copies have different pairing IDs (T5).
 
 **Streaming:**
 - A transaction whose `Begin.commit` is below the saved position is skipped whole. One below `held` goes through the models, and none of its writes, its commit, or its progress reach the destination. The rest is written.
