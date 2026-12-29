@@ -182,7 +182,6 @@ impl fmt::Display for StreamError {
                 column,
                 what,
                 position,
-                ..
             } => {
                 let place = match position {
                     Some(position) => format!("in the change at {}", lsn::show(*position)),
@@ -257,9 +256,7 @@ impl fmt::Display for StreamError {
             StreamError::FillEnd { at, reason } => {
                 write!(f, "cannot read where the WAL of {at} ends: {reason}")
             }
-            StreamError::KeyRejected {
-                table, at, code, ..
-            } => write!(
+            StreamError::KeyRejected { table, at, code } => write!(
                 f,
                 "the source {at} rejected the last key copied as a value of the key of {table} (SQLSTATE {code}): the key column's type, or an enum label in it, changed while the table was being copied, so the copy cannot resume after that key."
             ),

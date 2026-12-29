@@ -43,7 +43,7 @@ const DURING: &str = "while checking it";
 
 /// What the destination's schema holds when slip-stream connects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SchemaState {
+enum SchemaState {
     /// There is no such schema.
     Missing,
     /// The schema exists and holds nothing of slip-stream's.
@@ -342,11 +342,6 @@ impl PostgresDest {
 
     pub fn schema(&self) -> &str {
         &self.schema
-    }
-
-    /// What the schema held when the checks ran.
-    pub fn schema_state(&self) -> SchemaState {
-        self.state
     }
 
     /// The session, for the writes that follow the checks.
