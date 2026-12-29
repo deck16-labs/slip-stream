@@ -214,7 +214,7 @@ async fn an_idle_stream_outlives_a_sender_that_was_held_up() {
         "select pg_create_logical_replication_slot('src_stalled', 'pgoutput')",
     );
     let mut source = connect(&server, "src_stalled").await;
-    source.start(None).await.unwrap();
+    start(&mut source).await.unwrap();
     // past the replies of the start
     tokio::time::sleep(Duration::from_millis(1500)).await;
     signal_sender(&server, "src_stalled", "-STOP");
@@ -245,6 +245,13 @@ async fn read_all(source: &mut PostgresSource, limit: usize) -> Vec<ChangeBatch>
     panic!("the reads never ran out of rows");
 }
 
+/// Starts the stream after the slot's position.
+#[expect(clippy::result_large_err)] // the source's own error
+async fn start(source: &mut PostgresSource) -> Result<(), StreamError> {
+    let after = source.startup().confirmed;
+    source.start(after).await
+}
+
 /// The WAL's `insert` or `flush` position.
 fn wal_lsn(server: &PgServer, which: &str) -> Position {
     let text: String = blocking(|| {
@@ -268,8 +275,8 @@ async fn inserts_updates_and_deletes_arrive_as_whole_transactions() {
     );
     let slot = Slot::logical(server, "src_rows");
     let mut source = connect(server, "src_rows").await;
-    let confirmed = source.identity().confirmed;
-    source.start(None).await.unwrap();
+    let confirmed = source.startup().confirmed;
+    start(&mut source).await.unwrap();
 
     // Nothing to read yet: `next` is dropped while it waits, and loses nothing.
     for _ in 0..5 {
@@ -514,7 +521,7 @@ async fn a_column_added_since_the_slots_changes_is_r6() {
     sql(server, "alter table src_added add column extra int");
     sql(server, "insert into src_added values (2, 5)");
     let mut source = connect(server, "src_added").await;
-    source.start(None).await.unwrap();
+    start(&mut source).await.unwrap();
 
     assert_eq!(
         stream_error(&mut source).await.to_string(),
@@ -570,7 +577,7 @@ async fn rows_read_carry_the_same_text_as_the_stream() {
     let mut source = connect(server, "src_same").await;
 
     let read = source.read_rows(0, None).await.unwrap().unwrap();
-    source.start(None).await.unwrap();
+    start(&mut source).await.unwrap();
     let (_, streamed, _) = transaction_batches(&mut source).await;
     let [streamed] = &streamed[..] else {
         panic!("the insert came as {} batches", streamed.len());
@@ -658,7 +665,7 @@ async fn a_role_with_a_short_idle_session_timeout_keeps_both_sessions() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     let read = source.read_rows(0, None).await.unwrap().unwrap();
     assert_eq!(show_rows(&read), ["insert 1"]);
-    source.start(None).await.unwrap();
+    start(&mut source).await.unwrap();
     tokio::time::timeout(TIMEOUT, source.shutdown())
         .await
         .expect("shutdown returned");
@@ -843,11 +850,11 @@ async fn a_slot_another_consumer_moved_is_s20() {
         server,
         "select pg_replication_slot_advance('src_moved', pg_current_wal_lsn())",
     );
-    let error = source.start(None).await.unwrap_err();
+    let error = start(&mut source).await.unwrap_err();
     let StreamError::SlotMoved { startup, now, .. } = &error else {
         panic!("{error:?}");
     };
-    assert_eq!(*startup, source.identity().confirmed);
+    assert_eq!(*startup, source.startup().confirmed);
     assert!(now > startup, "{now} is not past {startup}");
     let text = error.to_string();
     assert!(text.contains("moved from"), "{text}");
@@ -900,7 +907,7 @@ async fn a_resume_is_judged_against_the_slot() {
     sql(server, "insert into src_resume values (2)");
     let confirmed = slot.confirmed_flush_lsn();
     let mut source = connect(server, "src_resume").await;
-    let head = source.identity().head;
+    let head = source.startup().head;
     assert!(first < confirmed && confirmed < head);
 
     // S29
@@ -936,7 +943,7 @@ async fn a_resume_is_judged_against_the_slot() {
     assert!(took < Duration::from_secs(1), "took {took:?}");
 
     // S27, as after a failover
-    let source_timeline = source.identity().timeline;
+    let source_timeline = source.startup().timeline;
     let other = RecordChange::Put {
         key: b"t".to_vec(),
         value: (source_timeline + 1).to_be_bytes().to_vec(),
@@ -956,6 +963,47 @@ async fn a_resume_is_judged_against_the_slot() {
         RecordChange::DeleteRange { .. } => false,
     };
     assert!(source.remember(position).iter().any(told));
+    source.shutdown().await;
+}
+
+/// The run before may have died between its last save and the confirmation. The start
+/// then tells the slot what was saved, and a crash of the source can still put it back
+/// to where it was found: the next save has to remember both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_tells_the_slot_the_saved_position() {
+    let server = blocking(PgServer::shared);
+    sql(
+        server,
+        "create table src_told (id bigint primary key);
+         create publication src_told for table src_told;",
+    );
+    let slot = Slot::logical(server, "src_told");
+    sql(server, "insert into src_told values (1)");
+    let mut source = connect(server, "src_told").await;
+    let (found, saved) = (source.startup().confirmed, source.startup().head);
+    assert!(found < saved, "{found} is not before {saved}");
+    let remembers = |source: &mut PostgresSource, position: Position| {
+        let changes = source.remember(Position(saved.0 + 1));
+        changes.iter().any(|change| match change {
+            RecordChange::Put { key, .. } => key.ends_with(&position.to_bytes()),
+            RecordChange::DeleteRange { .. } => false,
+        })
+    };
+    assert!(remembers(&mut source, found) && !remembers(&mut source, saved));
+
+    source.start(saved).await.unwrap();
+    assert!(remembers(&mut source, found) && remembers(&mut source, saved));
+    let deadline = Instant::now() + TIMEOUT;
+    while slot.confirmed_flush_lsn() != saved {
+        assert!(Instant::now() < deadline, "the slot was not told {saved}");
+        // the client goes on only as long as somebody reads
+        let _ = tokio::time::timeout(Duration::from_millis(50), source.next()).await;
+    }
+
+    // Once a later one was saved with them, only that one is news.
+    let later = Position(saved.0 + 1);
+    source.confirm(later);
+    assert!(!remembers(&mut source, found) && !remembers(&mut source, saved));
     source.shutdown().await;
 }
 
@@ -993,7 +1041,7 @@ async fn the_catalog_is_read_once_the_streamed_transaction_shows_in_it() {
     let mut f = StreamFixture::new(&server, "src_unseen", "src_unseen", "src_unseen");
     f.with_models(&[("m", "select id, a from src_unseen")]);
     let mut source = connect_to(&f).await;
-    source.start(None).await.unwrap();
+    start(&mut source).await.unwrap();
     sql(&server, "insert into src_unseen values (1, 5, 50)");
     let (_, batches, _) = transaction_batches(&mut source).await;
     assert_eq!(show_rows(&batches[0]), ["insert 1 5"]);
@@ -1081,7 +1129,7 @@ async fn a_reader_whose_session_ended_is_opened_again() {
         let mut f = StreamFixture::new(server, name, name, name);
         f.replace("user = \"postgres\"", &format!("user = \"{name}\""));
         let mut source = connect_to(&f).await;
-        source.start(None).await.unwrap();
+        start(&mut source).await.unwrap();
         end_reader(name);
         if !still_let_in {
             sql(server, &format!("alter role {name} nologin"));
@@ -1139,7 +1187,7 @@ async fn a_server_that_stops_answering_ends_the_run_at_the_limit() {
     let mut source = connect(&server, "src_hung")
         .await
         .answer_within(Duration::from_secs(2));
-    source.start(None).await.unwrap();
+    start(&mut source).await.unwrap();
     let reader: i32 = query(
         &server,
         "select pid from pg_stat_activity where application_name = 'slip-stream' and backend_type = 'client backend'",
@@ -1193,7 +1241,7 @@ async fn another_transactions_lock_does_not_hold_the_stream() {
     );
     let _slot = Slot::logical(server, "src_locked");
     let mut source = connect(server, "src_locked").await;
-    source.start(None).await.unwrap();
+    start(&mut source).await.unwrap();
     sql(server, "insert into src_locked values (1)");
     let mut other = blocking(|| server.admin());
     blocking(|| {
@@ -1304,7 +1352,7 @@ async fn a_key_changed_before_the_stream_starts_is_r4() {
         let _slot = Slot::logical(server, &name);
         let mut source = connect(server, &name).await;
         change(&name, &format!("alter table {{t}} {alter}"));
-        let started = source.start(None).await;
+        let started = start(&mut source).await;
         source.shutdown().await;
         let error = started.err().map(|error| error.to_string());
         let expected = keys.map(|keys| r4(&name, keys));
@@ -1322,7 +1370,7 @@ async fn a_key_changed_before_the_stream_starts_is_r4() {
     let _slot = Slot::logical(server, name);
     let mut source = connect(server, name).await;
     change(name, "drop index {t}_ref");
-    let error = source.start(None).await.unwrap_err();
+    let error = start(&mut source).await.unwrap_err();
     source.shutdown().await;
     assert_eq!(error.to_string(), r4(name, "(c) and is now gone"));
 }
@@ -1366,7 +1414,7 @@ async fn a_key_whose_collation_changed_during_the_fill_stops_before_the_stream()
     let after = RowKey(vec![KeyValue::Text("b".into())]);
     let rest = source.read_rows_up_to(0, Some(&after), 3).await.unwrap();
     assert!(rest.is_none(), "{:?}", rest.as_ref().map(show_rows));
-    let error = source.start(None).await.unwrap_err();
+    let error = start(&mut source).await.unwrap_err();
     source.shutdown().await;
     assert_eq!(
         error.to_string(),
@@ -1381,7 +1429,7 @@ async fn a_key_whose_collation_changed_during_the_fill_stops_before_the_stream()
     let _slot = table(t);
     let mut source = connect(server, t).await;
     recollate(t, "note");
-    source.start(None).await.unwrap();
+    start(&mut source).await.unwrap();
     recollate(t, "code");
     sql(server, &format!("insert into {t} (code) values ('c')"));
     let (_, batches, _) = transaction_batches(&mut source).await;
@@ -1406,7 +1454,7 @@ async fn a_replica_identity_that_changes_while_it_is_read_is_no_other_key() {
     );
     let _slot = Slot::logical(server, t);
     let mut source = connect(server, t).await;
-    source.start(None).await.unwrap();
+    start(&mut source).await.unwrap();
     let mut session = blocking(|| server.admin());
     let writer = thread::spawn(move || {
         for i in 0..TIMES {
@@ -1466,7 +1514,7 @@ async fn a_server_that_does_not_answer_before_the_stream_ends_the_run_at_the_lim
     signal(session, "-STOP");
     let resume = tokio::time::timeout(Duration::from_secs(10), source.check_resume(&behind)).await;
     let started = Instant::now();
-    let start = tokio::time::timeout(Duration::from_secs(10), source.start(None)).await;
+    let start = tokio::time::timeout(Duration::from_secs(10), start(&mut source)).await;
     let took = started.elapsed();
     signal(session, "-CONT");
     source.shutdown().await;

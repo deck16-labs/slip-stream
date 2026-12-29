@@ -20,24 +20,9 @@ const NO_VALUE: &str = "(none)";
 /// event, unless it is told otherwise. Then its stream ends with an error.
 pub const ANSWER_LIMIT: Duration = Duration::from_secs(30);
 
-/// What a change stream belongs to: the names that identify it, the server's
-/// timeline, and the position the source has confirmed. A change file records
-/// it, so a file is never continued from a different stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StreamIdentity {
-    /// For Postgres: `system_id`, `database`, and `slot`, in that order. The
-    /// tables are the models' matter, and recorded with them.
-    pub names: Vec<(&'static str, String)>,
-    pub timeline: u32,
-    /// For Postgres, the slot's `confirmed_flush_lsn`.
-    pub confirmed: Position,
-    /// Where the source's stream ended when it connected. For Postgres, the WAL
-    /// flush position `IDENTIFY_SYSTEM` reported. A destination ahead of it holds
-    /// changes the source no longer has.
-    pub head: Position,
-}
-
-/// What a stream is called. For Postgres: `system_id`, `database`, and `slot`.
+/// What a stream is called. For Postgres: `system_id`, `database`, and `slot`, in that
+/// order. The state and the copies keep it, so that neither is ever used for another
+/// stream. The tables are the models' matter, and recorded with them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamNames(pub Vec<(String, String)>);
 
@@ -123,9 +108,10 @@ impl TableShape {
 pub enum SourceEvent {
     /// A transaction's first event. `commit` places the transaction: at or after the
     /// previous transaction's `Commit.end`, and strictly before this transaction's own
-    /// `Commit.end`. The engine skips a transaction whose `commit` is below the
-    /// destination's position, so `commit` must never be the transaction's own end:
-    /// the last transaction written would then be written again after every restart.
+    /// `Commit.end`. The engine skips a transaction whose `commit` is below the saved
+    /// position, and does not write one whose `commit` is below the destination's, so
+    /// `commit` must never be the transaction's own end: the last transaction written
+    /// would then be written again after every restart.
     /// Postgres uses the commit record's start (`final_lsn`).
     Begin {
         commit: Position,
@@ -138,7 +124,8 @@ pub enum SourceEvent {
     /// come first.
     Truncate { table: TableName },
     /// A transaction's last event. `end` values strictly increase, and `end` is the
-    /// position the engine confirms once the destination holds the transaction.
+    /// position the engine saves and then confirms once the destination holds the
+    /// transaction.
     Commit {
         end: Position,
         committed_at: SystemTime,
@@ -153,14 +140,15 @@ pub trait Source {
     type Error: StartsOver + std::error::Error + Send + Sync + 'static;
     /// This side's part of the steps, as `StartOver` holds it.
     fn start_over(&self) -> String;
-    /// What this stream is. The destination compares it with what it holds.
-    fn identity(&self) -> &StreamIdentity;
+    /// What this stream is called.
+    fn names(&self) -> &StreamNames;
     /// For a new pipeline: where its stream begins, and what to remember with it.
     fn begin(&mut self) -> (Position, Vec<RecordChange>);
     /// What to save together with `saved`, which it is told next.
     fn remember(&mut self, saved: Position) -> Vec<RecordChange>;
-    /// Whether its stream can go on from there. It may wait for a source that is only
-    /// behind, up to its answer limit. Must be cancel-safe: a stop drops it.
+    /// Whether its stream can go on from there. Only before `start`. It may wait for a
+    /// source that is only behind, up to its answer limit, and as long again for the
+    /// last answer. Must be cancel-safe: a stop drops it.
     fn check_resume(
         &mut self,
         resume: &Resume<'_>,
@@ -191,20 +179,16 @@ pub trait Source {
         &mut self,
         stage: FillStage,
     ) -> impl Future<Output = Result<FillReport, Self::Error>> + Send;
-    /// Starts the stream after `after`, the destination's position, or from the
-    /// source's confirmed position (`identity().confirmed`) when it is `None`. The source
-    /// may still yield transactions at or before `after`; the engine skips them. Fails if
-    /// the source can no longer stream from where it was asked to, as when another
-    /// consumer moved its slot.
-    fn start(
-        &mut self,
-        after: Option<Position>,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    /// Starts the stream after `after`, the saved position. The source may still yield
+    /// transactions at or before it; the engine skips them. Fails if the source can no
+    /// longer stream from there, as when another consumer moved its slot.
+    fn start(&mut self, after: Position) -> impl Future<Output = Result<(), Self::Error>> + Send;
     /// The next event, or `None` when the stream has ended for good. Must be
     /// cancel-safe: the engine polls it in `select!` and drops it when a timer fires.
     fn next(&mut self) -> impl Future<Output = Result<Option<SourceEvent>, Self::Error>> + Send;
-    /// The destination holds everything up to `position`. The source treats nothing
-    /// after it as consumed. It may send the confirmation later.
+    /// The destination holds everything up to `position`, and the state is saved there
+    /// with what `remember` gave for it. The source treats nothing after it as consumed.
+    /// It may send the confirmation later.
     fn confirm(&mut self, position: Position);
     /// Delivers the last confirmation, if it has not gone out yet, then closes. Errors
     /// are dropped: the destination already holds everything that was confirmed.

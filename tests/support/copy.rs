@@ -76,15 +76,15 @@ pub fn read_progress(client: &mut postgres::Client, schema: &str) -> Option<Prog
     let row = client
         .query_one(
             &format!(
-                "select position::text, to_char(last_commit_at at time zone 'UTC', \
-                 'YYYY-MM-DD\"T\"HH24:MI:SS.US'), phase, fill_end::text from {table}"
+                "select position, to_char(last_commit_at at time zone 'UTC', \
+                 'YYYY-MM-DD\"T\"HH24:MI:SS.US'), phase, fill_end from {table}"
             ),
             &[],
         )
         .unwrap();
     let position = |i: usize| -> Option<Position> {
         let text: Option<String> = row.get(i);
-        text.map(|text| text.parse().unwrap())
+        text.map(|text| Position::from_hex(&text).expect("a position"))
     };
     Some(Progress {
         position: position(0),

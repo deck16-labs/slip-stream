@@ -566,6 +566,7 @@ fn a_value_that_arrow_cannot_hold_is_refused() {
         );
 
         std::fs::remove_file(fixture.changes_path()).unwrap();
+        std::fs::remove_file(fixture.state_path()).unwrap();
         fixture.with_models(&[(t, &format!("select id, n from {t}"))]);
         let running = fixture.spawn();
         running.wait_stderr(|text| text.contains("the fill ended at"), TIMEOUT);
@@ -737,6 +738,7 @@ fn a_label_added_while_stopped_is_added_and_a_renamed_one_refused() {
     for step in steps {
         dest.batch_execute(step).unwrap();
     }
+    std::fs::remove_file(moods.fixture.state_path()).unwrap();
     moods.source(&format!(
         "select pg_drop_replication_slot('{t}'); select pg_create_logical_replication_slot('{t}', 'pgoutput')"
     ));

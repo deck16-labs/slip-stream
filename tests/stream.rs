@@ -13,13 +13,15 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use slip_stream::engine::Timings;
+use slip_stream::pairing::PairingId;
 use slip_stream::position::Position;
 use slip_stream::run::run_pipeline;
+use slip_stream::state::{State, StateDir};
 use support::copy::source_rows;
 use support::pg::PgServer;
 use support::stream::{
-    HeldReads, Slot, StreamFixture, Writer, confirmed_flush_lsn, replay, wait_confirmed, wait_for,
-    wait_slot_inactive,
+    HeldReads, Slot, StreamFixture, Writer, confirmed_flush_lsn, position_in, replay,
+    wait_confirmed, wait_for, wait_slot_inactive,
 };
 use support::*;
 
@@ -70,7 +72,7 @@ fn commits(lines: &[Value]) -> usize {
 /// Where the fill ended, once it has.
 fn fill_end(lines: &[Value]) -> Option<Position> {
     let done = lines.iter().find(|line| line["fill"] == "done")?;
-    Some(done["end"].as_str().unwrap().parse().unwrap())
+    position_in(done, "end")
 }
 
 fn is_filled(lines: &[Value]) -> bool {
@@ -97,15 +99,8 @@ fn last_in_file(f: &StreamFixture) -> Position {
 
 /// The position of the last commit or progress marker among `lines`.
 fn last_marker(lines: &[Value]) -> Position {
-    lines
-        .iter()
-        .rev()
-        .find_map(|line| line.get("commit").or_else(|| line.get("progress")))
-        .expect("a marker")
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap()
+    let position = |line| position_in(line, "commit").or_else(|| position_in(line, "progress"));
+    lines.iter().rev().find_map(position).expect("a marker")
 }
 
 /// Whether `text` is a UTC time with microseconds, like
@@ -141,7 +136,7 @@ fn lines(f: &StreamFixture) -> Vec<String> {
     let mut last: Option<Position> = None;
     let mut between = true;
     let mut marker = |value: &Value, key: &str| {
-        let position: Position = value[key].as_str().unwrap().parse().unwrap();
+        let position = position_in(value, key).unwrap();
         assert!(
             last.is_none_or(|last| position > last),
             "marker {position} is not past the one before it: {text}"
@@ -214,17 +209,12 @@ fn records(server: &PgServer, table: &str) -> (String, String) {
     (table, model)
 }
 
-/// A header slip-stream would write for `table` and `slot` on `server`.
-fn header(
-    server: &PgServer,
-    table: &str,
-    slot: &str,
-    timeline: u32,
-    slot_start: Position,
-) -> String {
+/// The header slip-stream writes for `table` and `slot` on `server`.
+fn header(server: &PgServer, table: &str, slot: &str, pairing: PairingId) -> String {
     let (tables, models) = records(server, table);
     format!(
-        "{{\"slip_stream\":\"changes\",\"version\":3,\"system_id\":\"{}\",\"timeline\":{timeline},\"database\":\"slip\",\"slot\":\"{slot}\",\"slot_start\":\"{slot_start}\",\"tables\":[{tables}],\"models\":[{models}]}}\n",
+        "{{\"slip_stream\":\"changes\",\"version\":4,\"pairing\":\"{}\",\"system_id\":\"{}\",\"database\":\"slip\",\"slot\":\"{slot}\",\"tables\":[{tables}],\"models\":[{models}]}}",
+        pairing.to_hex(),
         server.system_id()
     )
 }
@@ -282,10 +272,19 @@ fn each_kind_of_change_reaches_the_file() {
             "commit",
         ]
     );
+    let state = State::open(&StateDir::new(&f.path("state"))).unwrap();
+    let state = state.expect("there is a state file");
     assert_eq!(
-        format!("{}\n", header_line(&f)),
-        header(server, "public.e2e_kinds", "e2e_kinds", 1, slot_start)
+        header_line(&f),
+        header(
+            server,
+            "public.e2e_kinds",
+            "e2e_kinds",
+            state.saved().pairing
+        )
     );
+    assert_eq!(state.saved().first, slot_start);
+    assert_eq!(state.saved().position, last_in_file(&f));
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(
         stdout.starts_with(&format!("loaded {}\n", f.config_path().display())),
@@ -586,7 +585,9 @@ fn a_new_file_starts_at_the_slots_position() {
     let last = last_in_file(&f);
     assert_eq!(wait_confirmed(server, "e2e_newfile", last), last);
 
+    // starting over, but for the slot
     fs::rename(f.changes_path(), f.path("changes.old.jsonl")).unwrap();
+    fs::remove_file(f.state_path()).unwrap();
     sql(server, "insert into e2e_newfile values (3)");
     sql(server, "insert into e2e_newfile values (4)");
     wait_slot_inactive(server, "e2e_newfile");
@@ -600,8 +601,6 @@ fn a_new_file_starts_at_the_slots_position() {
         )),
         "{stderr}"
     );
-    let header: Value = serde_json::from_str(&header_line(&f)).unwrap();
-    assert_eq!(header["slot_start"], last.to_string());
     assert_eq!(
         lines(&f),
         [
@@ -676,7 +675,7 @@ fn a_quiet_tables_slot_moves_forward() {
     // a position the file recorded
     let text = fs::read_to_string(f.changes_path()).unwrap();
     assert!(
-        text.contains(&format!("{{\"progress\":\"{confirmed}\"}}\n")),
+        text.contains(&format!("{{\"progress\":\"{}\"}}\n", confirmed.to_hex())),
         "the slot confirmed {confirmed}, which is not a marker in:\n{text}"
     );
 
@@ -971,6 +970,7 @@ fn a_stop_during_startup_exits_0() {
     assert!(took < Duration::from_secs(3), "took {took:?} to stop");
     // locked before connecting, and nothing written
     assert_eq!(fs::read(f.changes_path()).unwrap(), b"");
+    assert!(!f.state_path().exists());
     drop(silent);
 }
 
@@ -991,36 +991,9 @@ fn a_foreign_file_is_f1() {
 }
 
 #[test]
-fn a_file_for_another_slot_is_f2() {
-    let server = PgServer::shared();
-    let (_slot, f) = table(
-        server,
-        "e2e_f2",
-        "create table e2e_f2 (id bigint primary key)",
-    );
-    let written = header(
-        server,
-        "public.e2e_f2",
-        "e2e_other",
-        1,
-        confirmed_flush_lsn(server, "e2e_f2"),
-    );
-    fs::write(f.changes_path(), &written).unwrap();
-    let stderr = failed(&f.run_binary(TIMEOUT));
-    assert!(
-        stderr.ends_with(&format!(
-            "\nerror: {} was written for slot e2e_other, but the source has slot e2e_f2\n",
-            f.changes_path().display()
-        )),
-        "{stderr}"
-    );
-    assert_eq!(fs::read_to_string(f.changes_path()).unwrap(), written);
-}
-
-#[test]
 fn a_locked_file_is_f3() {
     let server = PgServer::shared();
-    let (_slot, f) = table(
+    let (_slot, mut f) = table(
         server,
         "e2e_f3",
         "create table e2e_f3 (id bigint primary key)",
@@ -1028,6 +1001,8 @@ fn a_locked_file_is_f3() {
     let first = f.spawn();
     wait_for(&f, |_| true, TIMEOUT);
 
+    // with the same state_dir, it would be told of that first
+    f.replace("\"./state\"", "\"./other\"");
     let stderr = failed(&f.run_binary(TIMEOUT));
     assert_eq!(
         stderr,
@@ -1037,41 +1012,6 @@ fn a_locked_file_is_f3() {
         )
     );
     clean_exit(&first.stop());
-}
-
-#[test]
-fn a_slot_past_the_file_is_f4() {
-    let server = PgServer::shared();
-    let (_slot, f) = table(
-        server,
-        "e2e_f4",
-        "create table e2e_f4 (id bigint primary key)",
-    );
-    sql(server, "insert into e2e_f4 values (1)");
-    let running = f.spawn();
-    wait_for(&f, |lines| commits(lines) == 1, TIMEOUT);
-    clean_exit(&running.stop());
-    let last = last_in_file(&f);
-
-    sql(server, "insert into e2e_f4 values (2)");
-    wait_slot_inactive(server, "e2e_f4");
-    sql(
-        server,
-        "select pg_replication_slot_advance('e2e_f4', pg_current_wal_lsn())",
-    );
-    let confirmed = confirmed_flush_lsn(server, "e2e_f4");
-    assert!(confirmed > last, "{confirmed} is not past {last}");
-    let written = fs::read(f.changes_path()).unwrap();
-
-    let stderr = failed(&f.run_binary(TIMEOUT));
-    assert!(
-        stderr.ends_with(&format!(
-            "\nerror: the source has confirmed position {confirmed}, past the end of {} at {last}; the changes in between are missing from the file\n",
-            f.changes_path().display()
-        )),
-        "{stderr}"
-    );
-    assert_eq!(fs::read(f.changes_path()).unwrap(), written);
 }
 
 #[test]
@@ -1095,61 +1035,6 @@ fn an_unwritable_file_is_f5() {
     );
     assert!(stderr.contains("Permission denied"), "{stderr}");
     assert!(!path.exists());
-}
-
-#[test]
-fn a_replaced_slot_is_f6() {
-    let server = PgServer::shared();
-    let (_slot, f) = table(
-        server,
-        "e2e_f6",
-        "create table e2e_f6 (id bigint primary key)",
-    );
-    let confirmed = confirmed_flush_lsn(server, "e2e_f6");
-    let above = Position(confirmed.0 + 0x1000);
-    let written = header(server, "public.e2e_f6", "e2e_f6", 1, Position(1))
-        + &format!("{{\"commit\":\"{above}\",\"committed_at\":\"2026-12-09T14:03:11.204517Z\"}}\n");
-    fs::write(f.changes_path(), &written).unwrap();
-
-    let stderr = failed(&f.run_binary(TIMEOUT));
-    assert!(
-        stderr.ends_with(&format!(
-            "\nerror: the source's confirmed position {confirmed} is behind {} but is not a position the file recorded, so the slot was probably replaced, for example after a restore; continuing would skip changes.{}\n",
-            f.changes_path().display(),
-            f.start_over(&f.move_aside(), "e2e_f6")
-        )),
-        "{stderr}"
-    );
-    assert_eq!(fs::read_to_string(f.changes_path()).unwrap(), written);
-}
-
-#[test]
-fn another_timeline_is_f7() {
-    let server = PgServer::shared();
-    let (_slot, f) = table(
-        server,
-        "e2e_f7",
-        "create table e2e_f7 (id bigint primary key)",
-    );
-    let written = header(
-        server,
-        "public.e2e_f7",
-        "e2e_f7",
-        2,
-        confirmed_flush_lsn(server, "e2e_f7"),
-    );
-    fs::write(f.changes_path(), &written).unwrap();
-
-    let stderr = failed(&f.run_binary(TIMEOUT));
-    assert!(
-        stderr.ends_with(&format!(
-            "\nerror: the source is on timeline 1, but {} was written on timeline 2: the source failed over or was restored, and the file may hold changes the source no longer has.{}\n",
-            f.changes_path().display(),
-            f.start_over(&f.move_aside(), "e2e_f7")
-        )),
-        "{stderr}"
-    );
-    assert_eq!(fs::read_to_string(f.changes_path()).unwrap(), written);
 }
 
 #[test]
@@ -1178,7 +1063,7 @@ fn the_rows_a_table_already_holds_are_written_first() {
             r#"{"model":"e2e_held","op":"upsert","key":{"id":3},"row":{"id":3,"n":30}}"#,
             r#"{"fill":"rows","table":"public.e2e_held","after":{"id":3},"rows_read":3,"table_rows":3}"#,
             r#"{"fill":"table","table":"public.e2e_held","rows_read":3}"#,
-            &format!(r#"{{"fill":"done","end":"{end}"}}"#),
+            &format!(r#"{{"fill":"done","end":"{}"}}"#, end.to_hex()),
         ]
     );
     // the rows are from before the slot, so the stream does not repeat them
@@ -1305,11 +1190,11 @@ fn a_change_file_from_slice_1_2_is_f8() {
         "e2e_f8",
         "create table e2e_f8 (id bigint primary key)",
     );
-    let slot_start = confirmed_flush_lsn(server, "e2e_f8");
-    let written = header(server, "public.e2e_f8", "e2e_f8", 1, slot_start)
-        .replace("\"version\":3", "\"version\":1")
-        .replace("\"slot\":", "\"table\":\"public.e2e_f8\",\"slot\":");
-    assert!(written.contains("\"version\":1,"), "{written}");
+    let written = format!(
+        "{{\"slip_stream\":\"changes\",\"version\":1,\"system_id\":\"{}\",\"timeline\":1,\"database\":\"slip\",\"table\":\"public.e2e_f8\",\"slot\":\"e2e_f8\",\"slot_start\":\"{}\"}}\n",
+        server.system_id(),
+        confirmed_flush_lsn(server, "e2e_f8")
+    );
     fs::write(f.changes_path(), &written).unwrap();
 
     let stderr = failed(&f.run_binary(TIMEOUT));

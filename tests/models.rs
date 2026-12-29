@@ -182,7 +182,7 @@ impl Pipe {
                     .iter()
                     .map(|model| format!("{name}.{model}, {}, ", hidden(name, model)));
                 format!(
-                    "in the destination:\n    DROP TABLE IF EXISTS {}{name}._slip_stream_progress, {name}._slip_stream_tables, {name}._slip_stream_models, {name}._slip_stream_types, {name}._slip_stream_confirmed;",
+                    "in the destination:\n    DROP TABLE IF EXISTS {}{name}._slip_stream_progress, {name}._slip_stream_tables, {name}._slip_stream_models, {name}._slip_stream_types;",
                     copies.collect::<String>()
                 )
             }

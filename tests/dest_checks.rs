@@ -1,4 +1,4 @@
-//! The Postgres destination's startup checks (D1 to D21), each run through
+//! The Postgres destination's startup checks (D1 to D10, and D16 to D21), each run through
 //! the binary against a throwaway Postgres. The destination is database
 //! `slip_dest` unless a test needs another.
 
@@ -7,13 +7,9 @@ mod support;
 use std::process::Output;
 use std::time::Duration;
 
-use slip_stream::position::Position;
 use support::copy::{copy_rows, hidden, progress, source_rows, wait_phase, wait_rows};
 use support::pg::{PG_PASSWORD, PgServer, free_port};
-use support::stream::{
-    HeldReads, Slot, StreamFixture, confirmed_flush_lsn, dest_url, wait_confirmed,
-    wait_slot_inactive,
-};
+use support::stream::{HeldReads, Slot, StreamFixture, dest_url, wait_slot_inactive};
 use support::*;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -330,7 +326,7 @@ fn a_latin1_destination_is_d10() {
     );
 }
 
-// ---- the checks against an existing copy (D11 to D17), and R6 ----
+// ---- the checks against an existing copy (D16 to D21), and R6 ----
 
 /// The usual source of an existing-copy test: table, publication, and slot
 /// `name`, schema `name` in the destination.
@@ -387,131 +383,10 @@ fn error_of(stderr: &str) -> String {
 /// The start-over text for copy `name` in schema `name` with slot `slot`.
 fn start_over(f: &StreamFixture, name: &str, slot: &str) -> String {
     let drops = format!(
-        "in the destination:\n    DROP TABLE IF EXISTS {name}.{name}, {}, {name}._slip_stream_progress, {name}._slip_stream_tables, {name}._slip_stream_models, {name}._slip_stream_types, {name}._slip_stream_confirmed;",
+        "in the destination:\n    DROP TABLE IF EXISTS {name}.{name}, {}, {name}._slip_stream_progress, {name}._slip_stream_tables, {name}._slip_stream_models, {name}._slip_stream_types;",
         hidden(name, name)
     );
     format!("{}\n", f.start_over(&drops, slot))
-}
-
-#[test]
-fn a_copy_of_another_stream_is_d11() {
-    let server = PgServer::shared();
-    let (f, _slot_a) = simple(server, "d11");
-    // the copy is made with slot d11_a, then the fixture names slot d11_b
-    let _a = Slot::logical(server, "d11_a");
-    let _b = Slot::logical(server, "d11_b");
-    let mut f = f;
-    f.replace("slot = \"d11\"", "slot = \"d11_a\"");
-    copy_made(&f, server, "d11");
-    wait_slot_inactive(server, "d11_a");
-    f.replace("slot = \"d11_a\"", "slot = \"d11_b\"");
-    let stderr = error_of(&failed(&f.run_binary(TIMEOUT)));
-    assert_eq!(
-        stderr,
-        "error: d11._slip_stream_progress was written for slot d11_a, but the source has slot d11_b\n"
-    );
-}
-
-#[test]
-fn another_timeline_is_d12() {
-    let server = PgServer::shared();
-    let (f, _slot) = simple(server, "d12");
-    copy_made(&f, server, "d12");
-    setup_dest(
-        server,
-        "update d12._slip_stream_progress set source_timeline = 2",
-    );
-    let stderr = error_of(&failed(&f.run_binary(TIMEOUT)));
-    assert_eq!(
-        stderr,
-        format!(
-            "error: the source is on timeline 1, but the copy in schema d12 was written on timeline 2: the source failed over or was restored, and the copy may hold changes the source no longer has.{}",
-            start_over(&f, "d12", "d12")
-        )
-    );
-}
-
-#[test]
-fn a_source_behind_the_copy_is_d13() {
-    let server = PgServer::shared();
-    let (f, _slot) = simple(server, "d13");
-    copy_made(&f, server, "d13");
-    setup_dest(
-        server,
-        "update d13._slip_stream_progress set position = 'FFFF/0'",
-    );
-    let stderr = error_of(&failed(&f.run_binary(TIMEOUT)));
-    let head = stderr
-        .strip_prefix("error: the source's WAL ends at ")
-        .and_then(|rest| rest.split_once(", ").map(|(head, _)| head))
-        .unwrap_or_else(|| panic!("{stderr}"));
-    head.parse::<Position>().unwrap();
-    assert_eq!(
-        stderr,
-        format!(
-            "error: the source's WAL ends at {head}, before the copy's position FFFF/0 in schema d13: the source has lost changes the copy holds, for example in a restore.{}",
-            start_over(&f, "d13", "d13")
-        )
-    );
-}
-
-#[test]
-fn a_slot_past_the_copy_is_d14() {
-    let server = PgServer::shared();
-    let (f, _slot) = simple(server, "d14");
-    copy_made(&f, server, "d14");
-    let position = progress(server, "d14").unwrap().position.unwrap();
-    server
-        .admin()
-        .batch_execute("insert into public.d14 values (2, 'two')")
-        .unwrap();
-    server
-        .admin()
-        .batch_execute("select pg_replication_slot_advance('d14', pg_current_wal_flush_lsn())")
-        .unwrap();
-    let confirmed = confirmed_flush_lsn(server, "d14");
-    let stderr = error_of(&failed(&f.run_binary(TIMEOUT)));
-    assert_eq!(
-        stderr,
-        format!(
-            "error: the source's slot has confirmed position {confirmed}, past the copy's position {position} in schema d14: the changes in between are missing from the copy.{}",
-            start_over(&f, "d14", "d14")
-        )
-    );
-}
-
-#[test]
-fn a_replaced_slot_is_d15() {
-    let server = PgServer::shared();
-    let (f, _slot) = simple(server, "d15");
-    copy_made(&f, server, "d15");
-    let mut admin = server.admin();
-    admin
-        .batch_execute(
-            "create table public.d15_other (x int); insert into public.d15_other values (1)",
-        )
-        .unwrap();
-    let fake: String = admin
-        .query_one("select pg_current_wal_flush_lsn()::text", &[])
-        .unwrap()
-        .get(0);
-    setup_dest(
-        server,
-        &format!(
-            "delete from d15._slip_stream_confirmed;
-             update d15._slip_stream_progress set slot_start = '0/1', position = '{fake}'"
-        ),
-    );
-    let confirmed = confirmed_flush_lsn(server, "d15");
-    let fake: Position = fake.parse().unwrap();
-    let stderr = error_of(&failed(&f.run_binary(TIMEOUT)));
-    assert_eq!(
-        stderr,
-        format!(
-            "error: the source's slot has confirmed position {confirmed}, behind the copy's position {fake} in schema d15, at a position slip-stream never confirmed: the slot was most likely replaced, and continuing could skip changes.{}",
-            start_over(&f, "d15", "d15")
-        )
-    );
 }
 
 #[test]
@@ -598,23 +473,28 @@ fn a_changed_hidden_copy_is_d17() {
 fn a_copy_from_slice_1_3_is_d19() {
     let server = PgServer::shared();
     let (f, _slot) = simple(server, "d19");
-    // as slice 1.3 made them; it was written for another stream too, but D19
-    // comes first
+    // as slice 1.3 made them
     setup_dest(
         server,
-        "create schema d19;
+        &"create schema d19;
          create table d19.d19 (id bigint, note text, primary key (id));
          create table d19._slip_stream_progress (version integer not null, source jsonb not null,
            source_timeline bigint not null, slot_start pg_lsn not null, position pg_lsn, last_commit_at timestamptz);
          create table d19._slip_stream_confirmed (position pg_lsn primary key, recorded_at timestamptz not null);
-         insert into d19._slip_stream_progress values (1, '{\"slot\": \"other\"}', 1, '0/10', '0/20', now())",
+         insert into d19._slip_stream_progress values (1,
+           '{\"system_id\": \"SYSTEM_ID\", \"database\": \"slip\", \"table\": \"public.d19\", \"slot\": \"d19\"}',
+           1, '0/10', '0/20', now())"
+            .replace("SYSTEM_ID", &server.system_id()),
     );
     let stderr = error_of(&failed(&f.run_binary(TIMEOUT)));
     assert_eq!(
         stderr,
         format!(
             "error: d19._slip_stream_progress was written by an earlier slip-stream (format version 1), which did not copy the rows the table already held, so the copy is missing every row that has not changed since its slot was made.{}",
-            start_over(&f, "d19", "d19")
+            start_over(&f, "d19", "d19").replace(
+                "d19._slip_stream_types;",
+                "d19._slip_stream_types, d19._slip_stream_confirmed;"
+            )
         )
     );
 }
@@ -764,83 +644,4 @@ fn a_column_retyped_while_running_is_r6_and_none_of_its_transaction_lands() {
     let before = [("1".to_string(), vec![Some("1".into()), Some("one".into())])];
     assert_eq!(rows, before.into());
     assert_eq!(progress(server, "r6_type"), held);
-}
-
-/// Inserts `rows` into `public.r`.
-fn insert_r(server: &PgServer, rows: &str) {
-    server
-        .admin()
-        .batch_execute(&format!("insert into public.r values {rows}"))
-        .unwrap();
-}
-
-/// Waits until the copy `r.r` equals `public.r` and slot `r` has confirmed
-/// the copy's position; returns that position.
-fn copied_and_confirmed(server: &PgServer) -> Position {
-    wait_copy(server, "r", "r");
-    let position = progress(server, "r").unwrap().position.unwrap();
-    assert_eq!(wait_confirmed(server, "r", position), position);
-    position
-}
-
-/// A crash puts a slot back at the position Postgres last saved for it.
-/// Postgres saves a logical slot when a confirmation moves its catalog_xmin
-/// or restart_lsn, which only a RUNNING_XACTS record the slot has decoded
-/// allows. Here that is the checkpoint's: the confirmation after it saves
-/// the slot, and the later ones save nothing, since a new server's bgwriter
-/// writes its first RUNNING_XACTS 15 s after it starts. The crash then puts
-/// the slot behind the copy, at a position slip-stream confirmed.
-#[test]
-fn a_source_restarted_in_immediate_mode_resumes_without_a_false_d15() {
-    let mut server = PgServer::start(&[], &[]);
-    server
-        .admin()
-        .batch_execute(
-            "create table public.r (id bigint primary key, note text);
-             alter table public.r replica identity full;
-             create publication r for table public.r;",
-        )
-        .unwrap();
-    // no Slot guard: the crash would end its session, and the server goes
-    // with the test anyway
-    server
-        .admin()
-        .batch_execute("select pg_create_logical_replication_slot('r', 'pgoutput')")
-        .unwrap();
-    let slot_start = confirmed_flush_lsn(&server, "r");
-    let f = StreamFixture::postgres(&server, "public.r", "r", "r", "r");
-    let run = f.spawn();
-    insert_r(&server, "(1, 'a'), (2, 'b')");
-    copied_and_confirmed(&server);
-    server.admin().batch_execute("checkpoint").unwrap();
-    insert_r(&server, "(3, 'c')");
-    copied_and_confirmed(&server);
-    insert_r(&server, "(4, 'd')");
-    let copy = copied_and_confirmed(&server);
-    let out = run.stop();
-    assert_eq!(out.status.code(), Some(0), "{:?}", out.stderr);
-    wait_slot_inactive(&server, "r");
-    let before = confirmed_flush_lsn(&server, "r");
-    eprintln!("slot before the crash: {before}");
-    server.restart_immediately();
-    let after = confirmed_flush_lsn(&server, "r");
-    eprintln!("slot after the crash: {after}");
-    // the crash must have put the slot behind the copy, or D15 never had a
-    // chance to fire, and past slot_start, so only the recorded position
-    // keeps it quiet
-    assert!(after < before, "slot {after} not behind {before}");
-    assert!(after < copy, "slot {after} not behind the copy {copy}");
-    assert!(
-        after > slot_start,
-        "slot {after} not past slot_start {slot_start}"
-    );
-    insert_r(&server, "(5, 'e'), (6, 'f')");
-    let run = f.spawn();
-    wait_copy(&server, "r", "r");
-    let out = run.stop();
-    assert_no_secrets(&out);
-    let stderr = String::from_utf8(out.stderr).unwrap();
-    assert_eq!(out.status.code(), Some(0), "{stderr}");
-    assert!(!stderr.contains("error:"), "{stderr}");
-    assert_eq!(copy_rows(&server, "slip_dest", "r.r", "id").len(), 6);
 }

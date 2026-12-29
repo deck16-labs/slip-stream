@@ -105,20 +105,22 @@ pub fn begin(now: &SlotNow, at: SystemTime) -> Vec<RecordChange> {
 }
 
 /// What to remember when `saved` is saved, which the slot is told next. `seen` is where
-/// the slot was last seen or told to be.
+/// the slot was last seen and told to be. At a run's first save these can be two: the
+/// slot was behind the saved position, and the start told it that one.
 ///
-/// `seen` counts as of today, however long ago the slot got there: after a pipeline
-/// was stopped for longer than positions are kept, it is still the slot's own.
-pub fn remember(saved: Position, seen: Position, at: SystemTime) -> Vec<RecordChange> {
+/// They count as of today, however long ago the slot got there: after a pipeline was
+/// stopped for longer than positions are kept, they are still the slot's own.
+pub fn remember(saved: Position, seen: &[Position], at: SystemTime) -> Vec<RecordChange> {
     let today = day_of(at);
-    vec![
-        put(confirmed_on(today, saved), []),
-        put(confirmed_on(today, seen), []),
-        RecordChange::DeleteRange {
-            from: confirmed_from(0),
-            to: confirmed_from(today.saturating_sub(DAYS_KEPT)),
-        },
-    ]
+    let positions = [saved].into_iter().chain(seen.iter().copied());
+    let mut changes: Vec<RecordChange> = positions
+        .map(|position| put(confirmed_on(today, position), []))
+        .collect();
+    changes.push(RecordChange::DeleteRange {
+        from: confirmed_from(0),
+        to: confirmed_from(today.saturating_sub(DAYS_KEPT)),
+    });
+    changes
 }
 
 /// Whether the stream can go on, from what the server says and what is remembered. The
@@ -256,8 +258,8 @@ mod tests {
     struct Pipeline {
         records: Entries,
         saved: Position,
-        /// Where the slot was last seen or told to be.
-        seen: Position,
+        /// Where the slot was last seen and told to be.
+        seen: Vec<Position>,
     }
 
     impl Pipeline {
@@ -267,7 +269,7 @@ mod tests {
             let mut pipeline = Pipeline {
                 records: Entries::new(),
                 saved: first,
-                seen: first,
+                seen: vec![first],
             };
             pipeline.write(begin(&slot(first.0), at));
             pipeline
@@ -275,8 +277,8 @@ mod tests {
 
         fn save(&mut self, saved: u64, at: SystemTime) {
             self.saved = Position(saved);
-            self.write(remember(self.saved, self.seen, at));
-            self.seen = self.saved;
+            self.write(remember(self.saved, &self.seen, at));
+            self.seen = vec![self.saved];
         }
 
         fn write(&mut self, changes: Vec<RecordChange>) {
@@ -346,7 +348,7 @@ mod tests {
         );
         // seven days before is 0x00FB
         assert_eq!(
-            remember(Position(0x2000), Position(0x1234), at),
+            remember(Position(0x2000), &[Position(0x1234)], at),
             [
                 put(on(2, [0x20, 0x00]), Vec::new()),
                 put(on(2, [0x12, 0x34]), Vec::new()),
@@ -517,7 +519,7 @@ mod tests {
         // before all of them
         assert_eq!(pipeline.found(0x80), Ok(()));
         // and, once it was seen there, not between that one and the others
-        pipeline.seen = Position(0x80);
+        pipeline.seen = vec![Position(0x80)];
         pipeline.save(0x700, day(300));
         assert_eq!(pipeline.found(0x80), Ok(()));
         assert_eq!(pipeline.found(0x90), pipeline.replaced(0x90));
@@ -532,6 +534,20 @@ mod tests {
         pipeline.save(0x300, day(108));
         assert_eq!(pipeline.found(0x200), Ok(()));
         assert_eq!(pipeline.found(0x1FF), pipeline.replaced(0x1FF));
+    }
+
+    /// The run before died between its last save and the confirmation. The start tells
+    /// the slot what was saved, and a crash can leave it at either.
+    #[test]
+    fn a_slot_behind_a_pipeline_stopped_for_8_days_keeps_both_positions() {
+        let mut pipeline = Pipeline::begun(0x100, day(100));
+        pipeline.save(0x200, day(100));
+        pipeline.save(0x300, day(100));
+        pipeline.seen = vec![Position(0x200), Position(0x300)];
+        pipeline.save(0x400, day(108));
+        assert_eq!(pipeline.found(0x200), Ok(()));
+        assert_eq!(pipeline.found(0x300), Ok(()));
+        assert_eq!(pipeline.found(0x2FF), pipeline.replaced(0x2FF));
     }
 
     #[test]
@@ -557,7 +573,7 @@ mod tests {
         pipeline.save(0x200, day(100));
         let days = [100 + 365, 100 + 365, 100, 101, 109, 109 + 365, 0, 110];
         for (n, on) in (0..).zip(days) {
-            let told = pipeline.seen.0;
+            let told = pipeline.seen[0].0;
             pipeline.save(0x300 + n * 0x100, day(on));
             // The slot may not have got the new one, or lose it in a crash.
             assert_eq!(pipeline.found(told), Ok(()), "{told:x} on day {on}");

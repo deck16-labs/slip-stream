@@ -9,32 +9,29 @@ pub mod types;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, Statement};
 
 use apply::reduce;
-use checks::{
-    DestError, Drops, SlotCheck, SlotFault, check_slot, check_version, first_difference, lock_key,
-};
+use checks::{DestError, Drops, check_version, first_difference, lock_key};
 use connect::open_client;
 
 use crate::change::ChangeBatch;
 use crate::config::names::quote_ident;
 use crate::config::{PostgresDestConfig, TableName};
-use crate::dest::Destination;
+use crate::dest::{Destination, Found, Opening};
 use crate::fill::{FillRows, Opened};
 use crate::model::{Expr, Plan, RecordedTable, columns_to_json};
 use crate::pg::{Endpoint, ServerInstance, no_answer, reason};
 use crate::position::Position;
-use crate::source::StreamIdentity;
 use crate::types::TypeTree;
-use progress::{Phase, ProgressRow, VERSION, WAITING, other_name};
+use progress::{Phase, ProgressRow, VERSION, WAITING};
 use sql::{
-    CONFIRMED, CopyColumn, MODELS, ModelCopy, OWN_TABLES, PROGRESS, TABLES, TYPES, copy_columns,
-    create_sql, delete_sql, hidden_name, rename_sql, upsert_sql,
+    CopyColumn, EARLIER_TABLES, MODELS, ModelCopy, OWN_TABLES, PROGRESS, TABLES, TYPES,
+    copy_columns, create_sql, delete_sql, hidden_name, rename_sql, upsert_sql,
 };
 use types::{TypeNames, extension_types, is_restorable};
 
@@ -74,7 +71,18 @@ pub struct PostgresDest {
     copies: Vec<String>,
     /// The types slip-stream made in the schema, for the same.
     types: Vec<String>,
+    checked: Option<Checked>,
     write: Option<Write>,
+}
+
+/// What `check` learned, for `open`.
+struct Checked {
+    types: TypeNames,
+    copies: Vec<ModelCopy>,
+    /// Where the copies stand; `None` when they are still to be made.
+    row: Option<ProgressRow>,
+    /// What adds the labels that the source's enums have got since.
+    new_labels: Vec<String>,
 }
 
 /// What opening learned and the writes keep: the copies, their prepared
@@ -97,10 +105,6 @@ struct Write {
     durable: Marker,
     /// What `commit` and `progress` have received since.
     pending: Marker,
-    /// The last position in `_slip_stream_confirmed`.
-    recorded: Option<Position>,
-    /// When `_slip_stream_confirmed` was last pruned.
-    pruned: Instant,
 }
 
 /// The writes to one copy.
@@ -125,9 +129,6 @@ struct Marker {
     position: Option<Position>,
     committed_at: Option<SystemTime>,
 }
-
-/// How often `_slip_stream_confirmed` is pruned while running.
-const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 
 impl PostgresDest {
     /// Connects and runs the destination's checks (D1 to D8) over one
@@ -182,8 +183,8 @@ impl PostgresDest {
         }
 
         // the session's settings: a long apply is never cut short, a quiet
-        // source never ends the session, and a commit is durable before it
-        // is confirmed
+        // source never ends the session, and a commit is durable before the state
+        // is saved
         let timeouts = if version_num >= 170000 {
             "set idle_session_timeout = 0; set transaction_timeout = 0"
         } else {
@@ -247,6 +248,7 @@ impl PostgresDest {
                 found: Vec::new(),
                 copies: models.to_vec(),
                 types: Vec::new(),
+                checked: None,
                 write: None,
             });
         }
@@ -255,6 +257,7 @@ impl PostgresDest {
             .iter()
             .flat_map(|model| [model.clone(), hidden_name(model)])
             .chain(OWN_TABLES.map(String::from))
+            .chain(EARLIER_TABLES.map(String::from))
             .collect();
         let found = tables(&client, schema, &names).await.map_err(failed)?;
         let ours = found.iter().any(|table| table.name == PROGRESS);
@@ -331,6 +334,7 @@ impl PostgresDest {
                 copies
             },
             types,
+            checked: None,
             write: None,
         })
     }
@@ -443,7 +447,7 @@ async fn tables(
 /// The names of the models whose copies the schema holds, and of the types
 /// slip-stream made there, as far as the bookkeeping tables of `found` say: what
 /// the steps to start over drop. A table that cannot be read says nothing here:
-/// the checks of `open` report what is wrong with it.
+/// `look` and `check` report what is wrong with it.
 async fn held(client: &Client, schema: &str, found: &[String]) -> (Vec<String>, Vec<String>) {
     let has = |table: &str| found.iter().any(|found| found == table);
     let names = async |column: &str, table: &str| -> Vec<String> {
@@ -718,37 +722,14 @@ impl PostgresDest {
         Ok(())
     }
 
-    /// D11 to D23 against the copies the schema holds, and where they stand.
-    /// Then records their position. A fault leaves everything as it was.
-    async fn recover(
+    /// D16 to D23 against the copies the schema holds: where they stand, and what adds
+    /// the labels that the source's enums have got since.
+    async fn compare(
         &self,
-        identity: &StreamIdentity,
         plan: &Plan,
         types: &TypeNames,
-        recorded_types: &[(String, serde_json::Value)],
         copies: &[ModelCopy],
-    ) -> Result<(ProgressRow, Opened), DestError> {
-        self.check_format().await?;
-        let models = match self.has(MODELS) {
-            true => self.read_models().await?,
-            false => Vec::new(),
-        };
-        let row = self.read_progress().await?;
-        if let Some((field, copy_value, source_value)) = other_name(&row.source, &identity.names) {
-            return Err(DestError::OtherStream {
-                schema: self.schema.clone(),
-                field,
-                copy_value,
-                source_value,
-            });
-        }
-        if row.timeline != identity.timeline {
-            return Err(DestError::Timeline {
-                schema: self.schema.clone(),
-                recorded: row.timeline,
-                source: identity.timeline,
-            });
-        }
+    ) -> Result<(ProgressRow, Opened, Vec<String>), DestError> {
         let missing = |what: String| DestError::CopyMissing {
             schema: self.schema.clone(),
             missing: what,
@@ -757,8 +738,9 @@ impl PostgresDest {
             true => Ok(()),
             false => Err(missing(format!("{}.{table}", self.schema))),
         };
+        let row = self.read_progress().await?;
         needs(MODELS)?;
-        plan.compare_models(&models)
+        plan.compare_models(&self.read_models().await?)
             .map_err(|changed| DestError::ModelsChanged {
                 schema: self.schema.clone(),
                 changed,
@@ -769,29 +751,12 @@ impl PostgresDest {
         plan.compare_tables(&recorded)
             .map_err(|changed| DestError::TableChanged { changed })?;
         needs(TYPES)?;
-        let new_labels = self.compare_types(types, recorded_types)?;
+        let new_labels = self.compare_types(types, &self.read_types().await?)?;
         for model in copies {
             self.check_copy(model, row.phase).await?;
         }
-        needs(CONFIRMED)?;
         let opened = row.opened(&tables, &self.schema)?;
-        let position = row.resume();
-        self.check_slot(identity, &row, position).await?;
-        self.add_labels(types, &new_labels).await?;
-        let slot = (identity.confirmed != position).then_some(identity.confirmed);
-        self.record_and_prune(position, slot).await?;
-        for ModelCopy { name, .. } in copies {
-            let hidden = match row.phase {
-                Phase::Filling | Phase::CatchingUp => format!(
-                    ", hidden as {}.{} until it is current",
-                    self.schema,
-                    hidden_name(name)
-                ),
-                Phase::Current => String::new(),
-            };
-            eprintln!("info: found the copy {}.{name}{hidden}", self.schema);
-        }
-        Ok((row, opened))
+        Ok((row, opened, new_labels))
     }
 
     /// D16 and D17: the model's copy exists, under the name it has in `phase`,
@@ -874,65 +839,6 @@ impl PostgresDest {
         Ok((columns, key))
     }
 
-    /// D13 to D15, with what `_slip_stream_confirmed` holds.
-    async fn check_slot(
-        &self,
-        identity: &StreamIdentity,
-        row: &ProgressRow,
-        position: Position,
-    ) -> Result<(), DestError> {
-        const DURING: &str = "while checking it";
-        let confirmed = self.qualified(CONFIRMED);
-        let text = identity.confirmed.to_string();
-        let recorded: bool = self
-            .client
-            .query_one(
-                &format!(
-                    "select exists (select 1 from {confirmed} where position = $1::text::pg_lsn)"
-                ),
-                &[&text],
-            )
-            .await
-            .map_err(|error| self.failed(DURING, &error))?
-            .get(0);
-        let least: Option<String> = self
-            .client
-            .query_opt(
-                &format!("select position::text from {confirmed} order by position limit 1"),
-                &[],
-            )
-            .await
-            .map_err(|error| self.failed(DURING, &error))?
-            .map(|row| row.get(0));
-        let least = least.and_then(|text| text.parse::<Position>().ok());
-        let check = SlotCheck {
-            position,
-            slot_start: row.slot_start,
-            confirmed: identity.confirmed,
-            head: identity.head,
-            recorded,
-            oldest: least.map_or(row.slot_start, |p| p.min(row.slot_start)),
-        };
-        let schema = || self.schema.clone();
-        check_slot(&check).map_err(|fault| match fault {
-            SlotFault::SourceBehind => DestError::SourceBehind {
-                schema: schema(),
-                head: identity.head,
-                position,
-            },
-            SlotFault::SlotPast => DestError::SlotPastCopy {
-                schema: schema(),
-                confirmed: identity.confirmed,
-                position,
-            },
-            SlotFault::SlotReplaced => DestError::SlotReplaced {
-                schema: schema(),
-                confirmed: identity.confirmed,
-                position,
-            },
-        })
-    }
-
     /// Prepares the writes to every copy, under the names they have in `phase`.
     async fn prepare(
         &self,
@@ -959,8 +865,7 @@ impl PostgresDest {
     /// transaction.
     async fn create(
         &self,
-        identity: &StreamIdentity,
-        plan: &Plan,
+        opening: &Opening<'_>,
         types: &TypeNames,
         copies: &[ModelCopy],
     ) -> Result<(), DestError> {
@@ -972,7 +877,7 @@ impl PostgresDest {
         );
         let result = async {
             self.client.batch_execute(&script).await?;
-            self.record_new(identity, plan, types).await?;
+            self.record_new(opening, types).await?;
             self.client.batch_execute("COMMIT").await
         }
         .await;
@@ -987,27 +892,25 @@ impl PostgresDest {
     /// table, in the open transaction.
     async fn record_new(
         &self,
-        identity: &StreamIdentity,
-        plan: &Plan,
+        opening: &Opening<'_>,
         types: &TypeNames,
     ) -> Result<(), tokio_postgres::Error> {
-        let source: serde_json::Map<String, serde_json::Value> = identity
-            .names
-            .iter()
-            .map(|(name, value)| (name.to_string(), serde_json::Value::from(value.as_str())))
+        let plan = opening.plan;
+        let names = opening.names.0.iter();
+        let source: serde_json::Map<String, serde_json::Value> = names
+            .map(|(name, value)| (name.clone(), serde_json::Value::from(value.as_str())))
             .collect();
         self.client
             .execute(
                 &format!(
-                    "INSERT INTO {} (version, source, source_timeline, slot_start, phase) \
-                     VALUES ($1, $2::text::jsonb, $3, $4::text::pg_lsn, $5)",
+                    "INSERT INTO {} (version, pairing_id, source, phase) \
+                     VALUES ($1, $2, $3::text::jsonb, $4)",
                     self.qualified(PROGRESS)
                 ),
                 &[
                     &VERSION,
+                    &opening.pairing.to_hex(),
                     &serde_json::Value::Object(source).to_string(),
-                    &i64::from(identity.timeline),
-                    &identity.confirmed.to_string(),
                     &Phase::Filling.as_str(),
                 ],
             )
@@ -1057,57 +960,6 @@ impl PostgresDest {
                     &[&model.name, &model.table, &model.sql, &phase],
                 )
                 .await?;
-        }
-        Ok(())
-    }
-
-    /// Records `position` as confirmed, and refreshes the slot's own
-    /// confirmed position when it is in the table, then prunes what is a
-    /// week old: a position the slot may hold must outlive the prune.
-    async fn record_and_prune(
-        &self,
-        position: Position,
-        slot: Option<Position>,
-    ) -> Result<(), DestError> {
-        const DURING: &str = "while recording the copy's position";
-        let confirmed = self.qualified(CONFIRMED);
-        let result = async {
-            self.client.batch_execute("BEGIN").await?;
-            self.client
-                .execute(
-                    &format!(
-                        "INSERT INTO {confirmed} (position, recorded_at) \
-                         VALUES ($1::text::pg_lsn, now()) \
-                         ON CONFLICT (position) DO UPDATE SET recorded_at = excluded.recorded_at"
-                    ),
-                    &[&position.to_string()],
-                )
-                .await?;
-            if let Some(slot) = slot {
-                self.client
-                    .execute(
-                        &format!(
-                            "UPDATE {confirmed} SET recorded_at = now() \
-                             WHERE position = $1::text::pg_lsn"
-                        ),
-                        &[&slot.to_string()],
-                    )
-                    .await?;
-            }
-            self.client
-                .execute(
-                    &format!(
-                        "DELETE FROM {confirmed} WHERE recorded_at < now() - interval '7 days'"
-                    ),
-                    &[],
-                )
-                .await?;
-            self.client.batch_execute("COMMIT").await
-        }
-        .await;
-        if let Err(error) = result {
-            let _ = self.client.batch_execute("ROLLBACK").await;
-            return Err(self.failed(DURING, &error));
         }
         Ok(())
     }
@@ -1241,11 +1093,15 @@ impl PostgresDest {
 impl Destination for PostgresDest {
     type Error = DestError;
 
-    async fn open(
-        &mut self,
-        identity: &StreamIdentity,
-        plan: &Arc<Plan>,
-    ) -> Result<Opened, DestError> {
+    async fn look(&mut self) -> Result<Option<Found<DestError>>, DestError> {
+        match self.state {
+            SchemaState::Missing | SchemaState::Empty => Ok(None),
+            SchemaState::Ours => self.whose().await.map(Some),
+        }
+    }
+
+    async fn check(&mut self, opening: &Opening<'_>) -> Result<Opened, DestError> {
+        let plan = opening.plan;
         let types = self.name_types(plan).await?;
         let copies = copies_of(plan, &types);
         debug_assert!(
@@ -1253,45 +1109,61 @@ impl Destination for PostgresDest {
                 && copies.iter().all(|copy| self.models.contains(&copy.name)),
             "the plan's models are the ones the checks were for"
         );
-
-        let (row, opened) = if self.state == SchemaState::Ours {
-            let recorded = match self.has(TYPES) {
-                true => self.read_types().await?,
-                false => Vec::new(),
-            };
-            let (row, opened) = self
-                .recover(identity, plan, &types, &recorded, &copies)
-                .await?;
-            (Some(row), opened)
+        let (row, opened, new_labels) = if opening.new {
+            (None, Opened::NOTHING_FILLED, Vec::new())
         } else {
-            self.create(identity, plan, &types, &copies).await?;
+            let (row, opened, new_labels) = self.compare(plan, &types, &copies).await?;
+            (Some(row), opened, new_labels)
+        };
+        self.checked = Some(Checked {
+            types,
+            copies,
+            row,
+            new_labels,
+        });
+        Ok(opened)
+    }
+
+    async fn open(&mut self, opening: &Opening<'_>) -> Result<(), DestError> {
+        let Checked {
+            types,
+            copies,
+            row,
+            new_labels,
+        } = self.checked.take().expect("open comes after check");
+        let schema = self.schema.clone();
+        let phase = row.as_ref().map_or(Phase::Filling, |row| row.phase);
+        if row.is_none() {
+            self.create(opening, &types, &copies).await?;
             // For the steps to start over, which drop what was made.
             self.copies = copies.iter().map(|copy| copy.name.clone()).collect();
             self.types = types.own.iter().map(|own| own.name.clone()).collect();
             for ModelCopy { name, .. } in &copies {
                 eprintln!(
-                    "info: created the copy {s}.{name}; it fills as {s}.{} and takes its name once it is current",
-                    hidden_name(name),
-                    s = self.schema
+                    "info: created the copy {schema}.{name}; it fills as {schema}.{} and takes its name once it is current",
+                    hidden_name(name)
                 );
             }
-            let opened = Opened::Filling {
-                done: 0,
-                after: None,
-                rows_read: 0,
-                table_rows: 0,
-            };
-            (None, opened)
-        };
+        } else {
+            self.add_labels(&types, &new_labels).await?;
+            for ModelCopy { name, .. } in &copies {
+                let hidden = match phase {
+                    Phase::Filling | Phase::CatchingUp => format!(
+                        ", hidden as {schema}.{} until it is current",
+                        hidden_name(name)
+                    ),
+                    Phase::Current => String::new(),
+                };
+                eprintln!("info: found the copy {schema}.{name}{hidden}");
+            }
+        }
 
-        let row = row.as_ref();
         let held = Marker {
-            position: row.and_then(|row| row.position),
-            committed_at: row.and_then(|row| row.committed_at),
+            position: row.as_ref().and_then(|row| row.position),
+            committed_at: row.as_ref().and_then(|row| row.committed_at),
         };
-        let phase = row.map_or(Phase::Filling, |row| row.phase);
         self.write = Some(Write {
-            plan: plan.clone(),
+            plan: opening.plan.clone(),
             statements: self.prepare(&copies, phase).await?,
             copies,
             has_own_types: !types.own.is_empty(),
@@ -1301,10 +1173,8 @@ impl Destination for PostgresDest {
             in_txn: false,
             durable: held,
             pending: held,
-            recorded: row.map(ProgressRow::resume),
-            pruned: Instant::now(),
         });
-        Ok(opened)
+        Ok(())
     }
 
     async fn fill_rows(&mut self, rows: &FillRows<'_>) -> Result<(), DestError> {
@@ -1362,10 +1232,10 @@ impl Destination for PostgresDest {
         self.client
             .execute(
                 &format!(
-                    "UPDATE {} SET phase = $1, fill_end = $2::text::pg_lsn",
+                    "UPDATE {} SET phase = $1, fill_end = $2",
                     self.qualified(PROGRESS)
                 ),
-                &[&Phase::CatchingUp.as_str(), &end.to_string()],
+                &[&Phase::CatchingUp.as_str(), &end.to_hex()],
             )
             .await
             .map_err(|error| self.failed(DURING, &error))?;
@@ -1404,57 +1274,29 @@ impl Destination for PostgresDest {
         Ok(())
     }
 
-    async fn flush(&mut self, confirm: bool) -> Result<Option<Position>, DestError> {
+    async fn flush(&mut self) -> Result<Option<Position>, DestError> {
         const DURING: &str = "while committing";
         let write = self.write_mut();
         let (durable, pending) = (write.durable, write.pending);
         let moved = pending.position != durable.position;
-        let record = confirm && pending.position.is_some() && pending.position != write.recorded;
         let current = write.phase == Phase::CatchingUp
             && write
                 .fill_end
                 .is_some_and(|end| pending.position >= Some(end));
-        if !write.in_txn && !moved && !record && !current {
+        if !write.in_txn && !moved && !current {
             return Ok(durable.position);
         }
-        let prune = confirm && write.pruned.elapsed() >= PRUNE_EVERY;
         self.begin(DURING).await?;
         self.record_fill(DURING).await?;
         if moved {
-            let position = pending.position.map(|p| p.to_string());
+            let position = pending.position.map(Position::to_hex);
             self.client
                 .execute(
                     &format!(
-                        "UPDATE {} SET position = $1::text::pg_lsn, last_commit_at = $2",
+                        "UPDATE {} SET position = $1, last_commit_at = $2",
                         self.qualified(PROGRESS)
                     ),
                     &[&position, &pending.committed_at],
-                )
-                .await
-                .map_err(|error| self.failed(DURING, &error))?;
-        }
-        if record && let Some(position) = pending.position {
-            self.client
-                .execute(
-                    &format!(
-                        "INSERT INTO {} (position, recorded_at) \
-                         VALUES ($1::text::pg_lsn, now()) \
-                         ON CONFLICT (position) DO UPDATE SET recorded_at = excluded.recorded_at",
-                        self.qualified(CONFIRMED)
-                    ),
-                    &[&position.to_string()],
-                )
-                .await
-                .map_err(|error| self.failed(DURING, &error))?;
-        }
-        if prune {
-            self.client
-                .execute(
-                    &format!(
-                        "DELETE FROM {} WHERE recorded_at < now() - interval '7 days'",
-                        self.qualified(CONFIRMED)
-                    ),
-                    &[],
                 )
                 .await
                 .map_err(|error| self.failed(DURING, &error))?;
@@ -1465,14 +1307,7 @@ impl Destination for PostgresDest {
             self.rename().await?;
         }
         self.commit_open(DURING).await?;
-        let write = self.write_mut();
-        write.durable = pending;
-        if record {
-            write.recorded = pending.position;
-        }
-        if prune {
-            write.pruned = Instant::now();
-        }
+        self.write_mut().durable = pending;
         if current {
             self.renamed().await?;
         }
@@ -1493,11 +1328,17 @@ impl Destination for PostgresDest {
         Ok(())
     }
 
+    fn place(&self) -> String {
+        format!("schema {}", self.schema)
+    }
+
     fn start_over(&self) -> String {
+        let earlier = EARLIER_TABLES.iter().filter(|table| self.has(table));
         let drops = Drops {
             schema: self.schema.clone(),
             models: self.copies.clone(),
             types: self.types.clone(),
+            earlier: earlier.map(|table| table.to_string()).collect(),
         };
         drops.to_string()
     }

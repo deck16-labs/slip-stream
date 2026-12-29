@@ -36,7 +36,7 @@ use slot::{
 };
 use types::read_types;
 
-use super::{RecordChange, Resume, ResumeError, Source, SourceEvent, StreamIdentity};
+use super::{RecordChange, Resume, ResumeError, Source, SourceEvent, StreamNames};
 use crate::change::{BATCH_ROWS, ChangeBatch};
 use crate::config::{PostgresSourceConfig, TableName};
 use crate::fill::{FillReport, FillStage, RowKey};
@@ -64,7 +64,9 @@ const WAL_END: &str = "where the source's WAL ends";
 pub struct PostgresSource {
     client: ReplicationClient,
     reader: Reader,
-    identity: StreamIdentity,
+    names: StreamNames,
+    /// The slot and its server as startup found them.
+    startup: SlotNow,
     plan: Arc<Plan>,
     /// The plan's tables as the checks found them, in the plan's order.
     tables: Vec<TableInfo>,
@@ -79,8 +81,11 @@ pub struct PostgresSource {
     mapper: ChangeMapper,
     /// Events mapped but not yet returned by `next`.
     queue: VecDeque<SourceEvent>,
-    /// The highest position passed to `confirm`.
-    confirmed: Option<Position>,
+    /// The highest position the slot was told.
+    told: Option<Position>,
+    /// Where the slot may be: where startup found it and what `start` told it, or what
+    /// `confirm` told it since. The next save remembers it.
+    seen: Vec<Position>,
     /// Whether `start` sent START_REPLICATION.
     started: bool,
     watch: Watch,
@@ -178,12 +183,13 @@ impl PostgresSource {
         )
         .await?;
 
-        let identity = StreamIdentity {
-            names: vec![
-                ("system_id", system.system_id),
-                ("database", database.clone()),
-                ("slot", config.slot.clone()),
-            ],
+        let name = |name: &str, value: String| (name.to_string(), value);
+        let names = StreamNames(vec![
+            name("system_id", system.system_id),
+            name("database", database.clone()),
+            name("slot", config.slot.clone()),
+        ]);
+        let startup = SlotNow {
             timeline: system.timeline,
             confirmed,
             head: Position(system.xlogpos.0),
@@ -193,7 +199,8 @@ impl PostgresSource {
         Ok(PostgresSource {
             client,
             reader,
-            identity,
+            names,
+            startup,
             mapper: ChangeMapper::new(followed, config.slot.clone()),
             plan: Arc::new(plan),
             tables,
@@ -205,16 +212,16 @@ impl PostgresSource {
             slot: config.slot.clone(),
             publication: config.publication.clone(),
             queue: VecDeque::new(),
-            confirmed: None,
+            told: None,
+            seen: vec![confirmed],
             started: false,
             watch: Watch::default(),
         })
     }
 
-    /// What this stream is: the server, database, and slot, the server's
-    /// timeline, and the slot's confirmed position.
-    pub fn identity(&self) -> &StreamIdentity {
-        &self.identity
+    /// The slot and its server as startup found them.
+    pub fn startup(&self) -> SlotNow {
+        self.startup
     }
 
     /// The plan's tables, in its order, as the checks found them.
@@ -379,10 +386,10 @@ impl PostgresSource {
         )
         .await
         .map_err(StreamError::Check)?;
-        if now > self.identity.confirmed {
+        if now > self.startup.confirmed {
             return Err(StreamError::SlotMoved {
                 slot: self.slot.clone(),
-                startup: self.identity.confirmed,
+                startup: self.startup.confirmed,
                 now,
             });
         }
@@ -423,15 +430,6 @@ impl PostgresSource {
         Ok(())
     }
 
-    /// The slot and its server as they were at startup.
-    fn slot_now(&self) -> SlotNow {
-        SlotNow {
-            timeline: self.identity.timeline,
-            confirmed: self.identity.confirmed,
-            head: self.identity.head,
-        }
-    }
-
     /// Whether the server is a standby. Only before the stream starts.
     async fn is_standby(&mut self) -> Result<bool, StreamError> {
         const SQL: &str = "select pg_catalog.pg_is_in_recovery()";
@@ -450,6 +448,13 @@ impl PostgresSource {
     async fn wal_end(&mut self) -> Result<(u32, Position), StreamError> {
         let system = answer(self.reader.limit, self.client.identify_system()).await?;
         Ok((system.timeline, Position(system.xlogpos.0)))
+    }
+
+    /// Tells the slot that it may forget what is before `position`. The client sends it
+    /// within its status interval.
+    fn tell(&mut self, position: Position) {
+        self.client.update_applied_lsn(Lsn(position.0));
+        self.told = self.told.max(Some(position));
     }
 
     fn stream_error(&self, error: PgWireError) -> StreamError {
@@ -587,23 +592,23 @@ impl Source for PostgresSource {
         recreate_steps(&self.slot)
     }
 
-    fn identity(&self) -> &StreamIdentity {
-        &self.identity
+    fn names(&self) -> &StreamNames {
+        &self.names
     }
 
     fn begin(&mut self) -> (Position, Vec<RecordChange>) {
-        let now = self.slot_now();
+        let now = self.startup;
         (now.confirmed, resume::begin(&now, SystemTime::now()))
     }
 
     fn remember(&mut self, saved: Position) -> Vec<RecordChange> {
-        let seen = self.confirmed.unwrap_or(self.identity.confirmed);
-        resume::remember(saved, seen, SystemTime::now())
+        resume::remember(saved, &self.seen, SystemTime::now())
     }
 
     async fn check_resume(&mut self, resume: &Resume<'_>) -> Result<(), ResumeError<StreamError>> {
         let refused = |fault| ResumeError::Source(StreamError::Resume(fault));
-        let mut now = self.slot_now();
+        let since = Instant::now();
+        let mut now = self.startup;
         let judged = resume::judge(&now, resume).map_err(ResumeError::State)?;
         let is_behind = matches!(judged, Err(ResumeFault::SourceBehind { .. }));
         if !is_behind || !self.is_standby().await.map_err(ResumeError::Source)? {
@@ -613,7 +618,6 @@ impl Source for PostgresSource {
         // all that it sent slip-stream earlier. Nothing here outlasts this call, so the
         // engine may drop it.
         let limit = self.reader.limit;
-        let since = Instant::now();
         loop {
             (now.timeline, now.head) = self.wal_end().await.map_err(ResumeError::Source)?;
             // All of it again: a standby can also come to another timeline meanwhile.
@@ -664,7 +668,7 @@ impl Source for PostgresSource {
         PostgresSource::check_fill(self, stage).await
     }
 
-    async fn start(&mut self, after: Option<Position>) -> Result<(), StreamError> {
+    async fn start(&mut self, after: Position) -> Result<(), StreamError> {
         // This session was idle through the whole fill. A firewall that forgot it
         // lets no answer through, and nothing else would end the wait.
         let limit = self.reader.limit;
@@ -689,9 +693,10 @@ impl Source for PostgresSource {
             .wait_started()
             .await
             .map_err(|error| self.stream_error(error))?;
-        if let Some(after) = after {
-            self.client.update_applied_lsn(Lsn(after.0));
-        }
+        // The run that saved it may have ended before it told the slot. From now on the
+        // slot is there, or still where startup found it.
+        self.tell(after);
+        self.seen.push(after);
         Ok(())
     }
 
@@ -726,9 +731,8 @@ impl Source for PostgresSource {
     }
 
     fn confirm(&mut self, position: Position) {
-        // the client sends it within its status interval
-        self.client.update_applied_lsn(Lsn(position.0));
-        self.confirmed = self.confirmed.max(Some(position));
+        self.tell(position);
+        self.seen = vec![position];
     }
 
     async fn shutdown(mut self) {
@@ -739,10 +743,10 @@ impl Source for PostgresSource {
         }
         // The client's stop sends no confirmation of its own, so wait until
         // a status update has carried the last one.
-        if let Some(confirmed) = self.confirmed {
+        if let Some(told) = self.told {
             let metrics = self.client.metrics();
             let deadline = Instant::now() + CONFIRM_WAIT;
-            while metrics.last_applied_lsn().0 < confirmed.0
+            while metrics.last_applied_lsn().0 < told.0
                 && self.client.is_running()
                 && Instant::now() < deadline
             {

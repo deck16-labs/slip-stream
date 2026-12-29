@@ -15,11 +15,11 @@ pub const TABLES: &str = "_slip_stream_tables";
 pub const MODELS: &str = "_slip_stream_models";
 /// The types slip-stream made, each with its definition.
 pub const TYPES: &str = "_slip_stream_types";
-/// The positions confirmed to the source.
-pub const CONFIRMED: &str = "_slip_stream_confirmed";
-
 /// Every table slip-stream keeps beside the copies.
-pub const OWN_TABLES: [&str; 5] = [PROGRESS, TABLES, MODELS, TYPES, CONFIRMED];
+pub const OWN_TABLES: [&str; 4] = [PROGRESS, TABLES, MODELS, TYPES];
+/// Those that only an earlier slip-stream made: the positions confirmed to the source,
+/// which are in the state file now.
+pub const EARLIER_TABLES: [&str; 1] = ["_slip_stream_confirmed"];
 
 /// `name` cut to at most `max_bytes`, at a character boundary.
 pub fn clip(name: &str, max_bytes: usize) -> &str {
@@ -192,9 +192,9 @@ pub fn create_sql(
         ));
     }
     statements.push(format!(
-        "CREATE TABLE {s}.{PROGRESS} (version integer NOT NULL, source jsonb NOT NULL, \
-         source_timeline bigint NOT NULL, slot_start pg_lsn NOT NULL, position pg_lsn, \
-         last_commit_at timestamptz, phase text NOT NULL, fill_end pg_lsn)"
+        "CREATE TABLE {s}.{PROGRESS} (version integer NOT NULL, pairing_id text NOT NULL, \
+         source jsonb NOT NULL, position text, last_commit_at timestamptz, \
+         phase text NOT NULL, fill_end text)"
     ));
     statements.push(format!(
         "CREATE TABLE {s}.{TABLES} (source_table text PRIMARY KEY, table_id bigint NOT NULL, \
@@ -208,9 +208,6 @@ pub fn create_sql(
     statements.push(format!(
         "CREATE TABLE {s}.{TYPES} (type_name text PRIMARY KEY, source_type text NOT NULL, \
          definition jsonb NOT NULL)"
-    ));
-    statements.push(format!(
-        "CREATE TABLE {s}.{CONFIRMED} (position pg_lsn PRIMARY KEY, recorded_at timestamptz NOT NULL)"
     ));
     statements.join("; ")
 }
@@ -329,11 +326,10 @@ mod tests {
             "CREATE SCHEMA search; \
              CREATE TABLE search.\"_slip_stream_fill_Order Lines_7bf0ae0c\" (id bigint, \"Note\" text, total numeric(10,2), CONSTRAINT \"Order Lines_pkey\" PRIMARY KEY (\"Note\", id)); \
              CREATE TABLE search._slip_stream_fill_orders_325e96ec (id bigint, CONSTRAINT orders_pkey PRIMARY KEY (id)); \
-             CREATE TABLE search._slip_stream_progress (version integer NOT NULL, source jsonb NOT NULL, source_timeline bigint NOT NULL, slot_start pg_lsn NOT NULL, position pg_lsn, last_commit_at timestamptz, phase text NOT NULL, fill_end pg_lsn); \
+             CREATE TABLE search._slip_stream_progress (version integer NOT NULL, pairing_id text NOT NULL, source jsonb NOT NULL, position text, last_commit_at timestamptz, phase text NOT NULL, fill_end text); \
              CREATE TABLE search._slip_stream_tables (source_table text PRIMARY KEY, table_id bigint NOT NULL, key jsonb NOT NULL, columns jsonb NOT NULL, rows_read bigint NOT NULL, fill_after jsonb, filled boolean NOT NULL); \
              CREATE TABLE search._slip_stream_models (model text PRIMARY KEY, source_table text NOT NULL, sql text NOT NULL, phase text NOT NULL, rows_read bigint NOT NULL); \
-             CREATE TABLE search._slip_stream_types (type_name text PRIMARY KEY, source_type text NOT NULL, definition jsonb NOT NULL); \
-             CREATE TABLE search._slip_stream_confirmed (position pg_lsn PRIMARY KEY, recorded_at timestamptz NOT NULL)"
+             CREATE TABLE search._slip_stream_types (type_name text PRIMARY KEY, source_type text NOT NULL, definition jsonb NOT NULL)"
         );
         assert!(!create_sql("search", &[], &copies, false).contains("CREATE SCHEMA"));
 

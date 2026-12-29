@@ -143,12 +143,17 @@ path = "{changes}"
         self.fixture.path("changes.jsonl")
     }
 
+    /// The state file, which the first start makes.
+    pub fn state_path(&self) -> PathBuf {
+        self.fixture.path("state/state.redb")
+    }
+
     /// What ends a message that says to start over: the state file's step, then
     /// `destination`, then the source's, which makes `slot` anew.
     pub fn start_over(&self, destination: &str, slot: &str) -> String {
         format!(
             "\n  To start over, delete the state file, if it is there:\n    rm -f {}\n  then {destination}\n  and on the source:\n    SELECT pg_drop_replication_slot('{slot}');\n    SELECT pg_create_logical_replication_slot('{slot}', 'pgoutput');",
-            self.fixture.path("state/state.redb").display()
+            self.state_path().display()
         )
     }
 
@@ -681,6 +686,13 @@ pub fn wait_schema_unlocked(server: &PgServer, schema: &str) {
     }
 }
 
+/// The position of the marker `line` is, in its member `name`.
+pub fn position_in(line: &Value, name: &str) -> Option<Position> {
+    let text = line.get(name)?.as_str();
+    let position = text.and_then(Position::from_hex);
+    Some(position.unwrap_or_else(|| panic!("a marker without a position: {line}")))
+}
+
 /// The slot's `confirmed_flush_lsn`.
 pub fn confirmed_flush_lsn(server: &PgServer, slot: &str) -> Position {
     let text: String = server
@@ -822,11 +834,8 @@ pub fn replay(path: &Path, model: &str) -> (BTreeMap<String, Vec<Option<String>>
                 path.display()
             )
         });
-        if let Some(commit) = value.get("commit") {
-            let position = commit.as_str().and_then(|text| text.parse().ok());
-            commits.push(
-                position.unwrap_or_else(|| panic!("a commit marker without a position: {line}")),
-            );
+        if let Some(position) = position_in(&value, "commit") {
+            commits.push(position);
             continue;
         }
         if value.get("progress").is_some() || value.get("fill").is_some() {

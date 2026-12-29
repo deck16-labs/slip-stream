@@ -170,7 +170,8 @@ fn a_standby_that_is_behind_is_waited_for() {
             "the source's WAL ends at {head}, before the copies' position {ahead}: the source has lost changes the copies hold, for example in a restore. This source is a standby, and may only be behind: it did not get there in 2 s. If so, start slip-stream again once it has caught up. Otherwise start over."
         )
     );
-    assert!((limit..limit * 3).contains(&took), "took {took:?}");
+    // as long again for the last answer at most
+    assert!((limit..limit * 2).contains(&took), "took {took:?}");
 
     // A stop drops it while it waits, and that costs the session nothing.
     let mut source = source.answer_within(Duration::from_secs(10));

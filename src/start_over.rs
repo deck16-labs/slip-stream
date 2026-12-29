@@ -5,6 +5,10 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use crate::dest::Destination;
+use crate::source::Source;
+use crate::state::{self, StateDir};
+
 /// The steps, as the end of a message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartOver {
@@ -14,6 +18,17 @@ pub struct StartOver {
     pub destination: String,
     /// The source's part, which follows "and ".
     pub source: String,
+}
+
+impl StartOver {
+    /// The steps for this state, destination, and source together.
+    pub fn of(state: &StateDir, source: &impl Source, dest: &impl Destination) -> StartOver {
+        StartOver {
+            state: state::file_in(state.path()),
+            destination: dest.start_over(),
+            source: source.start_over(),
+        }
+    }
 }
 
 impl fmt::Display for StartOver {
@@ -51,7 +66,6 @@ mod tests {
     use std::process::Command;
 
     use super::*;
-    use crate::state;
 
     #[test]
     fn the_steps_read_as_specified() {

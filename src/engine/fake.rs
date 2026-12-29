@@ -1,8 +1,12 @@
-//! A fake source and destination for the engine's tests: they play a script
-//! and record every call, with the milliseconds since the test began.
+//! A fake source, destination, and state store for the engine's tests: they play a
+//! script and record every call, with the milliseconds since the test began. After
+//! every call that moves one of the three positions, the order the slice is about is
+//! asserted: the slot's, then the saved one, then the destination's.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::io;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -10,18 +14,41 @@ use tokio::time::Instant;
 
 use crate::change::{ChangeBatch, ChangeBatchBuilder, ColumnSpec, Op, ValueKind, ValueRef};
 use crate::config::TableName;
-use crate::dest::Destination;
+use crate::dest::{Destination, Found, Opening};
 use crate::fill::{FillReport, FillRows, FillStage, KeyValue, Opened, RowKey};
 use crate::model::{Plan, plan_over};
+use crate::pairing::PairingId;
 use crate::position::Position;
 use crate::source::{
-    RecordChange, Resume, ResumeError, Source, SourceEvent, StreamIdentity, TableShape,
+    RecordChange, Resume, ResumeError, Source, SourceEvent, StreamNames, TableShape,
 };
 use crate::start_over::StartsOver;
+use crate::state::store::{Entry, Store, StoreError, Stores, Table, Write};
+use crate::state::{NewPipeline, State, StateDir};
 
-/// What the fake source and destination were asked to do.
+/// What the fakes were asked to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Call {
+pub(crate) enum Call {
+    /// The destination was asked whose copies it has.
+    Look,
+    /// The destination was asked to check its copies, or, when this is true, whether it
+    /// can have new ones.
+    CheckCopies(bool),
+    /// The source was asked where a new pipeline begins.
+    Begin,
+    /// The source was asked whether it can go on from this saved position, with the
+    /// destination at the other.
+    CheckResume(u64, Option<u64>),
+    /// A state file was made.
+    Make,
+    /// A new pipeline was put in place of the one in the state file.
+    MakeAgain,
+    /// The destination was opened, with new copies when this is true.
+    Open(bool),
+    /// The state was told that the destination has its copies.
+    Made,
+    /// The source was started after this position.
+    Start(u64),
     /// The start of a fill, with the rows earlier runs read.
     BeginFill(u64),
     /// A read of this table's rows after this id, recorded when it starts.
@@ -42,41 +69,82 @@ pub(super) enum Call {
     Truncate(usize),
     Commit(u64),
     Progress(u64),
-    /// A flush, whether it was to be confirmed, and the position it reported durable.
-    Flush(bool, Option<u64>),
+    /// A flush, and the position it reported durable.
+    Flush(Option<u64>),
     /// A stop inside a transaction.
     Discard,
+    /// This position was saved.
+    Save(u64),
     /// The source was told this position is durable.
     Confirm(u64),
 }
 
 /// Every call, with the milliseconds since the test began, in order.
 #[derive(Clone)]
-pub(super) struct Recorder {
+pub(crate) struct Recorder {
     start: Instant,
     calls: Arc<Mutex<Vec<(u64, Call)>>>,
+    positions: Arc<Mutex<Positions>>,
+}
+
+/// Where each of the three stands, once it has said so.
+#[derive(Debug, Default)]
+struct Positions {
+    slot: Option<Position>,
+    saved: Option<Position>,
+    destination: Option<Position>,
 }
 
 impl Recorder {
-    pub(super) fn new() -> Recorder {
+    pub(crate) fn new() -> Recorder {
         Recorder {
             start: Instant::now(),
             calls: Arc::default(),
+            positions: Arc::default(),
         }
     }
 
-    pub(super) fn record(&self, call: Call) {
+    pub(crate) fn record(&self, call: Call) {
         let ms = self.start.elapsed().as_millis() as u64;
         self.calls.lock().unwrap().push((ms, call));
     }
 
-    pub(super) fn calls(&self) -> Vec<(u64, Call)> {
+    pub(crate) fn calls(&self) -> Vec<(u64, Call)> {
         self.calls.lock().unwrap().clone()
+    }
+
+    /// The calls without their times.
+    pub(crate) fn made(&self) -> Vec<Call> {
+        self.calls().into_iter().map(|(_, call)| call).collect()
+    }
+
+    /// Forgets the calls so far, which only set a test up.
+    pub(crate) fn clear(&self) {
+        self.calls.lock().unwrap().clear();
+    }
+
+    /// Moves one of the positions, and asserts that they are still in order.
+    fn moved(&self, change: impl FnOnce(&mut Positions)) {
+        let mut positions = self.positions.lock().unwrap();
+        change(&mut positions);
+        let Positions {
+            slot,
+            saved,
+            destination,
+        } = *positions;
+        // Before it has a position of its own, a destination is where the state began.
+        let destination = destination.or(saved);
+        assert!(slot <= saved && saved <= destination, "{positions:?}");
     }
 }
 
-#[derive(Debug)]
-pub(super) struct FakeError;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FakeError {
+    pub(crate) starts_over: bool,
+}
+
+/// An error that says nothing of starting over.
+pub(crate) const FAILURE: FakeError = FakeError { starts_over: false };
 
 impl fmt::Display for FakeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -88,17 +156,17 @@ impl std::error::Error for FakeError {}
 
 impl StartsOver for FakeError {
     fn starts_over(&self) -> bool {
-        false
+        self.starts_over
     }
 }
 
-pub(super) enum Step {
+pub(crate) enum Step {
     Event(SourceEvent),
     /// Nothing arrives for this long.
     Wait(Duration),
 }
 
-pub(super) enum ReadStep {
+pub(crate) enum ReadStep {
     /// A read returns the rows with these ids.
     Rows(Vec<i64>),
     /// The read that reaches this takes this much longer.
@@ -106,34 +174,38 @@ pub(super) enum ReadStep {
 }
 
 /// Plays its reads to a fill, then a script of events, then waits forever.
-pub(super) struct FakeSource {
-    pub(super) identity: StreamIdentity,
-    pub(super) plan: Arc<Plan>,
-    pub(super) script: VecDeque<Step>,
+pub(crate) struct FakeSource {
+    pub(crate) names: StreamNames,
+    /// Where its slot is.
+    pub(crate) confirmed: Position,
+    /// What `check_resume` fails with, if it does.
+    pub(crate) refuses: Option<FakeError>,
+    /// How long `check_resume` takes.
+    pub(crate) resume_takes: Duration,
+    pub(crate) plan: Arc<Plan>,
+    pub(crate) script: VecDeque<Step>,
     /// Kept across cancelled `next` calls, so a wait is never restarted.
-    pub(super) until: Option<Instant>,
+    pub(crate) until: Option<Instant>,
     /// How long `begin_fill` takes.
-    pub(super) begin_takes: Duration,
+    pub(crate) begin_takes: Duration,
     /// Each table's reads. Once they are empty, a read finds no rows.
-    pub(super) reads: Vec<VecDeque<ReadStep>>,
+    pub(crate) reads: Vec<VecDeque<ReadStep>>,
     /// What each check gives, in order; once empty, an empty report.
-    pub(super) checks: VecDeque<Result<FillReport, FakeError>>,
-    pub(super) fill_end: Position,
-    pub(super) estimate: Option<u64>,
-    pub(super) recorder: Recorder,
+    pub(crate) checks: VecDeque<Result<FillReport, FakeError>>,
+    pub(crate) fill_end: Position,
+    pub(crate) estimate: Option<u64>,
+    pub(crate) recorder: Recorder,
 }
 
 impl FakeSource {
     /// A source of one table and one model, confirmed at `confirmed`, that has
     /// no rows and no events.
-    pub(super) fn new(recorder: &Recorder, confirmed: u64) -> FakeSource {
+    pub(crate) fn new(recorder: &Recorder, confirmed: u64) -> FakeSource {
         FakeSource {
-            identity: StreamIdentity {
-                names: vec![("slot", "slot_a".to_string())],
-                timeline: 1,
-                confirmed: Position(confirmed),
-                head: Position(confirmed),
-            },
+            names: names("slot_a"),
+            confirmed: Position(confirmed),
+            refuses: None,
+            resume_takes: Duration::ZERO,
             plan: plan(&["orders"], &[("orders", "select id from orders")]),
             script: VecDeque::new(),
             until: None,
@@ -151,23 +223,31 @@ impl Source for FakeSource {
     type Error = FakeError;
 
     fn start_over(&self) -> String {
-        String::new()
+        "on the source:\n    SELECT drop_the_slot('slot_a');".to_string()
     }
 
-    fn identity(&self) -> &StreamIdentity {
-        &self.identity
+    fn names(&self) -> &StreamNames {
+        &self.names
     }
 
     fn begin(&mut self) -> (Position, Vec<RecordChange>) {
-        (self.identity.confirmed, Vec::new())
+        self.recorder.record(Call::Begin);
+        (self.confirmed, remembered(self.confirmed))
     }
 
-    fn remember(&mut self, _saved: Position) -> Vec<RecordChange> {
-        Vec::new()
+    fn remember(&mut self, saved: Position) -> Vec<RecordChange> {
+        remembered(saved)
     }
 
-    async fn check_resume(&mut self, _resume: &Resume<'_>) -> Result<(), ResumeError<FakeError>> {
-        Ok(())
+    async fn check_resume(&mut self, resume: &Resume<'_>) -> Result<(), ResumeError<FakeError>> {
+        let destination = resume.destination.map(|position| position.0);
+        self.recorder
+            .record(Call::CheckResume(resume.saved.0, destination));
+        if !self.resume_takes.is_zero() {
+            tokio::time::sleep(self.resume_takes).await;
+        }
+        self.refuses
+            .map_or(Ok(()), |error| Err(ResumeError::Source(error)))
     }
 
     fn plan(&self) -> &Arc<Plan> {
@@ -218,7 +298,8 @@ impl Source for FakeSource {
             .unwrap_or_else(|| Ok(FillReport::default()))
     }
 
-    async fn start(&mut self, _after: Option<Position>) -> Result<(), FakeError> {
+    async fn start(&mut self, after: Position) -> Result<(), FakeError> {
+        self.recorder.record(Call::Start(after.0));
         Ok(())
     }
 
@@ -238,43 +319,61 @@ impl Source for FakeSource {
 
     fn confirm(&mut self, position: Position) {
         self.recorder.record(Call::Confirm(position.0));
+        self.recorder.moved(|at| at.slot = Some(position));
     }
 
     async fn shutdown(self) {}
 }
 
+/// What the source remembers with a saved position: that position.
+fn remembered(saved: Position) -> Vec<RecordChange> {
+    vec![RecordChange::Put {
+        key: b"saved".to_vec(),
+        value: saved.to_bytes().to_vec(),
+    }]
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Fail {
+pub(crate) enum Fail {
     Commit,
     Flush,
+    /// Every save of a position.
+    Save,
 }
 
 /// Records what it receives; `flush` reports the last marker, as the
 /// change file does.
-pub(super) struct FakeDest {
-    pub(super) recorder: Recorder,
-    pub(super) last: Option<Position>,
-    pub(super) fail: Option<Fail>,
+pub(crate) struct FakeDest {
+    pub(crate) recorder: Recorder,
+    pub(crate) last: Option<Position>,
+    pub(crate) fail: Option<Fail>,
+    /// What `look` gives, once.
+    pub(crate) found: Result<Option<Found<FakeError>>, FakeError>,
+    /// What `check` gives.
+    pub(crate) checked: Result<Opened, FakeError>,
     /// What each `fill_rows` brought.
-    pub(super) filled: Vec<Filled>,
+    pub(crate) filled: Vec<Filled>,
 }
 
 /// What a `fill_rows` brought besides its table and key.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Filled {
-    pub(super) rows_read: u64,
-    pub(super) table_rows: u64,
+pub(crate) struct Filled {
+    pub(crate) rows_read: u64,
+    pub(crate) table_rows: u64,
     /// Each model with the ids it was given.
-    pub(super) writes: Vec<(usize, Vec<i64>)>,
+    pub(crate) writes: Vec<(usize, Vec<i64>)>,
 }
 
 impl FakeDest {
     /// A destination that holds everything up to `last`.
-    pub(super) fn new(recorder: &Recorder, last: Option<Position>) -> FakeDest {
+    pub(crate) fn new(recorder: &Recorder, last: Option<Position>) -> FakeDest {
+        recorder.moved(|at| at.destination = last);
         FakeDest {
             recorder: recorder.clone(),
             last,
             fail: None,
+            found: Ok(None),
+            checked: Ok(Opened::Current { position: last }),
             filled: Vec::new(),
         }
     }
@@ -283,14 +382,19 @@ impl FakeDest {
 impl Destination for FakeDest {
     type Error = FakeError;
 
-    async fn open(
-        &mut self,
-        _identity: &StreamIdentity,
-        _plan: &Arc<Plan>,
-    ) -> Result<Opened, FakeError> {
-        Ok(Opened::Current {
-            position: self.last,
-        })
+    async fn look(&mut self) -> Result<Option<Found<FakeError>>, FakeError> {
+        self.recorder.record(Call::Look);
+        std::mem::replace(&mut self.found, Ok(None))
+    }
+
+    async fn check(&mut self, opening: &Opening<'_>) -> Result<Opened, FakeError> {
+        self.recorder.record(Call::CheckCopies(opening.new));
+        self.checked.clone()
+    }
+
+    async fn open(&mut self, opening: &Opening<'_>) -> Result<(), FakeError> {
+        self.recorder.record(Call::Open(opening.new));
+        Ok(())
     }
 
     async fn fill_rows(&mut self, rows: &FillRows<'_>) -> Result<(), FakeError> {
@@ -330,7 +434,7 @@ impl Destination for FakeDest {
 
     async fn commit(&mut self, end: Position, _committed_at: SystemTime) -> Result<(), FakeError> {
         if self.fail == Some(Fail::Commit) {
-            return Err(FakeError);
+            return Err(FAILURE);
         }
         self.recorder.record(Call::Commit(end.0));
         self.last = Some(end);
@@ -343,12 +447,12 @@ impl Destination for FakeDest {
         Ok(())
     }
 
-    async fn flush(&mut self, confirm: bool) -> Result<Option<Position>, FakeError> {
+    async fn flush(&mut self) -> Result<Option<Position>, FakeError> {
         if self.fail == Some(Fail::Flush) {
-            return Err(FakeError);
+            return Err(FAILURE);
         }
-        self.recorder
-            .record(Call::Flush(confirm, self.last.map(|p| p.0)));
+        self.recorder.record(Call::Flush(self.last.map(|p| p.0)));
+        self.recorder.moved(|at| at.destination = self.last);
         Ok(self.last)
     }
 
@@ -357,9 +461,153 @@ impl Destination for FakeDest {
         Ok(())
     }
 
-    fn start_over(&self) -> String {
-        String::new()
+    fn place(&self) -> String {
+        "schema search".to_string()
     }
+
+    fn start_over(&self) -> String {
+        "in the destination:\n    DROP TABLE search.orders;".to_string()
+    }
+}
+
+/// Keeps the state in memory, for one `State` at a time.
+pub(crate) struct FakeStores {
+    recorder: Recorder,
+    fail: Option<Fail>,
+}
+
+struct FakeStore {
+    recorder: Recorder,
+    fail: Option<Fail>,
+    entries: BTreeMap<(Table, Vec<u8>), Vec<u8>>,
+}
+
+/// A `state_dir` kept by the fakes, `/srv/slip/state`.
+pub(crate) fn state_dir(recorder: &Recorder, fail: Option<Fail>) -> StateDir {
+    let stores = FakeStores {
+        recorder: recorder.clone(),
+        fail,
+    };
+    StateDir::kept_by(Path::new("/srv/slip/state"), Arc::new(stores))
+}
+
+/// The state of a pipeline of `source` that is saved at `saved`, and whose destination
+/// is made. The calls that make it are not recorded.
+pub(crate) async fn state_at(source: &FakeSource, saved: u64, fail: Option<Fail>) -> State {
+    let mut state = unmade_state_at(source, saved, fail).await;
+    state.destination_made().await.unwrap();
+    source.recorder.clear();
+    state
+}
+
+/// The same before its destination is made.
+pub(crate) async fn unmade_state_at(source: &FakeSource, saved: u64, fail: Option<Fail>) -> State {
+    let new = NewPipeline {
+        pairing: PairingId::from_bytes([7; 16]),
+        names: source.names.clone(),
+        models: source.plan.recorded_models(),
+        tables: source.plan.recorded_tables(),
+        position: Position(saved),
+        records: remembered(Position(saved)),
+    };
+    let dir = state_dir(&source.recorder, fail);
+    let state = State::make(&dir, new).await.unwrap();
+    source.recorder.clear();
+    state
+}
+
+impl Stores for FakeStores {
+    fn open(&self, _path: &Path) -> Result<Option<Box<dyn Store>>, StoreError> {
+        Ok(None)
+    }
+
+    fn make(&self, _path: &Path, first: &[Write]) -> Result<Box<dyn Store>, StoreError> {
+        let mut store = FakeStore {
+            recorder: self.recorder.clone(),
+            fail: self.fail,
+            entries: BTreeMap::new(),
+        };
+        self.recorder.record(Call::Make);
+        store.write(first);
+        Ok(Box::new(store))
+    }
+}
+
+impl FakeStore {
+    fn write(&mut self, writes: &[Write]) {
+        for write in writes {
+            match write {
+                Write::Put { table, key, value } => {
+                    self.entries.insert((table, key.clone()), value.clone());
+                }
+                Write::DeleteRange { table, from, to } => {
+                    self.entries.retain(|(of, key), _| {
+                        of != table || key < from || to.as_ref().is_some_and(|to| key >= to)
+                    });
+                }
+            }
+        }
+        let saved = put_in(writes, "meta", b"position").map(position);
+        if saved.is_some() {
+            // What the source remembers of it goes with it.
+            assert_eq!(put_in(writes, "source", b"saved").map(position), saved);
+            self.recorder.moved(|at| at.saved = saved);
+        }
+    }
+}
+
+/// What `writes` puts under `key`.
+fn put_in<'a>(writes: &'a [Write], table: Table, key: &[u8]) -> Option<&'a [u8]> {
+    writes.iter().find_map(|write| match write {
+        Write::Put {
+            table: of,
+            key: named,
+            value,
+        } if *of == table && named == key => Some(&value[..]),
+        _ => None,
+    })
+}
+
+fn position(bytes: &[u8]) -> Position {
+    Position::from_bytes(bytes.try_into().unwrap())
+}
+
+impl Store for FakeStore {
+    fn get(&self, table: Table, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self.entries.get(&(table, key.to_vec())).cloned())
+    }
+
+    fn next(&self, table: Table, from: &[u8]) -> Result<Option<Entry>, StoreError> {
+        let mut entries = self.entries.range((table, from.to_vec())..);
+        let next = entries.next().filter(|((of, _), _)| *of == table);
+        Ok(next.map(|((_, key), value)| (key.clone(), value.clone())))
+    }
+
+    fn save(&mut self, writes: &[Write]) -> Result<(), StoreError> {
+        let made_again = put_in(writes, "meta", b"pairing").is_some();
+        let call = match put_in(writes, "meta", b"position").map(position) {
+            Some(_) if made_again => Call::MakeAgain,
+            Some(_) if self.fail == Some(Fail::Save) => {
+                return Err(StoreError::Io(io::Error::other("disk full")));
+            }
+            Some(position) => Call::Save(position.0),
+            None => {
+                assert_eq!(put_in(writes, "meta", b"made"), Some(&[1][..]));
+                Call::Made
+            }
+        };
+        self.recorder.record(call);
+        self.write(writes);
+        Ok(())
+    }
+}
+
+/// The names of a stream of this slot.
+pub(crate) fn names(slot: &str) -> StreamNames {
+    StreamNames(vec![
+        ("database".to_string(), "app".to_string()),
+        ("slot".to_string(), slot.to_string()),
+    ])
 }
 
 /// The table the scripts change.
@@ -369,7 +617,7 @@ fn table() -> TableName {
 
 /// The plan of `models`, each a name and its SQL, over `tables` with one column
 /// each.
-pub(super) fn plan(tables: &[&str], models: &[(&str, &str)]) -> Arc<Plan> {
+pub(crate) fn plan(tables: &[&str], models: &[(&str, &str)]) -> Arc<Plan> {
     let tables = tables.iter().map(|name| TableShape {
         table: TableName::parse(name).unwrap(),
         columns: columns(),
@@ -407,7 +655,7 @@ fn ids(batch: &ChangeBatch) -> Vec<i64> {
 }
 
 /// The key of the row with this id.
-pub(super) fn key(id: i64) -> RowKey {
+pub(crate) fn key(id: i64) -> RowKey {
     RowKey(vec![KeyValue::Int(id)])
 }
 
@@ -418,7 +666,7 @@ fn id_of(key: &RowKey) -> i64 {
     }
 }
 
-pub(super) fn begin(commit: u64) -> Step {
+pub(crate) fn begin(commit: u64) -> Step {
     Step::Event(SourceEvent::Begin {
         commit: Position(commit),
         committed_at: UNIX_EPOCH,
@@ -426,37 +674,37 @@ pub(super) fn begin(commit: u64) -> Step {
 }
 
 /// An update of the row with this id.
-pub(super) fn row(id: i64) -> Step {
+pub(crate) fn row(id: i64) -> Step {
     Step::Event(SourceEvent::Changes(batch(&table(), Op::Upsert, &[id])))
 }
 
-pub(super) fn inserted(id: i64) -> Step {
+pub(crate) fn inserted(id: i64) -> Step {
     Step::Event(SourceEvent::Changes(batch(&table(), Op::Insert, &[id])))
 }
 
-pub(super) fn truncate() -> Step {
+pub(crate) fn truncate() -> Step {
     Step::Event(SourceEvent::Truncate { table: table() })
 }
 
-pub(super) fn commit(end: u64) -> Step {
+pub(crate) fn commit(end: u64) -> Step {
     Step::Event(SourceEvent::Commit {
         end: Position(end),
         committed_at: UNIX_EPOCH,
     })
 }
 
-pub(super) fn progress(position: u64) -> Step {
+pub(crate) fn progress(position: u64) -> Step {
     Step::Event(SourceEvent::Progress {
         position: Position(position),
     })
 }
 
-pub(super) fn wait(ms: u64) -> Step {
+pub(crate) fn wait(ms: u64) -> Step {
     Step::Wait(Duration::from_millis(ms))
 }
 
 /// A transaction of one row; `commit` is below `end`, as the source
 /// contract requires.
-pub(super) fn txn(commit_at: u64, id: i64, end: u64) -> [Step; 3] {
+pub(crate) fn txn(commit_at: u64, id: i64, end: u64) -> [Step; 3] {
     [begin(commit_at), row(id), commit(end)]
 }

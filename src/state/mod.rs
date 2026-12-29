@@ -103,6 +103,10 @@ pub struct Saved {
 }
 
 /// An open state file.
+///
+/// A save that has begun must be awaited to its end, never dropped, as `select!` drops
+/// the branches that lose. The thread that makes it would go on, and keep the file
+/// locked for whoever opens it next.
 pub struct State {
     path: PathBuf,
     /// Shared with a save, which runs on a thread of its own.

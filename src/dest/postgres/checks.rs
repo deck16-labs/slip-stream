@@ -7,7 +7,6 @@ use super::sql::{CopyColumn, OWN_TABLES, PROGRESS, TABLES, hidden_name};
 use crate::config::names::quote_ident;
 use crate::model::{ModelsChanged, TableChanged};
 use crate::pg::{Endpoint, ServerInstance};
-use crate::position::Position;
 use crate::start_over::StartsOver;
 
 /// The destination's part of the steps to start over: what to drop in it.
@@ -18,6 +17,8 @@ pub struct Drops {
     pub models: Vec<String>,
     /// The types slip-stream made there.
     pub types: Vec<String>,
+    /// The tables it has that only an earlier slip-stream made.
+    pub earlier: Vec<String>,
 }
 
 impl fmt::Display for Drops {
@@ -30,6 +31,7 @@ impl fmt::Display for Drops {
             .flat_map(|model| [model.clone(), hidden_name(model)]);
         let tables: Vec<String> = copies
             .chain(OWN_TABLES.map(String::from))
+            .chain(self.earlier.iter().cloned())
             .map(|table| format!("{s}.{}", quote_ident(&table)))
             .collect();
         write!(
@@ -96,32 +98,6 @@ pub enum DestError {
         at: Box<Endpoint>,
         source: String,
         destination: String,
-    },
-    OtherStream {
-        schema: String,
-        field: String,
-        copy_value: String,
-        source_value: String,
-    },
-    Timeline {
-        schema: String,
-        recorded: u32,
-        source: u32,
-    },
-    SourceBehind {
-        schema: String,
-        head: Position,
-        position: Position,
-    },
-    SlotPastCopy {
-        schema: String,
-        confirmed: Position,
-        position: Position,
-    },
-    SlotReplaced {
-        schema: String,
-        confirmed: Position,
-        position: Position,
     },
     CopyMissing {
         schema: String,
@@ -277,47 +253,6 @@ impl fmt::Display for DestError {
                 f,
                 "the destination {at} has encoding {destination}, which cannot hold every value the source's encoding {source} can: use a destination database with encoding UTF8"
             ),
-            DestError::OtherStream {
-                schema,
-                field,
-                copy_value,
-                source_value,
-            } => write!(
-                f,
-                "{schema}.{PROGRESS} was written for {field} {copy_value}, but the source has {field} {source_value}"
-            ),
-            DestError::Timeline {
-                schema,
-                recorded,
-                source,
-            } => write!(
-                f,
-                "the source is on timeline {source}, but the copy in schema {schema} was written on timeline {recorded}: the source failed over or was restored, and the copy may hold changes the source no longer has."
-            ),
-            DestError::SourceBehind {
-                schema,
-                head,
-                position,
-            } => write!(
-                f,
-                "the source's WAL ends at {head}, before the copy's position {position} in schema {schema}: the source has lost changes the copy holds, for example in a restore."
-            ),
-            DestError::SlotPastCopy {
-                schema,
-                confirmed,
-                position,
-            } => write!(
-                f,
-                "the source's slot has confirmed position {confirmed}, past the copy's position {position} in schema {schema}: the changes in between are missing from the copy."
-            ),
-            DestError::SlotReplaced {
-                schema,
-                confirmed,
-                position,
-            } => write!(
-                f,
-                "the source's slot has confirmed position {confirmed}, behind the copy's position {position} in schema {schema}, at a position slip-stream never confirmed: the slot was most likely replaced, and continuing could skip changes."
-            ),
             DestError::CopyMissing { schema, missing } => write!(
                 f,
                 "schema {schema} has {PROGRESS}, but {missing} is gone: someone dropped it."
@@ -337,6 +272,9 @@ impl fmt::Display for DestError {
             ),
             DestError::FromEarlierSlice { schema, version } => {
                 let lacks = match version {
+                    4 => {
+                        "kept no state file, so slip-stream does not know how to go on from its copies"
+                    }
                     3 => {
                         "kept enums, domains, and other types of the source's own as text, so its columns do not have the types they should"
                     }
@@ -406,11 +344,7 @@ impl std::error::Error for DestError {}
 impl StartsOver for DestError {
     fn starts_over(&self) -> bool {
         match self {
-            DestError::Timeline { .. }
-            | DestError::SourceBehind { .. }
-            | DestError::SlotPastCopy { .. }
-            | DestError::SlotReplaced { .. }
-            | DestError::CopyMissing { .. }
+            DestError::CopyMissing { .. }
             | DestError::CopyDiffers { .. }
             | DestError::ProgressUnreadable { .. }
             | DestError::TablesUnreadable { .. }
@@ -428,7 +362,6 @@ impl StartsOver for DestError {
             | DestError::MissingPrivileges { .. }
             | DestError::SameDatabase { .. }
             | DestError::Encoding { .. }
-            | DestError::OtherStream { .. }
             | DestError::ExtensionMissing { .. }
             | DestError::ValueRefused { .. }
             | DestError::Failed { .. } => false,
@@ -469,46 +402,6 @@ pub fn compare_servers(
             source: source.encoding.clone(),
             destination: dest.encoding.clone(),
         });
-    }
-    Ok(())
-}
-
-/// What the slot check needs to know. `recorded` means `confirmed` is in
-/// `_slip_stream_confirmed`; `oldest` is the least of `slot_start` and that
-/// table's positions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SlotCheck {
-    pub position: Position,
-    pub slot_start: Position,
-    pub confirmed: Position,
-    pub head: Position,
-    pub recorded: bool,
-    pub oldest: Position,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SlotFault {
-    /// D13
-    SourceBehind,
-    /// D14
-    SlotPast,
-    /// D15
-    SlotReplaced,
-}
-
-pub fn check_slot(c: &SlotCheck) -> Result<(), SlotFault> {
-    if c.head < c.position {
-        return Err(SlotFault::SourceBehind);
-    }
-    if c.confirmed > c.position {
-        return Err(SlotFault::SlotPast);
-    }
-    if c.confirmed < c.position
-        && c.confirmed != c.slot_start
-        && !c.recorded
-        && c.confirmed >= c.oldest
-    {
-        return Err(SlotFault::SlotReplaced);
     }
     Ok(())
 }
@@ -578,7 +471,6 @@ mod tests {
     use super::super::sql::CopyColumn;
     use super::*;
     use crate::pg::{Endpoint, ServerInstance};
-    use crate::position::Position;
 
     fn at() -> Endpoint {
         Endpoint {
@@ -594,6 +486,7 @@ mod tests {
             schema: "search".into(),
             models: vec!["Order Lines".into(), "orders".into()],
             types: vec!["order_status".into()],
+            earlier: Vec::new(),
         }
     }
 
@@ -601,12 +494,14 @@ mod tests {
     fn the_steps_drop_every_table_and_type() {
         assert_eq!(
             drops().to_string(),
-            "in the destination:\n    DROP TABLE IF EXISTS search.\"Order Lines\", search.\"_slip_stream_fill_Order Lines_7bf0ae0c\", search.orders, search._slip_stream_fill_orders_325e96ec, search._slip_stream_progress, search._slip_stream_tables, search._slip_stream_models, search._slip_stream_types, search._slip_stream_confirmed;\n    DROP TYPE IF EXISTS search.order_status;"
+            "in the destination:\n    DROP TABLE IF EXISTS search.\"Order Lines\", search.\"_slip_stream_fill_Order Lines_7bf0ae0c\", search.orders, search._slip_stream_fill_orders_325e96ec, search._slip_stream_progress, search._slip_stream_tables, search._slip_stream_models, search._slip_stream_types;\n    DROP TYPE IF EXISTS search.order_status;"
         );
-        // Without types, there is nothing to say of them.
+        // Without types, there is nothing to say of them. What an earlier slip-stream
+        // made goes too.
         let no_types = Drops {
             models: vec!["orders".into()],
             types: Vec::new(),
+            earlier: vec!["_slip_stream_confirmed".into()],
             ..drops()
         };
         assert_eq!(
@@ -727,47 +622,6 @@ mod tests {
             "the destination postgres@db:5432/search has encoding LATIN1, which cannot hold every value the source's encoding UTF8 can: use a destination database with encoding UTF8"
         );
         assert_eq!(
-            going_on(DestError::OtherStream {
-                schema: s("search"),
-                field: s("slot"),
-                copy_value: s("slot_b"),
-                source_value: s("slot_a")
-            }),
-            "search._slip_stream_progress was written for slot slot_b, but the source has slot slot_a"
-        );
-        assert_eq!(
-            starting_over(DestError::Timeline {
-                recorded: 1,
-                source: 2,
-                schema: s("search")
-            }),
-            "the source is on timeline 2, but the copy in schema search was written on timeline 1: the source failed over or was restored, and the copy may hold changes the source no longer has."
-        );
-        assert_eq!(
-            starting_over(DestError::SourceBehind {
-                head: Position(0x10),
-                position: Position(0x20),
-                schema: s("search")
-            }),
-            "the source's WAL ends at 0/10, before the copy's position 0/20 in schema search: the source has lost changes the copy holds, for example in a restore."
-        );
-        assert_eq!(
-            starting_over(DestError::SlotPastCopy {
-                confirmed: Position(0x30),
-                position: Position(0x20),
-                schema: s("search")
-            }),
-            "the source's slot has confirmed position 0/30, past the copy's position 0/20 in schema search: the changes in between are missing from the copy."
-        );
-        assert_eq!(
-            starting_over(DestError::SlotReplaced {
-                confirmed: Position(0x10),
-                position: Position(0x20),
-                schema: s("search")
-            }),
-            "the source's slot has confirmed position 0/10, behind the copy's position 0/20 in schema search, at a position slip-stream never confirmed: the slot was most likely replaced, and continuing could skip changes."
-        );
-        assert_eq!(
             starting_over(DestError::CopyMissing {
                 missing: s("the copy search.orders"),
                 schema: s("search")
@@ -776,10 +630,10 @@ mod tests {
         );
         assert_eq!(
             starting_over(DestError::CopyMissing {
-                missing: s("search._slip_stream_confirmed"),
+                missing: s("search._slip_stream_types"),
                 schema: s("search")
             }),
-            "schema search has _slip_stream_progress, but search._slip_stream_confirmed is gone: someone dropped it."
+            "schema search has _slip_stream_progress, but search._slip_stream_types is gone: someone dropped it."
         );
         assert_eq!(
             starting_over(DestError::CopyDiffers {
@@ -818,6 +672,13 @@ mod tests {
             "search._slip_stream_progress was written by an earlier slip-stream (format version 2), which copied one table and recorded no models, so slip-stream cannot tell what its copy should hold."
         );
         assert_eq!(
+            starting_over(DestError::FromEarlierSlice {
+                version: 4,
+                schema: s("search")
+            }),
+            "search._slip_stream_progress was written by an earlier slip-stream (format version 4), which kept no state file, so slip-stream does not know how to go on from its copies."
+        );
+        assert_eq!(
             starting_over(DestError::ModelsChanged {
                 changed: ModelsChanged {
                     edited: vec![s("Order Lines")],
@@ -852,48 +713,6 @@ mod tests {
                 reason: s("boom")
             }),
             "the destination postgres@db:5432/search failed the copy: boom"
-        );
-    }
-
-    fn base() -> SlotCheck {
-        SlotCheck {
-            position: Position(0x500),
-            slot_start: Position(0x100),
-            confirmed: Position(0x500),
-            head: Position(0x900),
-            recorded: false,
-            oldest: Position(0x100),
-        }
-    }
-
-    #[test]
-    fn the_slot_must_sit_where_slip_stream_left_it() {
-        let with = |f: &dyn Fn(&mut SlotCheck)| {
-            let mut c = base();
-            f(&mut c);
-            check_slot(&c)
-        };
-        assert_eq!(with(&|_| {}), Ok(()));
-        assert_eq!(
-            with(&|c| c.confirmed = Position(0x600)),
-            Err(SlotFault::SlotPast)
-        );
-        assert_eq!(
-            with(&|c| c.confirmed = Position(0x300)),
-            Err(SlotFault::SlotReplaced)
-        );
-        assert_eq!(
-            with(&|c| {
-                c.confirmed = Position(0x300);
-                c.recorded = true
-            }),
-            Ok(())
-        );
-        assert_eq!(with(&|c| c.confirmed = Position(0x100)), Ok(()));
-        assert_eq!(with(&|c| c.confirmed = Position(0x80)), Ok(()));
-        assert_eq!(
-            with(&|c| c.head = Position(0x400)),
-            Err(SlotFault::SourceBehind)
         );
     }
 

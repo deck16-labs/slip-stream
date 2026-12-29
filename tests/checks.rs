@@ -1738,10 +1738,10 @@ fn checks_run_in_order_server_table_publication_slot() {
     assert!(!stderr.contains("replication slot s_order"), "{stderr}");
 }
 
-/// The checks also give what streaming needs: the table's columns and key,
-/// and the identity the change file records.
+/// The checks also give what streaming needs: the table's columns and key, the stream's
+/// names, and where its slot is.
 #[test]
-fn passing_checks_give_the_key_and_the_stream_identity() {
+fn passing_checks_give_the_key_and_the_streams_names() {
     let server = PgServer::shared();
     setup(
         server,
@@ -1772,11 +1772,11 @@ fn passing_checks_give_the_key_and_the_stream_identity() {
     assert_eq!(table.key, ["b", "a"]);
     assert!(!table.full);
 
-    let identity = source.identity();
-    let names: Vec<(&str, &str)> = identity
-        .names
+    let names: Vec<(&str, &str)> = source
+        .names()
+        .0
         .iter()
-        .map(|(name, value)| (*name, value.as_str()))
+        .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
     let system_id = server.system_id();
     assert_eq!(
@@ -1787,9 +1787,10 @@ fn passing_checks_give_the_key_and_the_stream_identity() {
             ("slot", "s_ident"),
         ]
     );
-    assert_eq!(identity.timeline, 1);
-    assert_eq!(identity.confirmed, confirmed_flush_lsn(server, "s_ident"));
-    assert!(identity.head >= identity.confirmed);
+    let startup = source.startup();
+    assert_eq!(startup.timeline, 1);
+    assert_eq!(startup.confirmed, confirmed_flush_lsn(server, "s_ident"));
+    assert!(startup.head >= startup.confirmed);
 
     let shape = &source.plan().tables[0];
     let specs: Vec<(&str, ValueKind, &str, bool)> = shape

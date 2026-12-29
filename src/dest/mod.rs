@@ -10,25 +10,59 @@ use std::time::SystemTime;
 use crate::change::ChangeBatch;
 use crate::fill::{FillRows, Opened};
 use crate::model::Plan;
+use crate::pairing::PairingId;
 use crate::position::Position;
-use crate::source::StreamIdentity;
+use crate::source::StreamNames;
 use crate::start_over::StartsOver;
 
-/// Receives the models' rows first, when `open` reports `Filling`: for each source table
+/// Whose copies a destination holds.
+#[derive(Debug)]
+pub struct Found<E> {
+    pub names: StreamNames,
+    /// The error is that nothing pairs with them, most likely because an earlier
+    /// slip-stream made them.
+    pub pairing: Result<PairingId, E>,
+}
+
+/// What a destination is opened for.
+#[derive(Debug, Clone, Copy)]
+pub struct Opening<'a> {
+    /// The destination keeps this and the names with its copies.
+    pub pairing: PairingId,
+    pub names: &'a StreamNames,
+    pub plan: &'a Arc<Plan>,
+    /// Whether the copies are still to be made.
+    pub new: bool,
+    /// The saved position. The destination has had everything up to it.
+    pub saved: Position,
+}
+
+/// Is asked first, in this order, whose copies it has (`look`), whether they fit
+/// (`check`), and to make or take up its copies (`open`).
+///
+/// Then receives the models' rows, when `check` gave `Filling`: for each source table
 /// in the plan's order `fill_rows`, then `table_filled`, and after the last one
 /// `fill_end`. Then a stream's changes in order: change batches and truncates, each
 /// transaction ended by `commit`, and `progress` between transactions. `table` and
 /// `model` are indices into the plan's tables and models.
 pub trait Destination {
     type Error: StartsOver + std::error::Error + Send + Sync + 'static;
-    /// Checks the destination against the source's stream and the plan, creates what it
-    /// needs, and returns where it stands, with the last position it durably holds. The
-    /// engine may confirm that position to the source at once.
+    /// Whose copies are here; `None` when there are none. Changes nothing. An error says
+    /// that this cannot be told.
+    fn look(
+        &mut self,
+    ) -> impl Future<Output = Result<Option<Found<Self::Error>>, Self::Error>> + Send;
+    /// Checks its copies for `opening`, and says where they stand. Changes nothing.
+    fn check(
+        &mut self,
+        opening: &Opening<'_>,
+    ) -> impl Future<Output = Result<Opened, Self::Error>> + Send;
+    /// Makes the copies, or makes the ones it has ready for more. Only after `check`.
+    /// The position `check` gave is durable when it returns.
     fn open(
         &mut self,
-        identity: &StreamIdentity,
-        plan: &Arc<Plan>,
-    ) -> impl Future<Output = Result<Opened, Self::Error>> + Send;
+        opening: &Opening<'_>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
     /// One read of the table being filled: its models' upserts, and how far it has come.
     /// A flush makes them durable together.
     fn fill_rows(
@@ -59,17 +93,14 @@ pub trait Destination {
         &mut self,
         position: Position,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
-    /// Only between transactions, or during the fill. Makes everything received durable
-    /// and returns the last marker position now durable. When `confirm` is true, the
-    /// engine will confirm that position to the source, so the destination records it
-    /// durably first.
-    fn flush(
-        &mut self,
-        confirm: bool,
-    ) -> impl Future<Output = Result<Option<Position>, Self::Error>> + Send;
+    /// Only between transactions, or during the fill. Makes everything received durable,
+    /// and returns the last position now durable.
+    fn flush(&mut self) -> impl Future<Output = Result<Option<Position>, Self::Error>> + Send;
     /// Instead of a flush, on a stop inside a transaction: nothing received since the last
     /// flush may become durable as a whole transaction.
     fn discard(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    /// What a message calls the place of its copies: `schema search`, or a file's path.
+    fn place(&self) -> String;
     /// This side's part of the steps, as `StartOver` holds it.
     fn start_over(&self) -> String;
 }

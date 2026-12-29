@@ -27,7 +27,7 @@ use support::copy::{Rows, model_status, progress};
 use support::harness::{Side, Sides, model_files, models};
 use support::pg::PgServer;
 use support::stream::{
-    Rng, Running, Slot, StreamFixture, complete_lines, is_change_of, replay, wait_for,
+    Rng, Running, Slot, StreamFixture, complete_lines, is_change_of, position_in, replay, wait_for,
     wait_schema_unlocked, wait_slot_inactive,
 };
 use support::workload::{Batch, Change, MARKER_ID, Workload};
@@ -158,9 +158,6 @@ fn copy_filling(server: &PgServer, schema: &str) -> Phase {
 }
 
 fn file_phase(path: &Path) -> Phase {
-    let position = |line: &Value, field: &str| -> Option<Position> {
-        Some(line.get(field)?.as_str().unwrap().parse().unwrap())
-    };
     let (mut filled, mut rows_read) = (0, 0);
     let mut fill_end = None;
     for line in complete_lines(path) {
@@ -175,8 +172,8 @@ fn file_phase(path: &Path) -> Phase {
                 filled += 1;
             }
         } else if line["fill"] == "done" {
-            fill_end = position(&line, "end");
-        } else if position(&line, "commit").or(position(&line, "progress")) >= fill_end {
+            fill_end = position_in(&line, "end");
+        } else if position_in(&line, "commit").or(position_in(&line, "progress")) >= fill_end {
             return Phase::Current;
         }
     }
@@ -670,21 +667,21 @@ fn replay_keeps_only_complete_transactions() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("changes.jsonl");
     let lines = [
-        r#"{"slip_stream":"changes","version":3}"#,
+        r#"{"slip_stream":"changes","version":4}"#,
         // the fill: a row that changes later, and one that does not
         r#"{"model":"t","op":"upsert","key":{"id":1},"row":{"id":1,"n":0,"s":null,"amount":null,"flag":null}}"#,
         r#"{"model":"t","op":"upsert","key":{"id":9},"row":{"id":9,"n":9,"s":null,"amount":null,"flag":null}}"#,
         r#"{"fill":"rows","table":"public.t","after":{"id":9},"rows_read":2,"table_rows":2}"#,
         r#"{"fill":"table","table":"public.t","rows_read":2}"#,
-        r#"{"fill":"done","end":"0/18"}"#,
+        r#"{"fill":"done","end":"00000000000000000000000000000018"}"#,
         // another model's change is not this one's
         r#"{"model":"u","op":"truncate"}"#,
         r#"{"model":"t","op":"upsert","key":{"id":1},"row":{"id":1,"n":-5,"s":"a\"b","amount":"1.50","flag":true}}"#,
         r#"{"model":"t","op":"upsert","key":{"id":2},"row":{"id":2,"n":null,"s":null,"amount":null,"flag":false}}"#,
-        r#"{"commit":"0/10","committed_at":"2026-12-10T00:00:00.000000Z"}"#,
+        r#"{"commit":"00000000000000000000000000000010","committed_at":"2026-12-10T00:00:00.000000Z"}"#,
         r#"{"model":"t","op":"delete","key":{"id":2}}"#,
-        r#"{"commit":"0/20","committed_at":"2026-12-10T00:00:01.000000Z"}"#,
-        r#"{"progress":"0/30"}"#,
+        r#"{"commit":"00000000000000000000000000000020","committed_at":"2026-12-10T00:00:01.000000Z"}"#,
+        r#"{"progress":"00000000000000000000000000000030"}"#,
         // a transaction cut short: no marker, then a line without its `\n`
         r#"{"model":"t","op":"truncate"}"#,
         r#"{"model":"t","op":"upsert","key":{"id":3},"row":{"id""#,

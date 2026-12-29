@@ -104,7 +104,7 @@ pub async fn fill<S: Source, D: Destination>(
                 .map_err(EngineError::Destination)?;
             after = Some(key);
             if flushed_at.elapsed() >= timings.fill_flush_every {
-                dest.flush(false).await.map_err(EngineError::Destination)?;
+                dest.flush().await.map_err(EngineError::Destination)?;
                 flushed_at = Instant::now();
             }
             if reported_at.elapsed() >= timings.report_every {
@@ -151,7 +151,7 @@ async fn stopped<S, D: Destination>(
     dest: &mut D,
     rows: u64,
 ) -> Result<Option<Position>, EngineError<S, D::Error>> {
-    dest.flush(false).await.map_err(EngineError::Destination)?;
+    dest.flush().await.map_err(EngineError::Destination)?;
     eprintln!("info: stopped during the fill after {rows} rows; the next start resumes it");
     Ok(None)
 }
@@ -275,7 +275,7 @@ mod tests {
         ((result, recorder.calls()), dest.filled)
     }
 
-    /// The calls without their times.
+    /// These calls without their times.
     fn made(calls: Vec<(u64, Call)>) -> Vec<Call> {
         calls.into_iter().map(|(_, call)| call).collect()
     }
@@ -369,7 +369,7 @@ mod tests {
                 (800, FillRows(0, 3)),
                 (800, Read(0, Some(3))),
                 (1200, FillRows(0, 4)),
-                (1200, Flush(false, None)),
+                (1200, Flush(None)),
                 (1200, Read(0, Some(4))),
                 (1200, TableFilled(0)),
                 (1200, FillEnd(0x500)),
@@ -389,7 +389,7 @@ mod tests {
                 (0, Read(0, None)),
                 (0, FillRows(0, 1)),
                 (0, Read(0, Some(1))),
-                (300, Flush(false, None)),
+                (300, Flush(None)),
             ]
         );
     }
@@ -406,10 +406,7 @@ mod tests {
         let timings = Timings::default();
         let result = fill(&mut source, &mut dest, FillStart::default(), timings, stop).await;
         assert_eq!(end(result), None);
-        assert_eq!(
-            recorder.calls(),
-            [(0, BeginFill(0)), (300, Flush(false, None))]
-        );
+        assert_eq!(recorder.calls(), [(0, BeginFill(0)), (300, Flush(None))]);
     }
 
     /// Seven reads, 4 s apart, from 0 to 24 s.
@@ -434,23 +431,23 @@ mod tests {
                 (0, FillRows(0, 1)),
                 (0, Read(0, Some(1))),
                 (4000, FillRows(0, 2)),
-                (4000, Flush(false, None)),
+                (4000, Flush(None)),
                 (4000, Read(0, Some(2))),
                 (8000, FillRows(0, 3)),
-                (8000, Flush(false, None)),
+                (8000, Flush(None)),
                 (8000, Read(0, Some(3))),
                 (12_000, FillRows(0, 4)),
-                (12_000, Flush(false, None)),
+                (12_000, Flush(None)),
                 (12_000, Check(Some(14))),
                 (12_000, Read(0, Some(4))),
                 (16_000, FillRows(0, 5)),
-                (16_000, Flush(false, None)),
+                (16_000, Flush(None)),
                 (16_000, Read(0, Some(5))),
                 (20_000, FillRows(0, 6)),
-                (20_000, Flush(false, None)),
+                (20_000, Flush(None)),
                 (20_000, Read(0, Some(6))),
                 (24_000, FillRows(0, 7)),
-                (24_000, Flush(false, None)),
+                (24_000, Flush(None)),
                 (24_000, Check(Some(17))),
                 (24_000, Read(0, Some(7))),
                 (24_000, TableFilled(0)),
@@ -462,12 +459,12 @@ mod tests {
         let (result, calls) = run(
             slow_reads(),
             FillStart::default(),
-            vec![Err(FakeError)],
+            vec![Err(FAILURE)],
             60_000,
         )
         .await;
         assert!(
-            matches!(result, Err(EngineError::Source(FakeError))),
+            matches!(result, Err(EngineError::Source(FAILURE))),
             "{result:?}"
         );
         assert_eq!(calls.last(), Some(&(12_000, Check(Some(4)))));

@@ -29,7 +29,7 @@ impl PairingId {
         self.0
     }
 
-    pub(crate) fn from_bytes(bytes: [u8; 16]) -> PairingId {
+    pub(crate) const fn from_bytes(bytes: [u8; 16]) -> PairingId {
         PairingId(bytes)
     }
 }

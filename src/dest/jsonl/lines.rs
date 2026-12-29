@@ -8,22 +8,31 @@ use crate::change::{ChangeBatch, Op, ValueRef};
 use crate::model::{
     Plan, RecordedModel, RecordedTable, columns_from_json, columns_to_json, key_from_json,
 };
+use crate::pairing::PairingId;
 use crate::position::Position;
-use crate::source::StreamIdentity;
+use crate::source::StreamNames;
 use crate::written;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Header {
-    /// 3; or 2 for a file from a slip-stream that followed one table, and 1
-    /// for one that also did not copy the rows the table already held.
-    pub version: u32,
-    pub names: Vec<(String, String)>,
-    pub timeline: u32,
-    pub slot_start: Position,
-    /// The source tables and the models the file was made from. Version 3
-    /// records them; the earlier versions have none.
-    pub tables: Vec<RecordedTable>,
-    pub models: Vec<RecordedModel>,
+    /// The stream the file is of. Every version has them.
+    pub names: StreamNames,
+    pub made: Made,
+}
+
+/// What a header says besides its stream's names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Made {
+    /// Version 4, the one that is written.
+    Now {
+        pairing: PairingId,
+        /// The source tables and the models the file was made from.
+        tables: Vec<RecordedTable>,
+        models: Vec<RecordedModel>,
+    },
+    /// By an earlier slip-stream, in this version. 3 kept no state file; 2 followed one
+    /// table; and 1 also did not copy the rows the table already held.
+    Earlier(u32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,12 +115,14 @@ pub fn write_truncate(model: &str, out: &mut Vec<u8>) {
 }
 
 pub fn write_commit(end: Position, committed_at: SystemTime, out: &mut Vec<u8>) {
+    let end = end.to_hex();
     out.extend_from_slice(format!("{{\"commit\":\"{end}\",\"committed_at\":\"").as_bytes());
     out.extend_from_slice(rfc3339_micros(committed_at).as_bytes());
     out.extend_from_slice(b"\"}\n");
 }
 
 pub fn write_progress(position: Position, out: &mut Vec<u8>) {
+    let position = position.to_hex();
     out.extend_from_slice(format!("{{\"progress\":\"{position}\"}}\n").as_bytes());
 }
 
@@ -137,6 +148,7 @@ pub fn write_fill_table(table: &str, rows_read: u64, out: &mut Vec<u8>) {
 }
 
 pub fn write_fill_done(end: Position, out: &mut Vec<u8>) {
+    let end = end.to_hex();
     out.extend_from_slice(format!("{{\"fill\":\"done\",\"end\":\"{end}\"}}\n").as_bytes());
 }
 
@@ -178,20 +190,14 @@ fn recorded_model(model: &RecordedModel, out: &mut Vec<u8>) {
     out.push(b'}');
 }
 
-pub fn write_header(identity: &StreamIdentity, plan: &Plan, out: &mut Vec<u8>) {
-    out.extend_from_slice(b"{\"slip_stream\":\"changes\",\"version\":3,");
-    let mut names = identity.names.iter();
-    if let Some((name, v)) = names.next() {
-        name_field(name, v, out);
+pub fn write_header(pairing: PairingId, names: &StreamNames, plan: &Plan, out: &mut Vec<u8>) {
+    out.extend_from_slice(b"{\"slip_stream\":\"changes\",\"version\":4,");
+    name_field("pairing", &pairing.to_hex(), out);
+    for (name, v) in &names.0 {
         out.push(b',');
-    }
-    out.extend_from_slice(format!("\"timeline\":{},", identity.timeline).as_bytes());
-    for (name, v) in names {
         name_field(name, v, out);
-        out.push(b',');
     }
-    out.extend_from_slice(format!("\"slot_start\":\"{}\",", identity.confirmed).as_bytes());
-    out.extend_from_slice(b"\"tables\":");
+    out.extend_from_slice(b",\"tables\":");
     array(&plan.recorded_tables(), out, recorded_table);
     out.extend_from_slice(b",\"models\":");
     array(&plan.recorded_models(), out, recorded_model);
@@ -254,27 +260,28 @@ fn members(line: &[u8]) -> Option<Vec<(String, Value)>> {
     Some(out)
 }
 
+/// Reads a header of any version, the earlier ones for their names.
 pub fn parse_header(line: &[u8]) -> Option<Header> {
     let members = members(line)?;
     let mut marker = false;
     let mut version = None;
-    let mut timeline = None;
-    let mut slot_start = None;
+    let mut pairing = None;
     let mut names = Vec::new();
     let mut tables: Option<Vec<RecordedTable>> = None;
     let mut models: Option<Vec<RecordedModel>> = None;
     for (key, v) in members {
         match (key.as_str(), v) {
             ("slip_stream", Value::String(s)) => marker = s == "changes",
-            ("version", v) => version = v.as_u64().filter(|v| (1..=3).contains(v)),
-            ("timeline", v) => timeline = Some(u32::try_from(v.as_u64()?).ok()?),
-            ("slot_start", Value::String(s)) => slot_start = Some(s.parse().ok()?),
+            ("version", v) => version = v.as_u64().filter(|v| (1..=4).contains(v)),
+            ("pairing", Value::String(s)) => pairing = Some(PairingId::from_hex(&s)?),
             ("tables", Value::Array(entries)) => {
-                tables = Some(entries.iter().map(table_from_json).collect::<Option<_>>()?);
+                tables = entries.iter().map(table_from_json).collect();
             }
             ("models", Value::Array(entries)) => {
-                models = Some(entries.iter().map(model_from_json).collect::<Option<_>>()?);
+                models = entries.iter().map(model_from_json).collect();
             }
+            // Only the earlier versions have it.
+            ("slot_start", _) => {}
             (_, Value::String(s)) => names.push((key, s)),
             _ => {}
         }
@@ -282,18 +289,17 @@ pub fn parse_header(line: &[u8]) -> Option<Header> {
     if !marker {
         return None;
     }
-    let version = version? as u32;
-    let (tables, models) = match version {
-        3 => (tables?, models?),
-        _ => (Vec::new(), Vec::new()),
+    let made = match version? {
+        4 => Made::Now {
+            pairing: pairing?,
+            tables: tables?,
+            models: models?,
+        },
+        earlier => Made::Earlier(earlier as u32),
     };
     Some(Header {
-        version,
-        names,
-        timeline: timeline?,
-        slot_start: slot_start?,
-        tables,
-        models,
+        names: StreamNames(names),
+        made,
     })
 }
 
@@ -301,7 +307,7 @@ pub fn parse_line(line: &[u8]) -> Option<Line> {
     let Value::Object(map) = serde_json::from_slice(line).ok()? else {
         return None;
     };
-    let position = |key: &str| map.get(key)?.as_str()?.parse::<Position>().ok();
+    let position = |key: &str| Position::from_hex(map.get(key)?.as_str()?);
     if map.contains_key("commit") {
         return position("commit").map(Line::Commit);
     }
@@ -393,6 +399,17 @@ mod tests {
         plan_over(vec![shape], &[("paid_orders", sql)])
     }
 
+    fn names(names: &[(&str, &str)]) -> StreamNames {
+        let names = names.iter();
+        let names = names.map(|(name, value)| (name.to_string(), value.to_string()));
+        StreamNames(names.collect())
+    }
+
+    /// 000102030405060708090a0b0c0d0e0f
+    fn pairing() -> PairingId {
+        PairingId::from_bytes(std::array::from_fn(|i| i as u8))
+    }
+
     fn text(f: impl FnOnce(&mut Vec<u8>)) -> String {
         let mut out = Vec::new();
         f(&mut out);
@@ -467,48 +484,38 @@ mod tests {
         let at = UNIX_EPOCH + Duration::from_micros(1_796_824_991_204_517);
         assert_eq!(
             text(|o| write_commit(Position(0x16B3748), at, o)),
-            "{\"commit\":\"0/16B3748\",\"committed_at\":\"2026-12-09T14:03:11.204517Z\"}\n"
+            "{\"commit\":\"000000000000000000000000016b3748\",\"committed_at\":\"2026-12-09T14:03:11.204517Z\"}\n"
         );
         assert_eq!(
             text(|o| write_progress(Position(0x16C0000), o)),
-            "{\"progress\":\"0/16C0000\"}\n"
+            "{\"progress\":\"000000000000000000000000016c0000\"}\n"
         );
-        let identity = StreamIdentity {
-            names: vec![
-                ("system_id", "7381234567890123456".to_string()),
-                ("database", "app".to_string()),
-                ("slot", "slip_stream_app".to_string()),
-            ],
-            timeline: 1,
-            confirmed: Position(0x16B0000),
-            head: Position(0x16B0000),
-        };
+        let names = names(&[
+            ("system_id", "7381234567890123456"),
+            ("database", "app"),
+            ("slot", "slip_stream_app"),
+        ]);
         let plan = plan("select id from orders");
-        let line = text(|o| write_header(&identity, &plan, o));
+        let line = text(|o| write_header(pairing(), &names, &plan, o));
         assert_eq!(
             line,
-            "{\"slip_stream\":\"changes\",\"version\":3,\"system_id\":\"7381234567890123456\",\"timeline\":1,\"database\":\"app\",\"slot\":\"slip_stream_app\",\"slot_start\":\"0/16B0000\",\"tables\":[{\"table\":\"public.orders\",\"id\":1,\"key\":[\"id\"],\"columns\":[{\"name\":\"id\",\"type\":\"bigint\",\"id\":1}]}],\"models\":[{\"model\":\"paid_orders\",\"table\":\"public.orders\",\"sql\":\"select id from orders\"}]}\n"
+            "{\"slip_stream\":\"changes\",\"version\":4,\"pairing\":\"000102030405060708090a0b0c0d0e0f\",\"system_id\":\"7381234567890123456\",\"database\":\"app\",\"slot\":\"slip_stream_app\",\"tables\":[{\"table\":\"public.orders\",\"id\":1,\"key\":[\"id\"],\"columns\":[{\"name\":\"id\",\"type\":\"bigint\",\"id\":1}]}],\"models\":[{\"model\":\"paid_orders\",\"table\":\"public.orders\",\"sql\":\"select id from orders\"}]}\n"
         );
-        let header = parse_header(line.as_bytes()).unwrap();
-        assert_eq!(header.version, 3);
-        assert_eq!(header.tables, plan.recorded_tables());
-        assert_eq!(header.models, plan.recorded_models());
+        let tables = plan.recorded_tables();
         assert_eq!(
-            header.tables[0].columns,
+            tables[0].columns,
             [RecordedColumn {
                 name: "id".into(),
                 source_type: "bigint".into(),
                 id: 1,
             }]
         );
-        assert_eq!(header.timeline, 1);
-        assert_eq!(header.slot_start, Position(0x16B0000));
-        let expected: Vec<(String, String)> = identity
-            .names
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.clone()))
-            .collect();
-        assert_eq!(header.names, expected);
+        let made = Made::Now {
+            pairing: pairing(),
+            tables,
+            models: plan.recorded_models(),
+        };
+        assert_eq!(parse_header(line.as_bytes()), Some(Header { names, made }));
     }
 
     #[test]
@@ -544,7 +551,10 @@ mod tests {
         );
 
         let line = text(|o| write_fill_done(Position(0x16C4000), o));
-        assert_eq!(line, "{\"fill\":\"done\",\"end\":\"0/16C4000\"}\n");
+        assert_eq!(
+            line,
+            "{\"fill\":\"done\",\"end\":\"000000000000000000000000016c4000\"}\n"
+        );
         assert_eq!(
             parse_line(line.as_bytes()),
             Some(Line::FillDone(Position(0x16C4000)))
@@ -560,7 +570,7 @@ mod tests {
             b"{\"fill\":\"table\",\"rows_read\":1}",
             b"{\"fill\":\"table\",\"table\":\"t\"}",
             b"{\"fill\":\"done\"}",
-            b"{\"fill\":\"done\",\"end\":\"nope\"}",
+            b"{\"fill\":\"done\",\"end\":\"0/16C4000\"}",
             // a fill marker is never a change, whatever else it says
             b"{\"fill\":\"other\",\"model\":\"m\",\"op\":\"truncate\"}",
         ] {
@@ -571,29 +581,61 @@ mod tests {
 
     #[test]
     fn headers_of_every_version_parse_and_no_other() {
-        let version = |version: &str, records: &str| {
+        // As each slip-stream wrote them.
+        let names_of = |line: &str| parse_header(line.as_bytes()).unwrap();
+        for version in [1, 2] {
             let line = format!(
-                "{{\"slip_stream\":\"changes\",\"version\":{version},\"timeline\":1,\"slot_start\":\"0/5\"{records}}}"
+                "{{\"slip_stream\":\"changes\",\"version\":{version},\"system_id\":\"7555\",\"timeline\":1,\"database\":\"app\",\"table\":\"public.orders\",\"slot\":\"a\",\"slot_start\":\"0/5\"}}"
             );
-            parse_header(line.as_bytes()).map(|header| header.version)
-        };
-        assert_eq!(version("1", ""), Some(1));
-        assert_eq!(version("2", ""), Some(2));
-        let records = ",\"tables\":[],\"models\":[]";
-        assert_eq!(version("3", records), Some(3));
-        for other in ["0", "4", "-1", "1.5", "\"3\"", "null", "4294967299"] {
-            assert_eq!(version(other, records), None, "{other}");
+            let header = Header {
+                names: names(&[
+                    ("system_id", "7555"),
+                    ("database", "app"),
+                    ("table", "public.orders"),
+                    ("slot", "a"),
+                ]),
+                made: Made::Earlier(version),
+            };
+            assert_eq!(names_of(&line), header);
         }
-        // Version 3 records both, each entry whole.
-        for records in [
-            "",
-            ",\"tables\":[]",
-            ",\"models\":[]",
-            ",\"tables\":{},\"models\":[]",
-            ",\"tables\":[{\"table\":\"public.a\",\"key\":[\"id\"],\"columns\":[]}],\"models\":[]",
-            ",\"tables\":[],\"models\":[{\"model\":\"m\",\"table\":\"public.a\"}]",
+        let line = "{\"slip_stream\":\"changes\",\"version\":3,\"system_id\":\"7555\",\"timeline\":1,\"database\":\"app\",\"slot\":\"a\",\"slot_start\":\"0/5\",\"tables\":[{\"table\":\"public.orders\",\"id\":1,\"key\":[\"id\"],\"columns\":[]}],\"models\":[{\"model\":\"m\",\"table\":\"public.orders\",\"sql\":\"select id from orders\"}]}";
+        let header = Header {
+            names: names(&[("system_id", "7555"), ("database", "app"), ("slot", "a")]),
+            made: Made::Earlier(3),
+        };
+        assert_eq!(names_of(line), header);
+
+        let parses = |version: &str, records: &str| {
+            let line = format!("{{\"slip_stream\":\"changes\",\"version\":{version}{records}}}");
+            parse_header(line.as_bytes()).is_some()
+        };
+        let whole = format!(
+            ",\"pairing\":\"{}\",\"tables\":[],\"models\":[]",
+            pairing().to_hex()
+        );
+        assert!(parses("4", &whole));
+        for other in ["0", "5", "-1", "1.5", "\"4\"", "null", "4294967300"] {
+            assert!(!parses(other, &whole), "{other}");
+        }
+        // Version 4 has the three, each entry whole.
+        for (part, instead) in [
+            ("\"pairing\"", "\"other\""),
+            ("000102", "0X0102"),
+            ("\"tables\"", "\"other\""),
+            ("\"models\"", "\"other\""),
+            ("\"tables\":[]", "\"tables\":{}"),
+            (
+                "\"tables\":[]",
+                "\"tables\":[{\"table\":\"public.a\",\"key\":[\"id\"],\"columns\":[]}]",
+            ),
+            (
+                "\"models\":[]",
+                "\"models\":[{\"model\":\"m\",\"table\":\"public.a\"}]",
+            ),
         ] {
-            assert_eq!(version("3", records), None, "{records}");
+            let records = whole.replace(part, instead);
+            assert_ne!(records, whole);
+            assert!(!parses("4", &records), "{records}");
         }
     }
 
@@ -613,24 +655,19 @@ mod tests {
         assert_eq!(parsed["row"][name], value);
         assert_eq!(parse_line(line.as_bytes()), Some(Line::Change));
 
-        let identity = StreamIdentity {
-            names: vec![
-                ("system_id", "1".to_string()),
-                ("database", name.to_string()),
-            ],
-            timeline: 1,
-            confirmed: Position(0),
-            head: Position(0),
-        };
+        let names = names(&[("system_id", "1"), ("database", name)]);
         // A model's SQL with quotes and line breaks, on the header's one line.
         let sql = "select id,\n  note as \"Say \"\"hi\"\"\" -- it's a \\ note\r\nfrom orders\n";
         let plan = plan(sql);
-        let header = text(|o| write_header(&identity, &plan, o));
+        let header = text(|o| write_header(pairing(), &names, &plan, o));
         assert_eq!(header.matches('\n').count(), 1);
         assert!(!header.contains('\r'), "{header}");
         let parsed = parse_header(header.as_bytes()).unwrap();
-        assert_eq!(parsed.names[1], ("database".to_string(), name.to_string()));
-        assert_eq!(parsed.models[0].sql, sql);
+        assert_eq!(parsed.names, names);
+        let Made::Now { models, .. } = parsed.made else {
+            panic!("{parsed:?}");
+        };
+        assert_eq!(models[0].sql, sql);
     }
 
     #[test]
@@ -641,18 +678,19 @@ mod tests {
         );
         assert_eq!(
             parse_line(
-                b"{\"commit\":\"0/16B3748\",\"committed_at\":\"2026-12-09T14:03:11.204517Z\"}\n"
+                b"{\"commit\":\"000000000000000000000000016b3748\",\"committed_at\":\"2026-12-09T14:03:11.204517Z\"}\n"
             ),
             Some(Line::Commit(Position(0x16B3748)))
         );
         assert_eq!(
-            parse_line(b"{\"progress\":\"0/16C0000\"}"),
+            parse_line(b"{\"progress\":\"000000000000000000000000016c0000\"}"),
             Some(Line::Progress(Position(0x16C0000)))
         );
         assert_eq!(parse_line(b"\0\0\0"), None);
         assert_eq!(parse_line(b"{\"commit\":"), None);
         assert_eq!(parse_line(b"{}"), None);
         assert_eq!(parse_line(b"{\"commit\":\"nope\"}"), None);
+        assert_eq!(parse_line(b"{\"commit\":\"0/16B3748\"}"), None);
         assert_eq!(parse_line(b"{\"commit\":5}"), None);
         assert_eq!(parse_line(b"{\"model\":\"m\"}"), None);
         assert_eq!(parse_line(b"{\"table\":\"t\",\"op\":\"truncate\"}"), None);
@@ -660,7 +698,7 @@ mod tests {
         assert_eq!(parse_line(&[0xff, 0xfe, b'{']), None);
         assert_eq!(parse_header(&[0xff, 0xfe]), None);
         assert_eq!(
-            parse_header(b"{\"slip_stream\":\"changes\",\"version\":3}"),
+            parse_header(b"{\"slip_stream\":\"changes\",\"version\":4}"),
             None
         );
         assert_eq!(parse_header(b"{\"slip_stream\":\"changes\""), None);

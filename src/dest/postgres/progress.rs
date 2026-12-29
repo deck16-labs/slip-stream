@@ -7,13 +7,16 @@ use std::time::SystemTime;
 use super::PostgresDest;
 use super::checks::DestError;
 use super::sql::{MODELS, PROGRESS, TABLES, TYPES};
+use crate::dest::Found;
 use crate::fill::{Opened, RowKey};
 use crate::model::{Plan, RecordedModel, RecordedTable, columns_from_json, key_from_json};
+use crate::pairing::PairingId;
 use crate::position::Position;
+use crate::source::StreamNames;
 
 /// The format these tables are written in. Version 1 had no fill, version 2 one
-/// table and no models, and version 3 no types.
-pub const VERSION: i32 = 4;
+/// table and no models, version 3 no types, and version 4 no state file beside it.
+pub const VERSION: i32 = 5;
 
 /// What reading them is for, in an error.
 const DURING: &str = "while reading the copy's progress";
@@ -51,10 +54,8 @@ impl Phase {
     }
 }
 
+/// Where the copies stand, as `_slip_stream_progress` has it.
 pub(super) struct ProgressRow {
-    pub source: Vec<(String, String)>,
-    pub timeline: u32,
-    pub slot_start: Position,
     pub position: Option<Position>,
     pub committed_at: Option<SystemTime>,
     pub phase: Phase,
@@ -71,12 +72,6 @@ pub(super) struct TableRow {
 }
 
 impl ProgressRow {
-    /// The position the copies' changes start after: their own, or the slot's
-    /// when they were made.
-    pub fn resume(&self) -> Position {
-        self.position.unwrap_or(self.slot_start)
-    }
-
     /// Where the copies stand. `tables` has the plan's tables, in its order.
     pub fn opened(&self, tables: &[TableRow], schema: &str) -> Result<Opened, DestError> {
         match self.phase {
@@ -118,7 +113,7 @@ impl ProgressRow {
                 })
             }
             Phase::Current => Ok(Opened::Current {
-                position: Some(self.resume()),
+                position: self.position,
             }),
         }
     }
@@ -139,55 +134,28 @@ fn tables_unreadable(detail: String, schema: &str) -> DestError {
 }
 
 impl PostgresDest {
-    /// D19: this version wrote the tables. It comes first, on its own: the
-    /// other columns, and which tables there are, depend on it.
-    pub(super) async fn check_format(&self) -> Result<(), DestError> {
+    /// Whose copies these are, and whether this version wrote the tables (D19). Reads a
+    /// progress table of any format, because the names decide what may be told of the
+    /// rest: an error is that they cannot be read.
+    pub(super) async fn whose(&self) -> Result<Found<DestError>, DestError> {
         let unreadable = |detail: String| unreadable(detail, &self.schema);
-        let table = self.qualified(PROGRESS);
         let rows = self
             .client
-            .query(&format!("select version from {table}"), &[])
-            .await
-            .map_err(|error| self.failed(DURING, &error))?;
-        let version: i32 = match rows.as_slice() {
-            [] => return Err(unreadable("the table is empty".to_string())),
-            [row] => row.get(0),
-            many => return Err(unreadable(format!("it holds {} rows", many.len()))),
-        };
-        match version {
-            VERSION => Ok(()),
-            1..=3 => Err(DestError::FromEarlierSlice {
-                schema: self.schema.clone(),
-                version,
-            }),
-            _ => Err(unreadable(format!(
-                "its version is {version}, not {VERSION}"
-            ))),
-        }
-    }
-
-    /// Reads the one progress row, which `check_format` found.
-    pub(super) async fn read_progress(&self) -> Result<ProgressRow, DestError> {
-        let unreadable = |detail: String| unreadable(detail, &self.schema);
-        let row = self
-            .client
-            .query_one(
+            .query(
                 &format!(
-                    "select source::text, source_timeline, slot_start::text, position::text, \
-                     last_commit_at, phase, fill_end::text from {}",
+                    "select to_jsonb(progress)::text from {} progress",
                     self.qualified(PROGRESS)
                 ),
                 &[],
             )
             .await
             .map_err(|error| self.failed(DURING, &error))?;
-        let position = |text: &str, what: &str| {
-            text.parse::<Position>()
-                .map_err(|_| unreadable(format!("its {what} {text:?} is not a position")))
+        let row: serde_json::Value = match rows.as_slice() {
+            [] => return Err(unreadable("the table is empty".to_string())),
+            [row] => serde_json::from_str(row.get(0)).unwrap_or_default(),
+            many => return Err(unreadable(format!("it holds {} rows", many.len()))),
         };
-        let source: serde_json::Value = serde_json::from_str(row.get::<_, &str>(0))
-            .map_err(|_| unreadable("its source is not JSON".to_string()))?;
-        let source = source
+        let names = row["source"]
             .as_object()
             .ok_or_else(|| unreadable("its source is not a JSON object".to_string()))?
             .iter()
@@ -196,24 +164,54 @@ impl PostgresDest {
                 (name.clone(), value)
             })
             .collect();
-        let timeline: i64 = row.get(1);
-        let phase: &str = row.get(5);
+        let version = &row["version"];
+        let pairing = match version.as_i64().and_then(|v| i32::try_from(v).ok()) {
+            Some(VERSION) => row["pairing_id"]
+                .as_str()
+                .and_then(PairingId::from_hex)
+                .ok_or_else(|| unreadable("its pairing_id is not one".to_string())),
+            Some(version @ 1..VERSION) => Err(DestError::FromEarlierSlice {
+                schema: self.schema.clone(),
+                version,
+            }),
+            _ => Err(unreadable(format!(
+                "its version is {version}, not {VERSION}"
+            ))),
+        };
+        Ok(Found {
+            names: StreamNames(names),
+            pairing,
+        })
+    }
+
+    /// Reads where the copies stand from the one row, which is of this version.
+    pub(super) async fn read_progress(&self) -> Result<ProgressRow, DestError> {
+        let unreadable = |detail: String| unreadable(detail, &self.schema);
+        let row = self
+            .client
+            .query_one(
+                &format!(
+                    "select position, last_commit_at, phase, fill_end from {}",
+                    self.qualified(PROGRESS)
+                ),
+                &[],
+            )
+            .await
+            .map_err(|error| self.failed(DURING, &error))?;
+        let position = |text: Option<&str>, what: &str| {
+            let read = |text| {
+                Position::from_hex(text)
+                    .ok_or_else(|| unreadable(format!("its {what} {text:?} is not a position")))
+            };
+            text.map(read).transpose()
+        };
+        let phase: &str = row.get(2);
         Ok(ProgressRow {
-            source,
-            timeline: u32::try_from(timeline)
-                .map_err(|_| unreadable(format!("its timeline {timeline} is out of range")))?,
-            slot_start: position(row.get(2), "slot_start")?,
-            position: row
-                .get::<_, Option<&str>>(3)
-                .map(|text| position(text, "position"))
-                .transpose()?,
-            committed_at: row.get(4),
+            position: position(row.get(0), "position")?,
+            committed_at: row.get(1),
             phase: Phase::parse(phase)
                 .ok_or_else(|| unreadable(format!("its phase is {phase:?}, which is not one")))?,
-            fill_end: row
-                .get::<_, Option<&str>>(6)
-                .map(|text| position(text, "fill_end"))
-                .transpose()?,
+            fill_end: position(row.get(3), "fill_end")?,
         })
     }
 
@@ -317,30 +315,6 @@ fn table_row(row: &tokio_postgres::Row) -> Result<TableRow, &'static str> {
     })
 }
 
-/// The name `other_name` found missing, as the messages word it.
-const NO_VALUE: &str = "(none)";
-
-/// The first name the copy and the source disagree on: the name, the copy's
-/// value, and the source's.
-pub(super) fn other_name(
-    stored: &[(String, String)],
-    source: &[(&'static str, String)],
-) -> Option<(String, String, String)> {
-    let in_stored = |name: &str| stored.iter().find(|(n, _)| n == name).map(|(_, v)| v);
-    let in_source = |name: &str| source.iter().find(|(n, _)| *n == name).map(|(_, v)| v);
-    let mut names = source
-        .iter()
-        .map(|(n, _)| *n)
-        .chain(stored.iter().map(|(n, _)| n.as_str()));
-    names.find_map(|name| {
-        let (copy_value, source_value) = (in_stored(name), in_source(name));
-        (copy_value != source_value).then(|| {
-            let value = |v: Option<&String>| v.map_or(NO_VALUE, String::as_str).to_string();
-            (name.to_string(), value(copy_value), value(source_value))
-        })
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,9 +336,6 @@ mod tests {
 
     fn progress(phase: Phase, position: Option<u64>, end: Option<u64>) -> ProgressRow {
         ProgressRow {
-            source: Vec::new(),
-            timeline: 1,
-            slot_start: Position(0x100),
             position: position.map(Position),
             committed_at: None,
             phase,

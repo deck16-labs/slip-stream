@@ -72,7 +72,7 @@ impl RowKey {
     }
 }
 
-/// Where a destination stands, as `open` finds it.
+/// Where a destination stands, as `Destination::check` finds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Opened {
     /// `done` tables are filled, in plan order; the next one resumes after
@@ -96,7 +96,15 @@ pub enum Opened {
 }
 
 impl Opened {
-    /// The confirmed position; `None` while filling.
+    /// A fill that has read no row.
+    pub const NOTHING_FILLED: Opened = Opened::Filling {
+        done: 0,
+        after: None,
+        rows_read: 0,
+        table_rows: 0,
+    };
+
+    /// The destination's position; `None` while filling.
     pub fn position(&self) -> Option<Position> {
         match self {
             Opened::Filling { .. } => None,

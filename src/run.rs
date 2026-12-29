@@ -8,7 +8,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
-use crate::config::{DestinationKind, Pipeline, PostgresDestConfig, SourceKind};
+use crate::config::{
+    DestinationKind, Pipeline, PostgresDestConfig, PostgresSourceConfig, SourceKind,
+};
 use crate::dest::Destination;
 use crate::dest::jsonl::JsonlFile;
 use crate::dest::postgres::PostgresDest;
@@ -16,12 +18,13 @@ use crate::dest::postgres::checks::{DestError, compare_servers};
 use crate::engine::{self, EngineError, FillStart, ModelError, Timings};
 use crate::fill::Opened;
 use crate::position::Position;
-use crate::source::Source;
 use crate::source::postgres::PostgresSource;
 use crate::source::postgres::checks::CheckError;
 use crate::source::postgres::slot::recreate_steps;
+use crate::source::{Source, StreamNames};
+use crate::start::{StartError, Started, start, steps_if_ours};
 use crate::start_over::{StartOver, StartsOver};
-use crate::state::{self, StateDir};
+use crate::state::{self, State, StateDir, StateError};
 
 /// Why a run ended, and the steps to start over if nothing less will do.
 #[derive(Debug)]
@@ -39,6 +42,20 @@ pub enum Failed {
     Destination(Box<dyn std::error::Error + Send + Sync>),
     /// A row that a model cannot compute.
     Model(ModelError),
+    /// The state file.
+    State(StateError),
+    /// The state and the copies do not go on together.
+    Start(StartError),
+}
+
+impl Failed {
+    pub(crate) fn source(error: impl std::error::Error + Send + Sync + 'static) -> Failed {
+        Failed::Source(Box::new(error))
+    }
+
+    pub(crate) fn destination(error: impl std::error::Error + Send + Sync + 'static) -> Failed {
+        Failed::Destination(Box::new(error))
+    }
 }
 
 impl fmt::Display for RunError {
@@ -46,6 +63,8 @@ impl fmt::Display for RunError {
         match &self.what {
             Failed::Source(error) | Failed::Destination(error) => error.fmt(f)?,
             Failed::Model(error) => error.fmt(f)?,
+            Failed::State(error) => error.fmt(f)?,
+            Failed::Start(error) => error.fmt(f)?,
         }
         match &self.steps {
             Some(steps) => steps.fmt(f),
@@ -57,39 +76,28 @@ impl fmt::Display for RunError {
 impl std::error::Error for RunError {}
 
 impl RunError {
-    /// A source's error that gets no steps.
-    fn source(error: impl std::error::Error + Send + Sync + 'static) -> RunError {
-        RunError {
-            what: Failed::Source(Box::new(error)),
-            steps: None,
-        }
-    }
-
-    /// A destination's error that gets no steps.
-    fn destination(error: impl std::error::Error + Send + Sync + 'static) -> RunError {
-        RunError {
-            what: Failed::Destination(Box::new(error)),
-            steps: None,
-        }
-    }
-
-    /// With the steps to start over, if `starts_over`, which the error this is made
-    /// of says. `destination` and `source` give their parts.
-    fn steps_after(
-        mut self,
-        starts_over: bool,
-        state: &StateDir,
-        destination: impl FnOnce() -> String,
-        source: impl FnOnce() -> String,
+    /// The run ends with `error`, which `what` makes a failure of. `steps` follow it if
+    /// it says so; they are `None` when they could be another pipeline's.
+    pub(crate) fn new<E: StartsOver>(
+        error: E,
+        what: impl FnOnce(E) -> Failed,
+        steps: Option<StartOver>,
     ) -> RunError {
-        self.steps = starts_over.then(|| {
-            Box::new(StartOver {
-                state: state::file_in(state.path()),
-                destination: destination(),
-                source: source(),
-            })
-        });
-        self
+        let steps = steps.filter(|_| error.starts_over()).map(Box::new);
+        RunError {
+            what: what(error),
+            steps,
+        }
+    }
+}
+
+/// Its own message says what to do.
+impl From<StateError> for RunError {
+    fn from(error: StateError) -> RunError {
+        RunError {
+            what: Failed::State(error),
+            steps: None,
+        }
     }
 }
 
@@ -97,10 +105,10 @@ impl RunError {
 /// the destination's schema and the source's slot.
 const HANDOVER: Duration = Duration::from_secs(30);
 
-/// Runs `pipeline` until `stop` resolves. A jsonl destination: locks the
-/// change file, connects to the source and checks it, then streams. A
-/// postgres destination: connects to it and checks it first, then the source,
-/// then compares the two, then streams.
+/// Runs `pipeline` until `stop` resolves. Opens the state file first, which keeps
+/// every other process off this pipeline. A jsonl destination: locks the change file,
+/// connects to the source and checks it, then streams. A postgres destination: connects
+/// to it and checks it first, then the source, then compares the two, then streams.
 /// A stop while connecting ends the run at once.
 pub async fn run_pipeline(
     pipeline: &Pipeline,
@@ -108,24 +116,33 @@ pub async fn run_pipeline(
     stop: impl Future<Output = ()>,
 ) -> Result<(), RunError> {
     tokio::pin!(stop);
-    let state = StateDir::new(&pipeline.state_dir);
+    let dir = StateDir::new(&pipeline.state_dir);
     match &pipeline.destination.kind {
         DestinationKind::Jsonl { path } => {
-            // It reads only the header's start, and finds nothing to start over.
-            let dest = JsonlFile::lock(path).map_err(RunError::destination)?;
-            let Some(source) = connect_source(pipeline, &state, &dest, timings, &mut stop).await?
-            else {
+            let state = State::open(&dir)?;
+            // It reads only the header, and finds nothing to start over.
+            let mut dest = JsonlFile::lock(path)
+                .map_err(|error| RunError::new(error, Failed::destination, None))?;
+            let source = connect_source(
+                pipeline,
+                &dir,
+                state.as_ref(),
+                &mut dest,
+                timings,
+                &mut stop,
+            );
+            let Some(source) = source.await? else {
                 return Ok(());
             };
-            run_with(source, dest, &state, timings, stop).await
+            run_with(source, dest, &dir, state, timings, stop).await
         }
         DestinationKind::Postgres(config) => {
             let mut last: Option<String> = None;
             loop {
                 let since = last.as_ref().map(|_| Instant::now());
                 let result = loop {
-                    let run =
-                        run_to_postgres(pipeline, &state, config, timings, stop.as_mut()).await;
+                    let run = run_to_postgres(pipeline, &dir, config, timings, stop.as_mut());
+                    let run = run.await;
                     match (&run, since) {
                         (Err(error), Some(since))
                             if is_handover(error) && since.elapsed() < HANDOVER =>
@@ -152,21 +169,22 @@ pub async fn run_pipeline(
     }
 }
 
-/// One run to a Postgres destination, from connecting on.
+/// One run to a Postgres destination, from opening the state on. It lets go of the state
+/// when it ends, so that the next one can open it.
 async fn run_to_postgres(
     pipeline: &Pipeline,
-    state: &StateDir,
+    dir: &StateDir,
     config: &PostgresDestConfig,
     timings: Timings,
     mut stop: Pin<&mut impl Future<Output = ()>>,
 ) -> Result<(), RunError> {
+    let state = State::open(dir)?;
     let models: Vec<String> = pipeline.models.iter().map(|m| m.name.clone()).collect();
-    let dest = tokio::select! {
+    let unusable = |error| RunError::new(error, Failed::destination, None);
+    let mut dest = tokio::select! {
         biased;
         () = &mut stop => return stopped_before_streaming(),
-        connected = PostgresDest::connect(config, &models) => {
-            connected.map_err(RunError::destination)?
-        }
+        connected = PostgresDest::connect(config, &models) => connected.map_err(unusable)?,
     };
     eprintln!(
         "info: connected to the destination {} (Postgres {})",
@@ -177,12 +195,12 @@ async fn run_to_postgres(
         "info: destination checks passed for schema {}",
         dest.schema()
     );
-    let Some(source) = connect_source(pipeline, state, &dest, timings, &mut stop).await? else {
+    let source = connect_source(pipeline, dir, state.as_ref(), &mut dest, timings, &mut stop);
+    let Some(source) = source.await? else {
         return Ok(());
     };
-    compare_servers(source.instance(), dest.instance(), dest.endpoint())
-        .map_err(RunError::destination)?;
-    run_with(source, dest, state, timings, stop).await
+    compare_servers(source.instance(), dest.instance(), dest.endpoint()).map_err(unusable)?;
+    run_with(source, dest, dir, state, timings, stop).await
 }
 
 /// Why the destination refused a value, if a type that changed may be the reason.
@@ -215,17 +233,19 @@ fn is_handover(error: &RunError) -> bool {
             error.downcast_ref::<CheckError>(),
             Some(CheckError::SlotInUse { .. })
         ),
-        Failed::Model(_) => false,
+        Failed::Model(_) | Failed::State(_) | Failed::Start(_) => false,
     }
 }
 
-/// Connects to the source, checks it, and says so. `None` means `stop` came
-/// first. An error gets `dest`'s part of the steps if it starts over. The one place outside the source's own module that names a source
-/// kind; a new kind adds an arm.
+/// Connects to the source, checks it, and says so. `None` means `stop` came first. An
+/// error that starts over gets the steps when `state` and `dest` are this pipeline's.
+/// The one place outside the source's own module that names a source kind; a new kind
+/// adds an arm.
 async fn connect_source(
     pipeline: &Pipeline,
-    state: &StateDir,
-    dest: &impl Destination,
+    dir: &StateDir,
+    state: Option<&State>,
+    dest: &mut impl Destination,
     timings: Timings,
     stop: &mut (impl Future<Output = ()> + Unpin),
 ) -> Result<Option<PostgresSource>, RunError> {
@@ -237,16 +257,16 @@ async fn connect_source(
                     stopped_before_streaming()?;
                     return Ok(None);
                 }
-                connected = PostgresSource::connect(config, &pipeline.models) => {
-                    connected.map_err(|error| {
-                        let starts_over = error.starts_over();
-                        RunError::source(error).steps_after(
-                            starts_over,
-                            state,
-                            || dest.start_over(),
-                            || recreate_steps(&config.slot),
-                        )
-                    })?
+                connected = PostgresSource::connect(config, &pipeline.models) => connected,
+            };
+            let source = match source {
+                Ok(source) => source,
+                Err(error) => {
+                    let steps = match error.starts_over() {
+                        true => steps_without_source(config, dir, state, dest).await,
+                        false => None,
+                    };
+                    return Err(RunError::new(error, Failed::source, steps));
                 }
             };
             eprintln!(
@@ -266,34 +286,56 @@ async fn connect_source(
     }
 }
 
-/// The run itself, for any source and destination: checks the destination
-/// against the source's stream and recovers it, fills it with the source's rows
-/// if it is still to be filled, starts the source after the destination's
-/// position, and streams until `stop` resolves. A stop during the fill commits
-/// what was copied and ends the run; one while the source starts ends it at once.
+/// The steps to start over for a source that could not be connected to. Only the config
+/// says which stream it would have been. `None` when the state or the copies are of
+/// another one, or cannot say of which.
+async fn steps_without_source(
+    config: &PostgresSourceConfig,
+    dir: &StateDir,
+    state: Option<&State>,
+    dest: &mut impl Destination,
+) -> Option<StartOver> {
+    let found = dest.look().await.ok()?;
+    let name = |name: &str, value: &str| (name.to_string(), value.to_string());
+    let names = StreamNames(vec![
+        name("database", &config.conn.database),
+        name("slot", &config.slot),
+    ]);
+    let steps = StartOver {
+        state: state::file_in(dir.path()),
+        destination: dest.start_over(),
+        source: recreate_steps(&config.slot),
+    };
+    steps_if_ours(
+        &names,
+        state.map(|state| &state.saved().names),
+        found.as_ref().map(|found| &found.names),
+        steps,
+    )
+}
+
+/// The run itself, for any source and destination: pairs `state`, the one in `dir`, with
+/// the destination, fills that with the source's rows if it is still to be filled,
+/// starts the source after the saved position, and streams until `stop` resolves. A stop
+/// during the fill commits what was copied and ends the run; one while the source is
+/// asked or starts ends it at once.
 pub async fn run_with<S: Source, D: Destination>(
     mut source: S,
     mut dest: D,
-    state: &StateDir,
+    dir: &StateDir,
+    state: Option<State>,
     timings: Timings,
     stop: impl Future<Output = ()>,
 ) -> Result<(), RunError> {
-    let confirmed = source.identity().confirmed;
-    let opened = match dest.open(source.identity(), source.plan()).await {
-        Ok(opened) => opened,
-        Err(error) => {
-            let starts_over = error.starts_over();
-            return Err(RunError::destination(error).steps_after(
-                starts_over,
-                state,
-                || dest.start_over(),
-                || source.start_over(),
-            ));
-        }
-    };
-    eprintln!("info: {}", opened_line(&opened, confirmed));
     tokio::pin!(stop);
-    let position = opened.position();
+    let started = start(&mut source, &mut dest, dir, state, stop.as_mut()).await?;
+    let Some(Started { mut state, opened }) = started else {
+        return stopped_before_streaming();
+    };
+    let saved = state.saved().position;
+    // Without a position of its own, the destination is where the state is.
+    let held = opened.position().unwrap_or(saved);
+    eprintln!("info: {}", opened_line(&opened, saved));
     let fill_end = match opened {
         Opened::Filling {
             done,
@@ -308,7 +350,7 @@ pub async fn run_with<S: Source, D: Destination>(
                 table_rows,
             };
             let filled = engine::fill(&mut source, &mut dest, start, timings, stop.as_mut()).await;
-            match filled.map_err(|error| run_error(error, state, &source, &dest))? {
+            match filled.map_err(|error| run_error(error, dir, &source, &dest))? {
                 Some(end) => Some(end),
                 // Stopped: the next start resumes the fill. Nothing was
                 // confirmed, so there is nothing for `shutdown` to deliver.
@@ -323,34 +365,41 @@ pub async fn run_with<S: Source, D: Destination>(
         // Nothing was confirmed yet. The source is dropped: its start did
         // not finish, so there is nothing for `shutdown` to deliver.
         () = &mut stop => return stopped_before_streaming(),
-        started = source.start(position) => {
-            if let Err(error) = started {
-                let starts_over = error.starts_over();
-                return Err(RunError::source(error).steps_after(
-                    starts_over,
-                    state,
-                    || dest.start_over(),
-                    || source.start_over(),
-                ));
-            }
+        // The saved position and not the destination's: the source takes it as
+        // confirmed, and the state does not have what is in between.
+        started = source.start(saved) => {
+            let failed = |error| run_error(EngineError::Source(error), dir, &source, &dest);
+            started.map_err(failed)?;
         }
     }
-    // A destination with no position yet starts at the source's confirmed
-    // position, its `slot_start`, and so never records a position below it.
-    let resume = position.unwrap_or(confirmed);
-    let stopped = engine::stream(&mut source, &mut dest, resume, fill_end, timings, stop)
+    let streamed = engine::stream(
+        &mut source,
+        &mut dest,
+        &mut state,
+        held,
+        fill_end,
+        timings,
+        stop,
+    );
+    let stopped = streamed
         .await
-        .map_err(|error| run_error(error, state, &source, &dest))?;
+        .map_err(|error| run_error(error, dir, &source, &dest))?;
     eprintln!("info: stopped cleanly at {stopped}");
     // Only after a clean stop. After an error the source is dropped with any
-    // confirmation it has not sent: the file is then ahead of the source,
-    // which recovery expects.
+    // confirmation it has not sent: the state is then ahead of the source, which the
+    // next start expects.
     source.shutdown().await;
     Ok(())
 }
 
-/// What `open` found, for the log.
-fn opened_line(opened: &Opened, confirmed: Position) -> String {
+/// Where a run goes on, for the log. `saved` is the saved position.
+fn opened_line(opened: &Opened, saved: Position) -> String {
+    let resuming = match opened.position() {
+        Some(held) if held > saved => {
+            format!("resuming after {saved}; the destination already has everything up to {held}")
+        }
+        _ => format!("resuming after {saved}"),
+    };
     match opened {
         Opened::Filling {
             done: 0,
@@ -358,50 +407,33 @@ fn opened_line(opened: &Opened, confirmed: Position) -> String {
             ..
         }
         | Opened::Current { position: None } => {
-            format!("starting at the source's confirmed position {confirmed}")
+            format!("starting at the source's confirmed position {saved}")
         }
         Opened::Filling { rows_read, .. } => {
             format!("resuming the fill after {rows_read} rows")
         }
-        Opened::CatchingUp { fill_end, position } => format!(
-            "resuming after {}; catching up to the fill end {fill_end}",
-            position.unwrap_or(confirmed)
-        ),
-        Opened::Current {
-            position: Some(position),
-        } => format!("resuming after {position}"),
+        Opened::CatchingUp { fill_end, .. } => {
+            format!("{resuming}; catching up to the fill end {fill_end}")
+        }
+        Opened::Current { position: Some(_) } => resuming,
     }
 }
 
-/// What an engine's error says to the user, with the steps to start over if it
-/// takes them.
+/// How a run that had started ends with `error`: the state and the copies are this
+/// pipeline's, so the steps may follow it.
 fn run_error<S: Source, D: Destination>(
     error: EngineError<S::Error, D::Error>,
-    state: &StateDir,
+    dir: &StateDir,
     source: &S,
     dest: &D,
 ) -> RunError {
-    let (error, starts_over) = match error {
-        EngineError::Source(error) => {
-            let starts_over = error.starts_over();
-            (RunError::source(error), starts_over)
-        }
-        EngineError::Destination(error) => {
-            let starts_over = error.starts_over();
-            (RunError::destination(error), starts_over)
-        }
-        EngineError::Model(error) => {
-            let starts_over = error.starts_over();
-            let what = Failed::Model(error);
-            (RunError { what, steps: None }, starts_over)
-        }
-    };
-    error.steps_after(
-        starts_over,
-        state,
-        || dest.start_over(),
-        || source.start_over(),
-    )
+    let steps = Some(StartOver::of(dir, source, dest));
+    match error {
+        EngineError::Source(error) => RunError::new(error, Failed::source, steps),
+        EngineError::Destination(error) => RunError::new(error, Failed::destination, steps),
+        EngineError::Model(error) => RunError::new(error, Failed::Model, steps),
+        EngineError::State(error) => RunError::from(error),
+    }
 }
 
 /// A stop that came before streaming began: nothing to flush or confirm.
@@ -413,17 +445,17 @@ fn stopped_before_streaming() -> Result<(), RunError> {
 #[cfg(test)]
 mod tests {
     use std::io;
+    use std::path::Path;
     use std::sync::Arc;
     use std::time::Duration;
 
     use super::*;
     use crate::change::{ChangeBatch, ChangeBatchBuilder, ColumnSpec, Op, ValueKind, ValueRef};
     use crate::config::TableName;
+    use crate::dest::Found;
     use crate::fill::{FillReport, FillStage, KeyValue, RowKey};
     use crate::model::{Plan, plan_over};
-    use crate::source::{
-        RecordChange, Resume, ResumeError, SourceEvent, StreamIdentity, TableShape,
-    };
+    use crate::source::{RecordChange, Resume, ResumeError, SourceEvent, TableShape};
 
     impl StartsOver for io::Error {
         fn starts_over(&self) -> bool {
@@ -433,7 +465,7 @@ mod tests {
 
     /// A source of one table, whose `start` never finishes.
     struct NeverStarts {
-        identity: StreamIdentity,
+        names: StreamNames,
         plan: Arc<Plan>,
         /// What the first read gives.
         rows: Option<ChangeBatch>,
@@ -458,12 +490,7 @@ mod tests {
                 rows.push(Op::Insert, &[ValueRef::Int(*id)]);
             }
             NeverStarts {
-                identity: StreamIdentity {
-                    names: vec![("slot", "slot_a".to_string())],
-                    timeline: 1,
-                    confirmed: Position(0x10),
-                    head: Position(0x10),
-                },
+                names: StreamNames(vec![("slot".to_string(), "slot_a".to_string())]),
                 rows: Some(rows.finish(&shape.table)),
                 plan: plan_over(vec![shape], &[("orders", sql)]),
             }
@@ -477,12 +504,12 @@ mod tests {
             "on the source:\n    SELECT drop_the_slot('slot_a');".to_string()
         }
 
-        fn identity(&self) -> &StreamIdentity {
-            &self.identity
+        fn names(&self) -> &StreamNames {
+            &self.names
         }
 
         fn begin(&mut self) -> (Position, Vec<RecordChange>) {
-            (self.identity.confirmed, Vec::new())
+            (Position(0x10), Vec::new())
         }
 
         fn remember(&mut self, _saved: Position) -> Vec<RecordChange> {
@@ -524,7 +551,7 @@ mod tests {
             std::future::pending().await
         }
 
-        async fn start(&mut self, _after: Option<Position>) -> Result<(), io::Error> {
+        async fn start(&mut self, _after: Position) -> Result<(), io::Error> {
             std::future::pending().await
         }
 
@@ -548,14 +575,15 @@ mod tests {
         // after the fill, which takes no time here
         let stop = tokio::time::sleep(Duration::from_secs(1));
         let state = StateDir::new(dir.path());
-        let run = run_with(source, dest, &state, Timings::default(), stop);
+        let run = run_with(source, dest, &state, None, Timings::default(), stop);
         let result = tokio::time::timeout(Duration::from_secs(5), run)
             .await
             .expect("the run ended");
         assert!(result.is_ok(), "{result:?}");
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(
-            written.ends_with("\n{\"fill\":\"done\",\"end\":\"0/20\"}\n"),
+            written
+                .ends_with("\n{\"fill\":\"done\",\"end\":\"00000000000000000000000000000020\"}\n"),
             "{written}"
         );
     }
@@ -571,6 +599,7 @@ mod tests {
             source,
             dest,
             &state,
+            None,
             Timings::default(),
             std::future::pending(),
         )
@@ -587,8 +616,38 @@ mod tests {
         );
     }
 
+    /// The destination is ahead: a run died before it could save what that had.
+    #[tokio::test(start_paused = true)]
+    async fn the_source_starts_after_the_saved_position() {
+        use crate::engine::fake::{Call, FakeDest, FakeSource, Recorder, names, state_at};
+
+        let recorder = Recorder::new();
+        let source = FakeSource::new(&recorder, 0x100);
+        let state = state_at(&source, 0x100, None).await;
+        let mut dest = FakeDest::new(&recorder, Some(Position(0x300)));
+        dest.found = Ok(Some(Found {
+            names: names("slot_a"),
+            pairing: Ok(state.saved().pairing),
+        }));
+        let dir = StateDir::new(Path::new("/srv/slip/state"));
+        let stop = tokio::time::sleep(Duration::from_secs(1));
+        let run = run_with(source, dest, &dir, Some(state), Timings::default(), stop);
+        assert!(run.await.is_ok());
+        assert_eq!(
+            recorder.made(),
+            [
+                Call::Look,
+                Call::CheckCopies(false),
+                Call::CheckResume(0x100, Some(0x300)),
+                Call::Open(false),
+                Call::Start(0x100),
+                Call::Flush(Some(0x300)),
+            ]
+        );
+    }
+
     #[test]
-    fn what_open_found_reads_as_specified() {
+    fn what_a_start_logs_reads_as_specified() {
         let line = |opened: Opened| opened_line(&opened, Position(0x10));
         let at = |position: u64| Some(Position(position));
         assert_eq!(
@@ -620,7 +679,7 @@ mod tests {
                 fill_end: Position(0x200),
                 position: at(0x150)
             }),
-            "resuming after 0/150; catching up to the fill end 0/200"
+            "resuming after 0/10; the destination already has everything up to 0/150; catching up to the fill end 0/200"
         );
         assert_eq!(
             line(Opened::CatchingUp {
@@ -633,7 +692,11 @@ mod tests {
             line(Opened::Current {
                 position: at(0x300)
             }),
-            "resuming after 0/300"
+            "resuming after 0/10; the destination already has everything up to 0/300"
+        );
+        assert_eq!(
+            line(Opened::Current { position: at(0x10) }),
+            "resuming after 0/10"
         );
         assert_eq!(
             line(Opened::Current { position: None }),
