@@ -492,7 +492,7 @@ mod tests {
         }))
     }
 
-    /// A source whose slot is at 0/100, and a destination without copies.
+    /// A source whose slot is at 0x100, and a destination without copies.
     fn sides() -> (FakeSource, FakeDest) {
         let recorder = Recorder::new();
         let source = FakeSource::new(&recorder, 0x100);
@@ -517,7 +517,7 @@ mod tests {
         })
     }
 
-    /// The state of such copies, saved at `saved`. The first copy ended at 0/180, with
+    /// The state of such copies, saved at `saved`. The first copy ended at 0x180, with
     /// flush 2.
     async fn state_of(source: &FakeSource, saved: u64) -> State {
         filled(state_at(source, saved, None).await, source).await

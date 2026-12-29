@@ -460,6 +460,28 @@ mod tests {
         );
     }
 
+    /// Only a damaged destination gives one. It is past the WAL's end, wherever that is.
+    #[test]
+    fn a_destination_past_every_lsn_is_past_the_wal() {
+        let pipeline = Pipeline::begun(0x100, day(100));
+        let now = SlotNow {
+            head: lsn::position(u64::MAX),
+            ..slot(0x100)
+        };
+        let past = Position::from_hex("00000000000000010000000000000005").unwrap();
+        let resume = Resume {
+            saved: pipeline.saved,
+            destination: Some(past),
+            records: &pipeline.records,
+        };
+        let behind = ResumeFault::SourceBehind {
+            head: now.head,
+            position: past,
+            waited: None,
+        };
+        assert_eq!(judge(&now, &resume), Ok(Err(behind)));
+    }
+
     #[test]
     fn faults_come_in_order() {
         let mut pipeline = Pipeline::begun(0x100, day(100));

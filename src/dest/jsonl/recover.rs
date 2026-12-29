@@ -430,7 +430,7 @@ mod tests {
         f.change().raw(b"\n\0\n").commit(0x40);
         let past_damage = f.len();
         f.raw(b"{\"commit\":\"00000000000000000000000000000050\"");
-        // 0/40 is after damage: that it was on disk with everything before it, only the
+        // 0x40 is after damage: that it was on disk with everything before it, only the
         // saved position can say.
         for chunk in [1, 2, 3, 5, 8, 13, 64, 100, 1000, CHUNK] {
             for saved in [0x10, 0x25, 0x30] {

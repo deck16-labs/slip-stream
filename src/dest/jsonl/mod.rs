@@ -426,7 +426,7 @@ mod tests {
         (file, reached)
     }
 
-    /// The fill has ended at 0/200 with flush `flush`, and `saved` is saved.
+    /// The fill has ended at 0x200 with flush `flush`, and `saved` is saved.
     fn filled(flush: u64, saved: u64) -> Standing {
         Standing::Filled {
             flush,
@@ -651,7 +651,7 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), expected);
         drop(file);
 
-        // 0/10 was saved before the stop: the file is ahead of it.
+        // 0x10 was saved before the stop: the file is ahead of it.
         let (mut file, found) = reopen(&path, filled(1, 0x10)).await;
         assert_eq!(found, reached(Some(0x20), None));
         assert_eq!(file.flush().await.unwrap(), Some(position_at(0x20)));

@@ -330,7 +330,7 @@ mod tests {
         tables.into_iter().map(|table| table.fill).collect()
     }
 
-    /// A source of one table with these reads. The fill ends at 0/500.
+    /// A source of one table with these reads. The fill ends at 0x500.
     fn source_of(reads: Vec<ReadStep>) -> FakeSource {
         let mut source = FakeSource::new(&Recorder::new(), 0x10);
         source.reads = vec![reads.into()];
