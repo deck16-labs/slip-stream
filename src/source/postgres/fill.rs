@@ -263,7 +263,7 @@ pub struct Reader {
     /// To open the session again. It holds the password.
     conn: PostgresConn,
     at: Endpoint,
-    /// The source's slot, for the start-over steps in messages.
+    /// The source's slot, for messages.
     slot: String,
     /// How long to ask for what the stream must know before it goes on.
     pub limit: Duration,

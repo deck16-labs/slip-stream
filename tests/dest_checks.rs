@@ -385,11 +385,12 @@ fn error_of(stderr: &str) -> String {
 }
 
 /// The start-over text for copy `name` in schema `name` with slot `slot`.
-fn start_over(name: &str, slot: &str) -> String {
-    format!(
-        "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS {name}.{name}, {}, {name}._slip_stream_progress, {name}._slip_stream_tables, {name}._slip_stream_models, {name}._slip_stream_types, {name}._slip_stream_confirmed;\n  and on the source:\n    SELECT pg_drop_replication_slot('{slot}');\n    SELECT pg_create_logical_replication_slot('{slot}', 'pgoutput');\n",
+fn start_over(f: &StreamFixture, name: &str, slot: &str) -> String {
+    let drops = format!(
+        "in the destination:\n    DROP TABLE IF EXISTS {name}.{name}, {}, {name}._slip_stream_progress, {name}._slip_stream_tables, {name}._slip_stream_models, {name}._slip_stream_types, {name}._slip_stream_confirmed;",
         hidden(name, name)
-    )
+    );
+    format!("{}\n", f.start_over(&drops, slot))
 }
 
 #[test]
@@ -425,7 +426,7 @@ fn another_timeline_is_d12() {
         stderr,
         format!(
             "error: the source is on timeline 1, but the copy in schema d12 was written on timeline 2: the source failed over or was restored, and the copy may hold changes the source no longer has.{}",
-            start_over("d12", "d12")
+            start_over(&f, "d12", "d12")
         )
     );
 }
@@ -449,7 +450,7 @@ fn a_source_behind_the_copy_is_d13() {
         stderr,
         format!(
             "error: the source's WAL ends at {head}, before the copy's position FFFF/0 in schema d13: the source has lost changes the copy holds, for example in a restore.{}",
-            start_over("d13", "d13")
+            start_over(&f, "d13", "d13")
         )
     );
 }
@@ -474,7 +475,7 @@ fn a_slot_past_the_copy_is_d14() {
         stderr,
         format!(
             "error: the source's slot has confirmed position {confirmed}, past the copy's position {position} in schema d14: the changes in between are missing from the copy.{}",
-            start_over("d14", "d14")
+            start_over(&f, "d14", "d14")
         )
     );
 }
@@ -508,7 +509,7 @@ fn a_replaced_slot_is_d15() {
         stderr,
         format!(
             "error: the source's slot has confirmed position {confirmed}, behind the copy's position {fake} in schema d15, at a position slip-stream never confirmed: the slot was most likely replaced, and continuing could skip changes.{}",
-            start_over("d15", "d15")
+            start_over(&f, "d15", "d15")
         )
     );
 }
@@ -524,7 +525,7 @@ fn a_dropped_copy_is_d16() {
         stderr,
         format!(
             "error: schema d16 has _slip_stream_progress, but the copy d16.d16 is gone: someone dropped it.{}",
-            start_over("d16", "d16")
+            start_over(&f, "d16", "d16")
         )
     );
 }
@@ -540,7 +541,7 @@ fn a_changed_copy_is_d17() {
         stderr,
         format!(
             "error: the copy d17.d17 does not match model d17: column id is integer in the copy but bigint in the model.{}",
-            start_over("d17", "d17")
+            start_over(&f, "d17", "d17")
         )
     );
 }
@@ -571,7 +572,7 @@ fn a_dropped_hidden_copy_is_d16() {
         stderr,
         format!(
             "error: schema d16_hidden has _slip_stream_progress, but the hidden copy {table} is gone: someone dropped it.{}",
-            start_over("d16_hidden", "d16_hidden")
+            start_over(&f, "d16_hidden", "d16_hidden")
         )
     );
 }
@@ -588,7 +589,7 @@ fn a_changed_hidden_copy_is_d17() {
         stderr,
         format!(
             "error: the hidden copy {table} does not match model d17_hidden: the model has column note, which the copy does not.{}",
-            start_over("d17_hidden", "d17_hidden")
+            start_over(&f, "d17_hidden", "d17_hidden")
         )
     );
 }
@@ -613,7 +614,7 @@ fn a_copy_from_slice_1_3_is_d19() {
         stderr,
         format!(
             "error: d19._slip_stream_progress was written by an earlier slip-stream (format version 1), which did not copy the rows the table already held, so the copy is missing every row that has not changed since its slot was made.{}",
-            start_over("d19", "d19")
+            start_over(&f, "d19", "d19")
         )
     );
 }
@@ -648,7 +649,7 @@ fn columns_that_swap_names_while_stopped_are_d21() {
         stderr,
         format!(
             "error: public.d21 changed on the source since the copies were made: column `note` was replaced by another column of that name. The copies may hold rows that no longer match.{}",
-            start_over("d21", "d21")
+            start_over(&f, "d21", "d21")
         )
     );
 }
@@ -674,7 +675,7 @@ fn a_table_made_again_while_stopped_is_d21() {
         stderr,
         format!(
             "error: public.d21_again changed on the source since the copies were made: it was dropped and created again. The copies may hold rows that no longer match.{}",
-            start_over("d21_again", "d21_again")
+            start_over(&f, "d21_again", "d21_again")
         )
     );
 }
@@ -723,7 +724,7 @@ fn a_new_column_is_ignored_while_running() {
         stderr,
         format!(
             "error: public.new_column changed on the source since the copies were made: the models now read column `extra`, which is new. The copies may hold rows that no longer match.{}",
-            start_over("new_column", "new_column")
+            start_over(&f, "new_column", "new_column")
         )
     );
 }
@@ -754,7 +755,10 @@ fn a_column_retyped_while_running_is_r6_and_none_of_its_transaction_lands() {
     let stderr = error_of(&failed(&out));
     assert_eq!(
         stderr,
-        "error: public.r6_type: column note, which a model reads, was added, dropped, renamed, or given another type, and slot r6_type holds changes from before and after that. slip-stream follows column changes from slice 4.7.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('r6_type');\n    SELECT pg_create_logical_replication_slot('r6_type', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.\n"
+        format!(
+            "error: public.r6_type: column note, which a model reads, was added, dropped, renamed, or given another type, and slot r6_type holds changes from before and after that. slip-stream follows column changes from slice 4.7.{}",
+            start_over(&f, "r6_type", "r6_type")
+        )
     );
     let rows = copy_rows(server, "slip_dest", "r6_type.r6_type", "id, note");
     let before = [("1".to_string(), vec![Some("1".into()), Some("one".into())])];

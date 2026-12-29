@@ -6,10 +6,11 @@ use std::fmt;
 use std::time::Duration;
 
 use super::checks::CheckError;
-use super::slot::{SlotLoss, limit_bytes, size, start_over_steps};
+use super::slot::{SlotLoss, limit_bytes, size};
 use crate::config::TableName;
 use crate::pg::no_answer;
 use crate::position::Position;
+use crate::start_over::StartsOver;
 
 /// A problem with the stream or with a read of a table. Messages never
 /// hold a value read from one.
@@ -170,7 +171,7 @@ impl fmt::Display for StreamError {
                 position,
             } => write!(
                 f,
-                "{table}: a change at {position} left out the value of {column}, and slip-stream has no copy of it, so this change cannot be recovered. Set REPLICA IDENTITY FULL on {table}, then start over with a new slot and a new change file."
+                "{table}: a change at {position} left out the value of {column}, and slip-stream has no copy of it, so this change cannot be recovered. Set REPLICA IDENTITY FULL on {table}, then start over."
             ),
             StreamError::Decode { position, detail } => write!(
                 f,
@@ -181,7 +182,7 @@ impl fmt::Display for StreamError {
                 column,
                 what,
                 position,
-                slot,
+                ..
             } => {
                 let place = match position {
                     Some(position) => format!("in the change at {position}"),
@@ -189,8 +190,7 @@ impl fmt::Display for StreamError {
                 };
                 write!(
                     f,
-                    "{table}: column {column} of a row holds {what}, {place}, and slip-stream cannot carry that. A restart meets the same row again. Correct the row on the source, or have no model read the column.{}",
-                    start_over_steps(slot)
+                    "{table}: column {column} of a row holds {what}, {place}, and slip-stream cannot carry that. A restart meets the same row again. Correct the row on the source, or have no model read the column."
                 )
             }
             StreamError::KeyChanged {
@@ -199,8 +199,7 @@ impl fmt::Display for StreamError {
                 slot,
             } => write!(
                 f,
-                "{table}: key column {column} was dropped, renamed, given another type, or left out of the table's replica identity, and slot {slot} holds changes from before and after that. slip-stream cannot follow a change of a table's key.{}",
-                start_over_steps(slot)
+                "{table}: key column {column} was dropped, renamed, given another type, or left out of the table's replica identity, and slot {slot} holds changes from before and after that. slip-stream cannot follow a change of a table's key."
             ),
             StreamError::KeyReplaced {
                 table,
@@ -209,18 +208,12 @@ impl fmt::Display for StreamError {
                 slot,
             } => write!(
                 f,
-                "{table}: its key was ({}) and is now {now}, and slot {slot} holds changes from before and after that. slip-stream cannot follow a change of a table's key.{}",
-                before.join(", "),
-                start_over_steps(slot)
+                "{table}: its key was ({}) and is now {now}, and slot {slot} holds changes from before and after that. slip-stream cannot follow a change of a table's key.",
+                before.join(", ")
             ),
-            StreamError::KeyRecollated {
-                table,
-                column,
-                slot,
-            } => write!(
+            StreamError::KeyRecollated { table, column, .. } => write!(
                 f,
-                "{table}: the collation of key column {column} changed while its rows were copied, so rows may be missing.{}",
-                start_over_steps(slot)
+                "{table}: the collation of key column {column} changed while its rows were copied, so rows may be missing."
             ),
             StreamError::ColumnChanged {
                 table,
@@ -228,17 +221,15 @@ impl fmt::Display for StreamError {
                 slot,
             } => write!(
                 f,
-                "{table}: column {column}, which a model reads, was added, dropped, renamed, or given another type, and slot {slot} holds changes from before and after that. slip-stream follows column changes from slice 4.7.{}",
-                start_over_steps(slot)
+                "{table}: column {column}, which a model reads, was added, dropped, renamed, or given another type, and slot {slot} holds changes from before and after that. slip-stream follows column changes from slice 4.7."
             ),
             StreamError::TableReplaced { table, slot } => write!(
                 f,
-                "{table}: it was renamed, or another table took its name, and slot {slot} holds changes from before and after that. slip-stream cannot follow that.{}",
-                start_over_steps(slot)
+                "{table}: it was renamed, or another table took its name, and slot {slot} holds changes from before and after that. slip-stream cannot follow that."
             ),
             StreamError::PublicationMissing { slot, publication } => write!(
                 f,
-                "publication {publication} does not exist for a change in slot {slot}: the publication was dropped, or the slot was created before it. Postgres cannot read the slot past that change. Create the publication if it is missing, then recreate the slot:\n  SELECT pg_drop_replication_slot('{slot}');\n  SELECT pg_create_logical_replication_slot('{slot}', 'pgoutput');\n  If the change file already has changes, start a new file too."
+                "publication {publication} does not exist for a change in slot {slot}: the publication was dropped, or the slot was created before it. Postgres cannot read the slot past that change. Create the publication if it is missing, then start over."
             ),
             StreamError::StartUnanswered { slot, at, limit } => write!(
                 f,
@@ -267,14 +258,10 @@ impl fmt::Display for StreamError {
                 write!(f, "cannot read where the WAL of {at} ends: {reason}")
             }
             StreamError::KeyRejected {
-                table,
-                at,
-                code,
-                slot,
+                table, at, code, ..
             } => write!(
                 f,
-                "the source {at} rejected the last key copied as a value of the key of {table} (SQLSTATE {code}): the key column's type, or an enum label in it, changed while the table was being copied, so the copy cannot resume after that key.{}",
-                start_over_steps(slot)
+                "the source {at} rejected the last key copied as a value of the key of {table} (SQLSTATE {code}): the key column's type, or an enum label in it, changed while the table was being copied, so the copy cannot resume after that key."
             ),
             StreamError::RecoveryConflicts { table, at, tries } => write!(
                 f,
@@ -282,42 +269,65 @@ impl fmt::Display for StreamError {
             ),
             StreamError::SlotMoved { slot, startup, now } => write!(
                 f,
-                "replication slot {slot} moved from {startup} to {now} while slip-stream was copying the tables: another program is reading from it. A slot cannot be shared, and the changes in between are lost to slip-stream.{}",
-                start_over_steps(slot)
+                "replication slot {slot} moved from {startup} to {now} while slip-stream was copying the tables: another program is reading from it. A slot cannot be shared, and the changes in between are lost to slip-stream."
             ),
             StreamError::SlotLost {
                 slot,
                 loss,
                 progress,
-            } => {
-                let steps = start_over_steps(slot);
-                match loss {
-                    SlotLoss::WalRemoved {
-                        held,
-                        limit_mb,
-                        suggested_gb: g,
-                    } => write!(
-                        f,
-                        "replication slot {slot} was invalidated: it held more WAL than max_slot_wal_keep_size ({}) allows, {} when last checked. {progress}. Raise the limit before starting over; about {g} GB should cover the copy and the catch-up (an estimate):\n  ALTER SYSTEM SET max_slot_wal_keep_size = '{g}GB';\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings.{steps}",
-                        size(limit_bytes(*limit_mb)),
-                        size(*held)
-                    ),
-                    SlotLoss::IdleTimeout { timeout } => write!(
-                        f,
-                        "replication slot {slot} was invalidated: it was idle for longer than idle_replication_slot_timeout ({timeout}), and nothing reads it while slip-stream copies the tables. {progress}. Turn the timeout off before starting over:\n  ALTER SYSTEM SET idle_replication_slot_timeout = 0;\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings.{steps}"
-                    ),
-                    SlotLoss::Other { reason } => write!(
-                        f,
-                        "replication slot {slot} was invalidated; Postgres gives the reason {reason}. {progress}.{steps}"
-                    ),
-                }
-            }
+            } => match loss {
+                SlotLoss::WalRemoved {
+                    held,
+                    limit_mb,
+                    suggested_gb: g,
+                } => write!(
+                    f,
+                    "replication slot {slot} was invalidated: it held more WAL than max_slot_wal_keep_size ({}) allows, {} when last checked. {progress}. Raise the limit before starting over; about {g} GB should cover the copy and the catch-up (an estimate):\n  ALTER SYSTEM SET max_slot_wal_keep_size = '{g}GB';\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings.",
+                    size(limit_bytes(*limit_mb)),
+                    size(*held)
+                ),
+                SlotLoss::IdleTimeout { timeout } => write!(
+                    f,
+                    "replication slot {slot} was invalidated: it was idle for longer than idle_replication_slot_timeout ({timeout}), and nothing reads it while slip-stream copies the tables. {progress}. Turn the timeout off before starting over:\n  ALTER SYSTEM SET idle_replication_slot_timeout = 0;\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings."
+                ),
+                SlotLoss::Other { reason } => write!(
+                    f,
+                    "replication slot {slot} was invalidated; Postgres gives the reason {reason}. {progress}."
+                ),
+            },
             StreamError::Check(error) => fmt::Display::fmt(error, f),
         }
     }
 }
 
 impl std::error::Error for StreamError {}
+
+impl StartsOver for StreamError {
+    fn starts_over(&self) -> bool {
+        match self {
+            StreamError::MissingValue { .. }
+            | StreamError::NoPlace { .. }
+            | StreamError::KeyChanged { .. }
+            | StreamError::KeyReplaced { .. }
+            | StreamError::KeyRecollated { .. }
+            | StreamError::ColumnChanged { .. }
+            | StreamError::TableReplaced { .. }
+            | StreamError::PublicationMissing { .. }
+            | StreamError::KeyRejected { .. }
+            | StreamError::SlotMoved { .. }
+            | StreamError::SlotLost { .. } => true,
+            StreamError::Check(error) => error.starts_over(),
+            StreamError::Lost { .. }
+            | StreamError::Decode { .. }
+            | StreamError::StartUnanswered { .. }
+            | StreamError::ColumnsUnchecked { .. }
+            | StreamError::TransactionUnfinished { .. }
+            | StreamError::Read { .. }
+            | StreamError::FillEnd { .. }
+            | StreamError::RecoveryConflicts { .. } => false,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -343,7 +353,7 @@ mod tests {
                     column: "note".into(),
                     position: Position(0x16B3748),
                 },
-                "public.orders: a change at 0/16B3748 left out the value of note, and slip-stream has no copy of it, so this change cannot be recovered. Set REPLICA IDENTITY FULL on public.orders, then start over with a new slot and a new change file.",
+                "public.orders: a change at 0/16B3748 left out the value of note, and slip-stream has no copy of it, so this change cannot be recovered. Set REPLICA IDENTITY FULL on public.orders, then start over.",
             ),
             (
                 StreamError::Decode {
@@ -360,7 +370,7 @@ mod tests {
                     position: Some(Position(0x16B3748)),
                     slot: "slot_a".into(),
                 },
-                "public.orders: column total of a row holds NaN in a numeric with a size, in the change at 0/16B3748, and slip-stream cannot carry that. A restart meets the same row again. Correct the row on the source, or have no model read the column.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.",
+                "public.orders: column total of a row holds NaN in a numeric with a size, in the change at 0/16B3748, and slip-stream cannot carry that. A restart meets the same row again. Correct the row on the source, or have no model read the column.",
             ),
             (
                 StreamError::KeyChanged {
@@ -368,7 +378,7 @@ mod tests {
                     column: "id".into(),
                     slot: "slot_a".into(),
                 },
-                "public.orders: key column id was dropped, renamed, given another type, or left out of the table's replica identity, and slot slot_a holds changes from before and after that. slip-stream cannot follow a change of a table's key.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.",
+                "public.orders: key column id was dropped, renamed, given another type, or left out of the table's replica identity, and slot slot_a holds changes from before and after that. slip-stream cannot follow a change of a table's key.",
             ),
             (
                 StreamError::KeyReplaced {
@@ -377,7 +387,7 @@ mod tests {
                     now: NewKey::Columns(vec!["region".into(), "id".into()]),
                     slot: "slot_a".into(),
                 },
-                "public.orders: its key was (id, region) and is now (region, id), and slot slot_a holds changes from before and after that. slip-stream cannot follow a change of a table's key.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.",
+                "public.orders: its key was (id, region) and is now (region, id), and slot slot_a holds changes from before and after that. slip-stream cannot follow a change of a table's key.",
             ),
             (
                 StreamError::KeyRecollated {
@@ -385,7 +395,7 @@ mod tests {
                     column: "code".into(),
                     slot: "slot_a".into(),
                 },
-                "public.orders: the collation of key column code changed while its rows were copied, so rows may be missing.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.",
+                "public.orders: the collation of key column code changed while its rows were copied, so rows may be missing.",
             ),
             (
                 StreamError::ColumnChanged {
@@ -393,21 +403,21 @@ mod tests {
                     column: "total".into(),
                     slot: "slot_a".into(),
                 },
-                "public.orders: column total, which a model reads, was added, dropped, renamed, or given another type, and slot slot_a holds changes from before and after that. slip-stream follows column changes from slice 4.7.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.",
+                "public.orders: column total, which a model reads, was added, dropped, renamed, or given another type, and slot slot_a holds changes from before and after that. slip-stream follows column changes from slice 4.7.",
             ),
             (
                 StreamError::TableReplaced {
                     table: orders(),
                     slot: "slot_a".into(),
                 },
-                "public.orders: it was renamed, or another table took its name, and slot slot_a holds changes from before and after that. slip-stream cannot follow that.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.",
+                "public.orders: it was renamed, or another table took its name, and slot slot_a holds changes from before and after that. slip-stream cannot follow that.",
             ),
             (
                 StreamError::PublicationMissing {
                     slot: "slot_a".into(),
                     publication: "pub_a".into(),
                 },
-                "publication pub_a does not exist for a change in slot slot_a: the publication was dropped, or the slot was created before it. Postgres cannot read the slot past that change. Create the publication if it is missing, then recreate the slot:\n  SELECT pg_drop_replication_slot('slot_a');\n  SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  If the change file already has changes, start a new file too.",
+                "publication pub_a does not exist for a change in slot slot_a: the publication was dropped, or the slot was created before it. Postgres cannot read the slot past that change. Create the publication if it is missing, then start over.",
             ),
             (
                 StreamError::StartUnanswered {
@@ -457,9 +467,27 @@ mod tests {
                 "replication slot slot_a does not exist\n  SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');",
             ),
         ];
+        let mut starting_over = Vec::new();
         for (error, expected) in cases {
             assert_eq!(error.to_string(), expected);
+            if error.starts_over() {
+                let name = format!("{error:?}");
+                starting_over.push(name.split([' ', '(']).next().unwrap().to_string());
+            }
         }
+        assert_eq!(
+            starting_over,
+            [
+                "MissingValue",
+                "NoPlace",
+                "KeyChanged",
+                "KeyReplaced",
+                "KeyRecollated",
+                "ColumnChanged",
+                "TableReplaced",
+                "PublicationMissing",
+            ]
+        );
 
         let rejected = StreamError::KeyRejected {
             table: orders(),
@@ -467,16 +495,12 @@ mod tests {
             code: "22P02".into(),
             slot: "slot_a".into(),
         };
+        assert!(rejected.starts_over());
         assert_eq!(
             rejected.to_string(),
-            format!(
-                "the source rep@db:5432/app rejected the last key copied as a value of the key of public.orders (SQLSTATE 22P02): the key column's type, or an enum label in it, changed while the table was being copied, so the copy cannot resume after that key.{STEPS}"
-            )
+            "the source rep@db:5432/app rejected the last key copied as a value of the key of public.orders (SQLSTATE 22P02): the key column's type, or an enum label in it, changed while the table was being copied, so the copy cannot resume after that key."
         );
     }
-
-    /// The start-over steps for slot `slot_a`.
-    const STEPS: &str = "\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.";
 
     #[test]
     fn s20_and_s21_read_as_specified() {
@@ -485,11 +509,10 @@ mod tests {
             startup: Position(0x16B3748),
             now: Position(0x16B5000),
         };
+        assert!(moved.starts_over());
         assert_eq!(
             moved.to_string(),
-            format!(
-                "replication slot slot_a moved from 0/16B3748 to 0/16B5000 while slip-stream was copying the tables: another program is reading from it. A slot cannot be shared, and the changes in between are lost to slip-stream.{STEPS}"
-            )
+            "replication slot slot_a moved from 0/16B3748 to 0/16B5000 while slip-stream was copying the tables: another program is reading from it. A slot cannot be shared, and the changes in between are lost to slip-stream."
         );
 
         let lost = |loss| StreamError::SlotLost {
@@ -502,30 +525,35 @@ mod tests {
             limit_mb: 10240,
             suggested_gb: 24,
         });
+        assert!(wal_removed.starts_over());
         assert_eq!(
             wal_removed.to_string(),
-            format!(
-                "replication slot slot_a was invalidated: it held more WAL than max_slot_wal_keep_size (10.0 GB) allows, 3.0 GB when last checked. slip-stream had copied 500 of about 2000 rows. Raise the limit before starting over; about 24 GB should cover the copy and the catch-up (an estimate):\n  ALTER SYSTEM SET max_slot_wal_keep_size = '24GB';\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings.{STEPS}"
-            )
+            "replication slot slot_a was invalidated: it held more WAL than max_slot_wal_keep_size (10.0 GB) allows, 3.0 GB when last checked. slip-stream had copied 500 of about 2000 rows. Raise the limit before starting over; about 24 GB should cover the copy and the catch-up (an estimate):\n  ALTER SYSTEM SET max_slot_wal_keep_size = '24GB';\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings."
         );
         let idle = lost(SlotLoss::IdleTimeout {
             timeout: "1d".into(),
         });
+        assert!(idle.starts_over());
         assert_eq!(
             idle.to_string(),
-            format!(
-                "replication slot slot_a was invalidated: it was idle for longer than idle_replication_slot_timeout (1d), and nothing reads it while slip-stream copies the tables. slip-stream had copied 500 of about 2000 rows. Turn the timeout off before starting over:\n  ALTER SYSTEM SET idle_replication_slot_timeout = 0;\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings.{STEPS}"
-            )
+            "replication slot slot_a was invalidated: it was idle for longer than idle_replication_slot_timeout (1d), and nothing reads it while slip-stream copies the tables. slip-stream had copied 500 of about 2000 rows. Turn the timeout off before starting over:\n  ALTER SYSTEM SET idle_replication_slot_timeout = 0;\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings."
         );
         let other = lost(SlotLoss::Other {
             reason: "rows_removed".into(),
         });
+        assert!(other.starts_over());
         assert_eq!(
             other.to_string(),
-            format!(
-                "replication slot slot_a was invalidated; Postgres gives the reason rows_removed. slip-stream had copied 500 of about 2000 rows.{STEPS}"
-            )
+            "replication slot slot_a was invalidated; Postgres gives the reason rows_removed. slip-stream had copied 500 of about 2000 rows."
         );
+    }
+
+    #[test]
+    fn a_check_that_no_longer_holds_starts_over_if_the_check_does() {
+        let lost = StreamError::Check(CheckError::SlotInvalidated { slot: "s".into() });
+        assert!(lost.starts_over());
+        let gone = StreamError::Check(CheckError::NoSlot { slot: "s".into() });
+        assert!(!gone.starts_over());
     }
 
     #[test]

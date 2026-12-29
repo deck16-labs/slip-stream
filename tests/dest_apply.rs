@@ -25,6 +25,7 @@ use slip_stream::model::{
 };
 use slip_stream::position::Position;
 use slip_stream::source::{StreamIdentity, TableShape};
+use slip_stream::start_over::StartsOver;
 use support::copy::{Progress, Rows, copy_rows, hidden, model_status, progress};
 use support::pg::PgServer;
 use support::stream::{StreamFixture, dest_url};
@@ -32,14 +33,15 @@ use support::*;
 
 const COLUMNS: &str = "id, note, amount";
 
-/// How to start over with a schema that holds the copies of `models`.
+/// The destination's part of the steps for a schema that holds the copies of
+/// `models`, as `refused` shows it.
 fn steps(schema: &str, models: &[&str]) -> String {
     let copies = models
         .iter()
         .flat_map(|model| [format!("{schema}.{model}"), hidden(schema, model)]);
     let copies: Vec<String> = copies.collect();
     format!(
-        "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS {}, {schema}._slip_stream_progress, {schema}._slip_stream_tables, {schema}._slip_stream_models, {schema}._slip_stream_types, {schema}._slip_stream_confirmed;\n  and on the source:\n    SELECT pg_drop_replication_slot('s');\n    SELECT pg_create_logical_replication_slot('s', 'pgoutput');",
+        "\n  then in the destination:\n    DROP TABLE IF EXISTS {}, {schema}._slip_stream_progress, {schema}._slip_stream_tables, {schema}._slip_stream_models, {schema}._slip_stream_types, {schema}._slip_stream_confirmed;",
         copies.join(", ")
     )
 }
@@ -880,7 +882,34 @@ async fn starting_over_names_every_table_and_the_slot() {
     let server = shared();
     let (dest, _) = open(server, "apply_steps").await;
     let steps = steps("apply_steps", &["t"]);
-    assert_eq!(dest.start_over(), format!(" Then start over.{steps}"));
+    assert_eq!(format!("\n  then {}", dest.start_over()), steps);
+}
+
+/// The steps name what the schema holds as soon as slip-stream has connected,
+/// whatever today's models are.
+#[tokio::test(flavor = "multi_thread")]
+async fn connecting_reads_what_the_steps_drop() {
+    let server = shared();
+    let schema = "apply_held";
+    drop(open(server, schema).await);
+    run_sql(
+        server,
+        &format!(
+            "insert into {schema}._slip_stream_types values ('status', 'public.status', '{{}}')"
+        ),
+    );
+    let other = plan_over(
+        vec![source_table(1, &shape())],
+        &[("renamed", "select * from public.t")],
+    );
+    let dest = connect_with(fixture(server, schema), &other).await;
+    assert_eq!(
+        format!("\n  then {}", dest.start_over()),
+        format!(
+            "{}\n    DROP TYPE IF EXISTS {schema}.status;",
+            steps(schema, &["t"])
+        )
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1015,7 +1044,7 @@ async fn a_version_1_progress_table_is_d19() {
         matches!(error, DestError::FromEarlierSlice { .. }),
         "{error}"
     );
-    let text = error.to_string();
+    let text = with_drops(&dest, &error);
     assert!(text.ends_with(&steps("apply_d19", &["t"])), "{text}");
 }
 
@@ -1080,7 +1109,17 @@ async fn refused(
     plan: &Arc<Plan>,
 ) -> String {
     let mut dest = connect_with(fixture(server, schema), plan).await;
-    dest.open(identity, plan).await.unwrap_err().to_string()
+    let error = dest.open(identity, plan).await.unwrap_err();
+    with_drops(&dest, &error)
+}
+
+/// The error's message and, if it starts over, the destination's part of the
+/// steps.
+fn with_drops(dest: &PostgresDest, error: &DestError) -> String {
+    match error.starts_over() {
+        true => format!("{error}\n  then {}", dest.start_over()),
+        false => error.to_string(),
+    }
 }
 
 /// What each model writes for these changes to its table, as the engine has it.

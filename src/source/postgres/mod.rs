@@ -30,7 +30,7 @@ use fill::{KeyOperators, Reader};
 use mapper::ChangeMapper;
 use slot::{
     SlotState, fill_start_status, idle_timeout_warning, loss, low_room_warning, progress_text,
-    room_level, share, status,
+    recreate_steps, room_level, share, status,
 };
 use types::read_types;
 
@@ -545,6 +545,10 @@ async fn show(
 
 impl Source for PostgresSource {
     type Error = StreamError;
+
+    fn start_over(&self) -> String {
+        recreate_steps(&self.slot)
+    }
 
     fn identity(&self) -> &StreamIdentity {
         &self.identity

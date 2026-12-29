@@ -1713,10 +1713,12 @@ fn invalidated_slot_is_s17() {
 
     let f = StreamFixture::new(&server, "s17", "s17", "s17");
     let stderr = failed(&f.run_binary(TIMEOUT));
-    assert!(
-        stderr.contains("replication slot s17 has been invalidated"),
-        "{stderr}"
+    // An error while connecting gets all three parts too.
+    let expected = format!(
+        "error: replication slot s17 has been invalidated, so the changes it held are lost. The usual cause is max_slot_wal_keep_size. Start over with a new slot.{}\n",
+        f.start_over(&f.move_aside(), "s17")
     );
+    assert!(stderr.ends_with(&expected), "{stderr}");
 }
 
 #[test]

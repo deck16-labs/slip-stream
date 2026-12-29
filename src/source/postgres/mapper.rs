@@ -75,7 +75,7 @@ pub struct Unchecked<'a> {
 /// transaction without changes to a followed table becomes `Progress`.
 pub struct ChangeMapper {
     tables: Vec<Tracked>,
-    /// The source's slot, for the start-over steps in messages.
+    /// The source's slot, for messages.
     slot: String,
     txn: Option<Txn>,
 }
@@ -954,7 +954,7 @@ mod tests {
 
     #[test]
     fn an_unchanged_value_without_an_old_row_is_r2() {
-        let expected = "public.t: a change at 0/16B3748 left out the value of name, and slip-stream has no copy of it, so this change cannot be recovered. Set REPLICA IDENTITY FULL on public.t, then start over with a new slot and a new change file.";
+        let expected = "public.t: a change at 0/16B3748 left out the value of name, and slip-stream has no copy of it, so this change cannot be recovered. Set REPLICA IDENTITY FULL on public.t, then start over.";
         // no old row, and an old key only
         for old in [None, Some((b'K', &[Some("1"), None, None][..]))] {
             let error = map(
@@ -1389,7 +1389,7 @@ mod tests {
     /// R6 for column `column` of `public.t`.
     fn r6(column: &str) -> String {
         format!(
-            "public.t: column {column}, which a model reads, was added, dropped, renamed, or given another type, and slot slot_a holds changes from before and after that. slip-stream follows column changes from slice 4.7.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination."
+            "public.t: column {column}, which a model reads, was added, dropped, renamed, or given another type, and slot slot_a holds changes from before and after that. slip-stream follows column changes from slice 4.7."
         )
     }
 
@@ -1620,14 +1620,14 @@ mod tests {
             (Some(deferrable(&["b"])), "(b)"),
         ] {
             let error = format!(
-                "public.t: its key was (a, b) and is now {says}, and slot slot_a holds changes from before and after that. slip-stream cannot follow a change of a table's key.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination."
+                "public.t: its key was (a, b) and is now {says}, and slot slot_a holds changes from before and after that. slip-stream cannot follow a change of a table's key."
             );
             assert_eq!(check(now), Err(error));
         }
     }
 
     /// R7 for `public.t`.
-    const R7: &str = "public.t: it was renamed, or another table took its name, and slot slot_a holds changes from before and after that. slip-stream cannot follow that.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.";
+    const R7: &str = "public.t: it was renamed, or another table took its name, and slot slot_a holds changes from before and after that. slip-stream cannot follow that.";
 
     /// `alter table t rename to t_old; alter table t_new rename to t`: the models
     /// read `t`, and from then on another table's changes are the ones they want.
@@ -1719,7 +1719,7 @@ mod tests {
     /// R4 for key column `column` of `public.t`.
     fn r4(column: &str) -> String {
         format!(
-            "public.t: key column {column} was dropped, renamed, given another type, or left out of the table's replica identity, and slot slot_a holds changes from before and after that. slip-stream cannot follow a change of a table's key.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination."
+            "public.t: key column {column} was dropped, renamed, given another type, or left out of the table's replica identity, and slot slot_a holds changes from before and after that. slip-stream cannot follow a change of a table's key."
         )
     }
 

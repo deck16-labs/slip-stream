@@ -810,8 +810,9 @@ fn a_new_column_is_ignored_while_running() {
     let stderr = failed(&f.run_binary(TIMEOUT));
     assert!(
         stderr.ends_with(&format!(
-            "\nerror: public.e2e_newcol changed on the source since the copies were made: the models now read column `extra`, which is new. {path} may hold rows that no longer match. Start over with a new slot and a new change file: recreate slot e2e_newcol on the source, then move {path} aside.\n",
-            path = f.changes_path().display()
+            "\nerror: public.e2e_newcol changed on the source since the copies were made: the models now read column `extra`, which is new. {path} may hold rows that no longer match.{steps}\n",
+            path = f.changes_path().display(),
+            steps = f.start_over(&f.move_aside(), "e2e_newcol")
         )),
         "{stderr}"
     );
@@ -846,9 +847,10 @@ fn a_large_value_left_out_once_full_is_gone_is_r2() {
         "{stderr}"
     );
     assert!(
-        stderr.ends_with(
-            " left out the value of big, and slip-stream has no copy of it, so this change cannot be recovered. Set REPLICA IDENTITY FULL on public.e2e_r2, then start over with a new slot and a new change file.\n"
-        ),
+        stderr.ends_with(&format!(
+            " left out the value of big, and slip-stream has no copy of it, so this change cannot be recovered. Set REPLICA IDENTITY FULL on public.e2e_r2, then start over.{}\n",
+            f.start_over(&f.move_aside(), "e2e_r2")
+        )),
         "{stderr}"
     );
     // nothing of the failed change reached the file
@@ -880,9 +882,10 @@ fn a_replica_identity_changed_while_running_is_r4() {
     let stderr = failed(&running.wait(TIMEOUT));
 
     assert!(
-        stderr.ends_with(
-            "\nerror: public.e2e_r4: key column id was dropped, renamed, given another type, or left out of the table's replica identity, and slot e2e_r4 holds changes from before and after that. slip-stream cannot follow a change of a table's key.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('e2e_r4');\n    SELECT pg_create_logical_replication_slot('e2e_r4', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.\n"
-        ),
+        stderr.ends_with(&format!(
+            "\nerror: public.e2e_r4: key column id was dropped, renamed, given another type, or left out of the table's replica identity, and slot e2e_r4 holds changes from before and after that. slip-stream cannot follow a change of a table's key.{}\n",
+            f.start_over(&f.move_aside(), "e2e_r4")
+        )),
         "{stderr}"
     );
     assert_eq!(
@@ -916,9 +919,10 @@ fn a_slot_made_before_its_publication() {
     if server.version_num < 180000 {
         let stderr = failed(&running.wait(TIMEOUT));
         assert!(
-            stderr.ends_with(
-                "\nerror: publication e2e_early does not exist for a change in slot e2e_early: the publication was dropped, or the slot was created before it. Postgres cannot read the slot past that change. Create the publication if it is missing, then recreate the slot:\n  SELECT pg_drop_replication_slot('e2e_early');\n  SELECT pg_create_logical_replication_slot('e2e_early', 'pgoutput');\n  If the change file already has changes, start a new file too.\n"
-            ),
+            stderr.ends_with(&format!(
+                "\nerror: publication e2e_early does not exist for a change in slot e2e_early: the publication was dropped, or the slot was created before it. Postgres cannot read the slot past that change. Create the publication if it is missing, then start over.{}\n",
+                f.start_over(&f.move_aside(), "e2e_early")
+            )),
             "{stderr}"
         );
     } else {
@@ -1110,8 +1114,9 @@ fn a_replaced_slot_is_f6() {
     let stderr = failed(&f.run_binary(TIMEOUT));
     assert!(
         stderr.ends_with(&format!(
-            "\nerror: the source's confirmed position {confirmed} is behind {} but is not a position the file recorded, so the slot was probably replaced, for example after a restore; continuing would skip changes. Start a new change file.\n",
-            f.changes_path().display()
+            "\nerror: the source's confirmed position {confirmed} is behind {} but is not a position the file recorded, so the slot was probably replaced, for example after a restore; continuing would skip changes.{}\n",
+            f.changes_path().display(),
+            f.start_over(&f.move_aside(), "e2e_f6")
         )),
         "{stderr}"
     );
@@ -1138,8 +1143,9 @@ fn another_timeline_is_f7() {
     let stderr = failed(&f.run_binary(TIMEOUT));
     assert!(
         stderr.ends_with(&format!(
-            "\nerror: the source is on timeline 1, but {} was written on timeline 2: the source failed over or was restored, and the file may hold changes the source no longer has. Start over with a new slot and a new change file.\n",
-            f.changes_path().display()
+            "\nerror: the source is on timeline 1, but {} was written on timeline 2: the source failed over or was restored, and the file may hold changes the source no longer has.{}\n",
+            f.changes_path().display(),
+            f.start_over(&f.move_aside(), "e2e_f7")
         )),
         "{stderr}"
     );
@@ -1309,8 +1315,9 @@ fn a_change_file_from_slice_1_2_is_f8() {
     let stderr = failed(&f.run_binary(TIMEOUT));
     assert!(
         stderr.ends_with(&format!(
-            "\nerror: {path} was written by an earlier slip-stream (format version 1), which did not copy the rows the table already held, so the file is missing every row that has not changed since its slot was made. Start over with a new slot and a new change file: recreate slot e2e_f8 on the source, then move {path} aside.\n",
-            path = f.changes_path().display()
+            "\nerror: {path} was written by an earlier slip-stream (format version 1), which did not copy the rows the table already held, so the file is missing every row that has not changed since its slot was made.{steps}\n",
+            path = f.changes_path().display(),
+            steps = f.start_over(&f.move_aside(), "e2e_f8")
         )),
         "{stderr}"
     );

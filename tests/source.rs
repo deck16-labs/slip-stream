@@ -516,7 +516,7 @@ async fn a_column_added_since_the_slots_changes_is_r6() {
 
     assert_eq!(
         stream_error(&mut source).await.to_string(),
-        "public.src_added: column extra, which a model reads, was added, dropped, renamed, or given another type, and slot src_added holds changes from before and after that. slip-stream follows column changes from slice 4.7.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('src_added');\n    SELECT pg_create_logical_replication_slot('src_added', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination."
+        "public.src_added: column extra, which a model reads, was added, dropped, renamed, or given another type, and slot src_added holds changes from before and after that. slip-stream follows column changes from slice 4.7."
     );
 }
 
@@ -1101,7 +1101,7 @@ async fn another_transactions_lock_does_not_hold_the_stream() {
 /// R4 for table `public.{name}`, whose key was `keys`, such as `(a) and is now (b)`.
 fn r4(name: &str, keys: &str) -> String {
     format!(
-        "public.{name}: its key was {keys}, and slot {name} holds changes from before and after that. slip-stream cannot follow a change of a table's key.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('{name}');\n    SELECT pg_create_logical_replication_slot('{name}', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination."
+        "public.{name}: its key was {keys}, and slot {name} holds changes from before and after that. slip-stream cannot follow a change of a table's key."
     )
 }
 
@@ -1263,7 +1263,7 @@ async fn a_key_whose_collation_changed_during_the_fill_stops_before_the_stream()
     assert_eq!(
         error.to_string(),
         format!(
-            "public.{t}: the collation of key column code changed while its rows were copied, so rows may be missing.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('{t}');\n    SELECT pg_create_logical_replication_slot('{t}', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination."
+            "public.{t}: the collation of key column code changed while its rows were copied, so rows may be missing."
         )
     );
 

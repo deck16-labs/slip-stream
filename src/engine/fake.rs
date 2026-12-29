@@ -15,6 +15,7 @@ use crate::fill::{FillReport, FillRows, FillStage, KeyValue, Opened, RowKey};
 use crate::model::{Plan, plan_over};
 use crate::position::Position;
 use crate::source::{Source, SourceEvent, StreamIdentity, TableShape};
+use crate::start_over::StartsOver;
 
 /// What the fake source and destination were asked to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +84,12 @@ impl fmt::Display for FakeError {
 
 impl std::error::Error for FakeError {}
 
+impl StartsOver for FakeError {
+    fn starts_over(&self) -> bool {
+        false
+    }
+}
+
 pub(super) enum Step {
     Event(SourceEvent),
     /// Nothing arrives for this long.
@@ -140,6 +147,10 @@ impl FakeSource {
 
 impl Source for FakeSource {
     type Error = FakeError;
+
+    fn start_over(&self) -> String {
+        String::new()
+    }
 
     fn identity(&self) -> &StreamIdentity {
         &self.identity

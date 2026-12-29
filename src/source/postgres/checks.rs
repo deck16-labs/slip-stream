@@ -22,6 +22,7 @@ use crate::model::{
 use crate::pg::{ServerInstance, sql_literal};
 use crate::position::Position;
 use crate::source::TableShape;
+use crate::start_over::StartsOver;
 use crate::types::TypeTree;
 
 /// The oldest server slip-stream reads: Postgres 14.
@@ -742,13 +743,10 @@ impl fmt::Display for CheckError {
             CheckError::SlotInUse { slot, pid } => {
                 write!(f, "replication slot {slot} is in use by process {pid}")
             }
-            CheckError::SlotInvalidated { slot } => {
-                let literal = sql_literal(slot);
-                write!(
-                    f,
-                    "replication slot {slot} has been invalidated, so the changes it held are lost. The usual cause is max_slot_wal_keep_size. Start over with a new slot and a new change file:\n  SELECT pg_drop_replication_slot({literal});\n  SELECT pg_create_logical_replication_slot({literal}, 'pgoutput');"
-                )
-            }
+            CheckError::SlotInvalidated { slot } => write!(
+                f,
+                "replication slot {slot} has been invalidated, so the changes it held are lost. The usual cause is max_slot_wal_keep_size. Start over with a new slot."
+            ),
             CheckError::CannotRead {
                 table,
                 user,
@@ -868,6 +866,14 @@ fn have(count: usize, what: &str) -> String {
 }
 
 impl std::error::Error for CheckError {}
+
+/// S13 also speaks of starting over, and has no steps: it meets people who are
+/// setting up for the first time too.
+impl StartsOver for CheckError {
+    fn starts_over(&self) -> bool {
+        matches!(self, CheckError::SlotInvalidated { .. })
+    }
+}
 
 impl CheckError {
     /// What the checks found wrong with the models and their tables, or `Ok`
@@ -2821,7 +2827,7 @@ mod tests {
             ),
             (
                 CheckError::SlotInvalidated { slot: "s".into() },
-                "replication slot s has been invalidated, so the changes it held are lost. The usual cause is max_slot_wal_keep_size. Start over with a new slot and a new change file:\n  SELECT pg_drop_replication_slot('s');\n  SELECT pg_create_logical_replication_slot('s', 'pgoutput');",
+                "replication slot s has been invalidated, so the changes it held are lost. The usual cause is max_slot_wal_keep_size. Start over with a new slot.",
             ),
             (
                 CheckError::Inherited {
@@ -2855,9 +2861,18 @@ mod tests {
                 "cannot check wal_level: server error: boom",
             ),
         ];
+        let mut starting_over = 0;
         for (error, expected) in cases {
             assert_eq!(error.to_string(), expected);
+            if error.starts_over() {
+                assert!(
+                    matches!(error, CheckError::SlotInvalidated { .. }),
+                    "{error:?}"
+                );
+                starting_over += 1;
+            }
         }
+        assert_eq!(starting_over, 1);
     }
 
     #[test]

@@ -172,23 +172,22 @@ impl Pipe {
         error
     }
 
-    /// How a message ends that says to start over, for a copy of `models`: from
-    /// the sentence that says so.
+    /// How a message ends that says to start over, for a copy of `models`.
     fn start_over(&self, models: &[&str]) -> String {
         let Pipe { name, to, .. } = self;
-        if *to == To::File {
-            return format!(
-                "Start over with a new slot and a new change file: recreate slot {name} on the source, then move {} aside.\n",
-                self.f.changes_path().display()
-            );
-        }
-        let copies = models
-            .iter()
-            .map(|model| format!("{name}.{model}, {}, ", hidden(name, model)));
-        format!(
-            "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS {}{name}._slip_stream_progress, {name}._slip_stream_tables, {name}._slip_stream_models, {name}._slip_stream_types, {name}._slip_stream_confirmed;\n  and on the source:\n    SELECT pg_drop_replication_slot('{name}');\n    SELECT pg_create_logical_replication_slot('{name}', 'pgoutput');\n",
-            copies.collect::<String>()
-        )
+        let destination = match to {
+            To::File => self.f.move_aside(),
+            To::Postgres => {
+                let copies = models
+                    .iter()
+                    .map(|model| format!("{name}.{model}, {}, ", hidden(name, model)));
+                format!(
+                    "in the destination:\n    DROP TABLE IF EXISTS {}{name}._slip_stream_progress, {name}._slip_stream_tables, {name}._slip_stream_models, {name}._slip_stream_types, {name}._slip_stream_confirmed;",
+                    copies.collect::<String>()
+                )
+            }
+        };
+        format!("{}\n", self.f.start_over(&destination, name))
     }
 }
 
@@ -821,8 +820,7 @@ fn a_restart_with_other_models_is_refused_and_names_them() {
         assert_eq!(
             pipe.error(pipe.f.spawn()),
             format!(
-                "error: the models are not the ones {of} made from:\n  edited: edited\n  added: new\n  removed: gone\n  Put the model files back as they were, or start over.{}{}",
-                if to == To::File { " " } else { "" },
+                "error: the models are not the ones {of} made from:\n  edited: edited\n  added: new\n  removed: gone\n  Put the model files back as they were, or start over.{}",
                 pipe.start_over(&["edited", "gone", "same"])
             ),
             "{to:?}"
@@ -866,11 +864,10 @@ fn a_filter_column_retyped_while_stopped_is_refused() {
             To::File => format!("{} ", pipe.f.changes_path().display()),
             To::Postgres => "The copies ".to_string(),
         };
-        let space = if to == To::File { " " } else { "" };
         assert_eq!(
             pipe.error(pipe.f.spawn()),
             format!(
-                "error: public.{} changed on the source since the copies were made: column `n` was integer and is now bigint. {holds}may hold rows that no longer match.{space}{}",
+                "error: public.{} changed on the source since the copies were made: column `n` was integer and is now bigint. {holds}may hold rows that no longer match.{}",
                 pipe.name,
                 pipe.start_over(&["kept"])
             ),
@@ -937,14 +934,10 @@ fn an_unguarded_one_stops_without_the_value() {
             .and_then(|(_, rest)| rest.split_once(". "))
             .unwrap_or_else(|| panic!("{stderr}"))
             .0;
-        let start_over = pipe.start_over(&["fine", "tenths"]);
-        let then = match to {
-            To::File => start_over.replacen("Start over", " Then start over", 1),
-            To::Postgres => format!(" Then start over.{start_over}"),
-        };
         let expected = format!(
-            "error: model tenths cannot compute `x` for a row of public.{}: division by zero, in the transaction that ends at {end}. A restart meets the same row again. Make the model guard against it, for example with a / nullif(b, 0), or fix the row on the source.{then}",
-            pipe.name
+            "error: model tenths cannot compute `x` for a row of public.{}: division by zero, in the transaction that ends at {end}. A restart meets the same row again. Make the model guard against it, for example with a / nullif(b, 0), or fix the row on the source. Then start over.{}",
+            pipe.name,
+            pipe.start_over(&["fine", "tenths"])
         );
         assert_eq!(stderr, expected, "{to:?}");
         assert!(!stderr.contains("77123"), "{stderr}");
@@ -1062,7 +1055,8 @@ fn keys_from_an_index_and_of_several_columns_are_followed_as_they_change() {
 fn r6(pipe: &Pipe) -> String {
     let name = &pipe.name;
     format!(
-        "error: public.{name}: column a, which a model reads, was added, dropped, renamed, or given another type, and slot {name} holds changes from before and after that. slip-stream follows column changes from slice 4.7.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('{name}');\n    SELECT pg_create_logical_replication_slot('{name}', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.\n"
+        "error: public.{name}: column a, which a model reads, was added, dropped, renamed, or given another type, and slot {name} holds changes from before and after that. slip-stream follows column changes from slice 4.7.{}",
+        pipe.start_over(&["m"])
     )
 }
 
@@ -1183,7 +1177,8 @@ fn an_unread_column_replaced_while_running_does_nothing() {
 fn r4(pipe: &Pipe, now: &str) -> String {
     let name = &pipe.name;
     format!(
-        "error: public.{name}: its key was (id) and is now {now}, and slot {name} holds changes from before and after that. slip-stream cannot follow a change of a table's key.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('{name}');\n    SELECT pg_create_logical_replication_slot('{name}', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.\n"
+        "error: public.{name}: its key was (id) and is now {now}, and slot {name} holds changes from before and after that. slip-stream cannot follow a change of a table's key.{}",
+        pipe.start_over(&["m"])
     )
 }
 
@@ -1286,7 +1281,8 @@ fn a_key_index_made_again_while_running_does_nothing() {
 fn r7(pipe: &Pipe) -> String {
     let name = &pipe.name;
     format!(
-        "error: public.{name}: it was renamed, or another table took its name, and slot {name} holds changes from before and after that. slip-stream cannot follow that.\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('{name}');\n    SELECT pg_create_logical_replication_slot('{name}', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination.\n"
+        "error: public.{name}: it was renamed, or another table took its name, and slot {name} holds changes from before and after that. slip-stream cannot follow that.{}",
+        pipe.start_over(&["m"])
     )
 }
 

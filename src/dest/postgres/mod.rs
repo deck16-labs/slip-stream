@@ -17,14 +17,13 @@ use tokio_postgres::{Client, Statement};
 
 use apply::reduce;
 use checks::{
-    DestError, SlotCheck, SlotFault, StartOver, check_slot, check_version, first_difference,
-    lock_key,
+    DestError, Drops, SlotCheck, SlotFault, check_slot, check_version, first_difference, lock_key,
 };
 use connect::open_client;
 
 use crate::change::ChangeBatch;
-use crate::config::PostgresDestConfig;
 use crate::config::names::quote_ident;
+use crate::config::{PostgresDestConfig, TableName};
 use crate::dest::Destination;
 use crate::fill::{FillRows, Opened};
 use crate::model::{Expr, Plan, RecordedTable, columns_to_json};
@@ -70,10 +69,10 @@ pub struct PostgresDest {
     /// The tables the schema had when the checks ran: the models' copies,
     /// under either name, and slip-stream's own.
     found: Vec<String>,
-    /// The source's slot, for the start-over steps in messages. `open` learns
-    /// it.
-    slot: Option<String>,
-    /// The types slip-stream made in the schema, for the same. `open` learns them.
+    /// The models whose copies the schema holds, for the steps to start over:
+    /// the recorded ones, or else `models`.
+    copies: Vec<String>,
+    /// The types slip-stream made in the schema, for the same.
     types: Vec<String>,
     write: Option<Write>,
 }
@@ -246,7 +245,7 @@ impl PostgresDest {
                 models: models.to_vec(),
                 state: SchemaState::Missing,
                 found: Vec::new(),
-                slot: None,
+                copies: models.to_vec(),
                 types: Vec::new(),
                 write: None,
             });
@@ -310,6 +309,8 @@ impl PostgresDest {
             });
         }
 
+        let found: Vec<String> = found.into_iter().map(|table| table.name).collect();
+        let (copies, types) = held(&client, schema, &found).await;
         let instance = server_instance(&client, &at).await?;
         Ok(PostgresDest {
             client,
@@ -323,9 +324,13 @@ impl PostgresDest {
             } else {
                 SchemaState::Empty
             },
-            found: found.into_iter().map(|table| table.name).collect(),
-            slot: None,
-            types: Vec::new(),
+            found,
+            copies: if copies.is_empty() {
+                models.to_vec()
+            } else {
+                copies
+            },
+            types,
             write: None,
         })
     }
@@ -433,6 +438,39 @@ async fn tables(
             held: [row.get(1), row.get(2), row.get(3), row.get(4), row.get(5)],
         })
         .collect())
+}
+
+/// The names of the models whose copies the schema holds, and of the types
+/// slip-stream made there, as far as the bookkeeping tables of `found` say: what
+/// the steps to start over drop. A table that cannot be read says nothing here:
+/// the checks of `open` report what is wrong with it.
+async fn held(client: &Client, schema: &str, found: &[String]) -> (Vec<String>, Vec<String>) {
+    let has = |table: &str| found.iter().any(|found| found == table);
+    let names = async |column: &str, table: &str| -> Vec<String> {
+        let (schema, table) = (quote_ident(schema), quote_ident(table));
+        let sql = format!(
+            "select name from (select {column} as name from {schema}.{table}) held \
+             order by name collate \"C\""
+        );
+        let rows = client.query(&sql, &[]).await.unwrap_or_default();
+        rows.iter()
+            .filter_map(|row| row.try_get(0).ok().flatten())
+            .collect()
+    };
+    let mut copies = Vec::new();
+    if has(MODELS) {
+        copies = names("model", MODELS).await;
+    } else if has(PROGRESS) {
+        // Versions 1 and 2 had one copy, named after its table.
+        let tables = names("source ->> 'table'", PROGRESS).await;
+        let tables = tables.iter().filter_map(|table| TableName::parse(table));
+        copies = tables.map(|table| table.name).collect();
+    }
+    let types = match has(TYPES) {
+        true => names("type_name", TYPES).await,
+        false => Vec::new(),
+    };
+    (copies, types)
 }
 
 /// Up to five names of what the schema holds besides indexes and TOAST
@@ -551,16 +589,6 @@ impl PostgresDest {
         }
     }
 
-    /// How to start over with this schema, which holds the copies of `models`.
-    fn steps(&self, models: Vec<String>) -> StartOver {
-        StartOver {
-            schema: self.schema.clone(),
-            models,
-            types: self.types.clone(),
-            slot: self.slot.clone(),
-        }
-    }
-
     fn qualified(&self, table: &str) -> String {
         format!("{}.{}", quote_ident(&self.schema), quote_ident(table))
     }
@@ -639,7 +667,6 @@ impl PostgresDest {
         &self,
         types: &TypeNames,
         recorded: &[(String, serde_json::Value)],
-        start_over: &StartOver,
     ) -> Result<Vec<String>, DestError> {
         let mut changes = Vec::new();
         for own in &types.own {
@@ -649,9 +676,9 @@ impl PostgresDest {
                 None => Err("the copies do not have it yet".to_string()),
             };
             changes.extend(found.map_err(|difference| DestError::TypeChanged {
+                schema: self.schema.clone(),
                 source_type: own.source.clone(),
                 difference,
-                start_over: Box::new(start_over.clone()),
             })?);
         }
         Ok(changes)
@@ -706,15 +733,7 @@ impl PostgresDest {
             true => self.read_models().await?,
             false => Vec::new(),
         };
-        // what is there to drop: the recorded models' copies, which may be
-        // other ones than today's
-        let start_over = &self.steps(if models.is_empty() {
-            self.models.clone()
-        } else {
-            models.iter().map(|model| model.name.clone()).collect()
-        });
-        let start_over_box = || Box::new(start_over.clone());
-        let row = self.read_progress(start_over).await?;
+        let row = self.read_progress().await?;
         if let Some((field, copy_value, source_value)) = other_name(&row.source, &identity.names) {
             return Err(DestError::OtherStream {
                 schema: self.schema.clone(),
@@ -725,14 +744,14 @@ impl PostgresDest {
         }
         if row.timeline != identity.timeline {
             return Err(DestError::Timeline {
+                schema: self.schema.clone(),
                 recorded: row.timeline,
                 source: identity.timeline,
-                start_over: start_over_box(),
             });
         }
         let missing = |what: String| DestError::CopyMissing {
+            schema: self.schema.clone(),
             missing: what,
-            start_over: start_over_box(),
         };
         let needs = |table: &str| match self.has(table) {
             true => Ok(()),
@@ -741,27 +760,23 @@ impl PostgresDest {
         needs(MODELS)?;
         plan.compare_models(&models)
             .map_err(|changed| DestError::ModelsChanged {
+                schema: self.schema.clone(),
                 changed,
-                start_over: start_over_box(),
             })?;
         needs(TABLES)?;
-        let tables = self.read_tables(plan, start_over).await?;
+        let tables = self.read_tables(plan).await?;
         let recorded: Vec<RecordedTable> = tables.iter().map(|t| t.recorded.clone()).collect();
         plan.compare_tables(&recorded)
-            .map_err(|changed| DestError::TableChanged {
-                changed,
-                start_over: start_over_box(),
-            })?;
+            .map_err(|changed| DestError::TableChanged { changed })?;
         needs(TYPES)?;
-        let new_labels = self.compare_types(types, recorded_types, start_over)?;
+        let new_labels = self.compare_types(types, recorded_types)?;
         for model in copies {
-            self.check_copy(model, row.phase, start_over).await?;
+            self.check_copy(model, row.phase).await?;
         }
         needs(CONFIRMED)?;
-        let opened = row.opened(&tables, start_over)?;
+        let opened = row.opened(&tables, &self.schema)?;
         let position = row.resume();
-        self.check_slot(identity, &row, position, start_over)
-            .await?;
+        self.check_slot(identity, &row, position).await?;
         self.add_labels(types, &new_labels).await?;
         let slot = (identity.confirmed != position).then_some(identity.confirmed);
         self.record_and_prune(position, slot).await?;
@@ -781,13 +796,7 @@ impl PostgresDest {
 
     /// D16 and D17: the model's copy exists, under the name it has in `phase`,
     /// with the model's columns and key.
-    async fn check_copy(
-        &self,
-        model: &ModelCopy,
-        phase: Phase,
-        start_over: &StartOver,
-    ) -> Result<(), DestError> {
-        let start_over = || Box::new(start_over.clone());
+    async fn check_copy(&self, model: &ModelCopy, phase: Phase) -> Result<(), DestError> {
         let name = name_in(phase, &model.name);
         let copy = match phase {
             Phase::Filling | Phase::CatchingUp => {
@@ -797,8 +806,8 @@ impl PostgresDest {
         };
         if !self.has(&name) {
             return Err(DestError::CopyMissing {
+                schema: self.schema.clone(),
                 missing: copy,
-                start_over: start_over(),
             });
         }
         let (columns, copy_key) = self.read_copy(&name).await?;
@@ -809,7 +818,6 @@ impl PostgresDest {
                 copy,
                 model: model.name.clone(),
                 difference,
-                start_over: start_over(),
             }),
             None => Ok(()),
         }
@@ -872,7 +880,6 @@ impl PostgresDest {
         identity: &StreamIdentity,
         row: &ProgressRow,
         position: Position,
-        start_over: &StartOver,
     ) -> Result<(), DestError> {
         const DURING: &str = "while checking it";
         let confirmed = self.qualified(CONFIRMED);
@@ -906,22 +913,22 @@ impl PostgresDest {
             recorded,
             oldest: least.map_or(row.slot_start, |p| p.min(row.slot_start)),
         };
-        let start_over = || Box::new(start_over.clone());
+        let schema = || self.schema.clone();
         check_slot(&check).map_err(|fault| match fault {
             SlotFault::SourceBehind => DestError::SourceBehind {
+                schema: schema(),
                 head: identity.head,
                 position,
-                start_over: start_over(),
             },
             SlotFault::SlotPast => DestError::SlotPastCopy {
+                schema: schema(),
                 confirmed: identity.confirmed,
                 position,
-                start_over: start_over(),
             },
             SlotFault::SlotReplaced => DestError::SlotReplaced {
+                schema: schema(),
                 confirmed: identity.confirmed,
                 position,
-                start_over: start_over(),
             },
         })
     }
@@ -1239,11 +1246,6 @@ impl Destination for PostgresDest {
         identity: &StreamIdentity,
         plan: &Arc<Plan>,
     ) -> Result<Opened, DestError> {
-        self.slot = identity
-            .names
-            .iter()
-            .find(|(name, _)| *name == "slot")
-            .map(|(_, value)| value.clone());
         let types = self.name_types(plan).await?;
         let copies = copies_of(plan, &types);
         debug_assert!(
@@ -1253,19 +1255,18 @@ impl Destination for PostgresDest {
         );
 
         let (row, opened) = if self.state == SchemaState::Ours {
-            // For the steps to start over, which drop what was made, whatever the
-            // models need now.
             let recorded = match self.has(TYPES) {
                 true => self.read_types().await?,
                 false => Vec::new(),
             };
-            self.types = recorded.iter().map(|(name, _)| name.clone()).collect();
             let (row, opened) = self
                 .recover(identity, plan, &types, &recorded, &copies)
                 .await?;
             (Some(row), opened)
         } else {
             self.create(identity, plan, &types, &copies).await?;
+            // For the steps to start over, which drop what was made.
+            self.copies = copies.iter().map(|copy| copy.name.clone()).collect();
             self.types = types.own.iter().map(|own| own.name.clone()).collect();
             for ModelCopy { name, .. } in &copies {
                 eprintln!(
@@ -1493,7 +1494,12 @@ impl Destination for PostgresDest {
     }
 
     fn start_over(&self) -> String {
-        format!(" Then start over.{}", self.steps(self.models.clone()))
+        let drops = Drops {
+            schema: self.schema.clone(),
+            models: self.copies.clone(),
+            types: self.types.clone(),
+        };
+        drops.to_string()
     }
 }
 

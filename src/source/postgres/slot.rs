@@ -230,12 +230,11 @@ pub fn loss(state: &SlotState, last_held: u64, share: Option<f64>) -> SlotLoss {
     }
 }
 
-/// How to start over with a new slot and a new destination, for the end of
-/// a message.
-pub fn start_over_steps(slot: &str) -> String {
+/// The source's part of the steps to start over: the slot is made anew.
+pub fn recreate_steps(slot: &str) -> String {
     let lit = sql_literal(slot);
     format!(
-        "\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot({lit});\n    SELECT pg_create_logical_replication_slot({lit}, 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination."
+        "on the source:\n    SELECT pg_drop_replication_slot({lit});\n    SELECT pg_create_logical_replication_slot({lit}, 'pgoutput');"
     )
 }
 
@@ -439,8 +438,8 @@ mod tests {
         );
 
         assert_eq!(
-            start_over_steps("slip_stream_app"),
-            "\n  To start over, recreate the slot on the source:\n    SELECT pg_drop_replication_slot('slip_stream_app');\n    SELECT pg_create_logical_replication_slot('slip_stream_app', 'pgoutput');\n  and start the destination over too: drop the copy and slip-stream's tables in a postgres destination's schema (docs/postgres-destination-setup.md, \"Starting over\"), or start a new file for a jsonl destination."
+            recreate_steps("slip_stream_app"),
+            "on the source:\n    SELECT pg_drop_replication_slot('slip_stream_app');\n    SELECT pg_create_logical_replication_slot('slip_stream_app', 'pgoutput');"
         );
     }
 }

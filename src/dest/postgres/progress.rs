@@ -5,9 +5,8 @@
 use std::time::SystemTime;
 
 use super::PostgresDest;
-use super::checks::{DestError, StartOver};
+use super::checks::DestError;
 use super::sql::{MODELS, PROGRESS, TABLES, TYPES};
-use crate::config::TableName;
 use crate::fill::{Opened, RowKey};
 use crate::model::{Plan, RecordedModel, RecordedTable, columns_from_json, key_from_json};
 use crate::position::Position;
@@ -79,7 +78,7 @@ impl ProgressRow {
     }
 
     /// Where the copies stand. `tables` has the plan's tables, in its order.
-    pub fn opened(&self, tables: &[TableRow], start_over: &StartOver) -> Result<Opened, DestError> {
+    pub fn opened(&self, tables: &[TableRow], schema: &str) -> Result<Opened, DestError> {
         match self.phase {
             Phase::Filling => {
                 let done = tables.iter().take_while(|table| table.filled).count();
@@ -96,7 +95,7 @@ impl ProgressRow {
                                 format!(
                                     "the fill_after of {table} does not match its key ({names})"
                                 ),
-                                start_over,
+                                schema,
                             )
                         })
                     })
@@ -111,7 +110,7 @@ impl ProgressRow {
             Phase::CatchingUp => {
                 let fill_end = self.fill_end.ok_or_else(|| {
                     let detail = "it is catching up but has no fill_end".to_string();
-                    unreadable(detail, start_over)
+                    unreadable(detail, schema)
                 })?;
                 Ok(Opened::CatchingUp {
                     fill_end,
@@ -125,17 +124,17 @@ impl ProgressRow {
     }
 }
 
-fn unreadable(detail: String, start_over: &StartOver) -> DestError {
+fn unreadable(detail: String, schema: &str) -> DestError {
     DestError::ProgressUnreadable {
+        schema: schema.to_string(),
         detail,
-        start_over: Box::new(start_over.clone()),
     }
 }
 
-fn tables_unreadable(detail: String, start_over: &StartOver) -> DestError {
+fn tables_unreadable(detail: String, schema: &str) -> DestError {
     DestError::TablesUnreadable {
+        schema: schema.to_string(),
         detail,
-        start_over: Box::new(start_over.clone()),
     }
 }
 
@@ -143,8 +142,7 @@ impl PostgresDest {
     /// D19: this version wrote the tables. It comes first, on its own: the
     /// other columns, and which tables there are, depend on it.
     pub(super) async fn check_format(&self) -> Result<(), DestError> {
-        let start_over = self.steps(self.models.clone());
-        let unreadable = |detail: String| unreadable(detail, &start_over);
+        let unreadable = |detail: String| unreadable(detail, &self.schema);
         let table = self.qualified(PROGRESS);
         let rows = self
             .client
@@ -158,34 +156,10 @@ impl PostgresDest {
         };
         match version {
             VERSION => Ok(()),
-            3 => {
-                let models = match self.has(MODELS) {
-                    true => self.read_models().await?,
-                    false => Vec::new(),
-                };
-                let names = models.into_iter().map(|model| model.name).collect();
-                Err(DestError::FromEarlierSlice {
-                    version,
-                    start_over: Box::new(self.steps(names)),
-                })
-            }
-            1 | 2 => {
-                let source: Option<String> = self
-                    .client
-                    .query_one(&format!("select source ->> 'table' from {table}"), &[])
-                    .await
-                    .map_err(|error| self.failed(DURING, &error))?
-                    .get(0);
-                // it had one copy, named after its table
-                let copy = source.and_then(|table| TableName::parse(&table));
-                Err(DestError::FromEarlierSlice {
-                    version,
-                    start_over: Box::new(match copy {
-                        Some(table) => self.steps(vec![table.name]),
-                        None => start_over.clone(),
-                    }),
-                })
-            }
+            1..=3 => Err(DestError::FromEarlierSlice {
+                schema: self.schema.clone(),
+                version,
+            }),
             _ => Err(unreadable(format!(
                 "its version is {version}, not {VERSION}"
             ))),
@@ -193,11 +167,8 @@ impl PostgresDest {
     }
 
     /// Reads the one progress row, which `check_format` found.
-    pub(super) async fn read_progress(
-        &self,
-        start_over: &StartOver,
-    ) -> Result<ProgressRow, DestError> {
-        let unreadable = |detail: String| unreadable(detail, start_over);
+    pub(super) async fn read_progress(&self) -> Result<ProgressRow, DestError> {
+        let unreadable = |detail: String| unreadable(detail, &self.schema);
         let row = self
             .client
             .query_one(
@@ -295,11 +266,7 @@ impl PostgresDest {
 
     /// What is recorded of each of the plan's tables, in its order. Its models
     /// are the recorded ones, so each table has a row.
-    pub(super) async fn read_tables(
-        &self,
-        plan: &Plan,
-        start_over: &StartOver,
-    ) -> Result<Vec<TableRow>, DestError> {
+    pub(super) async fn read_tables(&self, plan: &Plan) -> Result<Vec<TableRow>, DestError> {
         let rows = self
             .client
             .query(
@@ -316,7 +283,7 @@ impl PostgresDest {
             .iter()
             .map(|shape| {
                 let table = shape.table.recorded();
-                let unreadable = |detail| tables_unreadable(detail, start_over);
+                let unreadable = |detail| tables_unreadable(detail, &self.schema);
                 let mut rows = rows.iter();
                 let row = rows
                     .find(|row| row.get::<_, &str>(0) == table)
@@ -378,6 +345,7 @@ pub(super) fn other_name(
 mod tests {
     use super::*;
     use crate::fill::KeyValue;
+    use crate::start_over::StartsOver;
 
     #[test]
     fn phases_are_stored_as_the_guide_names_them() {
@@ -390,15 +358,6 @@ mod tests {
             assert_eq!(Phase::parse(text), Some(phase));
         }
         assert_eq!(Phase::parse("Current"), None);
-    }
-
-    fn start_over() -> StartOver {
-        StartOver {
-            schema: "search".into(),
-            types: Vec::new(),
-            models: vec!["orders".into()],
-            slot: None,
-        }
     }
 
     fn progress(phase: Phase, position: Option<u64>, end: Option<u64>) -> ProgressRow {
@@ -432,7 +391,7 @@ mod tests {
     fn the_tables_say_where_the_fill_stands() {
         let opened = |tables: &[TableRow]| {
             progress(Phase::Filling, None, None)
-                .opened(tables, &start_over())
+                .opened(tables, "search")
                 .unwrap()
         };
         let filling = |done, after, rows_read, table_rows| Opened::Filling {
@@ -468,7 +427,7 @@ mod tests {
     #[test]
     fn the_row_says_where_the_copies_stand_after_the_fill() {
         let tables = [table("a", 7, None, true)];
-        let opened = |row: ProgressRow| row.opened(&tables, &start_over());
+        let opened = |row: ProgressRow| row.opened(&tables, "search");
         assert_eq!(
             opened(progress(Phase::CatchingUp, None, Some(0x200))).unwrap(),
             Opened::CatchingUp {
@@ -483,12 +442,11 @@ mod tests {
             }
         );
         let error = opened(progress(Phase::CatchingUp, None, None)).unwrap_err();
-        assert!(
-            error.to_string().starts_with(
-                "search._slip_stream_progress does not hold the one row slip-stream wrote: it is catching up but has no fill_end.\n"
-            ),
-            "{error}"
+        assert_eq!(
+            error.to_string(),
+            "search._slip_stream_progress does not hold the one row slip-stream wrote: it is catching up but has no fill_end."
         );
+        assert!(error.starts_over());
     }
 
     /// A key value is the customer's data, so the message leaves it out.
@@ -496,14 +454,13 @@ mod tests {
     fn a_last_key_that_does_not_fit_is_told_without_its_value() {
         let tables = [table("public.a", 7, Some(r#"{"id": "s3cret"}"#), false)];
         let error = progress(Phase::Filling, None, None)
-            .opened(&tables, &start_over())
+            .opened(&tables, "search")
             .unwrap_err();
-        assert!(
-            error.to_string().starts_with(
-                "search._slip_stream_tables does not hold the rows slip-stream wrote: the fill_after of public.a does not match its key (id, code).\n"
-            ),
-            "{error}"
+        assert_eq!(
+            error.to_string(),
+            "search._slip_stream_tables does not hold the rows slip-stream wrote: the fill_after of public.a does not match its key (id, code)."
         );
+        assert!(error.starts_over());
         assert!(!error.to_string().contains("s3cret"), "{error}");
     }
 }

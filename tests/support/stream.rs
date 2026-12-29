@@ -140,6 +140,24 @@ path = "{changes}"
         self.fixture.path("changes.jsonl")
     }
 
+    /// What ends a message that says to start over: the state file's step, then
+    /// `destination`, then the source's, which makes `slot` anew.
+    pub fn start_over(&self, destination: &str, slot: &str) -> String {
+        format!(
+            "\n  To start over, delete the state file, if it is there:\n    rm -f {}\n  then {destination}\n  and on the source:\n    SELECT pg_drop_replication_slot('{slot}');\n    SELECT pg_create_logical_replication_slot('{slot}', 'pgoutput');",
+            self.fixture.path("state/state.redb").display()
+        )
+    }
+
+    /// The destination's part of those steps for the change file.
+    pub fn move_aside(&self) -> String {
+        let path = self.changes_path();
+        format!(
+            "move the change file aside:\n    mv {path} {path}.old",
+            path = path.display()
+        )
+    }
+
     /// `slip-stream run` on this fixture, with only the fixture's
     /// environment, from its folder.
     pub fn command(&self) -> Command {

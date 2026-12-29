@@ -10,6 +10,7 @@ use crate::config::TableName;
 use crate::fill::{FillReport, FillStage, RowKey};
 use crate::model::Plan;
 use crate::position::Position;
+use crate::start_over::StartsOver;
 use crate::state::StateError;
 
 /// Stands for a name that was not recorded.
@@ -129,7 +130,9 @@ pub enum SourceEvent {
 
 /// A source of committed changes to the tables its plan's models read.
 pub trait Source {
-    type Error: std::error::Error + Send + Sync + 'static;
+    type Error: StartsOver + std::error::Error + Send + Sync + 'static;
+    /// This side's part of the steps, as `StartOver` holds it.
+    fn start_over(&self) -> String;
     /// What this stream is. The destination compares it with what it holds.
     fn identity(&self) -> &StreamIdentity;
     /// The models to run, and the tables this source follows for them. `table` below is

@@ -17,6 +17,7 @@ use crate::fill::{FillRows, Opened, RowKey};
 use crate::model::{ModelsChanged, Plan, TableChanged};
 use crate::position::Position;
 use crate::source::StreamIdentity;
+use crate::start_over::{StartsOver, quoted};
 use lines::{
     Header, parse_header, write_change, write_commit, write_fill_done, write_fill_rows,
     write_fill_table, write_header, write_progress, write_truncate,
@@ -63,40 +64,17 @@ pub enum FileError {
         source: u32,
     },
     /// F8. `version` is 1 or 2.
-    FromEarlierSlice {
-        path: PathBuf,
-        version: u32,
-        slot: Option<String>,
-    },
+    FromEarlierSlice { path: PathBuf, version: u32 },
     /// F9
     ModelsChanged {
         path: PathBuf,
         changed: ModelsChanged,
-        slot: Option<String>,
     },
     /// F10
     TableChanged {
         path: PathBuf,
         changed: TableChanged,
-        slot: Option<String>,
     },
-}
-
-/// How to start over with a new slot and a new file.
-fn start_over(path: &Path, slot: Option<&str>) -> String {
-    format!("Start over {}", with_new_ones(path, slot))
-}
-
-/// The rest of a sentence that says to start over.
-fn with_new_ones(path: &Path, slot: Option<&str>) -> String {
-    let slot = match slot {
-        Some(slot) => format!("recreate slot {slot} on the source"),
-        None => "recreate the source's replication slot".to_string(),
-    };
-    format!(
-        "with a new slot and a new change file: {slot}, then move {} aside.",
-        path.display()
-    )
 }
 
 impl fmt::Display for FileError {
@@ -138,19 +116,15 @@ impl fmt::Display for FileError {
             } => write!(f, "cannot {action} {}: {error}", path.display()),
             FileError::SlotReplaced { path, confirmed } => write!(
                 f,
-                "the source's confirmed position {confirmed} is behind {} but is not a position the file recorded, so the slot was probably replaced, for example after a restore; continuing would skip changes. Start a new change file.",
+                "the source's confirmed position {confirmed} is behind {} but is not a position the file recorded, so the slot was probably replaced, for example after a restore; continuing would skip changes.",
                 path.display()
             ),
             FileError::Timeline { path, file, source } => write!(
                 f,
-                "the source is on timeline {source}, but {} was written on timeline {file}: the source failed over or was restored, and the file may hold changes the source no longer has. Start over with a new slot and a new change file.",
+                "the source is on timeline {source}, but {} was written on timeline {file}: the source failed over or was restored, and the file may hold changes the source no longer has.",
                 path.display()
             ),
-            FileError::FromEarlierSlice {
-                path,
-                version,
-                slot,
-            } => {
+            FileError::FromEarlierSlice { path, version } => {
                 let lacks = match version {
                     1 => {
                         "did not copy the rows the table already held, so the file is missing every row that has not changed since its slot was made"
@@ -159,36 +133,42 @@ impl fmt::Display for FileError {
                 };
                 write!(
                     f,
-                    "{} was written by an earlier slip-stream (format version {version}), which {lacks}. {}",
-                    path.display(),
-                    start_over(path, slot.as_deref())
+                    "{} was written by an earlier slip-stream (format version {version}), which {lacks}.",
+                    path.display()
                 )
             }
-            FileError::ModelsChanged {
-                path,
-                changed,
-                slot,
-            } => write!(
+            FileError::ModelsChanged { path, changed } => write!(
                 f,
-                "the models are not the ones {} was made from:{changed}\n  Put the model files back as they were, or start over. {}",
-                path.display(),
-                start_over(path, slot.as_deref())
+                "the models are not the ones {} was made from:{changed}\n  Put the model files back as they were, or start over.",
+                path.display()
             ),
-            FileError::TableChanged {
-                path,
-                changed,
-                slot,
-            } => write!(
+            FileError::TableChanged { path, changed } => write!(
                 f,
-                "{changed}. {} may hold rows that no longer match. {}",
-                path.display(),
-                start_over(path, slot.as_deref())
+                "{changed}. {} may hold rows that no longer match.",
+                path.display()
             ),
         }
     }
 }
 
 impl std::error::Error for FileError {}
+
+impl StartsOver for FileError {
+    fn starts_over(&self) -> bool {
+        match self {
+            FileError::SlotReplaced { .. }
+            | FileError::Timeline { .. }
+            | FileError::FromEarlierSlice { .. }
+            | FileError::ModelsChanged { .. }
+            | FileError::TableChanged { .. } => true,
+            FileError::NotOurs { .. }
+            | FileError::OtherStream { .. }
+            | FileError::Locked { .. }
+            | FileError::SlotPastFile { .. }
+            | FileError::Io { .. } => false,
+        }
+    }
+}
 
 fn io_error<'a>(path: &'a Path, action: &'static str) -> impl FnOnce(io::Error) -> FileError + 'a {
     move |error| FileError::Io {
@@ -226,8 +206,6 @@ pub struct JsonlFile {
     last: Option<Position>,
     /// What `open` was given.
     plan: Option<Arc<Plan>>,
-    /// The source's slot, for the start-over steps in messages.
-    slot: Option<String>,
     /// The rows the fill has read, of every table and over all runs.
     rows_read: u64,
     /// The last read, until a flush writes its marker.
@@ -277,7 +255,6 @@ impl JsonlFile {
             found,
             last: None,
             plan: None,
-            slot: None,
             rows_read: 0,
             pending_fill: None,
             line: Vec::new(),
@@ -384,10 +361,24 @@ fn filling(mark: FillMark, plan: &Plan) -> Option<Opened> {
     })
 }
 
-/// The slot among a stream's names.
-fn slot_name<N: AsRef<str>>(names: &[(N, String)]) -> Option<String> {
-    let slot = names.iter().find(|(name, _)| name.as_ref() == "slot");
-    slot.map(|(_, slot)| slot.clone())
+/// The name the file can be moved to: `{path}.old`, or the first of `.old2`,
+/// `.old3`, and so on that nothing has.
+fn aside(path: &Path) -> PathBuf {
+    let named = |number: u32| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".old");
+        if number > 1 {
+            name.push(number.to_string());
+        }
+        PathBuf::from(name)
+    };
+    // A link to nothing has its name too.
+    let taken = |name: &PathBuf| name.symlink_metadata().is_ok();
+    let mut number = 1;
+    while taken(&named(number)) {
+        number += 1;
+    }
+    named(number)
 }
 
 /// The first name the file and the source disagree on: the name, the file's
@@ -420,7 +411,6 @@ impl Destination for JsonlFile {
         plan: &Arc<Plan>,
     ) -> Result<Opened, FileError> {
         self.plan = Some(plan.clone());
-        self.slot = slot_name(&identity.names);
         let (header, header_end) = match &self.found {
             Found::New => {
                 self.create(identity, plan)?;
@@ -429,12 +419,10 @@ impl Destination for JsonlFile {
             Found::Existing { header, header_end } => (header, *header_end),
         };
         let path = &self.path;
-        let slot = || slot_name(&header.names);
         if header.version < 3 {
             return Err(FileError::FromEarlierSlice {
                 path: path.clone(),
                 version: header.version,
-                slot: slot(),
             });
         }
         if let Some((field, file_value, source_value)) = other_name(&header.names, &identity.names)
@@ -457,13 +445,11 @@ impl Destination for JsonlFile {
             .map_err(|changed| FileError::ModelsChanged {
                 path: path.clone(),
                 changed,
-                slot: slot(),
             })?;
         plan.compare_tables(&header.tables)
             .map_err(|changed| FileError::TableChanged {
                 path: path.clone(),
                 changed,
-                slot: slot(),
             })?;
         let confirmed = identity.confirmed;
         let file = self.out.get_mut();
@@ -595,8 +581,11 @@ impl Destination for JsonlFile {
     }
 
     fn start_over(&self) -> String {
-        let steps = with_new_ones(&self.path, self.slot.as_deref());
-        format!(" Then start over {steps}")
+        format!(
+            "move the change file aside:\n    mv {} {}",
+            quoted(&self.path),
+            quoted(&aside(&self.path))
+        )
     }
 }
 
@@ -894,7 +883,7 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!(
-                "the source is on timeline 2, but {} was written on timeline 1: the source failed over or was restored, and the file may hold changes the source no longer has. Start over with a new slot and a new change file.",
+                "the source is on timeline 2, but {} was written on timeline 1: the source failed over or was restored, and the file may hold changes the source no longer has.",
                 path.display()
             )
         );
@@ -1189,35 +1178,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn starting_over_names_the_slot_and_the_file() {
+    async fn starting_over_moves_the_file_aside() {
         let dir = dir();
-        let path = dir.path().join("changes.jsonl");
+        let path = dir.path().join("my changes.jsonl");
         // For a new file, and one opened again.
         for _ in 0..2 {
             let mut file = JsonlFile::lock(&path).unwrap();
-            let id = identity(1, 0x5);
-            file.open(&id, &plan()).await.unwrap();
+            file.open(&identity(1, 0x5), &plan()).await.unwrap();
             assert_eq!(
                 file.start_over(),
                 format!(
-                    " Then start over with a new slot and a new change file: recreate slot slip_stream_app on the source, then move {} aside.",
-                    path.display()
+                    "move the change file aside:\n    mv '{path}' '{path}.old'",
+                    path = path.display()
                 )
             );
         }
+    }
+
+    #[test]
+    fn the_first_free_name_is_offered() {
+        let dir = dir();
+        let path = dir.path().join("changes.jsonl");
+        let file = JsonlFile::lock(&path).unwrap();
+        let offered = || {
+            let steps = file.start_over();
+            let name = steps.rsplit('/').next().unwrap();
+            name.to_string()
+        };
+        assert_eq!(offered(), "changes.jsonl.old");
+        for (taken, next) in [
+            ("changes.jsonl.old", "changes.jsonl.old2"),
+            ("changes.jsonl.old2", "changes.jsonl.old3"),
+        ] {
+            fs::write(dir.path().join(taken), "").unwrap();
+            assert_eq!(offered(), next);
+        }
+        // A link to nothing has its name too.
+        std::os::unix::fs::symlink("gone", dir.path().join("changes.jsonl.old3")).unwrap();
+        assert_eq!(offered(), "changes.jsonl.old4");
     }
 
     #[tokio::test]
     async fn a_version_1_file_is_f8() {
         let dir = dir();
         let path = dir.path().join("changes.jsonl");
-        for (slot, step) in [
-            (
-                ",\"slot\":\"slip_stream_app\"",
-                "recreate slot slip_stream_app on the source",
-            ),
-            ("", "recreate the source's replication slot"),
-        ] {
+        for slot in [",\"slot\":\"slip_stream_app\"", ""] {
             // for another table too: F8 comes first
             let written = format!(
                 "{{\"slip_stream\":\"changes\",\"version\":1,\"timeline\":1,\"table\":\"public.other\"{slot},\"slot_start\":\"0/5\"}}\n{{\"progress\":\"0/10\"}}\n{{\"tab"
@@ -1232,10 +1237,11 @@ mod tests {
             assert_eq!(
                 error.to_string(),
                 format!(
-                    "{path} was written by an earlier slip-stream (format version 1), which did not copy the rows the table already held, so the file is missing every row that has not changed since its slot was made. Start over with a new slot and a new change file: {step}, then move {path} aside.",
-                    path = path.display()
+                    "{} was written by an earlier slip-stream (format version 1), which did not copy the rows the table already held, so the file is missing every row that has not changed since its slot was made.",
+                    path.display()
                 )
             );
+            assert!(error.starts_over());
             assert_eq!(fs::read_to_string(&path).unwrap(), written);
         }
     }
@@ -1279,15 +1285,8 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(fs::read_to_string(path).unwrap(), written);
+        assert!(error.starts_over(), "{error:?}");
         error.to_string()
-    }
-
-    /// The steps the messages end with.
-    fn steps(path: &Path) -> String {
-        format!(
-            "Start over with a new slot and a new change file: recreate slot slip_stream_app on the source, then move {} aside.",
-            path.display()
-        )
     }
 
     /// A file for `plan()` with a transaction and a torn line after it.
@@ -1306,9 +1305,8 @@ mod tests {
         assert_eq!(
             refused(written, &path, &plan()).await,
             format!(
-                "{} was written by an earlier slip-stream (format version 2), which followed one table and recorded no models. {}",
-                path.display(),
-                steps(&path)
+                "{} was written by an earlier slip-stream (format version 2), which followed one table and recorded no models.",
+                path.display()
             )
         );
     }
@@ -1327,9 +1325,8 @@ mod tests {
         assert_eq!(
             refused(&written_for_plan(), &path, &changed).await,
             format!(
-                "the models are not the ones {} was made from:\n  edited: orders\n  added: more\n  Put the model files back as they were, or start over. {}",
-                path.display(),
-                steps(&path)
+                "the models are not the ones {} was made from:\n  edited: orders\n  added: more\n  Put the model files back as they were, or start over.",
+                path.display()
             )
         );
     }
@@ -1345,9 +1342,8 @@ mod tests {
         assert_eq!(
             refused(&written, &path, &plan()).await,
             format!(
-                "public.orders changed on the source since the copies were made: the copies have no record of it. {} may hold rows that no longer match. {}",
-                path.display(),
-                steps(&path)
+                "public.orders changed on the source since the copies were made: the copies have no record of it. {} may hold rows that no longer match.",
+                path.display()
             )
         );
     }
@@ -1362,9 +1358,8 @@ mod tests {
         assert_eq!(
             refused(&written_for_plan(), &path, &changed).await,
             format!(
-                "public.orders changed on the source since the copies were made: column `id` was bigint and is now integer. {} may hold rows that no longer match. {}",
-                path.display(),
-                steps(&path)
+                "public.orders changed on the source since the copies were made: column `id` was bigint and is now integer. {} may hold rows that no longer match.",
+                path.display()
             )
         );
     }
@@ -1417,6 +1412,7 @@ mod tests {
         };
 
         let error = open(0x40).await;
+        assert!(!error.starts_over());
         assert!(
             matches!(
                 error,
@@ -1440,10 +1436,11 @@ mod tests {
         for confirmed in [0x20, 0x1] {
             let error = open(confirmed).await;
             assert!(matches!(error, FileError::SlotReplaced { .. }), "{error:?}");
+            assert!(error.starts_over());
             assert_eq!(
                 error.to_string(),
                 format!(
-                    "the source's confirmed position {} is behind {} but is not a position the file recorded, so the slot was probably replaced, for example after a restore; continuing would skip changes. Start a new change file.",
+                    "the source's confirmed position {} is behind {} but is not a position the file recorded, so the slot was probably replaced, for example after a restore; continuing would skip changes.",
                     Position(confirmed),
                     path.display()
                 )

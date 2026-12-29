@@ -12,6 +12,7 @@ use crate::fill::{FillRows, Opened};
 use crate::model::Plan;
 use crate::position::Position;
 use crate::source::StreamIdentity;
+use crate::start_over::StartsOver;
 
 /// Receives the models' rows first, when `open` reports `Filling`: for each source table
 /// in the plan's order `fill_rows`, then `table_filled`, and after the last one
@@ -19,7 +20,7 @@ use crate::source::StreamIdentity;
 /// transaction ended by `commit`, and `progress` between transactions. `table` and
 /// `model` are indices into the plan's tables and models.
 pub trait Destination {
-    type Error: std::error::Error + Send + Sync + 'static;
+    type Error: StartsOver + std::error::Error + Send + Sync + 'static;
     /// Checks the destination against the source's stream and the plan, creates what it
     /// needs, and returns where it stands, with the last position it durably holds. The
     /// engine may confirm that position to the source at once.
@@ -69,8 +70,6 @@ pub trait Destination {
     /// Instead of a flush, on a stop inside a transaction: nothing received since the last
     /// flush may become durable as a whole transaction.
     fn discard(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send;
-    /// How to start over, as the end of a message that has not said so yet: from the
-    /// space before " Then start over" on. Only after `open`, which says what stream it
-    /// belongs to.
+    /// This side's part of the steps, as `StartOver` holds it.
     fn start_over(&self) -> String;
 }

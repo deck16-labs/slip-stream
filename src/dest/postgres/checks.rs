@@ -8,20 +8,19 @@ use crate::config::names::quote_ident;
 use crate::model::{ModelsChanged, TableChanged};
 use crate::pg::{Endpoint, ServerInstance};
 use crate::position::Position;
+use crate::start_over::StartsOver;
 
-/// How to start over after a problem the copies cannot recover from: what to
-/// drop in the destination, and what to do to the source's slot.
+/// The destination's part of the steps to start over: what to drop in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StartOver {
+pub struct Drops {
     pub schema: String,
     /// The models whose copies the schema holds.
     pub models: Vec<String>,
     /// The types slip-stream made there.
     pub types: Vec<String>,
-    pub slot: Option<String>,
 }
 
-impl fmt::Display for StartOver {
+impl fmt::Display for Drops {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = quote_ident(&self.schema);
         // a copy has one of its two names
@@ -35,7 +34,7 @@ impl fmt::Display for StartOver {
             .collect();
         write!(
             f,
-            "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS {};",
+            "in the destination:\n    DROP TABLE IF EXISTS {};",
             tables.join(", ")
         )?;
         if !self.types.is_empty() {
@@ -46,14 +45,7 @@ impl fmt::Display for StartOver {
                 .collect();
             write!(f, "\n    DROP TYPE IF EXISTS {};", types.join(", "))?;
         }
-        write!(f, "\n  and ")?;
-        match &self.slot {
-            Some(slot) => write!(
-                f,
-                "on the source:\n    SELECT pg_drop_replication_slot('{slot}');\n    SELECT pg_create_logical_replication_slot('{slot}', 'pgoutput');"
-            ),
-            None => write!(f, "drop and recreate the source's replication slot."),
-        }
+        Ok(())
     }
 }
 
@@ -112,58 +104,56 @@ pub enum DestError {
         source_value: String,
     },
     Timeline {
+        schema: String,
         recorded: u32,
         source: u32,
-        start_over: Box<StartOver>,
     },
     SourceBehind {
+        schema: String,
         head: Position,
         position: Position,
-        start_over: Box<StartOver>,
     },
     SlotPastCopy {
+        schema: String,
         confirmed: Position,
         position: Position,
-        start_over: Box<StartOver>,
     },
     SlotReplaced {
+        schema: String,
         confirmed: Position,
         position: Position,
-        start_over: Box<StartOver>,
     },
     CopyMissing {
+        schema: String,
         missing: String,
-        start_over: Box<StartOver>,
     },
     CopyDiffers {
         /// Which of the copy's two names it has, as `CopyMissing` words it.
         copy: String,
         model: String,
         difference: String,
-        start_over: Box<StartOver>,
     },
     ProgressUnreadable {
+        schema: String,
         detail: String,
-        start_over: Box<StartOver>,
     },
     TablesUnreadable {
+        schema: String,
         detail: String,
-        start_over: Box<StartOver>,
     },
     /// D19
     FromEarlierSlice {
+        schema: String,
         version: i32,
-        start_over: Box<StartOver>,
     },
     /// D20
     ModelsChanged {
+        schema: String,
         changed: ModelsChanged,
-        start_over: Box<StartOver>,
     },
     /// D21
     TableChanged {
         changed: TableChanged,
-        start_over: Box<StartOver>,
     },
     /// D22
     ExtensionMissing {
@@ -179,9 +169,9 @@ pub enum DestError {
     },
     /// D23
     TypeChanged {
+        schema: String,
         source_type: String,
         difference: String,
-        start_over: Box<StartOver>,
     },
     /// The destination refused a value of the source.
     ValueRefused {
@@ -297,72 +287,55 @@ impl fmt::Display for DestError {
                 "{schema}.{PROGRESS} was written for {field} {copy_value}, but the source has {field} {source_value}"
             ),
             DestError::Timeline {
+                schema,
                 recorded,
                 source,
-                start_over,
             } => write!(
                 f,
-                "the source is on timeline {source}, but the copy in schema {} was written on timeline {recorded}: the source failed over or was restored, and the copy may hold changes the source no longer has.{start_over}",
-                start_over.schema
+                "the source is on timeline {source}, but the copy in schema {schema} was written on timeline {recorded}: the source failed over or was restored, and the copy may hold changes the source no longer has."
             ),
             DestError::SourceBehind {
+                schema,
                 head,
                 position,
-                start_over,
             } => write!(
                 f,
-                "the source's WAL ends at {head}, before the copy's position {position} in schema {}: the source has lost changes the copy holds, for example in a restore.{start_over}",
-                start_over.schema
+                "the source's WAL ends at {head}, before the copy's position {position} in schema {schema}: the source has lost changes the copy holds, for example in a restore."
             ),
             DestError::SlotPastCopy {
+                schema,
                 confirmed,
                 position,
-                start_over,
             } => write!(
                 f,
-                "the source's slot has confirmed position {confirmed}, past the copy's position {position} in schema {}: the changes in between are missing from the copy.{start_over}",
-                start_over.schema
+                "the source's slot has confirmed position {confirmed}, past the copy's position {position} in schema {schema}: the changes in between are missing from the copy."
             ),
             DestError::SlotReplaced {
+                schema,
                 confirmed,
                 position,
-                start_over,
             } => write!(
                 f,
-                "the source's slot has confirmed position {confirmed}, behind the copy's position {position} in schema {}, at a position slip-stream never confirmed: the slot was most likely replaced, and continuing could skip changes.{start_over}",
-                start_over.schema
+                "the source's slot has confirmed position {confirmed}, behind the copy's position {position} in schema {schema}, at a position slip-stream never confirmed: the slot was most likely replaced, and continuing could skip changes."
             ),
-            DestError::CopyMissing {
-                missing,
-                start_over,
-            } => write!(
+            DestError::CopyMissing { schema, missing } => write!(
                 f,
-                "schema {} has {PROGRESS}, but {missing} is gone: someone dropped it.{start_over}",
-                start_over.schema
+                "schema {schema} has {PROGRESS}, but {missing} is gone: someone dropped it."
             ),
             DestError::CopyDiffers {
                 copy,
                 model,
                 difference,
-                start_over,
-            } => write!(
+            } => write!(f, "{copy} does not match model {model}: {difference}."),
+            DestError::ProgressUnreadable { schema, detail } => write!(
                 f,
-                "{copy} does not match model {model}: {difference}.{start_over}"
+                "{schema}.{PROGRESS} does not hold the one row slip-stream wrote: {detail}."
             ),
-            DestError::ProgressUnreadable { detail, start_over } => write!(
+            DestError::TablesUnreadable { schema, detail } => write!(
                 f,
-                "{}.{PROGRESS} does not hold the one row slip-stream wrote: {detail}.{start_over}",
-                start_over.schema
+                "{schema}.{TABLES} does not hold the rows slip-stream wrote: {detail}."
             ),
-            DestError::TablesUnreadable { detail, start_over } => write!(
-                f,
-                "{}.{TABLES} does not hold the rows slip-stream wrote: {detail}.{start_over}",
-                start_over.schema
-            ),
-            DestError::FromEarlierSlice {
-                version,
-                start_over,
-            } => {
+            DestError::FromEarlierSlice { schema, version } => {
                 let lacks = match version {
                     3 => {
                         "kept enums, domains, and other types of the source's own as text, so its columns do not have the types they should"
@@ -376,25 +349,19 @@ impl fmt::Display for DestError {
                 };
                 write!(
                     f,
-                    "{}.{PROGRESS} was written by an earlier slip-stream (format version {version}), which {lacks}.{start_over}",
-                    start_over.schema
+                    "{schema}.{PROGRESS} was written by an earlier slip-stream (format version {version}), which {lacks}."
                 )
             }
-            DestError::ModelsChanged {
-                changed,
-                start_over,
-            } => write!(
+            DestError::ModelsChanged { schema, changed } => write!(
                 f,
-                "the models are not the ones the copies in schema {} were made from:{changed}\n  Put the model files back as they were, or start over.{start_over}",
-                start_over.schema
+                "the models are not the ones the copies in schema {schema} were made from:{changed}\n  Put the model files back as they were, or start over."
             ),
-            DestError::TableChanged {
-                changed,
-                start_over,
-            } => write!(
-                f,
-                "{changed}. The copies may hold rows that no longer match.{start_over}"
-            ),
+            DestError::TableChanged { changed } => {
+                write!(
+                    f,
+                    "{changed}. The copies may hold rows that no longer match."
+                )
+            }
             DestError::ExtensionMissing {
                 at,
                 model,
@@ -414,13 +381,12 @@ impl fmt::Display for DestError {
                 )
             }
             DestError::TypeChanged {
+                schema,
                 source_type,
                 difference,
-                start_over,
             } => write!(
                 f,
-                "the type {source_type} changed on the source since the copies in schema {} were made: {difference}. The copies may hold values that no longer match.{start_over}",
-                start_over.schema
+                "the type {source_type} changed on the source since the copies in schema {schema} were made: {difference}. The copies may hold values that no longer match."
             ),
             DestError::ValueRefused {
                 at, during, code, ..
@@ -436,6 +402,39 @@ impl fmt::Display for DestError {
 }
 
 impl std::error::Error for DestError {}
+
+impl StartsOver for DestError {
+    fn starts_over(&self) -> bool {
+        match self {
+            DestError::Timeline { .. }
+            | DestError::SourceBehind { .. }
+            | DestError::SlotPastCopy { .. }
+            | DestError::SlotReplaced { .. }
+            | DestError::CopyMissing { .. }
+            | DestError::CopyDiffers { .. }
+            | DestError::ProgressUnreadable { .. }
+            | DestError::TablesUnreadable { .. }
+            | DestError::FromEarlierSlice { .. }
+            | DestError::ModelsChanged { .. }
+            | DestError::TableChanged { .. }
+            | DestError::TypeChanged { .. } => true,
+            DestError::CannotConnect { .. }
+            | DestError::LoginRejected { .. }
+            | DestError::ServerTooOld { .. }
+            | DestError::ReadOnly { .. }
+            | DestError::Locked { .. }
+            | DestError::CannotCreateSchema { .. }
+            | DestError::SchemaNotOurs { .. }
+            | DestError::MissingPrivileges { .. }
+            | DestError::SameDatabase { .. }
+            | DestError::Encoding { .. }
+            | DestError::OtherStream { .. }
+            | DestError::ExtensionMissing { .. }
+            | DestError::ValueRefused { .. }
+            | DestError::Failed { .. } => false,
+        }
+    }
+}
 
 /// D3: the destination must run Postgres 14 or later.
 pub fn check_version(version_num: u32, at: &Endpoint, version: &str) -> Result<(), DestError> {
@@ -590,94 +589,112 @@ mod tests {
         }
     }
 
-    fn start_over() -> StartOver {
-        StartOver {
+    fn drops() -> Drops {
+        Drops {
             schema: "search".into(),
             models: vec!["Order Lines".into(), "orders".into()],
-            types: Vec::new(),
-            slot: Some("slot_a".into()),
+            types: vec!["order_status".into()],
         }
     }
 
-    const DROP: &str = "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS search.\"Order Lines\", search.\"_slip_stream_fill_Order Lines_7bf0ae0c\", search.orders, search._slip_stream_fill_orders_325e96ec, search._slip_stream_progress, search._slip_stream_tables, search._slip_stream_models, search._slip_stream_types, search._slip_stream_confirmed;\n  and on the source:\n    SELECT pg_drop_replication_slot('slot_a');\n    SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');";
+    #[test]
+    fn the_steps_drop_every_table_and_type() {
+        assert_eq!(
+            drops().to_string(),
+            "in the destination:\n    DROP TABLE IF EXISTS search.\"Order Lines\", search.\"_slip_stream_fill_Order Lines_7bf0ae0c\", search.orders, search._slip_stream_fill_orders_325e96ec, search._slip_stream_progress, search._slip_stream_tables, search._slip_stream_models, search._slip_stream_types, search._slip_stream_confirmed;\n    DROP TYPE IF EXISTS search.order_status;"
+        );
+        // Without types, there is nothing to say of them.
+        let no_types = Drops {
+            models: vec!["orders".into()],
+            types: Vec::new(),
+            ..drops()
+        };
+        assert_eq!(
+            no_types.to_string(),
+            "in the destination:\n    DROP TABLE IF EXISTS search.orders, search._slip_stream_fill_orders_325e96ec, search._slip_stream_progress, search._slip_stream_tables, search._slip_stream_models, search._slip_stream_types, search._slip_stream_confirmed;"
+        );
+    }
+
+    /// The message of an error that the steps to start over follow.
+    fn starting_over(error: DestError) -> String {
+        assert!(error.starts_over(), "{error:?}");
+        error.to_string()
+    }
+
+    /// The message of one that they do not.
+    fn going_on(error: DestError) -> String {
+        assert!(!error.starts_over(), "{error:?}");
+        error.to_string()
+    }
 
     #[test]
     fn every_destination_problem_says_what_to_fix() {
         let s = |t: &str| t.to_string();
         assert_eq!(
-            DestError::CannotConnect {
+            going_on(DestError::CannotConnect {
                 at: at().into(),
                 reason: s("timed out")
-            }
-            .to_string(),
+            }),
             "cannot connect to the destination postgres@db:5432/search: timed out"
         );
         assert_eq!(
-            DestError::LoginRejected {
+            going_on(DestError::LoginRejected {
                 at: at().into(),
                 reason: s("bad password")
-            }
-            .to_string(),
+            }),
             "the destination postgres@db:5432/search rejected the login: bad password"
         );
         assert_eq!(
-            DestError::ServerTooOld {
+            going_on(DestError::ServerTooOld {
                 at: at().into(),
                 version: s("13.12")
-            }
-            .to_string(),
+            }),
             "the destination postgres@db:5432/search runs Postgres 13.12; slip-stream needs Postgres 14 or later"
         );
         assert_eq!(
-            DestError::ReadOnly {
+            going_on(DestError::ReadOnly {
                 at: at().into(),
                 standby: true
-            }
-            .to_string(),
+            }),
             "the destination postgres@db:5432/search is a standby, which cannot be written to: point slip-stream at the primary"
         );
         assert_eq!(
-            DestError::ReadOnly {
+            going_on(DestError::ReadOnly {
                 at: at().into(),
                 standby: false
-            }
-            .to_string(),
+            }),
             "the destination postgres@db:5432/search is read-only: default_transaction_read_only is on for its database or role"
         );
         assert_eq!(
-            DestError::Locked {
+            going_on(DestError::Locked {
                 at: at().into(),
                 schema: s("search")
-            }
-            .to_string(),
+            }),
             "another slip-stream process is writing to schema search in the destination postgres@db:5432/search"
         );
         assert_eq!(
-            DestError::CannotCreateSchema {
+            going_on(DestError::CannotCreateSchema {
                 at: at().into(),
                 schema: s("search")
-            }
-            .to_string(),
+            }),
             "schema search does not exist in the destination postgres@db:5432/search, and role postgres cannot create it. Let the role create schemas:\n  GRANT CREATE ON DATABASE search TO postgres;\n  or have an administrator create the schema for it:\n  CREATE SCHEMA search AUTHORIZATION postgres;"
         );
         assert_eq!(
-            DestError::SchemaNotOurs {
+            going_on(DestError::SchemaNotOurs {
                 at: at().into(),
                 schema: s("search"),
                 objects: vec![s("a"), s("b")],
                 more: false
-            }
-            .to_string(),
+            }),
             "schema search in the destination postgres@db:5432/search holds objects slip-stream did not create: a, b. slip-stream writes only to a schema that is new, empty, or its own: name another one in `schema`"
         );
         assert_eq!(
-            DestError::SchemaNotOurs {
+            going_on(DestError::SchemaNotOurs {
                 at: at().into(),
                 schema: s("search"),
                 objects: vec![s("a")],
                 more: true
-            }
-            .to_string(),
+            }),
             "schema search in the destination postgres@db:5432/search holds objects slip-stream did not create: a, and more. slip-stream writes only to a schema that is new, empty, or its own: name another one in `schema`"
         );
         let missing = vec![s("USAGE on the schema"), s("SELECT on orders")];
@@ -685,204 +702,156 @@ mod tests {
         let schema_grant = "\n  GRANT USAGE, CREATE ON SCHEMA search TO postgres;";
         let table_grant = "\n  GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA search TO postgres;";
         let d8 = |schema_grant, table_grant| {
-            DestError::MissingPrivileges {
+            going_on(DestError::MissingPrivileges {
                 at: at().into(),
                 schema: s("search"),
                 missing: missing.clone(),
                 schema_grant,
                 table_grant,
-            }
-            .to_string()
+            })
         };
         assert_eq!(d8(false, false), head);
         assert_eq!(d8(true, false), format!("{head}{schema_grant}"));
         assert_eq!(d8(false, true), format!("{head}{table_grant}"));
         assert_eq!(d8(true, true), format!("{head}{schema_grant}{table_grant}"));
         assert_eq!(
-            DestError::SameDatabase { at: at().into() }.to_string(),
+            going_on(DestError::SameDatabase { at: at().into() }),
             "the destination postgres@db:5432/search is the source database: slip-stream never writes to the source. Use another database for the destination; one on the same server is fine"
         );
         assert_eq!(
-            DestError::Encoding {
+            going_on(DestError::Encoding {
                 at: at().into(),
                 source: s("UTF8"),
                 destination: s("LATIN1")
-            }
-            .to_string(),
+            }),
             "the destination postgres@db:5432/search has encoding LATIN1, which cannot hold every value the source's encoding UTF8 can: use a destination database with encoding UTF8"
         );
         assert_eq!(
-            DestError::OtherStream {
+            going_on(DestError::OtherStream {
                 schema: s("search"),
                 field: s("slot"),
                 copy_value: s("slot_b"),
                 source_value: s("slot_a")
-            }
-            .to_string(),
+            }),
             "search._slip_stream_progress was written for slot slot_b, but the source has slot slot_a"
         );
         assert_eq!(
-            DestError::Timeline {
+            starting_over(DestError::Timeline {
                 recorded: 1,
                 source: 2,
-                start_over: start_over().into()
-            }
-            .to_string(),
-            format!(
-                "the source is on timeline 2, but the copy in schema search was written on timeline 1: the source failed over or was restored, and the copy may hold changes the source no longer has.{DROP}"
-            )
+                schema: s("search")
+            }),
+            "the source is on timeline 2, but the copy in schema search was written on timeline 1: the source failed over or was restored, and the copy may hold changes the source no longer has."
         );
         assert_eq!(
-            DestError::SourceBehind {
+            starting_over(DestError::SourceBehind {
                 head: Position(0x10),
                 position: Position(0x20),
-                start_over: start_over().into()
-            }
-            .to_string(),
-            format!(
-                "the source's WAL ends at 0/10, before the copy's position 0/20 in schema search: the source has lost changes the copy holds, for example in a restore.{DROP}"
-            )
+                schema: s("search")
+            }),
+            "the source's WAL ends at 0/10, before the copy's position 0/20 in schema search: the source has lost changes the copy holds, for example in a restore."
         );
         assert_eq!(
-            DestError::SlotPastCopy {
+            starting_over(DestError::SlotPastCopy {
                 confirmed: Position(0x30),
                 position: Position(0x20),
-                start_over: start_over().into()
-            }
-            .to_string(),
-            format!(
-                "the source's slot has confirmed position 0/30, past the copy's position 0/20 in schema search: the changes in between are missing from the copy.{DROP}"
-            )
+                schema: s("search")
+            }),
+            "the source's slot has confirmed position 0/30, past the copy's position 0/20 in schema search: the changes in between are missing from the copy."
         );
         assert_eq!(
-            DestError::SlotReplaced {
+            starting_over(DestError::SlotReplaced {
                 confirmed: Position(0x10),
                 position: Position(0x20),
-                start_over: start_over().into()
-            }
-            .to_string(),
-            format!(
-                "the source's slot has confirmed position 0/10, behind the copy's position 0/20 in schema search, at a position slip-stream never confirmed: the slot was most likely replaced, and continuing could skip changes.{DROP}"
-            )
+                schema: s("search")
+            }),
+            "the source's slot has confirmed position 0/10, behind the copy's position 0/20 in schema search, at a position slip-stream never confirmed: the slot was most likely replaced, and continuing could skip changes."
         );
         assert_eq!(
-            DestError::CopyMissing {
+            starting_over(DestError::CopyMissing {
                 missing: s("the copy search.orders"),
-                start_over: start_over().into()
-            }
-            .to_string(),
-            format!(
-                "schema search has _slip_stream_progress, but the copy search.orders is gone: someone dropped it.{DROP}"
-            )
+                schema: s("search")
+            }),
+            "schema search has _slip_stream_progress, but the copy search.orders is gone: someone dropped it."
         );
         assert_eq!(
-            DestError::CopyMissing {
+            starting_over(DestError::CopyMissing {
                 missing: s("search._slip_stream_confirmed"),
-                start_over: start_over().into()
-            }
-            .to_string(),
-            format!(
-                "schema search has _slip_stream_progress, but search._slip_stream_confirmed is gone: someone dropped it.{DROP}"
-            )
+                schema: s("search")
+            }),
+            "schema search has _slip_stream_progress, but search._slip_stream_confirmed is gone: someone dropped it."
         );
         assert_eq!(
-            DestError::CopyDiffers {
+            starting_over(DestError::CopyDiffers {
                 copy: s("the copy search.orders"),
                 model: s("orders"),
                 difference: s("column 2 is a in the copy but b in the model"),
-                start_over: start_over().into()
-            }
-            .to_string(),
-            format!(
-                "the copy search.orders does not match model orders: column 2 is a in the copy but b in the model.{DROP}"
-            )
+            }),
+            "the copy search.orders does not match model orders: column 2 is a in the copy but b in the model."
         );
         assert_eq!(
-            DestError::ProgressUnreadable {
+            starting_over(DestError::ProgressUnreadable {
                 detail: s("it has 2 rows"),
-                start_over: start_over().into()
-            }
-            .to_string(),
-            format!(
-                "search._slip_stream_progress does not hold the one row slip-stream wrote: it has 2 rows.{DROP}"
-            )
+                schema: s("search")
+            }),
+            "search._slip_stream_progress does not hold the one row slip-stream wrote: it has 2 rows."
         );
         assert_eq!(
-            DestError::TablesUnreadable {
+            starting_over(DestError::TablesUnreadable {
                 detail: s("it has no row for public.orders"),
-                start_over: start_over().into()
-            }
-            .to_string(),
-            format!(
-                "search._slip_stream_tables does not hold the rows slip-stream wrote: it has no row for public.orders.{DROP}"
-            )
+                schema: s("search")
+            }),
+            "search._slip_stream_tables does not hold the rows slip-stream wrote: it has no row for public.orders."
         );
         assert_eq!(
-            DestError::FromEarlierSlice {
+            starting_over(DestError::FromEarlierSlice {
                 version: 1,
-                start_over: start_over().into()
-            }
-            .to_string(),
-            format!(
-                "search._slip_stream_progress was written by an earlier slip-stream (format version 1), which did not copy the rows the table already held, so the copy is missing every row that has not changed since its slot was made.{DROP}"
-            )
+                schema: s("search")
+            }),
+            "search._slip_stream_progress was written by an earlier slip-stream (format version 1), which did not copy the rows the table already held, so the copy is missing every row that has not changed since its slot was made."
         );
         assert_eq!(
-            DestError::FromEarlierSlice {
+            starting_over(DestError::FromEarlierSlice {
                 version: 2,
-                start_over: start_over().into()
-            }
-            .to_string(),
-            format!(
-                "search._slip_stream_progress was written by an earlier slip-stream (format version 2), which copied one table and recorded no models, so slip-stream cannot tell what its copy should hold.{DROP}"
-            )
+                schema: s("search")
+            }),
+            "search._slip_stream_progress was written by an earlier slip-stream (format version 2), which copied one table and recorded no models, so slip-stream cannot tell what its copy should hold."
         );
         assert_eq!(
-            DestError::ModelsChanged {
+            starting_over(DestError::ModelsChanged {
                 changed: ModelsChanged {
                     edited: vec![s("Order Lines")],
                     added: vec![s("b"), s("c")],
                     removed: vec![s("orders")],
                 },
-                start_over: start_over().into()
-            }
-            .to_string(),
-            format!(
-                "the models are not the ones the copies in schema search were made from:\n  edited: Order Lines\n  added: b, c\n  removed: orders\n  Put the model files back as they were, or start over.{DROP}"
-            )
+                schema: s("search")
+            }),
+            "the models are not the ones the copies in schema search were made from:\n  edited: Order Lines\n  added: b, c\n  removed: orders\n  Put the model files back as they were, or start over."
         );
         assert_eq!(
-            DestError::TableChanged {
+            starting_over(DestError::TableChanged {
                 changed: TableChanged {
                     table: s("public.orders"),
                     difference: s("column `n` was integer and is now bigint"),
                 },
-                start_over: start_over().into()
-            }
-            .to_string(),
-            format!(
-                "public.orders changed on the source since the copies were made: column `n` was integer and is now bigint. The copies may hold rows that no longer match.{DROP}"
-            )
+            }),
+            "public.orders changed on the source since the copies were made: column `n` was integer and is now bigint. The copies may hold rows that no longer match."
         );
         assert_eq!(
-            DestError::Failed {
+            starting_over(DestError::TypeChanged {
+                schema: s("search"),
+                source_type: s("public.order_status"),
+                difference: s("it lost a label"),
+            }),
+            "the type public.order_status changed on the source since the copies in schema search were made: it lost a label. The copies may hold values that no longer match."
+        );
+        assert_eq!(
+            going_on(DestError::Failed {
                 at: at().into(),
                 during: "the copy",
                 reason: s("boom")
-            }
-            .to_string(),
+            }),
             "the destination postgres@db:5432/search failed the copy: boom"
-        );
-        // StartOver without a slot
-        let no_slot = StartOver {
-            schema: "search".into(),
-            types: Vec::new(),
-            models: vec!["orders".into()],
-            slot: None,
-        };
-        assert_eq!(
-            no_slot.to_string(),
-            "\n  To start over, in the destination:\n    DROP TABLE IF EXISTS search.orders, search._slip_stream_fill_orders_325e96ec, search._slip_stream_progress, search._slip_stream_tables, search._slip_stream_models, search._slip_stream_types, search._slip_stream_confirmed;\n  and drop and recreate the source's replication slot."
         );
     }
 
