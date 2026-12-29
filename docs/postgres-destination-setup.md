@@ -417,9 +417,10 @@ delete nothing,** and read "When the message has no steps" below first.
    yourself that the role may read every table (step 2 of the source guide).
 
    **Go on only if the message printed the steps, and no other pipeline's config
-   names this slot.** If slip-stream runs instead, stop it again and go on. In any
-   other case the state file or the copies can be another pipeline's. Delete
-   nothing, and read "When the message has no steps" below.
+   names this slot.** If slip-stream runs instead, stop it again, and go on only if
+   no other pipeline's config names this slot. In any other case the state file or
+   the copies can be another pipeline's. Delete nothing, and read "When the message
+   has no steps" below.
 3. Delete the state file, `state.redb` in this pipeline's `state_dir`:
 
    ```
@@ -481,9 +482,9 @@ tables:
 2. Stop slip-stream if it runs, and start it once, as in step 2 above. It
    refuses the old file and leaves it as it is, or it stops at the same error as
    before. **Go on only if the message printed the steps, and no other pipeline's
-   config names this slot.** If slip-stream runs instead, stop it again and go on.
-   In any other case delete nothing, and read "When the message has no steps"
-   below.
+   config names this slot.** If slip-stream runs instead, stop it again, and go on
+   only if no other pipeline's config names this slot. In any other case delete
+   nothing, and read "When the message has no steps" below.
 3. Delete the state file, as in step 3 above.
 4. Move the change file aside, with the `mv` from the message. It has a name that
    no file has yet, such as `changes.jsonl.old2` when there is a
@@ -546,7 +547,10 @@ SELECT system_identifier FROM pg_control_system();
 
 Only if the first name is this pipeline's own from before, because you moved it to
 another server, database, or slot, start over: do steps 3 to 6 above with the names
-of this pipeline. Drop the old slot too, because it keeps holding WAL.
+of this pipeline. The slot it had before keeps holding WAL, so drop that one too, if it
+is still there. Do that before step 5, on the server and in the database where the
+pipeline was, under the name the slot had there. After step 5, a slot of that name can
+be the new one.
 
 **It says that the state belongs to other copies,** that the state file is
 damaged, or that the slot was invalidated. Then no name tells whose the state file
@@ -571,6 +575,36 @@ If you started over, keep the file that you moved aside until all your other
 pipelines have started again. One that now finds copies and no state file misses
 it: move it back for that one. After that, delete the file, because it holds key
 values of your rows.
+
+**It says that `_slip_stream_progress` does not hold the one row slip-stream wrote,**
+or has `(none)` where it says what the copies are of:
+
+```
+error: search._slip_stream_progress does not hold the one row slip-stream wrote: the table is empty.
+```
+
+Something else changed that table, or the first line of the change file, and
+slip-stream cannot tell whose the copies are. Find out yourself, for the state file
+too. They are this pipeline's if all of this is so:
+
+- The destination's settings lead to the schema or change file that this pipeline
+  writes to, and its own folder or volume is at `state_dir`.
+- No other pipeline's config names this slot, or this schema or change file.
+- What is left in the table, or in the file's first line, names no other pipeline. For
+  the table, `SELECT * FROM search._slip_stream_progress;` shows it.
+
+Then start over by hand: do steps 3 to 6 above with the names of this pipeline.
+Otherwise delete nothing, and correct the setting or the mount.
+
+**It says anything else.** Then it says what is wrong: a setting or a grant, a server
+that does not answer, a full disk, or a state file from another version of
+slip-stream. Put that right and start slip-stream again. That is no reason to start
+over. If the message does tell you to, begin with step 1 of "Starting over" above. If
+there is nothing you can put right, check the three points above, and do steps 3 to 6
+by hand only if all of them are so.
+
+If you cannot find out whose the state file or the copies are, delete nothing. Give
+this pipeline a slot, a `state_dir`, and a schema or a change file of its own.
 
 ### After an upgrade
 

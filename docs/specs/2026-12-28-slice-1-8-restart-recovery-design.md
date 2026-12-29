@@ -435,7 +435,7 @@ Everything below holds on Postgres 14 to 19.
 
 - Losing the state folder means starting over. So does restoring only one of the state and
   the destination from a backup, or a destination that fails over to a replica that was
-  behind.
+  behind. Restoring both from one backup means it too, because the slot has moved on (S29).
 - Copies and change files made by earlier slices must start over.
 - Until slice 4.8, only the log tells how far the first copy is.
 - S30 has D15's limit: it lets a replaced slot through when its position is older than every

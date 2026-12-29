@@ -178,7 +178,9 @@ Known limits from slice 1.8, restart and crash recovery:
 - slip-stream cannot tell a source from a clone made of its files, nor a physical
   standby from its primary: they have the same system identifier. When a config was
   copied to such a clone, S27 can print steps that delete the original's state and
-  copies.
+  copies. T4 (copies without a state file) and T6 (a state file without copies) need
+  no clone for that: when a copied config keeps its slot, their steps delete the
+  original's copies or its state, and its slot.
 
 Connection strings: the plan to hand them to the client library's parser was
 dropped in slice 1.2. The replication client has no parser, and
