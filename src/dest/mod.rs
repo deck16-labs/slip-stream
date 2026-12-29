@@ -76,7 +76,7 @@ pub struct Opening<'a> {
 pub struct Reached {
     pub position: Option<Position>,
     /// The number of its last fill flush, also when it drops the rows of that one because
-    /// the state does not have it: no number is given out twice. `None` when it can only
+    /// the state does not have it: the engine counts on from there. `None` when it can only
     /// tell that it has them all.
     pub flush: Option<u64>,
 }

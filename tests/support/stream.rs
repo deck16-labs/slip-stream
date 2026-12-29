@@ -388,7 +388,7 @@ fn wait_until_exit(child: &mut Child, timeout: Duration) -> bool {
 /// Polls the fixture's change file until `pred` holds for its lines after
 /// the header, parsed as JSON, and returns them; only complete lines count,
 /// and nothing counts before the header is complete. Panics, showing the last
-/// lines, or the one that is not JSON, after `timeout`.
+/// lines, after `timeout`.
 pub fn wait_for(
     fixture: &StreamFixture,
     pred: impl Fn(&[Value]) -> bool,
@@ -412,28 +412,22 @@ pub fn wait_for(
             file.seek(SeekFrom::Start(read)).unwrap();
             file.read_to_end(&mut bytes).unwrap();
             let complete = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-            read += complete as u64;
             for line in bytes[..complete].split_inclusive(|&b| b == b'\n') {
                 if header {
-                    match serde_json::from_slice(line) {
-                        Ok(value) => lines.push(value),
-                        Err(error) => {
-                            assert!(
-                                Instant::now() < deadline,
-                                "{} has a line that is not JSON ({error}): {}",
-                                path.display(),
-                                String::from_utf8_lossy(line)
-                            );
-                            // A restart cut lines already read and has written others in
-                            // their place, or is about to cut: read it all again.
-                            (read, header) = (0, false);
-                            lines.clear();
-                            break;
-                        }
-                    }
+                    let value = serde_json::from_slice(line).unwrap_or_else(|error| {
+                        // A correct restart rewrites a tail it cut with the
+                        // same lines, so the offset stays at a line's start.
+                        panic!(
+                            "{} has a line that is not JSON ({error}), or a restart cut lines already read and wrote others in their place: {}",
+                            path.display(),
+                            String::from_utf8_lossy(line)
+                        )
+                    });
+                    lines.push(value);
                 }
                 header = true;
             }
+            read += complete as u64;
         }
         if header && pred(&lines) {
             return lines;

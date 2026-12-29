@@ -189,32 +189,12 @@ impl JsonlFile {
     }
 
     /// Cuts what does not count, and makes the rest durable.
-    fn take_up(
-        &mut self,
-        Checked { recovery, len }: Checked,
-        standing: Standing,
-    ) -> Result<(), FileError> {
+    fn take_up(&mut self, Checked { recovery, len }: Checked) -> Result<(), FileError> {
         let path = &self.path;
         let file = self.out.get_mut();
-        let mut end = recovery.cut;
-        if let (Standing::Filling { flush }, Some(last)) = (standing, recovery.flush)
-            && last > flush
-        {
-            // The rows after the state's flush are cut, but the last number must stay: this
-            // run may die before its first flush, and the next one would use it again. The
-            // cut part is no shorter, as it has a marker with that number. Writing over its
-            // start before the cut leaves one of the two whenever slip-stream dies.
-            self.line.clear();
-            write_fill_rows(last, &mut self.line);
-            file.seek(SeekFrom::Start(end))
+        if recovery.cut < len {
+            file.set_len(recovery.cut)
                 .map_err(io_error(path, "write"))?;
-            file.write_all(&self.line)
-                .map_err(io_error(path, "write"))?;
-            file.sync_data().map_err(io_error(path, "flush"))?;
-            end += self.line.len() as u64;
-        }
-        if end < len {
-            file.set_len(end).map_err(io_error(path, "write"))?;
         }
         // Always, even with nothing cut: `check` read the file through the page
         // cache, and its position may be saved without another flush, so the markers up
@@ -316,7 +296,7 @@ impl Destination for JsonlFile {
             return self.create(opening);
         }
         let checked = self.checked.take().expect("open comes after check");
-        self.take_up(checked, opening.standing)
+        self.take_up(checked)
     }
 
     async fn fill_rows(&mut self, writes: &[(usize, ChangeBatch)]) -> Result<(), FileError> {
@@ -719,16 +699,10 @@ mod tests {
             "{written}"
         );
 
-        // Their rows go, and the last number stays. So it does when a start dies before it
-        // has flushed anything.
-        expected += &marker(3);
-        for _ in 0..2 {
-            let (file, found) = open(Standing::Filling { flush: 1 }).await;
-            assert_eq!(found, reached(None, Some(3)));
-            assert_eq!(read(), expected);
-            drop(file);
-        }
-        let (mut file, _) = open(Standing::Filling { flush: 1 }).await;
+        // They are cut with their markers, and the file says once how far they went.
+        let (mut file, found) = open(Standing::Filling { flush: 1 }).await;
+        assert_eq!(found, reached(None, Some(3)));
+        assert_eq!(read(), expected);
         file.fill_rows(&[(0, rows(&[4]))]).await.unwrap();
         file.fill_flush(4).await.unwrap();
         file.fill_end(5, Position(0x200)).await.unwrap();
@@ -745,7 +719,6 @@ mod tests {
         // The state did not get the fill's end either: it is ended again.
         let (mut file, found) = open(Standing::Filling { flush: 4 }).await;
         assert_eq!(found, reached(None, Some(5)));
-        expected += &marker(5);
         assert_eq!(read(), expected);
         file.fill_end(6, Position(0x200)).await.unwrap();
         expected += &done(6);

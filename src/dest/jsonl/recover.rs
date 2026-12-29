@@ -18,8 +18,11 @@ pub struct Recovery {
     /// The last commit or progress marker kept, or `None` when the file keeps none.
     pub position: Option<Position>,
     /// The number of the last flush of the fill, 0 before the first. It can be one after
-    /// the state's, whose rows are cut: its number is used all the same. `None` when the
-    /// file was not read back to it: a position that is saved comes after the whole fill.
+    /// the state's, whose rows are cut: its number is used all the same. A run that dies
+    /// after the cut and before its next flush makes the file forget that number, which is
+    /// accepted, because a marker left for it would claim the rows that were cut. `None`
+    /// when the file was not read back to it: a position that is saved comes after the
+    /// whole fill.
     pub flush: Option<u64>,
 }
 
@@ -500,13 +503,6 @@ mod tests {
         let cut = f.len();
         f.raw(b"\0\0\0\n").fill_rows(2);
         assert_eq!(f.recover_fill(1), filling(cut, 2));
-
-        // A start died after it wrote the last number over the part to cut, and before it cut.
-        let mut f = file();
-        f.change().fill_rows(1);
-        let cut = f.len();
-        f.fill_rows(3).raw(b"\"row\":{\"id\":42}}\n").change();
-        assert_eq!(f.recover_fill(1), filling(cut, 3));
 
         // The file ended its fill, and the state does not know: it is ended again.
         let mut f = file();
