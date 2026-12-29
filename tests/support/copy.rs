@@ -1,5 +1,5 @@
-//! Reading a Postgres destination's copies, its progress row, and its models'
-//! status rows, as another connection sees them.
+//! Reading a Postgres destination's copies and its progress row, as another connection
+//! sees them.
 
 use std::collections::BTreeMap;
 use std::thread;
@@ -46,12 +46,13 @@ pub struct Progress {
     pub position: Option<Position>,
     /// UTC, as `YYYY-MM-DDTHH:MM:SS.UUUUUU`.
     pub last_commit_at: Option<String>,
-    /// `filling`, `catching up`, or `current`.
-    pub phase: String,
-    pub fill_end: Option<Position>,
+    /// Whether the copies have their names.
+    pub live: bool,
+    /// The last flush of the first copy.
+    pub fill_flush: i64,
 }
 
-/// The table a model's copy is in until it is current. For names that need no
+/// The table a model's copy is in until it is live. For names that need no
 /// quotes.
 pub fn hidden(schema: &str, model: &str) -> String {
     format!("{schema}.{}", hidden_name(model))
@@ -77,57 +78,32 @@ pub fn read_progress(client: &mut postgres::Client, schema: &str) -> Option<Prog
         .query_one(
             &format!(
                 "select position, to_char(last_commit_at at time zone 'UTC', \
-                 'YYYY-MM-DD\"T\"HH24:MI:SS.US'), phase, fill_end from {table}"
+                 'YYYY-MM-DD\"T\"HH24:MI:SS.US'), live, fill_flush from {table}"
             ),
             &[],
         )
         .unwrap();
-    let position = |i: usize| -> Option<Position> {
-        let text: Option<String> = row.get(i);
-        text.map(|text| Position::from_hex(&text).expect("a position"))
-    };
+    let position: Option<String> = row.get(0);
     Some(Progress {
-        position: position(0),
+        position: position.map(|text| Position::from_hex(&text).expect("a position")),
         last_commit_at: row.get(1),
-        phase: row.get(2),
-        fill_end: position(3),
+        live: row.get(2),
+        fill_flush: row.get(3),
     })
 }
 
-/// Each model whose copy is in `schema` (database `slip_dest`), its phase, and
-/// how many rows of its table were read, by name.
-pub fn model_status(server: &PgServer, schema: &str) -> Vec<(String, String, i64)> {
-    let rows = server
-        .admin_db("slip_dest")
-        .query(
-            &format!(
-                "select model, phase, rows_read from {schema}._slip_stream_models \
-                 order by model collate \"C\""
-            ),
-            &[],
-        )
-        .unwrap();
-    rows.iter()
-        .map(|row| (row.get(0), row.get(1), row.get(2)))
-        .collect()
-}
-
-/// Polls until the copies in `schema` (database `slip_dest`) are in `phase`:
-/// `filling`, `catching up`, or `current`, when they have their names. Panics
-/// on timeout.
-pub fn wait_phase(server: &PgServer, schema: &str, phase: &str, timeout: Duration) -> Progress {
+/// Polls until the copies in `schema` (database `slip_dest`) are live: they have their
+/// names, and everything up to the fill's end. Panics on timeout.
+pub fn wait_live(server: &PgServer, schema: &str, timeout: Duration) -> Progress {
     let deadline = Instant::now() + timeout;
     loop {
-        let found = progress(server, schema);
-        if let Some(progress) = &found
-            && progress.phase == phase
-        {
-            return found.unwrap();
+        match progress(server, schema) {
+            Some(progress) if progress.live => return progress,
+            found => assert!(
+                Instant::now() < deadline,
+                "the copies in {schema} were not live within {timeout:?}: {found:?}"
+            ),
         }
-        assert!(
-            Instant::now() < deadline,
-            "the copy in {schema} was not {phase} within {timeout:?}: {found:?}"
-        );
         thread::sleep(Duration::from_millis(5));
     }
 }

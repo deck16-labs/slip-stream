@@ -10,48 +10,80 @@ use tokio::time::Instant;
 use super::{EngineError, Models, Timings, log_warnings, with_status};
 use crate::config::TableName;
 use crate::dest::Destination;
-use crate::fill::{FillRows, FillStage, RowKey};
+use crate::fill::{FillStage, RowKey};
+use crate::model::Plan;
 use crate::position::Position;
 use crate::source::Source;
+use crate::state::{State, StateError, TableFill};
 
-/// Where a fill starts, as `Opened::Filling` says it: by default at the first
-/// row of the first table.
-#[derive(Debug, Clone, Default)]
-pub struct FillStart {
-    pub done: usize,
-    pub after: Option<RowKey>,
-    pub rows_read: u64,
-    pub table_rows: u64,
+/// How far one of the plan's tables is.
+struct Table {
+    /// Its index in `Saved::tables`, which are not always in the plan's order.
+    saved: usize,
+    fill: TableFill,
 }
 
-/// Runs the models over the rows of the source's tables, from `start` on, and
-/// writes theirs to `dest`. Each table is read until a read returns none. Then
-/// records and returns the fill end; or, once `stop` resolves, flushes and
-/// returns `None`. Confirms nothing. A row that a model cannot compute stops it.
+/// The fill's flushes. The destination makes the rows durable together with a number,
+/// and only then the state saves the number with how far the table is, so the state never
+/// has rows that the destination has not.
+struct Flushes {
+    /// The last number used.
+    number: u64,
+    /// When the last one was, or the fill began.
+    at: Instant,
+}
+
+impl Flushes {
+    /// Must be awaited to its end, as `State` says.
+    async fn flush<S, D: Destination>(
+        &mut self,
+        dest: &mut D,
+        state: &mut State,
+        table: &Table,
+    ) -> Result<(), EngineError<S, D::Error>> {
+        self.number += 1;
+        dest.fill_flush(self.number)
+            .await
+            .map_err(EngineError::Destination)?;
+        state
+            .filled(self.number, table.saved, table.fill.clone())
+            .await
+            .map_err(EngineError::State)?;
+        self.at = Instant::now();
+        Ok(())
+    }
+}
+
+/// Runs the models over the rows of the source's tables, from where `state` says on, and
+/// writes theirs to `dest`. Each table is read until a read returns none. Then records
+/// and returns the fill end; or, once `stop` resolves, flushes what was read and returns
+/// `None`. Confirms nothing. A row that a model cannot compute stops it.
+///
+/// `flush` is the last number that a flush of the fill had, in the state or the
+/// destination: a run may have died before the state had the destination's last one.
 pub async fn fill<S: Source, D: Destination>(
     source: &mut S,
     dest: &mut D,
-    start: FillStart,
+    state: &mut State,
+    flush: u64,
     timings: Timings,
     mut stop: Pin<&mut impl Future<Output = ()>>,
 ) -> Result<Option<Position>, EngineError<S::Error, D::Error>> {
     let started = Instant::now();
-    let FillStart {
-        done,
-        mut after,
-        mut rows_read,
-        mut table_rows,
-    } = start;
+    let plan = source.plan().clone();
+    let mut tables = tables(&plan, state);
+    let done = tables.iter().take_while(|table| table.fill.done).count();
+    let mut after = resume_after(&plan, &tables, done, state).map_err(EngineError::State)?;
+    let mut rows_read: u64 = tables.iter().map(|table| table.fill.rows_read).sum();
     // What earlier runs read.
     let earlier = rows_read;
     let report = tokio::select! {
         biased;
-        () = &mut stop => return stopped(dest, rows_read).await,
+        () = &mut stop => return stopped(rows_read),
         report = source.begin_fill(rows_read) => report.map_err(EngineError::Source)?,
     };
-    let plan = source.plan().clone();
     let models = Models::new(plan.clone());
-    let tables: Vec<(String, Option<u64>)> = plan
+    let labels: Vec<(String, Option<u64>)> = plan
         .tables
         .iter()
         .enumerate()
@@ -61,7 +93,7 @@ pub async fn fill<S: Source, D: Destination>(
         })
         .collect();
     let announce = |table: usize| {
-        if let Some((label, estimate)) = tables.get(table) {
+        if let Some((label, estimate)) = labels.get(table) {
             eprintln!("info: {}", start_line(label, *estimate));
         }
     };
@@ -71,54 +103,65 @@ pub async fn fill<S: Source, D: Destination>(
     }
     log_warnings(&report);
 
-    let mut flushed_at = started;
+    let mut flushes = Flushes {
+        number: flush,
+        at: started,
+    };
     let mut reported_at = started;
-    for (table, (label, estimate)) in tables.iter().enumerate().skip(done) {
+    for (index, table) in tables.iter_mut().enumerate().skip(done) {
+        let key = plan.tables[index].key_names();
+        let (label, estimate) = &labels[index];
         // The rate is this run's.
-        let (table_started, table_earlier) = (Instant::now(), table_rows);
+        let (table_started, table_earlier) = (Instant::now(), table.fill.rows_read);
+        // Whether anything was read since the last flush.
+        let mut unflushed = false;
         loop {
             let batch = tokio::select! {
                 biased;
-                () = &mut stop => return stopped(dest, rows_read).await,
-                batch = source.read_rows(table, after.as_ref()) => {
+                () = &mut stop => {
+                    if unflushed {
+                        flushes.flush(dest, state, table).await?;
+                    }
+                    return stopped(rows_read);
+                }
+                batch = source.read_rows(index, after.as_ref()) => {
                     batch.map_err(EngineError::Source)?
                 }
             };
             let Some(batch) = batch else { break };
             // A batch without rows says the same.
-            let Some(key) = RowKey::last_of(&batch) else {
+            let Some(last) = RowKey::last_of(&batch) else {
                 break;
             };
-            let writes = models.fill(table, &batch).map_err(EngineError::Model)?;
+            let writes = models.fill(index, &batch).map_err(EngineError::Model)?;
+            if !writes.is_empty() {
+                dest.fill_rows(&writes)
+                    .await
+                    .map_err(EngineError::Destination)?;
+            }
+            // Also when no model keeps a row of them.
             rows_read += batch.num_rows() as u64;
-            table_rows += batch.num_rows() as u64;
-            let rows = FillRows {
-                table,
-                after: &key,
-                rows_read,
-                table_rows,
-                writes: &writes,
-            };
-            dest.fill_rows(&rows)
-                .await
-                .map_err(EngineError::Destination)?;
-            after = Some(key);
-            if flushed_at.elapsed() >= timings.fill_flush_every {
-                dest.flush().await.map_err(EngineError::Destination)?;
-                flushed_at = Instant::now();
+            table.fill.rows_read += batch.num_rows() as u64;
+            table.fill.after = Some(last.to_json(&key));
+            after = Some(last);
+            unflushed = true;
+            if flushes.at.elapsed() >= timings.fill_flush_every {
+                flushes.flush(dest, state, table).await?;
+                unflushed = false;
             }
             if reported_at.elapsed() >= timings.report_every {
                 let report = source
                     .check_fill(FillStage::Copying { rows_read })
                     .await
                     .map_err(EngineError::Source)?;
+                let rows = table.fill.rows_read;
                 eprintln!(
                     "info: {}",
                     progress_line(
                         label,
-                        table_rows,
+                        rows,
                         *estimate,
-                        table_rows - table_earlier,
+                        rows - table_earlier,
                         table_started.elapsed(),
                         &report.status
                     )
@@ -127,16 +170,20 @@ pub async fn fill<S: Source, D: Destination>(
                 reported_at = Instant::now();
             }
         }
-        dest.table_filled(table)
-            .await
-            .map_err(EngineError::Destination)?;
-        flushed_at = Instant::now();
+        table.fill.done = true;
+        flushes.flush(dest, state, table).await?;
         after = None;
-        table_rows = 0;
-        announce(table + 1);
+        announce(index + 1);
     }
     let end = source.fill_end().await.map_err(EngineError::Source)?;
-    dest.fill_end(end).await.map_err(EngineError::Destination)?;
+    let last = flushes.number + 1;
+    dest.fill_end(last, end)
+        .await
+        .map_err(EngineError::Destination)?;
+    state
+        .fill_ended(last, end)
+        .await
+        .map_err(EngineError::State)?;
     // What this run copied, since the time is this run's too.
     eprintln!(
         "info: copied {} rows in {:.1} s; the fill ended at {end}",
@@ -146,12 +193,43 @@ pub async fn fill<S: Source, D: Destination>(
     Ok(Some(end))
 }
 
-/// A stop: keeps the rows read so far, `rows` in all.
-async fn stopped<S, D: Destination>(
-    dest: &mut D,
-    rows: u64,
-) -> Result<Option<Position>, EngineError<S, D::Error>> {
-    dest.flush().await.map_err(EngineError::Destination)?;
+/// How far each of the plan's tables is, in the plan's order. The state has them in the
+/// order of their recorded names, in which `public."a b"` comes before `public.a`.
+fn tables(plan: &Plan, state: &State) -> Vec<Table> {
+    let saved = state.saved();
+    let table = |name: String| {
+        let mut tables = saved.tables.iter();
+        let index = tables.position(|table| table.table == name);
+        let index = index.expect("the state's tables were compared with the plan's");
+        Table {
+            saved: index,
+            fill: saved.fill[index].clone(),
+        }
+    };
+    let names = plan.tables.iter().map(|shape| shape.table.recorded());
+    names.map(table).collect()
+}
+
+/// The key to go on after in the table at `index`; `None` at its first row, or when there
+/// is no such table.
+fn resume_after(
+    plan: &Plan,
+    tables: &[Table],
+    index: usize,
+    state: &State,
+) -> Result<Option<RowKey>, StateError> {
+    let Some(after) = tables
+        .get(index)
+        .and_then(|table| table.fill.after.as_ref())
+    else {
+        return Ok(None);
+    };
+    let key = RowKey::from_json(after, &plan.tables[index].key_names());
+    key.map(Some).ok_or_else(|| state.fill_unreadable())
+}
+
+/// A stop: the state has everything that was read, `rows` in all.
+fn stopped<E>(rows: u64) -> Result<Option<Position>, E> {
     eprintln!("info: stopped during the fill after {rows} rows; the next start resumes it");
     Ok(None)
 }
@@ -192,10 +270,10 @@ fn progress_line(
 mod tests {
     use std::sync::Arc;
 
+    use serde_json::json;
+
     use super::super::fake::*;
     use super::*;
-    use crate::fill::FillReport;
-    use crate::model::Plan;
     use Call::*;
 
     type Outcome = (
@@ -211,36 +289,79 @@ mod tests {
         ReadStep::Wait(Duration::from_millis(ms))
     }
 
-    /// Where an earlier run stopped: in the first table, after an id and the
-    /// rows read up to it.
-    fn stopped_after(id: i64, rows: u64) -> FillStart {
-        FillStart {
-            done: 0,
-            after: Some(key(id)),
-            rows_read: rows,
-            table_rows: rows,
+    /// A table of which `rows_read` rows are copied, the last one with this id.
+    fn part(rows_read: u64, id: i64) -> TableFill {
+        TableFill {
+            after: Some(json!({ "id": id })),
+            rows_read,
+            done: false,
         }
     }
 
-    /// Fills one table from `reads` with the default timings, until `stop_ms`
-    /// has passed. The fill end is 0/500.
-    async fn run(
-        reads: Vec<ReadStep>,
-        start: FillStart,
-        checks: Vec<Result<FillReport, FakeError>>,
+    /// A table that is copied, all `rows_read` rows of it.
+    fn done(rows_read: u64, id: i64) -> TableFill {
+        TableFill {
+            done: true,
+            ..part(rows_read, id)
+        }
+    }
+
+    /// The state of a pipeline whose fill has come this far, `fills` in the plan's order.
+    /// Its flushes had the numbers 1, 2, and so on.
+    async fn state_with(source: &FakeSource, fills: &[TableFill], fail: Option<Fail>) -> State {
+        let mut state = state_at(source, 0x10, fail).await;
+        let places: Vec<usize> = tables(&source.plan, &state)
+            .iter()
+            .map(|table| table.saved)
+            .collect();
+        for ((number, fill), place) in (1..).zip(fills).zip(places) {
+            source.recorder.flushed(number);
+            state.filled(number, place, fill.clone()).await.unwrap();
+        }
+        source.recorder.clear();
+        state
+    }
+
+    /// What the state has of each table, in the plan's order.
+    fn fills(source: &FakeSource, state: &State) -> Vec<TableFill> {
+        let tables = tables(&source.plan, state);
+        tables.into_iter().map(|table| table.fill).collect()
+    }
+
+    /// A source of one table with these reads. The fill ends at 0/500.
+    fn source_of(reads: Vec<ReadStep>) -> FakeSource {
+        let mut source = FakeSource::new(&Recorder::new(), 0x10);
+        source.reads = vec![reads.into()];
+        source.fill_end = Position(0x500);
+        source
+    }
+
+    /// Fills from where `state` is, with the default timings, until `stop_ms` has
+    /// passed.
+    async fn run(source: &mut FakeSource, state: &mut State, stop_ms: u64) -> Outcome {
+        let mut dest = FakeDest::new(&source.recorder, None);
+        run_into(source, &mut dest, state, stop_ms).await
+    }
+
+    async fn run_into(
+        source: &mut FakeSource,
+        dest: &mut FakeDest,
+        state: &mut State,
         stop_ms: u64,
     ) -> Outcome {
-        let recorder = Recorder::new();
-        let mut source = FakeSource::new(&recorder, 0x10);
-        source.reads = vec![reads.into()];
-        source.checks = checks.into();
-        source.fill_end = Position(0x500);
-        let mut dest = FakeDest::new(&recorder, None);
+        let recorder = source.recorder.clone();
         let stop = tokio::time::sleep(Duration::from_millis(stop_ms));
         tokio::pin!(stop);
-        let timings = Timings::default();
-        let result = fill(&mut source, &mut dest, start, timings, stop).await;
+        let (flush, timings) = (state.saved().flush, Timings::default());
+        let result = fill(source, dest, state, flush, timings, stop).await;
         (result, recorder.calls())
+    }
+
+    /// A new pipeline's fill of one table with these reads.
+    async fn run_new(reads: Vec<ReadStep>, stop_ms: u64) -> Outcome {
+        let mut source = source_of(reads);
+        let mut state = state_with(&source, &[], None).await;
+        run(&mut source, &mut state, stop_ms).await
     }
 
     /// Tables a and b, with two models on the first and one on the second.
@@ -255,24 +376,20 @@ mod tests {
         )
     }
 
-    /// Fills `plan`'s tables from their reads, and gives what each `fill_rows`
-    /// brought too.
+    /// Fills `plan`'s tables from their reads, going on after `fills`. Gives the calls,
+    /// what each `fill_rows` brought, and what the state has of each table at the end.
     async fn run_tables(
         plan: Arc<Plan>,
         reads: Vec<Vec<ReadStep>>,
-        start: FillStart,
-    ) -> (Outcome, Vec<Filled>) {
-        let recorder = Recorder::new();
-        let mut source = FakeSource::new(&recorder, 0x10);
+        before: &[TableFill],
+    ) -> (Outcome, Vec<Vec<(usize, Vec<i64>)>>, Vec<TableFill>) {
+        let mut source = source_of(vec![]);
         source.plan = plan;
         source.reads = reads.into_iter().map(Into::into).collect();
-        source.fill_end = Position(0x500);
-        let mut dest = FakeDest::new(&recorder, None);
-        let stop = std::future::pending();
-        tokio::pin!(stop);
-        let timings = Timings::default();
-        let result = fill(&mut source, &mut dest, start, timings, stop).await;
-        ((result, recorder.calls()), dest.filled)
+        let mut state = state_with(&source, before, None).await;
+        let mut dest = FakeDest::new(&source.recorder, None);
+        let outcome = run_into(&mut source, &mut dest, &mut state, 60_000).await;
+        (outcome, dest.filled, fills(&source, &state))
     }
 
     /// These calls without their times.
@@ -289,13 +406,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_fill_copies_every_batch_then_records_the_fill_end() {
-        let (result, calls) = run(
-            vec![rows(&[1, 2]), rows(&[3])],
-            FillStart::default(),
-            vec![],
-            60_000,
-        )
-        .await;
+        let mut source = source_of(vec![rows(&[1, 2]), rows(&[3])]);
+        let mut state = state_with(&source, &[], None).await;
+        let (result, calls) = run(&mut source, &mut state, 60_000).await;
         assert_eq!(end(result), Some(0x500));
         assert_eq!(
             calls,
@@ -306,15 +419,24 @@ mod tests {
                 (0, Read(0, Some(2))),
                 (0, FillRows(0, 3)),
                 (0, Read(0, Some(3))),
-                (0, TableFilled(0)),
-                (0, FillEnd(0x500)),
+                (0, FillFlush(1)),
+                (0, SaveFill(1)),
+                (0, FillEnd(2, 0x500)),
+                (0, SaveFillEnd(2, 0x500)),
             ]
         );
+        let saved = state.saved();
+        assert_eq!((saved.flush, saved.fill_end), (2, Some(Position(0x500))));
+        assert_eq!(saved.fill, [done(3, 3)]);
+        // Nothing is streamed yet.
+        assert_eq!(saved.position, Position(0x10));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_fill_resumes_after_the_key_it_is_given() {
-        let (result, calls) = run(vec![rows(&[8])], stopped_after(7, 5), vec![], 60_000).await;
+    async fn the_fill_resumes_after_the_states_key() {
+        let mut source = source_of(vec![rows(&[8])]);
+        let mut state = state_with(&source, &[part(5, 7)], None).await;
+        let (result, calls) = run(&mut source, &mut state, 60_000).await;
         assert_eq!(end(result), Some(0x500));
         assert_eq!(
             calls,
@@ -323,25 +445,107 @@ mod tests {
                 (0, Read(0, Some(7))),
                 (0, FillRows(0, 8)),
                 (0, Read(0, Some(8))),
-                (0, TableFilled(0)),
-                (0, FillEnd(0x500)),
+                (0, FillFlush(2)),
+                (0, SaveFill(2)),
+                (0, FillEnd(3, 0x500)),
+                (0, SaveFillEnd(3, 0x500)),
             ]
         );
+        assert_eq!(state.saved().fill, [done(6, 8)]);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_empty_table_ends_the_fill_at_once() {
-        let (result, calls) = run(vec![], FillStart::default(), vec![], 60_000).await;
+    async fn an_empty_table_is_a_flush_too() {
+        let mut source = source_of(vec![]);
+        let mut state = state_with(&source, &[], None).await;
+        let (result, calls) = run(&mut source, &mut state, 60_000).await;
         assert_eq!(end(result), Some(0x500));
         assert_eq!(
             calls,
             [
                 (0, BeginFill(0)),
                 (0, Read(0, None)),
-                (0, TableFilled(0)),
-                (0, FillEnd(0x500)),
+                (0, FillFlush(1)),
+                (0, SaveFill(1)),
+                (0, FillEnd(2, 0x500)),
+                (0, SaveFillEnd(2, 0x500)),
             ]
         );
+        let empty = TableFill {
+            done: true,
+            ..TableFill::default()
+        };
+        assert_eq!(state.saved().fill, [empty]);
+    }
+
+    /// A run died after a flush of the destination and before the state had it.
+    #[tokio::test(start_paused = true)]
+    async fn numbers_go_on_from_the_higher_one() {
+        let mut source = source_of(vec![rows(&[8])]);
+        let mut state = state_with(&source, &[part(5, 7)], None).await;
+        source.recorder.flushed(4);
+        let mut dest = FakeDest::new(&source.recorder, None);
+        let stop = std::pin::pin!(std::future::pending());
+        let timings = Timings::default();
+        let result = fill(&mut source, &mut dest, &mut state, 4, timings, stop).await;
+        assert_eq!(end(result), Some(0x500));
+        // It reads from the state's key, not from what the destination has.
+        assert_eq!(
+            source.recorder.made(),
+            [
+                BeginFill(5),
+                Read(0, Some(7)),
+                FillRows(0, 8),
+                Read(0, Some(8)),
+                FillFlush(5),
+                SaveFill(5),
+                FillEnd(6, 0x500),
+                SaveFillEnd(6, 0x500),
+            ]
+        );
+        assert_eq!(state.saved().flush, 6);
+    }
+
+    /// `public."a b"` comes before `public.a` in the state, and after it in the plan.
+    #[tokio::test(start_paused = true)]
+    async fn progress_is_saved_for_the_right_table() {
+        let plan = || {
+            plan(
+                &["a", "a b"],
+                &[
+                    ("one", "select id from a"),
+                    ("two", "select id from \"a b\""),
+                ],
+            )
+        };
+        let reads = vec![vec![rows(&[1, 2])], vec![rows(&[5])]];
+        let mut source = source_of(vec![]);
+        source.plan = plan();
+        source.reads = reads.into_iter().map(Into::into).collect();
+        let mut state = state_with(&source, &[], None).await;
+        let names = |state: &State| -> Vec<String> {
+            let tables = state.saved().tables.iter();
+            tables.map(|table| table.table.clone()).collect()
+        };
+        assert_eq!(names(&state), ["public.\"a b\"", "public.a"]);
+        let planned = source.plan.tables.iter();
+        let planned: Vec<String> = planned.map(|shape| shape.table.recorded()).collect();
+        assert_eq!(planned, ["public.a", "public.\"a b\""]);
+
+        let (result, _) = run(&mut source, &mut state, 60_000).await;
+        assert_eq!(end(result), Some(0x500));
+        assert_eq!(state.saved().fill, [done(1, 5), done(2, 2)]);
+
+        // And read for the right one: the first of the plan's is copied.
+        let mut source = source_of(vec![]);
+        source.plan = plan();
+        source.reads = vec![vec![rows(&[1])].into(), vec![rows(&[7])].into()];
+        let mut state = state_with(&source, &[done(2, 2), part(3, 6)], None).await;
+        assert_eq!(state.saved().fill, [part(3, 6), done(2, 2)]);
+        let (result, calls) = run(&mut source, &mut state, 60_000).await;
+        assert_eq!(end(result), Some(0x500));
+        assert_eq!(calls[..2], [(0, BeginFill(5)), (0, Read(1, Some(6)))]);
+        assert_eq!(state.saved().fill, [done(4, 7), done(2, 2)]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -355,7 +559,7 @@ mod tests {
             pause(400),
             rows(&[4]),
         ];
-        let (result, calls) = run(reads, FillStart::default(), vec![], 60_000).await;
+        let (result, calls) = run_new(reads, 60_000).await;
         assert_eq!(end(result), Some(0x500));
         assert_eq!(
             calls,
@@ -369,18 +573,22 @@ mod tests {
                 (800, FillRows(0, 3)),
                 (800, Read(0, Some(3))),
                 (1200, FillRows(0, 4)),
-                (1200, Flush(None)),
+                (1200, FillFlush(1)),
+                (1200, SaveFill(1)),
                 (1200, Read(0, Some(4))),
-                (1200, TableFilled(0)),
-                (1200, FillEnd(0x500)),
+                (1200, FillFlush(2)),
+                (1200, SaveFill(2)),
+                (1200, FillEnd(3, 0x500)),
+                (1200, SaveFillEnd(3, 0x500)),
             ]
         );
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_stop_during_the_fill_flushes_and_ends_without_a_fill_end() {
-        let reads = vec![rows(&[1]), pause(5000), rows(&[2])];
-        let (result, calls) = run(reads, FillStart::default(), vec![], 300).await;
+    async fn a_stop_saves_what_it_flushed() {
+        let mut source = source_of(vec![rows(&[1]), pause(5000), rows(&[2])]);
+        let mut state = state_with(&source, &[], None).await;
+        let (result, calls) = run(&mut source, &mut state, 300).await;
         assert_eq!(end(result), None);
         assert_eq!(
             calls,
@@ -389,24 +597,93 @@ mod tests {
                 (0, Read(0, None)),
                 (0, FillRows(0, 1)),
                 (0, Read(0, Some(1))),
-                (300, Flush(None)),
+                (300, FillFlush(1)),
+                (300, SaveFill(1)),
             ]
         );
+        assert_eq!(state.saved().fill, [part(1, 1)]);
+        assert_eq!(state.saved().fill_end, None);
+
+        // With nothing read since the last flush, there is nothing to make durable.
+        let mut source = source_of(vec![pause(5000), rows(&[8])]);
+        let mut state = state_with(&source, &[part(5, 7)], None).await;
+        let (result, calls) = run(&mut source, &mut state, 300).await;
+        assert_eq!(end(result), None);
+        assert_eq!(calls, [(0, BeginFill(5)), (0, Read(0, Some(7)))]);
+        assert_eq!(state.saved().fill, [part(5, 7)]);
     }
 
     /// A server that stops answering must not keep the run from stopping.
     #[tokio::test(start_paused = true)]
     async fn a_stop_while_the_fill_begins_ends_it() {
-        let recorder = Recorder::new();
-        let mut source = FakeSource::new(&recorder, 0x10);
+        let mut source = source_of(vec![rows(&[1])]);
         source.begin_takes = Duration::from_secs(3600);
-        let mut dest = FakeDest::new(&recorder, None);
-        let stop = tokio::time::sleep(Duration::from_millis(300));
-        tokio::pin!(stop);
-        let timings = Timings::default();
-        let result = fill(&mut source, &mut dest, FillStart::default(), timings, stop).await;
+        let mut state = state_with(&source, &[], None).await;
+        let (result, calls) = run(&mut source, &mut state, 300).await;
         assert_eq!(end(result), None);
-        assert_eq!(recorder.calls(), [(0, BeginFill(0)), (300, Flush(None))]);
+        assert_eq!(calls, [(0, BeginFill(0))]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_save_ends_the_fill() {
+        let why = "cannot write the state file /srv/slip/state/state.redb: disk full";
+        // At the end of a table, about once a second, and at a stop.
+        let slow = || vec![rows(&[1]), pause(1500), rows(&[2]), pause(5000)];
+        for (reads, stop_ms, at) in [
+            (vec![rows(&[1])], 60_000, 0),
+            (slow(), 60_000, 1500),
+            (slow(), 300, 300),
+        ] {
+            let mut source = source_of(reads);
+            let mut state = state_with(&source, &[], Some(Fail::Save)).await;
+            let (result, calls) = run(&mut source, &mut state, stop_ms).await;
+            let Err(EngineError::State(error)) = result else {
+                panic!("{result:?}");
+            };
+            assert_eq!(error.to_string(), why);
+            assert_eq!(calls.last(), Some(&(at, FillFlush(1))));
+            assert_eq!(state.saved().flush, 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_flush_saves_nothing() {
+        let mut source = source_of(vec![rows(&[1])]);
+        let mut state = state_with(&source, &[], None).await;
+        let mut dest = FakeDest::new(&source.recorder, None);
+        dest.fail = Some(Fail::Flush);
+        let (result, calls) = run_into(&mut source, &mut dest, &mut state, 60_000).await;
+        assert!(
+            matches!(result, Err(EngineError::Destination(FAILURE))),
+            "{result:?}"
+        );
+        assert_eq!(calls.last(), Some(&(0, Read(0, Some(1)))));
+    }
+
+    /// The key's value is the customer's, so the message leaves it out.
+    #[tokio::test(start_paused = true)]
+    async fn a_last_key_that_does_not_fit_is_t1() {
+        for after in [
+            json!({ "code": "s3cret" }),
+            json!({ "id": ["s3cret"] }),
+            json!("s3cret"),
+        ] {
+            let mut source = source_of(vec![rows(&[1])]);
+            let before = TableFill {
+                after: Some(after),
+                ..part(5, 7)
+            };
+            let mut state = state_with(&source, &[before], None).await;
+            let (result, calls) = run(&mut source, &mut state, 60_000).await;
+            let Err(EngineError::State(error)) = result else {
+                panic!("{result:?}");
+            };
+            assert_eq!(
+                error.to_string(),
+                "the state file /srv/slip/state/state.redb is damaged: its entry `fill` cannot be read. If it is this pipeline's, delete it and start slip-stream again: it then gives the steps to start over."
+            );
+            assert_eq!(calls, []);
+        }
     }
 
     /// Seven reads, 4 s apart, from 0 to 24 s.
@@ -421,63 +698,49 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_fill_checks_the_source_every_report_interval() {
         // 10 rows were read before this run.
-        let (result, calls) = run(slow_reads(), stopped_after(0, 10), vec![], 60_000).await;
+        let mut source = source_of(slow_reads());
+        let mut state = state_with(&source, &[part(10, 0)], None).await;
+        let (result, calls) = run(&mut source, &mut state, 60_000).await;
         assert_eq!(end(result), Some(0x500));
+        let checks: Vec<(u64, Call)> = calls
+            .iter()
+            .filter(|(_, call)| matches!(call, Check(_)))
+            .copied()
+            .collect();
         assert_eq!(
-            calls,
+            checks,
+            [(12_000, Check(Some(14))), (24_000, Check(Some(17)))]
+        );
+        // with what was read already flushed
+        let first = calls.iter().position(|call| *call == checks[0]).unwrap();
+        assert_eq!(
+            calls[first - 3..first + 2],
             [
-                (0, BeginFill(10)),
-                (0, Read(0, Some(0))),
-                (0, FillRows(0, 1)),
-                (0, Read(0, Some(1))),
-                (4000, FillRows(0, 2)),
-                (4000, Flush(None)),
-                (4000, Read(0, Some(2))),
-                (8000, FillRows(0, 3)),
-                (8000, Flush(None)),
-                (8000, Read(0, Some(3))),
                 (12_000, FillRows(0, 4)),
-                (12_000, Flush(None)),
-                (12_000, Check(Some(14))),
+                (12_000, FillFlush(4)),
+                (12_000, SaveFill(4)),
+                checks[0],
                 (12_000, Read(0, Some(4))),
-                (16_000, FillRows(0, 5)),
-                (16_000, Flush(None)),
-                (16_000, Read(0, Some(5))),
-                (20_000, FillRows(0, 6)),
-                (20_000, Flush(None)),
-                (20_000, Read(0, Some(6))),
-                (24_000, FillRows(0, 7)),
-                (24_000, Flush(None)),
-                (24_000, Check(Some(17))),
-                (24_000, Read(0, Some(7))),
-                (24_000, TableFilled(0)),
-                (24_000, FillEnd(0x500)),
             ]
         );
 
         // A check that fails stops the fill.
-        let (result, calls) = run(
-            slow_reads(),
-            FillStart::default(),
-            vec![Err(FAILURE)],
-            60_000,
-        )
-        .await;
+        let mut source = source_of(slow_reads());
+        source.checks = vec![Err(FAILURE)].into();
+        let mut state = state_with(&source, &[], None).await;
+        let (result, calls) = run(&mut source, &mut state, 60_000).await;
         assert!(
             matches!(result, Err(EngineError::Source(FAILURE))),
             "{result:?}"
         );
         assert_eq!(calls.last(), Some(&(12_000, Check(Some(4)))));
-        assert!(
-            !calls.iter().any(|(_, call)| matches!(call, FillEnd(_))),
-            "{calls:?}"
-        );
+        assert_eq!(state.saved().fill_end, None);
     }
 
     #[tokio::test(start_paused = true)]
     async fn tables_fill_in_order_and_each_is_read_once() {
         let reads = vec![vec![rows(&[1, 2])], vec![rows(&[5]), rows(&[10])]];
-        let ((result, calls), filled) = run_tables(two_tables(), reads, FillStart::default()).await;
+        let ((result, calls), _, fills) = run_tables(two_tables(), reads, &[]).await;
         assert_eq!(end(result), Some(0x500));
         assert_eq!(
             made(calls),
@@ -486,81 +749,68 @@ mod tests {
                 Read(0, None),
                 FillRows(0, 2),
                 Read(0, Some(2)),
-                TableFilled(0),
+                FillFlush(1),
+                SaveFill(1),
                 Read(1, None),
-                FillRows(1, 5),
+                FillRows(2, 5),
                 Read(1, Some(5)),
-                FillRows(1, 10),
+                FillRows(2, 10),
                 Read(1, Some(10)),
-                TableFilled(1),
-                FillEnd(0x500),
+                FillFlush(2),
+                SaveFill(2),
+                FillEnd(3, 0x500),
+                SaveFillEnd(3, 0x500),
             ]
         );
-        let counts: Vec<(u64, u64)> = filled.iter().map(|f| (f.rows_read, f.table_rows)).collect();
-        assert_eq!(counts, [(2, 2), (3, 1), (4, 2)]);
+        assert_eq!(fills, [done(2, 2), done(2, 10)]);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn each_model_gets_its_rows_of_a_read() {
+    async fn each_copy_gets_its_rows_of_a_read() {
         let reads = vec![vec![rows(&[1, 101])], vec![rows(&[5])]];
-        let (_, filled) = run_tables(two_tables(), reads, FillStart::default()).await;
+        let (_, filled, _) = run_tables(two_tables(), reads, &[]).await;
         assert_eq!(
             filled,
-            [
-                Filled {
-                    rows_read: 2,
-                    table_rows: 2,
-                    writes: vec![(0, vec![1, 101]), (1, vec![101])],
-                },
-                Filled {
-                    rows_read: 3,
-                    table_rows: 1,
-                    writes: vec![(2, vec![5])],
-                },
-            ]
+            [vec![(0, vec![1, 101]), (1, vec![101])], vec![(2, vec![5])],]
         );
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_finished_table_is_not_read_again() {
         let reads = || vec![vec![rows(&[1])], vec![rows(&[7])]];
-        let start = FillStart {
-            done: 1,
-            after: Some(key(5)),
-            rows_read: 12,
-            table_rows: 2,
-        };
-        let ((result, calls), filled) = run_tables(two_tables(), reads(), start).await;
+        let before = [done(10, 9), part(2, 5)];
+        let ((result, calls), _, fills) = run_tables(two_tables(), reads(), &before).await;
         assert_eq!(end(result), Some(0x500));
         assert_eq!(
             made(calls),
             [
                 BeginFill(12),
                 Read(1, Some(5)),
-                FillRows(1, 7),
+                FillRows(2, 7),
                 Read(1, Some(7)),
-                TableFilled(1),
-                FillEnd(0x500),
+                FillFlush(3),
+                SaveFill(3),
+                FillEnd(4, 0x500),
+                SaveFillEnd(4, 0x500),
             ]
         );
-        assert_eq!((filled[0].rows_read, filled[0].table_rows), (13, 3));
+        assert_eq!(fills, [done(10, 9), done(3, 7)]);
 
-        // Stopped between the last table and the fill's end.
-        let start = FillStart {
-            done: 2,
-            after: None,
-            rows_read: 13,
-            table_rows: 0,
-        };
-        let ((result, calls), _) = run_tables(two_tables(), reads(), start).await;
+        // Ended between the last table and the fill's end, or right after the
+        // destination had that: it is ended again, with a new number.
+        let before = [done(10, 9), done(3, 7)];
+        let ((result, calls), _, _) = run_tables(two_tables(), reads(), &before).await;
         assert_eq!(end(result), Some(0x500));
-        assert_eq!(made(calls), [BeginFill(13), FillEnd(0x500)]);
+        assert_eq!(
+            made(calls),
+            [BeginFill(13), FillEnd(3, 0x500), SaveFillEnd(3, 0x500)]
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn the_table_after_a_resumed_one_starts_at_its_first_row() {
         let reads = vec![vec![rows(&[8])], vec![rows(&[1])]];
-        let ((result, calls), filled) = run_tables(two_tables(), reads, stopped_after(7, 5)).await;
+        let ((result, calls), _, fills) = run_tables(two_tables(), reads, &[part(5, 7)]).await;
         assert_eq!(end(result), Some(0x500));
         assert_eq!(
             made(calls),
@@ -569,49 +819,46 @@ mod tests {
                 Read(0, Some(7)),
                 FillRows(0, 8),
                 Read(0, Some(8)),
-                TableFilled(0),
+                FillFlush(2),
+                SaveFill(2),
                 Read(1, None),
-                FillRows(1, 1),
+                FillRows(2, 1),
                 Read(1, Some(1)),
-                TableFilled(1),
-                FillEnd(0x500),
+                FillFlush(3),
+                SaveFill(3),
+                FillEnd(4, 0x500),
+                SaveFillEnd(4, 0x500),
             ]
         );
-        let counts: Vec<(u64, u64)> = filled.iter().map(|f| (f.rows_read, f.table_rows)).collect();
-        assert_eq!(counts, [(6, 6), (7, 1)]);
+        assert_eq!(fills, [done(6, 8), done(1, 1)]);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_read_no_model_keeps_still_moves_the_fill() {
         let plan = plan(&["a"], &[("a_large", "select id from a where id > 100")]);
-        let reads = vec![vec![rows(&[1, 2]), rows(&[3])]];
-        let ((result, calls), filled) = run_tables(plan, reads, FillStart::default()).await;
-        assert_eq!(end(result), Some(0x500));
+        let mut source = source_of(vec![rows(&[1, 2]), pause(1000), rows(&[3]), pause(5000)]);
+        source.plan = plan;
+        let mut state = state_with(&source, &[], None).await;
+        let (result, calls) = run(&mut source, &mut state, 1300).await;
+        assert_eq!(end(result), None);
         assert_eq!(
             made(calls),
             [
                 BeginFill(0),
                 Read(0, None),
-                FillRows(0, 2),
                 Read(0, Some(2)),
-                FillRows(0, 3),
+                FillFlush(1),
+                SaveFill(1),
                 Read(0, Some(3)),
-                TableFilled(0),
-                FillEnd(0x500),
             ]
         );
-        let empty = |rows| Filled {
-            rows_read: rows,
-            table_rows: rows,
-            writes: vec![],
-        };
-        assert_eq!(filled, [empty(2), empty(3)]);
+        assert_eq!(state.saved().fill, [part(3, 3)]);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_row_the_fill_cannot_compute_stops_it() {
         let reads = vec![vec![rows(&[1])], vec![rows(&[5]), rows(&[6, 0])]];
-        let ((result, calls), _) = run_tables(two_tables(), reads, FillStart::default()).await;
+        let ((result, calls), _, fills) = run_tables(two_tables(), reads, &[]).await;
         let Err(EngineError::Model(error)) = result else {
             panic!("{result:?}");
         };
@@ -626,12 +873,14 @@ mod tests {
                 Read(0, None),
                 FillRows(0, 1),
                 Read(0, Some(1)),
-                TableFilled(0),
+                FillFlush(1),
+                SaveFill(1),
                 Read(1, None),
-                FillRows(1, 5),
+                FillRows(2, 5),
                 Read(1, Some(5)),
             ]
         );
+        assert_eq!(fills, [done(1, 1), TableFill::default()]);
     }
 
     #[test]

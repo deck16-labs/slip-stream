@@ -5,51 +5,55 @@ use super::checks::fnv1a;
 use super::types::{OwnType, TypeNames, is_restorable};
 use crate::change::{ColumnSpec, SourceType, ValueKind};
 use crate::config::names::quote_ident;
-use crate::model::Output;
+use crate::dest::{CopyField, CopyShape};
 
 /// Whose copies the schema holds, and where they stand: one row.
 pub const PROGRESS: &str = "_slip_stream_progress";
-/// What is recorded of each source table, and how far its fill has come.
-pub const TABLES: &str = "_slip_stream_tables";
-/// The models, each with its phase, for readers and tools too.
-pub const MODELS: &str = "_slip_stream_models";
+/// The names of the copies, for the steps to start over.
+pub const COPIES: &str = "_slip_stream_copies";
 /// The types slip-stream made, each with its definition.
 pub const TYPES: &str = "_slip_stream_types";
 /// Every table slip-stream keeps beside the copies.
-pub const OWN_TABLES: [&str; 4] = [PROGRESS, TABLES, MODELS, TYPES];
-/// Those that only an earlier slip-stream made: the positions confirmed to the source,
-/// which are in the state file now.
-pub const EARLIER_TABLES: [&str; 1] = ["_slip_stream_confirmed"];
+pub const OWN_TABLES: [&str; 3] = [PROGRESS, COPIES, TYPES];
+/// The models, as an earlier slip-stream recorded them.
+pub const EARLIER_MODELS: &str = "_slip_stream_models";
+/// The tables that only an earlier slip-stream made. What they held is in the state file
+/// now.
+pub const EARLIER_TABLES: [&str; 3] = [
+    "_slip_stream_tables",
+    EARLIER_MODELS,
+    "_slip_stream_confirmed",
+];
 
 /// `name` cut to at most `max_bytes`, at a character boundary.
 pub fn clip(name: &str, max_bytes: usize) -> &str {
     &name[..name.floor_char_boundary(max_bytes)]
 }
 
-/// The name of a model's copy until it is current. Postgres cuts a name longer
-/// than 63 bytes without a word; this one never is, and the hash keeps the
-/// names of two copies that begin alike apart.
-pub fn hidden_name(model: &str) -> String {
-    format!("_slip_stream_fill_{}_{:08x}", clip(model, 36), fnv1a(model))
+/// The name of a copy until it is live. Postgres cuts a name longer than 63 bytes
+/// without a word; this one never is, and the hash keeps the names of two copies that
+/// begin alike apart.
+pub fn hidden_name(copy: &str) -> String {
+    format!("_slip_stream_fill_{}_{:08x}", clip(copy, 36), fnv1a(copy))
 }
 
-/// The name of a model's key: the one Postgres would give it, so that the copy
+/// The name of a copy's key: the one Postgres would give it, so that the copy
 /// takes its name with nothing else to rename. Tables and indexes share their
-/// names in a schema, so when that name is another model's, or too long to
-/// stay apart from another's, the key gets one that no model can be called.
-pub fn pkey_name(model: &str, models: &[String]) -> String {
-    let name = format!("{model}_pkey");
-    if name.len() > 63 || models.contains(&name) {
-        format!("_slip_stream_pkey_{}_{:08x}", clip(model, 36), fnv1a(model))
+/// names in a schema, so when that name is another copy's, or too long to
+/// stay apart from another's, the key gets one that no copy can be called.
+pub fn pkey_name(copy: &str, copies: &[String]) -> String {
+    let name = format!("{copy}_pkey");
+    if name.len() > 63 || copies.contains(&name) {
+        format!("_slip_stream_pkey_{}_{:08x}", clip(copy, 36), fnv1a(copy))
     } else {
         name
     }
 }
 
-/// A model's table in the destination.
+/// A copy's table in the destination.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelCopy {
-    /// The model's name, which the table has once it is current.
+pub struct CopyTable {
+    /// The copy's name, which the table has once it is live.
     pub name: String,
     pub columns: Vec<CopyColumn>,
     /// Indices into `columns`, in key order.
@@ -136,22 +140,24 @@ pub fn copy_type(column: &ColumnSpec) -> String {
     .to_string()
 }
 
-/// The columns of a model's copy.
-pub fn copy_columns(outputs: &[Output], types: &TypeNames) -> Vec<CopyColumn> {
-    outputs
-        .iter()
-        .map(|output| {
-            let own = output.own_type.as_ref().filter(|tree| is_restorable(tree));
-            CopyColumn {
-                name: output.spec.name.clone(),
-                sql_type: match own {
-                    Some(tree) => types.sql(tree),
-                    None => copy_type(&output.spec),
-                },
-                equals: own.map_or("=".to_string(), |tree| types.equals(tree)),
-            }
-        })
-        .collect()
+/// The table of a copy.
+pub fn copy_table(copy: &CopyShape, types: &TypeNames) -> CopyTable {
+    let column = |field: &CopyField| {
+        let own = field.own_type.as_ref().filter(|tree| is_restorable(tree));
+        CopyColumn {
+            name: field.spec.name.clone(),
+            sql_type: match own {
+                Some(tree) => types.sql(tree),
+                None => copy_type(&field.spec),
+            },
+            equals: own.map_or("=".to_string(), |tree| types.equals(tree)),
+        }
+    };
+    CopyTable {
+        name: copy.name.clone(),
+        columns: copy.columns.iter().map(column).collect(),
+        key: copy.key.clone(),
+    }
 }
 
 fn qualified(schema: &str, table: &str) -> String {
@@ -167,7 +173,7 @@ fn names(columns: &[CopyColumn], indices: impl Iterator<Item = usize>) -> Vec<St
 pub fn create_sql(
     schema: &str,
     types: &[OwnType],
-    copies: &[ModelCopy],
+    copies: &[CopyTable],
     create_schema: bool,
 ) -> String {
     let s = quote_ident(schema);
@@ -176,7 +182,7 @@ pub fn create_sql(
         statements.push(format!("CREATE SCHEMA {s}"));
     }
     statements.extend(types.iter().map(|own| own.create_sql(schema)));
-    let models: Vec<String> = copies.iter().map(|copy| copy.name.clone()).collect();
+    let all: Vec<String> = copies.iter().map(|copy| copy.name.clone()).collect();
     for copy in copies {
         let defs: Vec<String> = copy
             .columns
@@ -187,24 +193,16 @@ pub fn create_sql(
             "CREATE TABLE {} ({}, CONSTRAINT {} PRIMARY KEY ({}))",
             qualified(schema, &hidden_name(&copy.name)),
             defs.join(", "),
-            quote_ident(&pkey_name(&copy.name, &models)),
+            quote_ident(&pkey_name(&copy.name, &all)),
             names(&copy.columns, copy.key.iter().copied()).join(", ")
         ));
     }
     statements.push(format!(
         "CREATE TABLE {s}.{PROGRESS} (version integer NOT NULL, pairing_id text NOT NULL, \
          source jsonb NOT NULL, position text, last_commit_at timestamptz, \
-         phase text NOT NULL, fill_end text)"
+         live boolean NOT NULL, fill_flush bigint NOT NULL)"
     ));
-    statements.push(format!(
-        "CREATE TABLE {s}.{TABLES} (source_table text PRIMARY KEY, table_id bigint NOT NULL, \
-         key jsonb NOT NULL, columns jsonb NOT NULL, rows_read bigint NOT NULL, \
-         fill_after jsonb, filled boolean NOT NULL)"
-    ));
-    statements.push(format!(
-        "CREATE TABLE {s}.{MODELS} (model text PRIMARY KEY, source_table text NOT NULL, \
-         sql text NOT NULL, phase text NOT NULL, rows_read bigint NOT NULL)"
-    ));
+    statements.push(format!("CREATE TABLE {s}.{COPIES} (copy text PRIMARY KEY)"));
     statements.push(format!(
         "CREATE TABLE {s}.{TYPES} (type_name text PRIMARY KEY, source_type text NOT NULL, \
          definition jsonb NOT NULL)"
@@ -213,7 +211,7 @@ pub fn create_sql(
 }
 
 /// Gives each hidden copy its name.
-pub fn rename_sql(schema: &str, copies: &[ModelCopy]) -> String {
+pub fn rename_sql(schema: &str, copies: &[CopyTable]) -> String {
     let renames: Vec<String> = copies
         .iter()
         .map(|copy| {
@@ -307,8 +305,8 @@ mod tests {
         .collect()
     }
 
-    fn copy(name: &str, columns: Vec<CopyColumn>, key: &[usize]) -> ModelCopy {
-        ModelCopy {
+    fn copy(name: &str, columns: Vec<CopyColumn>, key: &[usize]) -> CopyTable {
+        CopyTable {
             name: name.into(),
             columns,
             key: key.to_vec(),
@@ -326,14 +324,13 @@ mod tests {
             "CREATE SCHEMA search; \
              CREATE TABLE search.\"_slip_stream_fill_Order Lines_7bf0ae0c\" (id bigint, \"Note\" text, total numeric(10,2), CONSTRAINT \"Order Lines_pkey\" PRIMARY KEY (\"Note\", id)); \
              CREATE TABLE search._slip_stream_fill_orders_325e96ec (id bigint, CONSTRAINT orders_pkey PRIMARY KEY (id)); \
-             CREATE TABLE search._slip_stream_progress (version integer NOT NULL, pairing_id text NOT NULL, source jsonb NOT NULL, position text, last_commit_at timestamptz, phase text NOT NULL, fill_end text); \
-             CREATE TABLE search._slip_stream_tables (source_table text PRIMARY KEY, table_id bigint NOT NULL, key jsonb NOT NULL, columns jsonb NOT NULL, rows_read bigint NOT NULL, fill_after jsonb, filled boolean NOT NULL); \
-             CREATE TABLE search._slip_stream_models (model text PRIMARY KEY, source_table text NOT NULL, sql text NOT NULL, phase text NOT NULL, rows_read bigint NOT NULL); \
+             CREATE TABLE search._slip_stream_progress (version integer NOT NULL, pairing_id text NOT NULL, source jsonb NOT NULL, position text, last_commit_at timestamptz, live boolean NOT NULL, fill_flush bigint NOT NULL); \
+             CREATE TABLE search._slip_stream_copies (copy text PRIMARY KEY); \
              CREATE TABLE search._slip_stream_types (type_name text PRIMARY KEY, source_type text NOT NULL, definition jsonb NOT NULL)"
         );
         assert!(!create_sql("search", &[], &copies, false).contains("CREATE SCHEMA"));
 
-        // a key's name depends on the other models
+        // a key's name depends on the other copies
         let copies = [
             copy("orders", cols(), &[0]),
             copy("orders_pkey", cols(), &[0]),
@@ -387,13 +384,13 @@ mod tests {
     }
 
     #[test]
-    fn every_model_gets_its_own_key_name() {
-        let key = |model: &str, models: &[&str]| {
-            let models: Vec<String> = models.iter().map(|name| name.to_string()).collect();
-            pkey_name(model, &models)
+    fn every_copy_gets_its_own_key_name() {
+        let key = |copy: &str, copies: &[&str]| {
+            let copies: Vec<String> = copies.iter().map(|name| name.to_string()).collect();
+            pkey_name(copy, &copies)
         };
         assert_eq!(key("orders", &["orders"]), "orders_pkey");
-        // beside a model of that name
+        // beside a copy of that name
         let beside = ["orders", "orders_pkey"];
         assert_eq!(key("orders", &beside), "_slip_stream_pkey_orders_325e96ec");
         assert_eq!(key("orders_pkey", &beside), "orders_pkey_pkey");

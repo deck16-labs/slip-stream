@@ -13,8 +13,7 @@ use crate::dest::Destination;
 use crate::dest::jsonl::JsonlFile;
 use crate::dest::postgres::PostgresDest;
 use crate::dest::postgres::checks::{DestError, compare_servers};
-use crate::engine::{self, EngineError, FillStart, ModelError, Timings};
-use crate::fill::Opened;
+use crate::engine::{self, EngineError, ModelError, Timings};
 use crate::position::Position;
 use crate::source::postgres::PostgresSource;
 use crate::source::postgres::checks::CheckError;
@@ -23,7 +22,7 @@ use crate::source::postgres::slot::recreate_steps;
 use crate::source::{Source, StreamNames};
 use crate::start::{StartError, Started, start, steps_if_ours};
 use crate::start_over::{StartOver, StartsOver};
-use crate::state::{self, State, StateDir, StateError};
+use crate::state::{self, Saved, State, StateDir, StateError, TableFill};
 
 /// Why a run ended, and the steps to start over if nothing less will do.
 #[derive(Debug)]
@@ -178,12 +177,13 @@ async fn run_to_postgres(
     mut stop: Pin<&mut impl Future<Output = ()>>,
 ) -> Result<(), RunError> {
     let state = State::open(dir)?;
-    let models: Vec<String> = pipeline.models.iter().map(|m| m.name.clone()).collect();
+    // Each model has a copy of its name.
+    let copies: Vec<String> = pipeline.models.iter().map(|m| m.name.clone()).collect();
     let unusable = |error| RunError::new(error, Failed::destination, None);
     let mut dest = tokio::select! {
         biased;
         () = &mut stop => return stopped_before_streaming(),
-        connected = PostgresDest::connect(config, &models) => connected.map_err(unusable)?,
+        connected = PostgresDest::connect(config, &copies) => connected.map_err(unusable)?,
     };
     eprintln!(
         "info: connected to the destination {} (Postgres {})",
@@ -322,27 +322,21 @@ pub async fn run_with<S: Source, D: Destination>(
 ) -> Result<(), RunError> {
     tokio::pin!(stop);
     let started = start(&mut source, &mut dest, dir, state, stop.as_mut()).await?;
-    let Some(Started { mut state, opened }) = started else {
+    let Some(Started { mut state, reached }) = started else {
         return stopped_before_streaming();
     };
     let saved = state.saved().position;
     // Without a position of its own, the destination is where the state is.
-    let held = opened.position().unwrap_or(saved);
-    eprintln!("info: {}", opened_line(&opened, saved));
-    let fill_end = match opened {
-        Opened::Filling {
-            done,
-            after,
-            rows_read,
-            table_rows,
-        } => {
-            let start = FillStart {
-                done,
-                after,
-                rows_read,
-                table_rows,
-            };
-            let filled = engine::fill(&mut source, &mut dest, start, timings, stop.as_mut()).await;
+    let held = reached.position.unwrap_or(saved);
+    eprintln!("info: {}", started_line(state.saved(), reached.position));
+    let fill_end = match state.saved().fill_end {
+        Some(end) => still_to_reach(end, reached.position),
+        None => {
+            // A run may have died before the state had the destination's last flush.
+            let flush = state.saved().flush.max(reached.flush.unwrap_or(0));
+            let stop = stop.as_mut();
+            let filled =
+                engine::fill(&mut source, &mut dest, &mut state, flush, timings, stop).await;
             match filled.map_err(|error| run_error(error, dir, &source, &dest))? {
                 Some(end) => Some(end),
                 // Stopped: the next start resumes the fill. Nothing was
@@ -350,8 +344,6 @@ pub async fn run_with<S: Source, D: Destination>(
                 None => return Ok(()),
             }
         }
-        Opened::CatchingUp { fill_end, .. } => Some(fill_end),
-        Opened::Current { .. } => None,
     };
     tokio::select! {
         biased;
@@ -385,31 +377,30 @@ pub async fn run_with<S: Source, D: Destination>(
     Ok(())
 }
 
-/// Where a run goes on, for the log. `saved` is the saved position.
-fn opened_line(opened: &Opened, saved: Position) -> String {
-    let resuming = match opened.position() {
-        Some(held) if held > saved => {
-            format!("resuming after {saved}; the destination already has everything up to {held}")
+/// The fill end, unless the destination is there: only then are its copies live.
+fn still_to_reach(fill_end: Position, held: Option<Position>) -> Option<Position> {
+    held.is_none_or(|held| held < fill_end).then_some(fill_end)
+}
+
+/// Where a run goes on, for the log. `held` is the destination's position.
+fn started_line(state: &Saved, held: Option<Position>) -> String {
+    let saved = state.position;
+    let Some(fill_end) = state.fill_end else {
+        let nothing = TableFill::default();
+        if state.fill.iter().all(|fill| *fill == nothing) {
+            return format!("starting at the source's confirmed position {saved}");
         }
-        _ => format!("resuming after {saved}"),
+        let rows_read: u64 = state.fill.iter().map(|fill| fill.rows_read).sum();
+        return format!("resuming the fill after {rows_read} rows");
     };
-    match opened {
-        Opened::Filling {
-            done: 0,
-            after: None,
-            ..
-        }
-        | Opened::Current { position: None } => {
-            format!("starting at the source's confirmed position {saved}")
-        }
-        Opened::Filling { rows_read, .. } => {
-            format!("resuming the fill after {rows_read} rows")
-        }
-        Opened::CatchingUp { fill_end, .. } => {
-            format!("{resuming}; catching up to the fill end {fill_end}")
-        }
-        Opened::Current { position: Some(_) } => resuming,
+    let mut line = format!("resuming after {saved}");
+    if let Some(held) = held.filter(|held| *held > saved) {
+        line += &format!("; the destination already has everything up to {held}");
     }
+    if let Some(end) = still_to_reach(fill_end, held) {
+        line += &format!("; catching up to the fill end {end}");
+    }
+    line
 }
 
 /// How a run that had started ends with `error`: the state and the copies are this
@@ -446,7 +437,8 @@ mod tests {
     use crate::change::{ChangeBatch, ChangeBatchBuilder, ColumnSpec, Op, ValueKind, ValueRef};
     use crate::config::TableName;
     use crate::dest::Found;
-    use crate::fill::{FillReport, FillStage, KeyValue, RowKey};
+    use crate::dest::{Reached, Standing};
+    use crate::fill::{FillReport, FillStage, RowKey};
     use crate::model::{Plan, plan_over};
     use crate::source::{RecordChange, Resume, ResumeError, SourceEvent, TableShape};
 
@@ -576,7 +568,7 @@ mod tests {
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(
             written
-                .ends_with("\n{\"fill\":\"done\",\"end\":\"00000000000000000000000000000020\"}\n"),
+                .ends_with("\n{\"fill\":\"rows\",\"flush\":1}\n{\"fill\":\"done\",\"flush\":2,\"end\":\"00000000000000000000000000000020\"}\n"),
             "{written}"
         );
     }
@@ -616,7 +608,11 @@ mod tests {
 
         let recorder = Recorder::new();
         let source = FakeSource::new(&recorder, 0x100);
-        let state = state_at(&source, 0x100, None).await;
+        let mut state = state_at(&source, 0x100, None).await;
+        recorder.flushed(1);
+        // where the destination is: the copies are live, and nothing has to say so
+        state.fill_ended(1, Position(0x300)).await.unwrap();
+        recorder.clear();
         let mut dest = FakeDest::new(&recorder, Some(Position(0x300)));
         dest.found = Ok(Some(Found {
             names: names("slot_a"),
@@ -630,7 +626,11 @@ mod tests {
             recorder.made(),
             [
                 Call::Look,
-                Call::CheckCopies(false),
+                Call::CheckCopies(Standing::Filled {
+                    flush: 1,
+                    fill_end: Position(0x300),
+                    saved: Position(0x100),
+                }),
                 Call::CheckResume(0x100, Some(0x300)),
                 Call::Open(false),
                 Call::Start(0x100),
@@ -639,61 +639,136 @@ mod tests {
         );
     }
 
-    #[test]
-    fn what_a_start_logs_reads_as_specified() {
-        let line = |opened: Opened| opened_line(&opened, Position(0x10));
-        let at = |position: u64| Some(Position(position));
-        assert_eq!(
-            line(Opened::Filling {
-                done: 0,
-                after: None,
-                rows_read: 0,
-                table_rows: 0,
-            }),
-            "starting at the source's confirmed position 0/10"
-        );
-        // In a table, and between two.
-        for (done, after, table_rows) in [
-            (0, Some(RowKey(vec![KeyValue::Int(7)])), 3072),
-            (1, None, 0),
-        ] {
-            assert_eq!(
-                line(Opened::Filling {
-                    done,
-                    after,
-                    rows_read: 3072,
-                    table_rows,
-                }),
-                "resuming the fill after 3072 rows"
-            );
+    /// A run died in its fill, after a flush of the destination that the state did not get
+    /// any more.
+    #[tokio::test(start_paused = true)]
+    async fn a_fill_goes_on_after_the_destinations_last_flush() {
+        use crate::engine::fake::{Call, FakeDest, FakeSource, ReadStep, Recorder, names};
+        use crate::engine::fake::{state_at, state_dir};
+
+        // The first flush of all, the one that ended the fill, and none: a destination
+        // that cannot tell its last one has the state's.
+        for (state_has, destination_has, last) in [(0, Some(1), 1), (1, Some(2), 2), (1, None, 1)] {
+            let recorder = Recorder::new();
+            let mut source = FakeSource::new(&recorder, 0x100);
+            source.reads = vec![vec![ReadStep::Rows(vec![7])].into()];
+            source.fill_end = Position(0x200);
+            let mut state = state_at(&source, 0x100, None).await;
+            if state_has == 1 {
+                recorder.flushed(1);
+                let done = TableFill {
+                    done: true,
+                    ..TableFill::default()
+                };
+                state.filled(1, 0, done).await.unwrap();
+            }
+            recorder.flushed(last);
+            recorder.clear();
+            let mut dest = FakeDest::new(&recorder, None);
+            dest.found = Ok(Some(Found {
+                names: names("slot_a"),
+                pairing: Ok(state.saved().pairing),
+            }));
+            dest.checked = Ok(Reached {
+                position: None,
+                flush: destination_has,
+            });
+            let dir = state_dir(&recorder, None);
+            let stop = tokio::time::sleep(Duration::from_secs(1));
+            let run = run_with(source, dest, &dir, Some(state), Timings::default(), stop);
+            assert!(run.await.is_ok());
+            let numbers: Vec<Call> = recorder
+                .made()
+                .into_iter()
+                .filter(|call| {
+                    use Call::*;
+                    matches!(
+                        call,
+                        FillFlush(_) | SaveFill(_) | FillEnd(..) | SaveFillEnd(..)
+                    )
+                })
+                .collect();
+            let next = last + 1;
+            let end = |n| [Call::FillEnd(n, 0x200), Call::SaveFillEnd(n, 0x200)];
+            let expected = match state_has {
+                0 => [
+                    &[Call::FillFlush(next), Call::SaveFill(next)][..],
+                    &end(next + 1),
+                ]
+                .concat(),
+                _ => end(next).to_vec(),
+            };
+            assert_eq!(numbers, expected);
         }
-        assert_eq!(
-            line(Opened::CatchingUp {
-                fill_end: Position(0x200),
-                position: at(0x150)
-            }),
-            "resuming after 0/10; the destination already has everything up to 0/150; catching up to the fill end 0/200"
-        );
-        assert_eq!(
-            line(Opened::CatchingUp {
-                fill_end: Position(0x200),
-                position: None
-            }),
-            "resuming after 0/10; catching up to the fill end 0/200"
-        );
-        assert_eq!(
-            line(Opened::Current {
-                position: at(0x300)
-            }),
-            "resuming after 0/10; the destination already has everything up to 0/300"
-        );
-        assert_eq!(
-            line(Opened::Current { position: at(0x10) }),
-            "resuming after 0/10"
-        );
-        assert_eq!(
-            line(Opened::Current { position: None }),
-            "starting at the source's confirmed position 0/10"
-        );
+    }
+
+    #[tokio::test]
+    async fn what_a_start_logs_reads_as_specified() {
+        use crate::engine::fake::{FakeSource, Recorder, state_at};
+
+        let source = FakeSource::new(&Recorder::new(), 0x10);
+        let state = state_at(&source, 0x10, None).await.saved().clone();
+        let line = |fill: &[TableFill], fill_end: Option<u64>, held: Option<u64>| {
+            let state = Saved {
+                fill: fill.to_vec(),
+                fill_end: fill_end.map(Position),
+                ..state.clone()
+            };
+            started_line(&state, held.map(Position))
+        };
+        let nothing = TableFill::default;
+        let read = |rows_read, done| TableFill {
+            after: Some(serde_json::json!({ "id": 7 })),
+            rows_read,
+            done,
+        };
+        let empty = TableFill {
+            done: true,
+            ..nothing()
+        };
+        for (fill, expected) in [
+            (
+                [nothing(), nothing()],
+                "starting at the source's confirmed position 0/10",
+            ),
+            // in a table, between two, and after them
+            (
+                [read(3072, false), nothing()],
+                "resuming the fill after 3072 rows",
+            ),
+            (
+                [read(3072, true), nothing()],
+                "resuming the fill after 3072 rows",
+            ),
+            (
+                [read(3072, true), read(5, true)],
+                "resuming the fill after 3077 rows",
+            ),
+            ([empty, nothing()], "resuming the fill after 0 rows"),
+        ] {
+            assert_eq!(line(&fill, None, None), expected);
+        }
+        let filled = [read(3072, true)];
+        for (held, expected) in [
+            (
+                Some(0x150),
+                "resuming after 0/10; the destination already has everything up to 0/150; catching up to the fill end 0/200",
+            ),
+            (
+                None,
+                "resuming after 0/10; catching up to the fill end 0/200",
+            ),
+            (
+                Some(0x200),
+                "resuming after 0/10; the destination already has everything up to 0/200",
+            ),
+            (
+                Some(0x300),
+                "resuming after 0/10; the destination already has everything up to 0/300",
+            ),
+        ] {
+            assert_eq!(line(&filled, Some(0x200), held), expected);
+        }
+        assert_eq!(line(&filled, Some(0x10), Some(0x10)), "resuming after 0/10");
     }
 }

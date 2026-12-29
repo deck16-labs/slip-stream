@@ -1,7 +1,6 @@
-//! The initial fill's vocabulary, neutral between sources and destinations.
+//! The initial fill's vocabulary, neutral between sources.
 
 use crate::change::{ChangeBatch, ValueRef};
-use crate::position::Position;
 use crate::written;
 
 /// One value of a row's key. A `Text` is the text that Postgres writes it as.
@@ -70,63 +69,6 @@ impl RowKey {
             .collect::<Option<Vec<_>>>()?;
         Some(RowKey(values))
     }
-}
-
-/// Where a destination stands, as `Destination::check` finds it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Opened {
-    /// `done` tables are filled, in plan order; the next one resumes after
-    /// `after`.
-    Filling {
-        done: usize,
-        after: Option<RowKey>,
-        /// The rows read so far, of every table.
-        rows_read: u64,
-        /// Of those, the rows of the table in progress: none when the next one
-        /// has not begun.
-        table_rows: u64,
-    },
-    CatchingUp {
-        fill_end: Position,
-        position: Option<Position>,
-    },
-    Current {
-        position: Option<Position>,
-    },
-}
-
-impl Opened {
-    /// A fill that has read no row.
-    pub const NOTHING_FILLED: Opened = Opened::Filling {
-        done: 0,
-        after: None,
-        rows_read: 0,
-        table_rows: 0,
-    };
-
-    /// The destination's position; `None` while filling.
-    pub fn position(&self) -> Option<Position> {
-        match self {
-            Opened::Filling { .. } => None,
-            Opened::CatchingUp { position, .. } | Opened::Current { position } => *position,
-        }
-    }
-}
-
-/// One read of a source table, as its models see it.
-#[derive(Debug, Clone, Copy)]
-pub struct FillRows<'a> {
-    /// The table's index in the plan.
-    pub table: usize,
-    /// The key of the last row read.
-    pub after: &'a RowKey,
-    /// The rows read so far, of every table, with this read's.
-    pub rows_read: u64,
-    /// Of those, the rows of this table.
-    pub table_rows: u64,
-    /// Each model's index in the plan and its rows. It is empty when no model
-    /// keeps any, and the read counts all the same.
-    pub writes: &'a [(usize, ChangeBatch)],
 }
 
 /// What a source says at the start of a fill and at each progress line,
@@ -225,25 +167,5 @@ mod tests {
         assert_eq!(RowKey::from_json(&json!({"id": 1.5}), &one), None);
         assert_eq!(RowKey::from_json(&json!({"id": null}), &one), None);
         assert_eq!(RowKey::from_json(&json!([1]), &one), None);
-    }
-
-    #[test]
-    fn only_a_filling_copy_has_no_position() {
-        let filling = Opened::Filling {
-            done: 1,
-            after: None,
-            rows_read: 5,
-            table_rows: 0,
-        };
-        assert_eq!(filling.position(), None);
-        let catching_up = Opened::CatchingUp {
-            fill_end: Position(0x200),
-            position: Some(Position(0x150)),
-        };
-        assert_eq!(catching_up.position(), Some(Position(0x150)));
-        let current = Opened::Current {
-            position: Some(Position(0x300)),
-        };
-        assert_eq!(current.position(), Some(Position(0x300)));
     }
 }

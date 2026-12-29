@@ -10,9 +10,7 @@ use std::process::{Command, Output};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use support::copy::{
-    Rows, copy_rows, hidden, model_status, progress, source_rows, wait_phase, wait_rows,
-};
+use support::copy::{Rows, copy_rows, hidden, progress, source_rows, wait_live, wait_rows};
 use support::pg::PgServer;
 use support::stream::{
     HeldReads, Running, Slot, StreamFixture, Writer, dest_url, wait_schema_unlocked,
@@ -63,9 +61,9 @@ fn clean_exit(out: &Output) -> String {
     stderr
 }
 
-/// Waits until the copy in `slip_dest` is current, and so has its name.
+/// Waits until the copy in `slip_dest` is live, and so has its name.
 fn wait_for_copy(server: &PgServer, schema: &str) {
-    wait_phase(server, schema, "current", TIMEOUT);
+    wait_live(server, schema, TIMEOUT);
 }
 
 /// Waits until the copy in `slip_dest` holds what `table` holds at `columns`.
@@ -525,8 +523,6 @@ fn rows_the_table_already_holds_are_copied_first() {
     let run = f.spawn();
     let rows = wait_equal(server, "held", "id, note");
     assert_eq!(rows.len(), 3);
-    let live = ("held".to_string(), "current".to_string(), 3);
-    assert_eq!(model_status(server, "held"), [live]);
     sql(
         server,
         "update held set note = 'changed' where id = 1; insert into held values (4, 'new')",
@@ -579,26 +575,25 @@ fn the_copy_takes_its_name_in_the_commit_that_makes_it_current() {
     // to_regclass would look the name up at a later one
     let look = "select exists (select 1 from pg_class c join pg_namespace n on n.oid = c.relnamespace \
                 where n.nspname = 'atomic' and c.relname = 'atomic'), \
-                (select phase from atomic._slip_stream_progress)";
+                (select live from atomic._slip_stream_progress)";
     let mut watcher = server.admin_db("slip_dest");
     let look = watcher.prepare(look).unwrap();
     let mut seen = BTreeSet::new();
     let mut see = || {
         let row = watcher.query_one(&look, &[]).unwrap();
-        let state: (bool, String) = (row.get(0), row.get(1));
-        seen.insert(state.clone());
+        let state: (bool, bool) = (row.get(0), row.get(1));
+        seen.insert(state);
         state
     };
-    assert_eq!(see(), (false, "filling".to_string()));
+    assert_eq!(see(), (false, false));
     held.release();
     let deadline = Instant::now() + TIMEOUT;
     while !see().0 {
         assert!(Instant::now() < deadline, "the copy did not go live");
         thread::sleep(Duration::from_millis(1));
     }
-    for (exists, phase) in &seen {
-        assert_eq!(*exists, phase == "current", "{seen:?}");
-    }
+    // the row says so in the same commit
+    assert_eq!(seen, BTreeSet::from([(false, false), (true, true)]));
     writer.finish();
     wait_equal(server, "atomic", "id, note");
     clean_exit(&run.stop());
@@ -632,9 +627,8 @@ fn an_empty_table_goes_live_at_once() {
     let server = PgServer::shared();
     let (_slot, f) = simple(server, "empty");
     let run = f.spawn();
-    wait_phase(server, "empty", "current", TIMEOUT);
-    let live = ("empty".to_string(), "current".to_string(), 0);
-    assert_eq!(model_status(server, "empty"), [live]);
+    // the end of the table, and the end of the fill
+    assert_eq!(wait_live(server, "empty", TIMEOUT).fill_flush, 2);
     assert!(wait_equal(server, "empty", "id, note").is_empty());
     sql(server, "insert into empty values (1, 'a')");
     assert_eq!(wait_equal(server, "empty", "id, note").len(), 1);
@@ -654,7 +648,7 @@ fn a_stop_during_the_fill_exits_0_and_resumes() {
             .ends_with("\ninfo: stopped during the fill after 0 rows; the next start resumes it\n"),
         "{stderr}"
     );
-    assert_eq!(progress(server, "stop_fill").unwrap().phase, "filling");
+    assert!(!progress(server, "stop_fill").unwrap().live);
     held.release();
     wait_slot_inactive(server, "stop_fill");
 
@@ -681,7 +675,7 @@ fn a_kill_during_the_fill_then_a_restart_ends_equal() {
     held.release();
     wait_slot_inactive(server, "kill_fill");
     wait_schema_unlocked(server, "kill_fill");
-    assert_eq!(progress(server, "kill_fill").unwrap().phase, "filling");
+    assert!(!progress(server, "kill_fill").unwrap().live);
 
     let run = f.spawn();
     wait_for_copy(server, "kill_fill");
@@ -705,7 +699,6 @@ fn a_kill_during_the_catch_up_then_a_restart_ends_equal() {
         .batch_execute(&format!("begin; select count(*) from {table}"))
         .unwrap();
     held.release();
-    wait_phase(server, "kill_catch_up", "catching up", TIMEOUT);
     let mut admin = server.admin_db("slip_dest");
     let deadline = Instant::now() + TIMEOUT;
     let renaming = "select exists (select 1 from pg_locks where not granted \
@@ -723,10 +716,7 @@ fn a_kill_during_the_catch_up_then_a_restart_ends_equal() {
     reader.batch_execute("commit").unwrap();
     wait_slot_inactive(server, "kill_catch_up");
     wait_schema_unlocked(server, "kill_catch_up");
-    assert_eq!(
-        progress(server, "kill_catch_up").unwrap().phase,
-        "catching up"
-    );
+    assert!(!progress(server, "kill_catch_up").unwrap().live);
 
     let run = f.spawn();
     wait_for_copy(server, "kill_catch_up");

@@ -466,7 +466,7 @@ fn a_held_up_copy_is_late_not_wrong() {
     assert!(matches!(failed.why, Failure::Late { .. }), "{failed}");
     let text = failed.to_string();
     let start = format!(
-        "seed {seed}: checkpoint 2 of 3 (transactions 6 to 10): did not catch up within 1 s: it is current at "
+        "seed {seed}: checkpoint 2 of 3 (transactions 6 to 10): did not catch up within 1 s: it is live at "
     );
     assert!(text.starts_with(&start), "{text}");
     assert!(

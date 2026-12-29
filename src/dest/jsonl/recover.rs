@@ -1,9 +1,10 @@
 //! Recovering the change file's tail at startup: how far the file is, and where to cut
-//! what a crash left behind.
+//! what the state does not have of the fill, or what a crash left behind.
 
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 
 use super::lines::{Line, parse_line};
+use crate::dest::Standing;
 use crate::position::Position;
 
 /// How much the backward scan reads at a time.
@@ -11,120 +12,59 @@ const CHUNK: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recovery {
-    /// Where the file ends once its unfinished tail is cut: just past its last
-    /// marker kept, or the header's end when it keeps none.
+    /// Where the file ends once its tail is cut: just past the last marker kept, or the
+    /// header's end when it keeps none.
     pub cut: u64,
-    /// The last commit or progress marker kept, or `None` when the file keeps
-    /// none.
+    /// The last commit or progress marker kept, or `None` when the file keeps none.
     pub position: Option<Position>,
-    pub fill: FillMark,
+    /// The last flush of the fill kept, 0 before the first. `None` when the file was not
+    /// read back to it: a position that is saved comes after the whole fill.
+    pub flush: Option<u64>,
 }
 
-/// How far the markers kept say the fill came.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FillMark {
-    /// There is no marker at all.
-    None,
-    /// The last fill marker is of rows of `table`, and the fill did not end.
-    /// `rows_read` counts every table's rows, `table_rows` this one's.
-    Rows {
-        table: String,
-        after: serde_json::Value,
-        rows_read: u64,
-        table_rows: u64,
-    },
-    /// The last fill marker says `table` is filled, after `rows_read` rows of
-    /// every table, and the fill did not end. Tables fill in the plan's order,
-    /// so the next one is to be filled.
-    Table { table: String, rows_read: u64 },
-    /// The fill ended at this position.
-    Done(Position),
-    /// The fill ended, since changes follow it. Where it ended is further
-    /// back than the file was read.
-    Ended,
-}
-
-impl Recovery {
-    /// Keeps the file up to `end`, just past `line`, if `line` is a marker.
-    fn keep(&mut self, line: Line, end: u64) {
-        match line {
-            Line::Change => return,
-            Line::Commit(position) | Line::Progress(position) => {
-                self.position = Some(position);
-                if !matches!(self.fill, FillMark::Done(_)) {
-                    self.fill = FillMark::Ended;
-                }
-            }
-            Line::FillRows {
-                table,
-                after,
-                rows_read,
-                table_rows,
-            } => {
-                self.fill = FillMark::Rows {
-                    table,
-                    after,
-                    rows_read,
-                    table_rows,
-                };
-            }
-            Line::Table { table, rows_read } => {
-                self.fill = FillMark::Table { table, rows_read };
-            }
-            Line::FillDone(position) => self.fill = FillMark::Done(position),
-        }
-        self.cut = end;
-    }
-}
-
-/// Finds how far the file is and where to cut it. `saved` is the saved position, `len`
-/// the file's length, and `header_end` the offset just past the header's `\n`. Reads
-/// from `header_end` on, never before. A file that ends before `saved` is no error: its
-/// position says so.
+/// Finds how far the file is and where to cut it. `len` is the file's length, and
+/// `header_end` the offset just past the header's `\n`. Reads from `header_end` on, never
+/// before.
+///
+/// During the fill the file ends at the marker of the state's flush, or at the header for
+/// 0: what follows is copied again. After it, the file ends at its last whole marker. A
+/// file that has less than the state is no error: what it has reached says so.
 pub fn recover(
     file: &mut (impl Read + Seek),
     len: u64,
     header_end: u64,
-    saved: Position,
+    standing: Standing,
 ) -> io::Result<Recovery> {
-    recover_with(file, len, header_end, saved, CHUNK)
+    recover_with(file, len, header_end, standing, CHUNK)
 }
 
 fn recover_with(
     file: &mut (impl Read + Seek),
     len: u64,
     header_end: u64,
-    saved: Position,
+    standing: Standing,
     chunk: usize,
 ) -> io::Result<Recovery> {
-    let mut recovery = Recovery {
+    let nothing = Recovery {
         cut: header_end,
         position: None,
-        fill: FillMark::None,
+        flush: Some(0),
     };
-    if let Some(Anchor { line, end }) = scan_back(file, len, header_end, saved, chunk)? {
-        recovery.keep(line, end);
+    let mut recovery = scan_back(file, len, header_end, standing, chunk)?.unwrap_or(nothing);
+    if let Standing::Filled { .. } = standing {
+        scan_forward(file, len, &mut recovery)?;
     }
-    scan_forward(file, len, &mut recovery)?;
     Ok(recovery)
 }
 
-/// The last marker that is sure to be on disk with everything before it, and the offset
-/// just past its `\n`.
-struct Anchor {
-    line: Line,
-    end: u64,
-}
-
-/// Reads lines backward from `len` to `header_end`, `chunk` bytes at a time,
-/// until a marker that is sure to be on disk with everything before it:
+/// Reads lines backward from `len` to `header_end`, `chunk` bytes at a time, until a
+/// marker that the state has too, and gives the file up to there. The state only has what
+/// the file had on disk before, with everything that comes before it:
 ///
-/// - a commit or progress marker at or below `saved`, which was saved only once
-///   the file had everything up to it on disk;
-/// - a fill marker with anything after it, since each is made durable before
-///   the next byte is written. One at the very end may have reached the disk
-///   without the rows before it when the server crashed, so it is left to the
-///   forward pass from the marker before it, which reads those rows.
+/// - During the fill, the marker of the state's flush. A lower number means that the
+///   file has lost that one.
+/// - After it, a commit or progress marker at or below the saved position, or else the
+///   last marker of the fill.
 ///
 /// Lines that are not markers, or do not parse, are passed over. A last line
 /// without its `\n` was cut short before it was ever flushed, so it is passed
@@ -133,18 +73,29 @@ fn scan_back(
     file: &mut (impl Read + Seek),
     len: u64,
     header_end: u64,
-    saved: Position,
+    standing: Standing,
     chunk: usize,
-) -> io::Result<Option<Anchor>> {
-    // The line ending at `end`, if it is the anchor.
-    let examine = |line: &[u8], end: u64| {
+) -> io::Result<Option<Recovery>> {
+    // The file up to the line that ends at `cut`, if that is the marker.
+    let examine = |line: &[u8], cut: u64| {
         let line = parse_line(line.strip_suffix(b"\n")?)?;
-        let is_anchor = match line {
-            Line::Commit(position) | Line::Progress(position) => position <= saved,
-            Line::FillRows { .. } | Line::Table { .. } | Line::FillDone(_) => end < len,
-            Line::Change => false,
+        let (position, flush) = match (standing, line) {
+            (Standing::Filling { flush }, Line::Fill(number)) if number <= flush => {
+                (None, Some(number))
+            }
+            (Standing::Filled { .. }, Line::Fill(number)) => (None, Some(number)),
+            (Standing::Filled { saved, .. }, Line::Commit(position) | Line::Progress(position))
+                if position <= saved =>
+            {
+                (Some(position), None)
+            }
+            _ => return None,
         };
-        is_anchor.then_some(Anchor { line, end })
+        Some(Recovery {
+            cut,
+            position,
+            flush,
+        })
     };
     let mut buf = vec![0; chunk];
     // Bytes from `read_from` on have been read; the line being put together
@@ -168,8 +119,8 @@ fn scan_back(
             let line_start = start + newline as u64 + 1;
             if line_start < line_end {
                 let line = join(&data[newline + 1..unassigned], &mut later, &mut joined);
-                if let Some(anchor) = examine(line, line_end) {
-                    return Ok(Some(anchor));
+                if let Some(found) = examine(line, line_end) {
+                    return Ok(Some(found));
                 }
             }
             // The `\n` ends the line before.
@@ -202,8 +153,8 @@ fn join<'a>(first: &'a [u8], later: &mut Vec<Vec<u8>>, joined: &'a mut Vec<u8>) 
     joined
 }
 
-/// Keeps each marker among the lines after what `recovery` keeps already,
-/// stopping at the first line that is not complete or does not parse.
+/// Keeps each marker among the lines after what `recovery` keeps already, which are the
+/// stream's, stopping at the first line that is not complete or does not parse.
 fn scan_forward(
     file: &mut (impl Read + Seek),
     len: u64,
@@ -221,7 +172,10 @@ fn scan_forward(
             return Ok(());
         };
         end += n as u64;
-        recovery.keep(line, end);
+        if let Line::Commit(position) | Line::Progress(position) = line {
+            recovery.position = Some(position);
+            recovery.cut = end;
+        }
     }
 }
 
@@ -230,18 +184,15 @@ mod tests {
     use std::io::Cursor;
     use std::time::{Duration, UNIX_EPOCH};
 
-    use serde_json::json;
-
     use super::*;
     use crate::change::{ChangeBatch, ChangeBatchBuilder, ColumnSpec, Op, ValueKind, ValueRef};
     use crate::config::TableName;
     use crate::dest::jsonl::lines::{
-        write_change, write_commit, write_fill_done, write_fill_rows, write_fill_table,
-        write_header, write_progress, write_truncate,
+        write_change, write_commit, write_fill_done, write_fill_rows, write_header, write_progress,
+        write_truncate,
     };
-    use crate::model::plan_over;
     use crate::pairing::PairingId;
-    use crate::source::{StreamNames, TableShape};
+    use crate::source::StreamNames;
 
     fn batch(value: &str) -> ChangeBatch {
         let cols = [
@@ -272,22 +223,7 @@ mod tests {
     fn file() -> File {
         let names = StreamNames(vec![("slot".to_string(), "slip_stream_app".to_string())]);
         let mut bytes = Vec::new();
-        let shape = |name: &str| TableShape {
-            table: TableName::parse(name).unwrap(),
-            columns: vec![ColumnSpec {
-                name: "id".to_string(),
-                kind: ValueKind::Int64,
-                size: None,
-                source_type: None,
-            }],
-            key: vec![0],
-        };
-        // filled in this order
-        let plan = plan_over(
-            vec![shape("a"), shape("b")],
-            &[("a", "select id from a"), ("b", "select id from b")],
-        );
-        write_header(PairingId::from_bytes([7; 16]), &names, &plan, &mut bytes);
+        write_header(PairingId::from_bytes([7; 16]), &names, &[], &mut bytes);
         let header_end = bytes.len() as u64;
         File { bytes, header_end }
     }
@@ -304,27 +240,13 @@ mod tests {
             self
         }
 
-        /// The marker of a fill of the first table that has copied the rows
-        /// up to `id`, as many.
-        fn fill_rows(&mut self, id: u64) -> &mut Self {
-            write_fill_rows("public.a", &json!({"id": id}), id, id, &mut self.bytes);
+        fn fill_rows(&mut self, number: u64) -> &mut Self {
+            write_fill_rows(number, &mut self.bytes);
             self
         }
 
-        /// The same in the second table: `id` rows of it, and `total` of
-        /// both.
-        fn fill_rows_of_b(&mut self, id: u64, total: u64) -> &mut Self {
-            write_fill_rows("public.b", &json!({"id": id}), total, id, &mut self.bytes);
-            self
-        }
-
-        fn fill_table(&mut self, table: &str, total: u64) -> &mut Self {
-            write_fill_table(table, total, &mut self.bytes);
-            self
-        }
-
-        fn fill_done(&mut self, end: u64) -> &mut Self {
-            write_fill_done(Position(end), &mut self.bytes);
+        fn fill_done(&mut self, number: u64) -> &mut Self {
+            write_fill_done(number, Position(FILL_END), &mut self.bytes);
             self
         }
 
@@ -342,58 +264,47 @@ mod tests {
             self.bytes.len() as u64
         }
 
+        /// With the fill ended, and this position saved.
         fn recover(&self, saved: u64) -> Recovery {
-            self.recover_with(saved, CHUNK)
+            self.recover_with(filled(saved), CHUNK)
         }
 
-        fn recover_with(&self, saved: u64, chunk: usize) -> Recovery {
+        /// With the state at this flush of the fill.
+        fn recover_fill(&self, flush: u64) -> Recovery {
+            self.recover_with(Standing::Filling { flush }, CHUNK)
+        }
+
+        fn recover_with(&self, standing: Standing, chunk: usize) -> Recovery {
             let mut cursor = Cursor::new(self.bytes.as_slice());
-            let saved = Position(saved);
-            recover_with(&mut cursor, self.len(), self.header_end, saved, chunk).unwrap()
+            recover_with(&mut cursor, self.len(), self.header_end, standing, chunk).unwrap()
         }
     }
 
+    const FILL_END: u64 = 0x100;
+
+    fn filled(saved: u64) -> Standing {
+        Standing::Filled {
+            flush: 2,
+            fill_end: Position(FILL_END),
+            saved: Position(saved),
+        }
+    }
+
+    /// A file kept up to a marker of the stream, by one that is saved.
     fn kept(cut: u64, position: u64) -> Recovery {
         Recovery {
             cut,
             position: Some(Position(position)),
-            fill: FillMark::Ended,
+            flush: None,
         }
     }
 
-    /// A file kept up to a fill marker, or only its header.
-    fn filling(cut: u64, fill: FillMark) -> Recovery {
+    /// A file kept up to this flush of the fill, or only its header, which is 0.
+    fn filling(cut: u64, flush: u64) -> Recovery {
         Recovery {
             cut,
             position: None,
-            fill,
-        }
-    }
-
-    /// What `File::fill_rows(id)` says.
-    fn rows(id: u64) -> FillMark {
-        FillMark::Rows {
-            table: "public.a".into(),
-            after: json!({"id": id}),
-            rows_read: id,
-            table_rows: id,
-        }
-    }
-
-    /// What `File::fill_rows_of_b(id, total)` says.
-    fn rows_of_b(id: u64, total: u64) -> FillMark {
-        FillMark::Rows {
-            table: "public.b".into(),
-            after: json!({"id": id}),
-            rows_read: total,
-            table_rows: id,
-        }
-    }
-
-    fn table_done(table: &str, rows_read: u64) -> FillMark {
-        FillMark::Table {
-            table: table.into(),
-            rows_read,
+            flush: Some(flush),
         }
     }
 
@@ -408,15 +319,22 @@ mod tests {
     fn markers_after_the_saved_position_are_kept() {
         let mut f = file();
         f.change()
+            .fill_done(2)
+            .change()
             .commit(0x10)
             .change()
             .commit(0x20)
             .change()
             .commit(0x30);
         assert_eq!(f.recover(0x20), kept(f.len(), 0x30));
-        // Between two of them, and before all.
+        // Between two of them.
         assert_eq!(f.recover(0x25), kept(f.len(), 0x30));
-        assert_eq!(f.recover(0x5), kept(f.len(), 0x30));
+        // Before all, it is read back to the fill, and has all of that too.
+        let from_the_fill = Recovery {
+            flush: Some(2),
+            ..kept(f.len(), 0x30)
+        };
+        assert_eq!(f.recover(0x5), from_the_fill);
     }
 
     #[test]
@@ -426,17 +344,26 @@ mod tests {
         let cut = f.len();
         f.change();
         assert_eq!(f.recover(0x40), kept(cut, 0x20));
-        // Without a marker it has no position.
+        // Without a marker of the stream it has no position.
         let mut f = file();
-        let none = filling(f.header_end, FillMark::None);
-        assert_eq!(f.recover(0x40), none);
-        f.change().change();
-        assert_eq!(f.recover(0x40), none);
-        let mut f = file();
-        f.change().fill_rows(1).fill_done(0x30);
-        let done = filling(f.len(), FillMark::Done(Position(0x30)));
+        f.change().fill_rows(1).fill_done(2);
+        let done = filling(f.len(), 2);
         f.change();
         assert_eq!(f.recover(0x40), done);
+    }
+
+    #[test]
+    fn a_file_without_the_fills_end_says_so() {
+        // The state has flush 2, which ended the fill.
+        let mut f = file();
+        assert_eq!(f.recover(0x5), filling(f.header_end, 0));
+        f.change();
+        assert_eq!(f.recover(0x5), filling(f.header_end, 0));
+        f.fill_rows(1);
+        let cut = f.len();
+        assert_eq!(f.recover(0x5), filling(cut, 1));
+        f.change();
+        assert_eq!(f.recover(0x5), filling(cut, 1));
     }
 
     #[test]
@@ -479,17 +406,6 @@ mod tests {
     }
 
     #[test]
-    fn a_header_only_file_resumes_with_no_position() {
-        let f = file();
-        let none = filling(f.header_end, FillMark::None);
-        assert_eq!(f.recover(0x5), none);
-        // A transaction cut short before its first marker is cut back to the header.
-        let mut f = file();
-        f.change().change().raw(b"{\"model\":\"ord");
-        assert_eq!(f.recover(0x5), none);
-    }
-
-    #[test]
     fn lines_across_chunk_boundaries_are_read_whole() {
         let mut f = file();
         f.change().commit(0x10).change().progress(0x20).commit(0x30);
@@ -500,11 +416,12 @@ mod tests {
         // 0/40 is after damage: that it was on disk with everything before it, only the
         // saved position can say.
         for chunk in [1, 2, 3, 5, 8, 13, 64, 100, 1000, CHUNK] {
-            for saved in [0x5, 0x10, 0x25, 0x30] {
-                assert_eq!(f.recover_with(saved, chunk), kept(cut, 0x30), "{chunk}");
+            for saved in [0x10, 0x25, 0x30] {
+                let recovered = f.recover_with(filled(saved), chunk);
+                assert_eq!(recovered, kept(cut, 0x30), "{chunk}");
             }
             let kept = kept(past_damage, 0x40);
-            assert_eq!(f.recover_with(0x50, chunk), kept, "{chunk}");
+            assert_eq!(f.recover_with(filled(0x50), chunk), kept, "{chunk}");
         }
     }
 
@@ -519,7 +436,6 @@ mod tests {
         f.raw(&long_line).raw(&long_line[..long_line.len() - 1]);
         assert_eq!(f.recover(0x10), kept(cut, 0x20));
         assert_eq!(f.recover(0x20), kept(cut, 0x20));
-        assert_eq!(f.recover(0x5), kept(cut, 0x20));
         assert_eq!(f.recover(0x15), kept(cut, 0x20));
     }
 
@@ -535,158 +451,91 @@ mod tests {
         assert_eq!(f.recover(0x20), kept(cut, 0x10));
     }
 
+    /// The state has less than the file: a run died before it could save its last flush.
     #[test]
-    fn a_fill_cut_short_goes_back_to_its_last_fill_marker() {
+    fn a_fill_is_cut_back_to_the_states_marker() {
         let mut f = file();
-        f.change().fill_rows(1).change().fill_rows(2);
-        let cut = f.len();
-        // cleanly, as after a stop
-        assert_eq!(f.recover(0x5), filling(cut, rows(2)));
-        f.change().change();
-        assert_eq!(f.recover(0x5), filling(cut, rows(2)));
-        f.raw(b"{\"model\":\"ord");
-        assert_eq!(f.recover(0x5), filling(cut, rows(2)));
+        let mut ends = vec![f.header_end];
+        for number in 1..=4 {
+            f.change().change().fill_rows(number);
+            ends.push(f.len());
+        }
+        // cleanly, as after a stop, and in the middle of a flush
+        for tail in [&b""[..], b"{\"model\":\"ord"] {
+            f.raw(tail);
+            for (flush, &end) in (0..).zip(&ends) {
+                assert_eq!(f.recover_fill(flush), filling(end, flush));
+            }
+            if tail.is_empty() {
+                f.change();
+            }
+        }
         for chunk in [1, 2, 3, 5, 8, 13, 64, 100, 1000] {
-            assert_eq!(f.recover_with(0x5, chunk), filling(cut, rows(2)));
+            let recovered = f.recover_with(Standing::Filling { flush: 2 }, chunk);
+            assert_eq!(recovered, filling(ends[2], 2), "{chunk}");
         }
-        // the marker itself cut short
+
+        // A crash of the server can keep a marker's page and lose the page with the rows
+        // before it. The state does not have that flush.
         let mut f = file();
         f.change().fill_rows(1);
         let cut = f.len();
-        f.change().fill_rows(2);
-        f.bytes.pop();
-        assert_eq!(f.recover(0x5), filling(cut, rows(1)));
+        f.raw(b"\0\0\0\n").fill_rows(2);
+        assert_eq!(f.recover_fill(1), filling(cut, 1));
+
+        // The file ended its fill, and the state does not know: it is ended again.
+        let mut f = file();
+        f.change().fill_rows(1);
+        let cut = f.len();
+        f.fill_done(2);
+        assert_eq!(f.recover_fill(1), filling(cut, 1));
     }
 
     #[test]
-    fn a_finished_table_is_a_cut_point() {
+    fn a_missing_marker_says_what_is_there() {
+        // The state has flush 3: an older copy of the file, or a damaged one.
         let mut f = file();
-        f.change().fill_rows(1).change().fill_table("public.a", 2);
-        let cut = f.len();
-        let done = filling(cut, table_done("public.a", 2));
-        assert_eq!(f.recover(0x5), done);
-        f.change().change().raw(b"{\"model\":\"ord");
-        assert_eq!(f.recover(0x5), done);
-        for chunk in [1, 7, 64, 1000, CHUNK] {
-            assert_eq!(f.recover_with(0x5, chunk), done, "{chunk}");
-        }
-
-        // cut short, or on disk without the rows before it, it is not one
-        let mut f = file();
-        f.change().fill_rows(1);
-        let cut = f.len();
-        f.change().fill_table("public.a", 2);
-        f.bytes.pop();
-        assert_eq!(f.recover(0x5), filling(cut, rows(1)));
-        let mut f = file();
-        f.change().fill_rows(1);
-        let cut = f.len();
-        f.raw(b"\0\0\0\n").fill_table("public.a", 2);
-        assert_eq!(f.recover(0x5), filling(cut, rows(1)));
-
-        // an empty table has nothing else
-        let mut f = file();
-        f.fill_table("public.a", 0).fill_table("public.b", 0);
-        assert_eq!(f.recover(0x5), filling(f.len(), table_done("public.b", 0)));
-    }
-
-    #[test]
-    fn a_cut_in_the_second_table_goes_back_to_the_firsts_marker() {
-        let mut f = file();
-        f.change().fill_rows(1).change().fill_table("public.a", 2);
-        let cut = f.len();
-        f.change().change();
-        assert_eq!(f.recover(0x5), filling(cut, table_done("public.a", 2)));
-        // and in its rows, to their last marker, which holds both counts
-        let mut f = file();
-        f.change().fill_rows(1).change().fill_table("public.a", 2);
-        f.change().fill_rows_of_b(3, 5);
-        let cut = f.len();
+        assert_eq!(f.recover_fill(3), filling(f.header_end, 0));
         f.change();
-        assert_eq!(f.recover(0x5), filling(cut, rows_of_b(3, 5)));
-    }
-
-    /// As a marker without any other member is: the line is damaged.
-    #[test]
-    fn a_rows_marker_without_its_tables_count_is_not_kept() {
-        let mut f = file();
-        f.change().fill_rows(1);
+        assert_eq!(f.recover_fill(3), filling(f.header_end, 0));
+        f.fill_rows(1).change().fill_rows(2);
         let cut = f.len();
-        f.change().raw(
-            b"{\"fill\":\"rows\",\"table\":\"public.a\",\"after\":{\"id\":2},\"rows_read\":2}\n",
-        );
-        assert_eq!(f.recover(0x5), filling(cut, rows(1)));
-    }
-
-    #[test]
-    fn a_fill_with_no_marker_yet_goes_back_to_the_header() {
+        assert_eq!(f.recover_fill(3), filling(cut, 2));
+        f.change().fill_rows(3);
+        f.bytes.pop();
+        assert_eq!(f.recover_fill(3), filling(cut, 2));
+        // One without its number is damaged, whatever it was.
         let mut f = file();
-        f.change().change();
-        assert_eq!(f.recover(0x5), filling(f.header_end, FillMark::None));
-    }
-
-    /// A crash of the server can keep a marker's page and lose the page with
-    /// the rows before it.
-    #[test]
-    fn a_fill_marker_on_disk_without_its_rows_is_not_trusted() {
-        for lost in [&b"\0\0\0\n"[..], b"\0\0\0"] {
-            let mut f = file();
-            f.raw(lost).fill_rows(1);
-            assert_eq!(f.recover(0x5), filling(f.header_end, FillMark::None));
-
-            let mut f = file();
-            f.change().fill_rows(1);
-            let cut = f.len();
-            f.raw(lost).fill_rows(2);
-            assert_eq!(f.recover(0x5), filling(cut, rows(1)));
-
-            // the same for the fill's end
-            let mut f = file();
-            f.change().fill_rows(1);
-            let cut = f.len();
-            f.raw(lost).fill_done(0x100);
-            assert_eq!(f.recover(0x5), filling(cut, rows(1)));
-        }
+        f.fill_rows(2);
+        let cut = f.len();
+        f.raw(b"{\"fill\":\"rows\"}\n");
+        assert_eq!(f.recover_fill(3), filling(cut, 2));
+        // A higher number does not stand for the one that is missing.
+        f.change().fill_rows(5);
+        assert_eq!(f.recover_fill(4), filling(cut, 2));
+        assert_eq!(f.recover_fill(5), filling(f.len(), 5));
     }
 
     #[test]
     fn a_finished_fill_keeps_its_end_and_what_streamed_after_it() {
-        // Nothing streamed yet; an empty table's file has nothing else.
+        // Nothing streamed yet.
         let mut f = file();
-        f.fill_done(0x100);
-        let done = FillMark::Done(Position(0x100));
-        assert_eq!(f.recover(0x5), filling(f.len(), done.clone()));
-
-        let mut f = file();
-        f.change().fill_rows(1).fill_done(0x100);
-        assert_eq!(f.recover(0x5), filling(f.len(), done.clone()));
+        f.change().fill_rows(1).fill_done(2);
         let end = f.len();
+        assert_eq!(f.recover(0x5), filling(end, 2));
         f.change();
-        assert_eq!(f.recover(0x5), filling(end, done.clone()));
+        assert_eq!(f.recover(0x5), filling(end, 2));
         f.commit(0x80);
-        let cut = f.len();
         let streamed = Recovery {
-            cut,
+            cut: f.len(),
             position: Some(Position(0x80)),
-            fill: done,
+            flush: Some(2),
         };
         assert_eq!(f.recover(0x5), streamed);
         f.change();
         assert_eq!(f.recover(0x5), streamed);
-    }
-
-    #[test]
-    fn a_position_marker_at_or_below_the_saved_one_means_the_fill_ended() {
-        let mut f = file();
-        f.change()
-            .fill_rows(1)
-            .fill_done(0x100)
-            .change()
-            .commit(0x80)
-            .change()
-            .commit(0x180);
-        assert_eq!(f.recover(0x80), kept(f.len(), 0x180));
-        assert_eq!(f.recover(0x180), kept(f.len(), 0x180));
+        // Once a position after it is saved, the file is read back no further.
+        assert_eq!(f.recover(0x80), kept(streamed.cut, 0x80));
     }
 
     /// Counts how far back a file is read.
@@ -714,7 +563,7 @@ mod tests {
         for _ in 0..3000 {
             f.change();
         }
-        f.fill_done(0x100);
+        f.fill_done(2);
         for end in 0..100 {
             f.commit(0x200 + end);
         }
@@ -723,13 +572,13 @@ mod tests {
             file: Cursor::new(f.bytes.as_slice()),
             lowest: f.len(),
         };
-        let recovered = recover(&mut reads, f.len(), f.header_end, Position(0x5));
+        let recovered = recover(&mut reads, f.len(), f.header_end, filled(0x5));
         assert_eq!(
             recovered.unwrap(),
             Recovery {
                 cut: f.len(),
                 position: Some(Position(0x263)),
-                fill: FillMark::Done(Position(0x100)),
+                flush: Some(2),
             }
         );
         assert_eq!(reads.lowest, f.len() - CHUNK as u64);

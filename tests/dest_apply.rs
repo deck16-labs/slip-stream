@@ -5,7 +5,6 @@
 mod support;
 
 use std::collections::BTreeSet;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -18,47 +17,44 @@ use slip_stream::change::{
 use slip_stream::dest::postgres::PostgresDest;
 use slip_stream::dest::postgres::checks::DestError;
 use slip_stream::dest::postgres::sql::{hidden_name, pkey_name};
-use slip_stream::dest::{Destination, Found, Opening};
-use slip_stream::fill::{FillRows, KeyValue, Opened, RowKey};
-use slip_stream::model::{
-    Catalog, Evaluator, Model, Plan, SourceColumn, SourceTable, Uses, check_models,
+use slip_stream::dest::{
+    ColumnRefused, CopyField, CopyShape, Destination, Found, OpenError, Opening, Reached, Standing,
 };
 use slip_stream::pairing::PairingId;
 use slip_stream::position::Position;
-use slip_stream::source::{StreamNames, TableShape};
+use slip_stream::source::StreamNames;
 use slip_stream::start_over::StartsOver;
-use support::copy::{Progress, Rows, copy_rows, hidden, model_status, progress};
+use slip_stream::types::{TypeName, TypeTree};
+use support::copy::{Progress, Rows, copy_rows, hidden, progress};
 use support::pg::PgServer;
 use support::stream::{StreamFixture, dest_url};
 use support::*;
 
 const COLUMNS: &str = "id, note, amount";
 
-/// The destination's part of the steps for a schema that holds the copies of
-/// `models`, as `refused` shows it.
-fn steps(schema: &str, models: &[&str]) -> String {
-    let copies = models
+/// The tables slip-stream keeps beside the copies.
+const OWN: [&str; 3] = [
+    "_slip_stream_progress",
+    "_slip_stream_copies",
+    "_slip_stream_types",
+];
+
+/// The destination's part of the steps for a schema that holds these copies, as
+/// `refused` shows it.
+fn steps(schema: &str, copies: &[&str]) -> String {
+    steps_with(schema, copies, &OWN)
+}
+
+/// The same for a schema that holds these tables beside them.
+fn steps_with(schema: &str, copies: &[&str], tables: &[&str]) -> String {
+    let copies = copies
         .iter()
-        .flat_map(|model| [format!("{schema}.{model}"), hidden(schema, model)]);
-    let copies: Vec<String> = copies.collect();
+        .flat_map(|copy| [format!("{schema}.{copy}"), hidden(schema, copy)]);
+    let tables = tables.iter().map(|table| format!("{schema}.{table}"));
+    let drops: Vec<String> = copies.chain(tables).collect();
     format!(
-        "\n  then in the destination:\n    DROP TABLE IF EXISTS {}, {schema}._slip_stream_progress, {schema}._slip_stream_tables, {schema}._slip_stream_models, {schema}._slip_stream_types;",
-        copies.join(", ")
-    )
-}
-
-/// The same for a schema where an earlier slip-stream recorded the positions it had
-/// confirmed.
-fn earlier_steps(schema: &str, models: &[&str]) -> String {
-    let steps = steps(schema, models);
-    let tables = steps.strip_suffix(';').unwrap();
-    format!("{tables}, {schema}._slip_stream_confirmed;")
-}
-
-/// The table of those positions, as slices 1.3 to 1.7 made it.
-fn confirmed_table(schema: &str) -> String {
-    format!(
-        "create table {schema}._slip_stream_confirmed (position pg_lsn primary key, recorded_at timestamptz not null)"
+        "\n  then in the destination:\n    DROP TABLE IF EXISTS {};",
+        drops.join(", ")
     )
 }
 
@@ -81,6 +77,7 @@ fn pos(text: &str) -> Position {
     text.parse().unwrap()
 }
 
+/// The table that a batch says it is of. The destination does not look.
 fn table() -> TableName {
     TableName::parse("public.t").unwrap()
 }
@@ -106,65 +103,23 @@ fn columns() -> Vec<ColumnSpec> {
     ]
 }
 
-fn shape_of(columns: Vec<ColumnSpec>, key: Vec<usize>) -> TableShape {
-    TableShape {
-        table: table(),
-        columns,
-        key,
-    }
-}
-
-fn shape() -> TableShape {
-    shape_of(columns(), vec![0])
-}
-
-/// A source table of this shape, with its columns numbered from 1.
-fn source_table(id: i64, shape: &TableShape) -> SourceTable {
-    let columns = (1..).zip(&shape.columns).map(|(id, spec)| SourceColumn {
-        id,
+/// A copy with these columns, whose types are Postgres's own.
+fn copy_of(name: &str, columns: &[ColumnSpec], key: &[usize]) -> CopyShape {
+    let field = |spec: &ColumnSpec| CopyField {
         spec: spec.clone(),
-        uses: match spec.kind {
-            ValueKind::Text => Uses::NullTest,
-            _ => Uses::All,
-        },
-        casts_to_text: false,
         own_type: None,
-        unreadable: None,
-    });
-    SourceTable {
-        id,
-        name: shape.table.clone(),
-        columns: columns.collect(),
-        key: shape.key_names(),
+        type_name: spec.source_type.as_ref().unwrap().name.clone(),
+    };
+    CopyShape {
+        name: name.into(),
+        columns: columns.iter().map(field).collect(),
+        key: key.to_vec(),
     }
 }
 
-/// The plan of `models`, each a name and its SQL, over `tables`.
-fn plan_over(tables: Vec<SourceTable>, models: &[(&str, &str)]) -> Arc<Plan> {
-    let catalog = Catalog {
-        database: "slip".into(),
-        tables,
-        missing: Vec::new(),
-        collations: Vec::new(),
-        encoding: "UTF8".into(),
-    };
-    let models: Vec<Model> = models
-        .iter()
-        .map(|(name, sql)| Model::parse(name, Path::new("m.sql"), sql).unwrap())
-        .collect();
-    let (models, problems) = check_models(&models, &catalog);
-    assert_eq!(problems, []);
-    Arc::new(Plan::new(models, catalog))
-}
-
-/// The plan of one model that copies all of a table of this shape.
-fn plan_of(shape: &TableShape) -> Arc<Plan> {
-    let sql = format!("select * from {}", shape.table.sql());
-    plan_over(vec![source_table(1, shape)], &[("t", &sql)])
-}
-
-fn plan() -> Arc<Plan> {
-    plan_of(&shape())
+/// One copy, `t`.
+fn copies() -> Vec<CopyShape> {
+    vec![copy_of("t", &columns(), &[0])]
 }
 
 fn names() -> StreamNames {
@@ -206,13 +161,12 @@ fn fixture(server: &PgServer, schema: &str) -> StreamFixture {
 }
 
 async fn connect(server: &PgServer, schema: &str) -> PostgresDest {
-    connect_with(fixture(server, schema), &plan()).await
+    connect_with(fixture(server, schema), &copies()).await
 }
 
-/// `PostgresDest::connect` with the destination `fixture` names, for the
-/// models of `plan`.
-async fn connect_with(fixture: StreamFixture, plan: &Plan) -> PostgresDest {
-    let models: Vec<String> = plan.models.iter().map(|m| m.name.clone()).collect();
+/// `PostgresDest::connect` with the destination `fixture` names, for `copies`.
+async fn connect_with(fixture: StreamFixture, copies: &[CopyShape]) -> PostgresDest {
+    let names: Vec<String> = copies.iter().map(|copy| copy.name.clone()).collect();
     let pipeline = fixture.load().unwrap();
     let DestinationKind::Postgres(config) = pipeline.destination.kind else {
         panic!("not a postgres destination");
@@ -220,7 +174,7 @@ async fn connect_with(fixture: StreamFixture, plan: &Plan) -> PostgresDest {
     // a dropped session's advisory lock is released a moment after the drop
     let mut tries = 0;
     loop {
-        match PostgresDest::connect(&config, &models).await {
+        match PostgresDest::connect(&config, &names).await {
             Ok(dest) => return dest,
             Err(DestError::Locked { .. }) if tries < 200 => {
                 tries += 1;
@@ -231,84 +185,70 @@ async fn connect_with(fixture: StreamFixture, plan: &Plan) -> PostgresDest {
     }
 }
 
-/// Opens the copies for `plan` as a start does, and gives what `check` found.
-async fn open_for(dest: &mut PostgresDest, plan: &Arc<Plan>) -> Result<Opened, DestError> {
+/// Opens `dest` for `copies` as a start does, with the state at `standing`, and gives what
+/// `check` found.
+async fn open_for(
+    dest: &mut PostgresDest,
+    copies: &[CopyShape],
+    standing: Standing,
+) -> Result<Reached, DestError> {
     let found = dest.look().await?;
-    let opening = Opening {
-        pairing: pairing(),
-        names: &names(),
-        plan,
-        new: found.is_none(),
-        saved: pos("0/1000"),
-    };
+    assert_eq!(found.is_none(), standing == Standing::New);
     if let Some(found) = found {
         assert_eq!(found.pairing?, pairing());
         // jsonb has its own order
         assert_eq!(names().difference(&found.names), None);
         assert_eq!(found.names.0.len(), names().0.len());
     }
-    let opened = dest.check(&opening).await?;
-    dest.open(&opening).await?;
-    Ok(opened)
-}
-
-async fn open_with(server: &PgServer, schema: &str, shape: &TableShape) -> (PostgresDest, Opened) {
-    let mut dest = connect(server, schema).await;
-    let opened = open_for(&mut dest, &plan_of(shape)).await.unwrap();
-    (dest, opened)
-}
-
-async fn open(server: &PgServer, schema: &str) -> (PostgresDest, Opened) {
-    open_with(server, schema, &shape()).await
-}
-
-/// What `check` finds of a copy that is still filling.
-fn filling(after: Option<i64>, rows: u64) -> Opened {
-    Opened::Filling {
-        done: 0,
-        after: after.map(key),
-        rows_read: rows,
-        table_rows: rows,
-    }
-}
-
-fn current_at(position: &str) -> Opened {
-    Opened::Current {
-        position: Some(pos(position)),
-    }
-}
-
-/// The key of the row with this id.
-fn key(id: i64) -> RowKey {
-    RowKey(vec![KeyValue::Int(id)])
-}
-
-/// A read of the fill that gave `rows`, up to the key `after`; `count` rows are
-/// read by then.
-async fn fill_rows(dest: &mut PostgresDest, rows: &[Row], after: i64, count: u64) {
-    let read = FillRows {
-        table: 0,
-        after: &key(after),
-        rows_read: count,
-        table_rows: count,
-        writes: &[(0, batch(rows))],
+    let opening = Opening {
+        pairing: pairing(),
+        names: &names(),
+        copies,
+        standing,
     };
-    dest.fill_rows(&read).await.unwrap();
+    let reached = match dest.check(&opening).await {
+        Ok(reached) => reached,
+        Err(OpenError::Other(error)) => return Err(error),
+        Err(OpenError::Column(refused)) => panic!("{refused:?}"),
+    };
+    dest.open(&opening).await?;
+    Ok(reached)
 }
 
-/// Ends the fill of a new copy of one table at `at` and makes it current there.
-async fn make_current(dest: &mut PostgresDest, at: &str) {
-    dest.table_filled(0).await.unwrap();
-    dest.fill_end(pos(at)).await.unwrap();
+async fn open(server: &PgServer, schema: &str, standing: Standing) -> (PostgresDest, Reached) {
+    let mut dest = connect(server, schema).await;
+    let reached = open_for(&mut dest, &copies(), standing).await.unwrap();
+    (dest, reached)
+}
+
+/// The fill has ended with this flush, at `end`, and nothing after it is saved.
+fn filled(flush: u64, end: &str) -> Standing {
+    Standing::Filled {
+        flush,
+        fill_end: pos(end),
+        saved: pos("0/10"),
+    }
+}
+
+fn reached(position: Option<&str>, flush: u64) -> Reached {
+    Reached {
+        position: position.map(pos),
+        flush: Some(flush),
+    }
+}
+
+/// Ends the fill of new copies at `at`, with flush 1, and makes them live there.
+async fn make_live(dest: &mut PostgresDest, at: &str) {
+    dest.fill_end(1, pos(at)).await.unwrap();
     dest.progress(pos(at)).await.unwrap();
     assert_eq!(dest.flush().await.unwrap(), Some(pos(at)));
 }
 
-/// A new, empty copy that is current at 0/1000.
-async fn current(server: &PgServer, schema: &str) -> PostgresDest {
-    let (mut dest, opened) = open(server, schema).await;
-    assert_eq!(opened, filling(None, 0));
-    make_current(&mut dest, "0/1000").await;
+/// A new, empty copy that is live at 0/1000.
+async fn live(server: &PgServer, schema: &str) -> PostgresDest {
+    let (mut dest, found) = open(server, schema, Standing::New).await;
+    assert_eq!(found, Reached::default());
+    make_live(&mut dest, "0/1000").await;
     dest
 }
 
@@ -339,37 +279,6 @@ fn ids(server: &PgServer, schema: &str) -> Vec<String> {
 
 fn progress_of(server: &PgServer, schema: &str) -> Progress {
     blocking(|| progress(server, schema)).unwrap()
-}
-
-/// How far each table's fill has come, as `_slip_stream_tables` has it.
-fn fills(server: &PgServer, schema: &str) -> Vec<String> {
-    let rows = blocking(|| {
-        server
-            .admin_db("slip_dest")
-            .query(
-                &format!(
-                    "select source_table || ': ' || rows_read || ' rows' \
-                     || coalesce(', after ' || fill_after::text, '') \
-                     || case when filled then ', filled' else '' end \
-                     from {schema}._slip_stream_tables order by source_table"
-                ),
-                &[],
-            )
-            .unwrap()
-    });
-    rows.iter().map(|row| row.get(0)).collect()
-}
-
-fn status_of(server: &PgServer, schema: &str) -> Vec<(String, String, i64)> {
-    blocking(|| model_status(server, schema))
-}
-
-/// What `status_of` gives for models with these phases and rows read.
-fn status(models: &[(&str, &str, i64)]) -> Vec<(String, String, i64)> {
-    let models = models.iter();
-    models
-        .map(|&(model, phase, rows)| (model.to_string(), phase.to_string(), rows))
-        .collect()
 }
 
 /// A transaction of `rows` ending at `end`.
@@ -416,8 +325,8 @@ fn key_of(server: &PgServer, table: &str) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_copy_and_its_bookkeeping_are_created_together() {
     let server = shared();
-    let (_dest, opened) = open(server, "apply_new").await;
-    assert_eq!(opened, filling(None, 0));
+    let (_dest, found) = open(server, "apply_new", Standing::New).await;
+    assert_eq!(found, Reached::default());
     assert!(!exists(server, "apply_new.t"));
 
     let table = hidden("apply_new", "t");
@@ -431,7 +340,7 @@ async fn a_new_copy_and_its_bookkeeping_are_created_together() {
         let row = client
             .query_one(
                 "select version, source::text, pairing_id, position, last_commit_at::text, \
-                 phase, fill_end from apply_new._slip_stream_progress",
+                 live, fill_flush from apply_new._slip_stream_progress",
                 &[],
             )
             .unwrap();
@@ -443,8 +352,8 @@ async fn a_new_copy_and_its_bookkeeping_are_created_together() {
         assert_eq!(row.get::<_, String>(2), pairing().to_hex());
         assert_eq!(row.get::<_, Option<String>>(3), None);
         assert_eq!(row.get::<_, Option<String>>(4), None);
-        assert_eq!(row.get::<_, String>(5), "filling");
-        assert_eq!(row.get::<_, Option<String>>(6), None);
+        assert!(!row.get::<_, bool>(5));
+        assert_eq!(row.get::<_, i64>(6), 0);
         let own: Vec<String> = client
             .query(
                 "select relname::text from pg_class where relnamespace = 'apply_new'::regnamespace \
@@ -458,9 +367,8 @@ async fn a_new_copy_and_its_bookkeeping_are_created_together() {
         assert_eq!(
             own,
             [
-                "_slip_stream_models",
+                "_slip_stream_copies",
                 "_slip_stream_progress",
-                "_slip_stream_tables",
                 "_slip_stream_types"
             ]
         );
@@ -485,7 +393,7 @@ async fn an_off_synchronous_commit_is_turned_back_on_and_any_other_is_kept() {
     });
     for (database, want) in [("sync_off", "on"), ("sync_local", "local")] {
         let f = fixture(server, "sync").with_dest_url(&dest_url(server, "postgres", database));
-        let dest = connect_with(f, &plan()).await;
+        let dest = connect_with(f, &copies()).await;
         let got: String = dest
             .client()
             .query_one("show synchronous_commit", &[])
@@ -504,7 +412,7 @@ fn commit_time() -> SystemTime {
 #[tokio::test(flavor = "multi_thread")]
 async fn changes_become_visible_only_at_the_flush() {
     let server = shared();
-    let mut dest = current(server, "apply_visible").await;
+    let mut dest = live(server, "apply_visible").await;
     dest.changes(0, &batch(&[up(1, "a"), up(2, "b"), del(2), up(3, "c")]))
         .await
         .unwrap();
@@ -520,8 +428,8 @@ async fn changes_become_visible_only_at_the_flush() {
         Progress {
             position: Some(pos("0/2000")),
             last_commit_at: Some("2027-01-15T08:00:00.123456".into()),
-            phase: "current".into(),
-            fill_end: Some(pos("0/1000")),
+            live: true,
+            fill_flush: 1,
         }
     );
 }
@@ -529,7 +437,7 @@ async fn changes_become_visible_only_at_the_flush() {
 #[tokio::test(flavor = "multi_thread")]
 async fn applying_the_same_changes_twice_leaves_the_same_copy() {
     let server = shared();
-    let mut dest = current(server, "apply_twice").await;
+    let mut dest = live(server, "apply_twice").await;
     let all = [up(1, "a"), up(2, "b"), del(2), up(3, "c")];
     transaction(&mut dest, &all, "0/2000").await;
     dest.flush().await.unwrap();
@@ -549,7 +457,7 @@ async fn applying_the_same_changes_twice_leaves_the_same_copy() {
 async fn reopening_says_where_the_copies_are() {
     let server = shared();
     let schema = "apply_reopen";
-    let mut dest = current(server, schema).await;
+    let mut dest = live(server, schema).await;
     transaction(&mut dest, &[up(1, "a")], "0/2000").await;
     assert_eq!(dest.flush().await.unwrap(), Some(pos("0/2000")));
     // with nothing new
@@ -557,8 +465,8 @@ async fn reopening_says_where_the_copies_are() {
     let before = progress_of(server, schema);
     drop(dest);
 
-    let (mut dest, opened) = open(server, schema).await;
-    assert_eq!(opened, current_at("0/2000"));
+    let (mut dest, found) = open(server, schema, filled(1, "0/1000")).await;
+    assert_eq!(found, reached(Some("0/2000"), 1));
     assert_eq!(dest.flush().await.unwrap(), Some(pos("0/2000")));
     assert_eq!(progress_of(server, schema), before);
 }
@@ -567,7 +475,7 @@ async fn reopening_says_where_the_copies_are() {
 async fn discard_rolls_back_everything_since_the_last_flush() {
     let server = shared();
     let schema = "apply_discard";
-    let mut dest = current(server, schema).await;
+    let mut dest = live(server, schema).await;
     transaction(&mut dest, &[up(1, "a")], "0/2000").await;
     dest.flush().await.unwrap();
 
@@ -589,7 +497,7 @@ async fn discard_rolls_back_everything_since_the_last_flush() {
 async fn a_truncate_empties_the_copy_in_the_same_transaction() {
     let server = shared();
     let schema = "apply_truncate";
-    let mut dest = current(server, schema).await;
+    let mut dest = live(server, schema).await;
     transaction(&mut dest, &[up(1, "a"), up(2, "b")], "0/2000").await;
     dest.flush().await.unwrap();
 
@@ -606,7 +514,7 @@ async fn a_truncate_empties_the_copy_in_the_same_transaction() {
 async fn a_discarded_truncate_leaves_the_rows_in_place() {
     let server = shared();
     let schema = "apply_truncate_discard";
-    let mut dest = current(server, schema).await;
+    let mut dest = live(server, schema).await;
     transaction(&mut dest, &[up(1, "a"), up(2, "b")], "0/2000").await;
     dest.flush().await.unwrap();
 
@@ -623,9 +531,10 @@ async fn a_table_of_only_key_columns_takes_upserts_and_deletes() {
         hinted("a", ValueKind::Int32, "integer"),
         hinted("b", ValueKind::Text, "text"),
     ];
-    let shape = shape_of(cols.clone(), vec![0, 1]);
-    let (mut dest, _) = open_with(server, schema, &shape).await;
-    make_current(&mut dest, "0/1000").await;
+    let copies = [copy_of("t", &cols, &[0, 1])];
+    let mut dest = connect_with(fixture(server, schema), &copies).await;
+    open_for(&mut dest, &copies, Standing::New).await.unwrap();
+    make_live(&mut dest, "0/1000").await;
 
     let keys = |rows: &[(Op, i64, &str)]| {
         let mut b = ChangeBatchBuilder::new(&cols, &[0, 1]);
@@ -651,120 +560,128 @@ async fn a_table_of_only_key_columns_takes_upserts_and_deletes() {
     assert_eq!(got, want);
 }
 
+/// What the state may say it has is what survives here: the rows of a flush and its number,
+/// or neither.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_new_copy_fills_hidden_and_resumes_after_its_last_key() {
+async fn rows_and_their_number_are_durable_together() {
     let server = shared();
     let schema = "apply_fill";
-    let (mut dest, opened) = open(server, schema).await;
-    assert_eq!(opened, filling(None, 0));
+    let (mut dest, _) = open(server, schema, Standing::New).await;
     assert!(!exists(server, "apply_fill.t"));
-    assert!(exists(server, &hidden(schema, "t")));
-
-    fill_rows(&mut dest, &[up(1, "a"), up(2, "b")], 2, 2).await;
-    assert_eq!(dest.flush().await.unwrap(), None);
-    assert_eq!(hidden_ids(server, schema), ["1", "2"]);
-    assert_eq!(
-        progress_of(server, schema),
-        Progress {
-            position: None,
-            last_commit_at: None,
-            phase: "filling".into(),
-            fill_end: None,
-        }
-    );
-    assert_eq!(status_of(server, schema), status(&[("t", "filling", 2)]));
-    assert_eq!(
-        fills(server, schema),
-        [r#"public.t: 2 rows, after {"id": 2}"#]
-    );
-    drop(dest);
-
-    let (mut dest, opened) = open(server, schema).await;
-    assert_eq!(opened, filling(Some(2), 2));
-    fill_rows(&mut dest, &[up(3, "c")], 3, 3).await;
-    dest.table_filled(0).await.unwrap();
-    dest.fill_end(pos("0/2000")).await.unwrap();
-    assert_eq!(hidden_ids(server, schema), ["1", "2", "3"]);
-    let progress = progress_of(server, schema);
-    assert_eq!(progress.phase, "catching up");
-    assert_eq!(progress.fill_end, Some(pos("0/2000")));
-    assert_eq!(
-        status_of(server, schema),
-        status(&[("t", "catching up", 3)])
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn fill_rows_become_durable_only_at_the_flush() {
-    let server = shared();
-    let schema = "apply_fill_flush";
-    let (mut dest, _) = open(server, schema).await;
-    fill_rows(&mut dest, &[up(1, "a")], 1, 1).await;
-    dest.flush().await.unwrap();
-    // two batches, one flush: they are recorded together
-    fill_rows(&mut dest, &[up(2, "b")], 2, 2).await;
-    fill_rows(&mut dest, &[up(3, "c")], 3, 3).await;
-    assert_eq!(hidden_ids(server, schema), ["1"]);
-    assert_eq!(status_of(server, schema), status(&[("t", "filling", 1)]));
-    drop(dest);
-
-    let (mut dest, opened) = open(server, schema).await;
-    assert_eq!(opened, filling(Some(1), 1));
-    assert_eq!(hidden_ids(server, schema), ["1"]);
-    fill_rows(&mut dest, &[up(2, "b"), up(3, "c")], 3, 3).await;
-    dest.flush().await.unwrap();
-    assert_eq!(hidden_ids(server, schema), ["1", "2", "3"]);
-    assert_eq!(status_of(server, schema), status(&[("t", "filling", 3)]));
-}
-
-/// Every row the model dropped, which is progress too.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_read_without_rows_to_write_moves_the_fill() {
-    let server = shared();
-    let schema = "apply_fill_nothing";
-    let (mut dest, _) = open(server, schema).await;
-    let read = FillRows {
-        table: 0,
-        after: &key(7),
-        rows_read: 5,
-        table_rows: 5,
-        writes: &[],
+    let row = |fill_flush| Progress {
+        position: None,
+        last_commit_at: None,
+        live: false,
+        fill_flush,
     };
-    dest.fill_rows(&read).await.unwrap();
-    dest.flush().await.unwrap();
-    assert_eq!(status_of(server, schema), status(&[("t", "filling", 5)]));
-    drop(dest);
-
-    let (_dest, opened) = open(server, schema).await;
-    assert_eq!(opened, filling(Some(7), 5));
+    // two reads, one flush
+    dest.fill_rows(&[(0, batch(&[up(1, "a")]))]).await.unwrap();
+    dest.fill_rows(&[(0, batch(&[up(2, "b")]))]).await.unwrap();
     assert_eq!(hidden_ids(server, schema), Vec::<String>::new());
+    assert_eq!(progress_of(server, schema), row(0));
+    dest.fill_flush(1).await.unwrap();
+    assert_eq!(hidden_ids(server, schema), ["1", "2"]);
+    assert_eq!(progress_of(server, schema), row(1));
+    // a crash can come between two commits, so one transaction wrote them all
+    let transactions: i64 = blocking(|| {
+        let query = format!(
+            "select count(distinct xmin::text) from (select xmin from {} \
+             union all select xmin from {schema}._slip_stream_progress) written",
+            hidden(schema, "t")
+        );
+        let mut client = server.admin_db("slip_dest");
+        client.query_one(&query, &[]).unwrap().get(0)
+    });
+    assert_eq!(transactions, 1);
+
+    // what is not flushed is lost with the run, and no number tells of it
+    dest.fill_rows(&[(0, batch(&[up(3, "c")]))]).await.unwrap();
+    drop(dest);
+    let (mut dest, found) = open(server, schema, Standing::Filling { flush: 1 }).await;
+    assert_eq!(found, reached(None, 1));
+    assert_eq!(hidden_ids(server, schema), ["1", "2"]);
+
+    // also a table without rows is a flush, and the fill's end is one
+    dest.fill_flush(2).await.unwrap();
+    assert_eq!(progress_of(server, schema), row(2));
+    dest.fill_rows(&[(0, batch(&[up(3, "c")]))]).await.unwrap();
+    dest.fill_end(3, pos("0/2000")).await.unwrap();
+    assert_eq!(hidden_ids(server, schema), ["1", "2", "3"]);
+    assert_eq!(progress_of(server, schema), row(3));
 }
 
+/// A run died after flushes that the state did not get. The next one reads on from the
+/// state's, and so gives those rows again, as they are by then.
 #[tokio::test(flavor = "multi_thread")]
-async fn starting_over_names_every_table_and_the_slot() {
+async fn rows_past_the_states_number_are_written_again() {
     let server = shared();
-    let (dest, _) = open(server, "apply_steps").await;
+    let schema = "apply_again";
+    let (mut dest, _) = open(server, schema, Standing::New).await;
+    dest.fill_rows(&[(0, batch(&[up(1, "a"), up(2, "b")]))])
+        .await
+        .unwrap();
+    dest.fill_flush(1).await.unwrap();
+    dest.fill_rows(&[(0, batch(&[up(3, "c"), up(4, "d")]))])
+        .await
+        .unwrap();
+    dest.fill_flush(2).await.unwrap();
+    drop(dest);
+
+    let (mut dest, found) = open(server, schema, Standing::Filling { flush: 1 }).await;
+    assert_eq!(found, reached(None, 2));
+    // row 3 is another one now, and row 4 is gone
+    dest.fill_rows(&[(0, batch(&[up(3, "changed"), up(5, "e")]))])
+        .await
+        .unwrap();
+    dest.fill_flush(3).await.unwrap();
+    dest.fill_end(4, pos("0/2000")).await.unwrap();
+    drop(dest);
+
+    // the same for the fill's end
+    let (mut dest, found) = open(server, schema, Standing::Filling { flush: 3 }).await;
+    assert_eq!(found, reached(None, 4));
+    dest.fill_end(5, pos("0/2100")).await.unwrap();
+    // the delete of row 4 comes with the stream, which starts before the fill did
+    transaction(&mut dest, &[del(4)], "0/2050").await;
+    dest.flush().await.unwrap();
+    assert!(!exists(server, "apply_again.t"));
+    dest.progress(pos("0/2100")).await.unwrap();
+    dest.flush().await.unwrap();
+    let rows = rows(server, schema);
+    let notes: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|(id, row)| (id.as_str(), row[1].as_deref().unwrap()))
+        .collect();
+    assert_eq!(
+        notes,
+        [("1", "a"), ("2", "b"), ("3", "changed"), ("5", "e")]
+    );
+    assert_eq!(progress_of(server, schema).fill_flush, 5);
+}
+
+/// For copies that this run made, which were not there when it connected.
+#[tokio::test(flavor = "multi_thread")]
+async fn starting_over_names_every_table() {
+    let server = shared();
+    let (dest, _) = open(server, "apply_steps", Standing::New).await;
     let steps = steps("apply_steps", &["t"]);
     assert_eq!(format!("\n  then {}", dest.start_over()), steps);
 }
 
 /// The steps name what the schema holds as soon as slip-stream has connected,
-/// whatever today's models are.
+/// whatever copies it is for.
 #[tokio::test(flavor = "multi_thread")]
 async fn connecting_reads_what_the_steps_drop() {
     let server = shared();
     let schema = "apply_held";
-    drop(open(server, schema).await);
+    drop(open(server, schema, Standing::New).await);
     run_sql(
         server,
         &format!(
             "insert into {schema}._slip_stream_types values ('status', 'public.status', '{{}}')"
         ),
     );
-    let other = plan_over(
-        vec![source_table(1, &shape())],
-        &[("renamed", "select * from public.t")],
-    );
+    let other = [copy_of("renamed", &columns(), &[0])];
     let dest = connect_with(fixture(server, schema), &other).await;
     assert_eq!(
         format!("\n  then {}", dest.start_over()),
@@ -779,33 +696,31 @@ async fn connecting_reads_what_the_steps_drop() {
 async fn the_copy_goes_live_at_the_first_flush_at_or_past_the_fill_end() {
     let server = shared();
     let schema = "apply_live";
-    let catching_up = |position: Option<&str>| Opened::CatchingUp {
-        fill_end: pos("0/2000"),
-        position: position.map(pos),
-    };
-    let (mut dest, _) = open(server, schema).await;
-    fill_rows(&mut dest, &[up(1, "a"), up(2, "b"), up(3, "c")], 3, 3).await;
-    dest.table_filled(0).await.unwrap();
-    dest.fill_end(pos("0/2000")).await.unwrap();
+    let (mut dest, _) = open(server, schema, Standing::New).await;
+    let rows = batch(&[up(1, "a"), up(2, "b"), up(3, "c")]);
+    dest.fill_rows(&[(0, rows)]).await.unwrap();
+    dest.fill_end(1, pos("0/2000")).await.unwrap();
     drop(dest);
 
-    let (mut dest, opened) = open(server, schema).await;
-    assert_eq!(opened, catching_up(None));
+    // only the state knows where the fill ended
+    let standing = filled(1, "0/2000");
+    let (mut dest, found) = open(server, schema, standing).await;
+    assert_eq!(found, reached(None, 1));
     transaction(&mut dest, &[up(4, "d")], "0/1500").await;
     dest.flush().await.unwrap();
     assert!(!exists(server, "apply_live.t"));
     assert_eq!(hidden_ids(server, schema), ["1", "2", "3", "4"]);
-    assert_eq!(progress_of(server, schema).phase, "catching up");
+    assert!(!progress_of(server, schema).live);
     drop(dest);
 
-    let (mut dest, opened) = open(server, schema).await;
-    assert_eq!(opened, catching_up(Some("0/1500")));
+    let (mut dest, found) = open(server, schema, standing).await;
+    assert_eq!(found, reached(Some("0/1500"), 1));
     transaction(&mut dest, &[del(3)], "0/2500").await;
     assert!(!exists(server, "apply_live.t"));
     dest.flush().await.unwrap();
     assert!(!exists(server, &hidden(schema, "t")));
     assert_eq!(ids(server, schema), ["1", "2", "4"]);
-    assert_eq!(progress_of(server, schema).phase, "current");
+    assert!(progress_of(server, schema).live);
 
     // the same session writes to the renamed table: an upsert and a delete,
     // then a truncate
@@ -818,14 +733,14 @@ async fn the_copy_goes_live_at_the_first_flush_at_or_past_the_fill_end() {
     assert_eq!(ids(server, schema), ["6"]);
     drop(dest);
 
-    let (_dest, opened) = open(server, schema).await;
-    assert_eq!(opened, current_at("0/4000"));
+    let (_dest, found) = open(server, schema, standing).await;
+    assert_eq!(found, reached(Some("0/4000"), 1));
 }
 
-/// Models side by side whose tables and keys would meet in one namespace, or
+/// Copies side by side whose tables and keys would meet in one namespace, or
 /// after Postgres cuts their names to 63 bytes.
 #[tokio::test(flavor = "multi_thread")]
-async fn models_whose_names_collide_go_live_together() {
+async fn copies_whose_names_collide_go_live_together() {
     let server = shared();
     let schema = "apply_names";
     let long = "a".repeat(62);
@@ -839,19 +754,16 @@ async fn models_whose_names_collide_go_live_together() {
         &("b".repeat(58) + "_pkey"),
     ];
     let all: Vec<String> = names.map(String::from).to_vec();
-    let plan = plan_over(
-        vec![source_table(1, &shape())],
-        &names.map(|name| (name, "select id, note from t")),
-    );
-    let mut dest = connect_with(fixture(server, schema), &plan).await;
-    open_for(&mut dest, &plan).await.unwrap();
+    let copies = names.map(|name| copy_of(name, &columns(), &[0]));
+    let mut dest = connect_with(fixture(server, schema), &copies).await;
+    open_for(&mut dest, &copies, Standing::New).await.unwrap();
     for name in names {
         assert!(
             exists(server, &format!("{schema}.\"{}\"", hidden_name(name))),
             "{name}"
         );
     }
-    make_current(&mut dest, "0/1000").await;
+    make_live(&mut dest, "0/1000").await;
     let key_name = |table: &str| {
         let key = key_of(server, table);
         key.strip_suffix(" PRIMARY KEY (id)").unwrap().to_string()
@@ -903,12 +815,17 @@ async fn a_version_1_progress_table_is_d19() {
             )
             .unwrap();
     });
-    let text = refused(server, "apply_d19", &plan()).await;
+    let text = refused(server, "apply_d19", &copies()).await;
     assert_eq!(
         text,
         format!(
             "apply_d19._slip_stream_progress was written by an earlier slip-stream (format version 1), which did not copy the rows the table already held, so the copy is missing every row that has not changed since its slot was made.{}",
-            earlier_steps("apply_d19", &["t"])
+            // what is there, and no more
+            steps_with(
+                "apply_d19",
+                &["t"],
+                &["_slip_stream_progress", "_slip_stream_confirmed"]
+            )
         )
     );
 }
@@ -919,7 +836,7 @@ async fn a_version_1_progress_table_is_d19() {
 async fn whose_copies_these_are_is_told_from_any_format() {
     let server = shared();
     let schema = "apply_whose";
-    drop(open(server, schema).await);
+    drop(open(server, schema, Standing::New).await);
     let look = async |sql: &str| {
         run_sql(
             server,
@@ -955,162 +872,109 @@ async fn whose_copies_these_are_is_told_from_any_format() {
     let found = look("delete from {}").await;
     assert_eq!(unnamed(found), wrong("the table is empty"));
     let row = "alter table {} drop column source;
-               insert into {} (pairing_id, phase) values ('', 'current')";
+               insert into {} (pairing_id, live, fill_flush) values ('', true, 1)";
     let found = look(row).await;
     assert_eq!(unnamed(found), wrong("its source is not a JSON object"));
 }
 
-// ---- several models ----
-
-fn shape_named(name: &str, columns: Vec<ColumnSpec>, key: Vec<usize>) -> TableShape {
-    TableShape {
-        table: TableName::parse(name).unwrap(),
-        columns,
-        key,
-    }
-}
-
-/// `a (id bigint primary key, n integer, note text)`
-fn table_a() -> SourceTable {
-    let columns = vec![
-        hinted("id", ValueKind::Int64, "bigint"),
-        hinted("n", ValueKind::Int32, "integer"),
-        hinted("note", ValueKind::Text, "text"),
-    ];
-    source_table(501, &shape_named("a", columns, vec![0]))
-}
-
-/// `b (region text, total numeric(10,2), id integer, primary key (id, region))`
-fn table_b() -> SourceTable {
-    let columns = vec![
-        hinted("region", ValueKind::Text, "text"),
-        hinted("total", ValueKind::Text, "numeric(10,2)"),
-        hinted("id", ValueKind::Int32, "integer"),
-    ];
-    source_table(502, &shape_named("b", columns, vec![2, 0]))
-}
+// ---- several copies ----
 
 const NAMES: [&str; 3] = ["a_all", "a_doubled", "b_all"];
 
-const MODELS: [(&str, &str); 3] = [
-    ("a_all", "select * from a"),
-    (
-        "a_doubled",
-        "select n * 2 as doubled, id as a_id from a where n > 0",
-    ),
-    ("b_all", "select total, id, region from b"),
-];
-
-/// Two models over `a` and one over `b`.
-fn three() -> Arc<Plan> {
-    plan_over(vec![table_a(), table_b()], &MODELS)
+/// `a_all (id bigint primary key, n integer, note text)`, `a_doubled (doubled integer,
+/// a_id bigint primary key)`, and `b_all (total numeric(10,2), id integer, region text,
+/// primary key (id, region))`.
+fn three() -> [CopyShape; 3] {
+    let bigint = |name: &str| hinted(name, ValueKind::Int64, "bigint");
+    let integer = |name: &str| hinted(name, ValueKind::Int32, "integer");
+    let text = |name: &str| hinted(name, ValueKind::Text, "text");
+    [
+        copy_of("a_all", &[bigint("id"), integer("n"), text("note")], &[0]),
+        copy_of("a_doubled", &[integer("doubled"), bigint("a_id")], &[1]),
+        copy_of(
+            "b_all",
+            &[
+                hinted("total", ValueKind::Text, "numeric(10,2)"),
+                integer("id"),
+                text("region"),
+            ],
+            &[1, 2],
+        ),
+    ]
 }
 
-async fn open_three(server: &PgServer, schema: &str) -> (PostgresDest, Opened) {
-    let plan = three();
-    let mut dest = connect_with(fixture(server, schema), &plan).await;
-    let opened = open_for(&mut dest, &plan).await.unwrap();
-    (dest, opened)
+async fn open_three(
+    server: &PgServer,
+    schema: &str,
+    standing: Standing,
+) -> (PostgresDest, Reached) {
+    let mut dest = connect_with(fixture(server, schema), &three()).await;
+    let reached = open_for(&mut dest, &three(), standing).await.unwrap();
+    (dest, reached)
 }
 
-/// What opening the schema for this plan is refused for.
-async fn refused(server: &PgServer, schema: &str, plan: &Arc<Plan>) -> String {
-    let mut dest = connect_with(fixture(server, schema), plan).await;
-    let error = open_for(&mut dest, plan).await.unwrap_err();
-    with_drops(&dest, &error)
-}
-
-/// The error's message and, if it starts over, the destination's part of the
-/// steps.
-fn with_drops(dest: &PostgresDest, error: &DestError) -> String {
+/// What opening the schema for these copies is refused for, when it is live.
+async fn refused(server: &PgServer, schema: &str, copies: &[CopyShape]) -> String {
+    let mut dest = connect_with(fixture(server, schema), copies).await;
+    let standing = filled(1, "0/2000");
+    let error = open_for(&mut dest, copies, standing).await.unwrap_err();
+    // the error's message and, if it starts over, the destination's part of the steps
     match error.starts_over() {
         true => format!("{error}\n  then {}", dest.start_over()),
         false => error.to_string(),
     }
 }
 
-/// What each model writes for these changes to its table, as the engine has it.
-fn writes(plan: &Plan, table: usize, rows: &[(Op, &[ValueRef<'_>])]) -> Vec<(usize, ChangeBatch)> {
-    let shape = &plan.tables[table];
-    let mut changes = ChangeBatchBuilder::new(&shape.columns, &shape.key);
+/// Changes to a copy of `three`, each its operation and its values.
+fn changes(copy: usize, rows: &[(Op, &[ValueRef<'_>])]) -> (usize, ChangeBatch) {
+    let shape = &three()[copy];
+    let columns: Vec<ColumnSpec> = shape.columns.iter().map(|c| c.spec.clone()).collect();
+    let mut changes = ChangeBatchBuilder::new(&columns, &shape.key);
     for (op, values) in rows {
         changes.push(*op, values);
     }
-    let changes = changes.finish(&shape.table);
-    let models = plan.models_of(table).into_iter();
-    models
-        .map(|model| {
-            let evaluator = Evaluator::new(&plan.models[model], shape);
-            (model, evaluator.apply(&changes).writes)
-        })
-        .collect()
+    (copy, changes.finish(&table()))
 }
 
-/// Rows of `a`, each an id and an `n`.
+/// What the rows of a table with these ids and `n` are in `a_all`, and, where `n` is
+/// above 0, in `a_doubled`. A row that is not above 0 is deleted there.
 fn a_rows(rows: &[(i64, i64)]) -> Vec<(usize, ChangeBatch)> {
-    let rows: Vec<[ValueRef<'_>; 3]> = rows
-        .iter()
-        .map(|&(id, n)| [ValueRef::Int(id), ValueRef::Int(n), ValueRef::Text("x")])
-        .collect();
-    let rows: Vec<(Op, &[ValueRef<'_>])> = rows.iter().map(|row| (Op::Upsert, &row[..])).collect();
-    writes(&three(), 0, &rows)
+    let mut writes = Vec::new();
+    for &(id, n) in rows {
+        let all = [ValueRef::Int(id), ValueRef::Int(n), ValueRef::Text("x")];
+        writes.push(changes(0, &[(Op::Upsert, &all)]));
+        let op = if n > 0 { Op::Upsert } else { Op::Delete };
+        let doubled = [ValueRef::Int(n * 2), ValueRef::Int(id)];
+        writes.push(changes(1, &[(op, &doubled)]));
+    }
+    writes
 }
 
-/// Rows of `b` in region `eu`.
+/// Rows of `b_all` in region `eu`.
 fn b_rows(ids: &[i64]) -> Vec<(usize, ChangeBatch)> {
-    let rows: Vec<[ValueRef<'_>; 3]> = ids
-        .iter()
-        .map(|&id| {
-            [
-                ValueRef::Text("eu"),
-                ValueRef::Text("1.50"),
-                ValueRef::Int(id),
-            ]
-        })
-        .collect();
-    let rows: Vec<(Op, &[ValueRef<'_>])> = rows.iter().map(|row| (Op::Upsert, &row[..])).collect();
-    writes(&three(), 1, &rows)
-}
-
-/// The key of `b_rows`' row with this id.
-fn b_key(id: i64) -> RowKey {
-    RowKey(vec![KeyValue::Int(id), KeyValue::Text("eu".into())])
-}
-
-/// A read of the fill: a table's index, the last key, the rows read by then, of
-/// every table and of this one, and what the models write.
-async fn read_of(
-    dest: &mut PostgresDest,
-    table: usize,
-    after: RowKey,
-    (rows_read, table_rows): (u64, u64),
-    writes: Vec<(usize, ChangeBatch)>,
-) {
-    let rows = FillRows {
-        table,
-        after: &after,
-        rows_read,
-        table_rows,
-        writes: &writes,
+    let row = |&id: &i64| {
+        let row = [
+            ValueRef::Text("1.50"),
+            ValueRef::Int(id),
+            ValueRef::Text("eu"),
+        ];
+        changes(2, &[(Op::Upsert, &row)])
     };
-    dest.fill_rows(&rows).await.unwrap();
+    ids.iter().map(row).collect()
 }
 
-/// Copies `a_rows` of (1, 5), (2, -1), and (3, 7), and `b_rows` of 1 and 2.
+/// Fills the three copies with `a_rows` of (1, 5), (2, -1), and (3, 7), and `b_rows` of 1
+/// and 2, and ends the fill at 0/2000 with flush 1.
 async fn fill_three(dest: &mut PostgresDest) {
-    let a = a_rows(&[(1, 5), (2, -1), (3, 7)]);
-    read_of(dest, 0, key(3), (3, 3), a).await;
-    dest.table_filled(0).await.unwrap();
-    read_of(dest, 1, b_key(2), (5, 2), b_rows(&[1, 2])).await;
-    dest.table_filled(1).await.unwrap();
+    let rows = [a_rows(&[(1, 5), (2, -1), (3, 7)]), b_rows(&[1, 2])];
+    dest.fill_rows(&rows.concat()).await.unwrap();
+    dest.fill_end(1, pos("0/2000")).await.unwrap();
 }
 
-/// New copies of the three models, filled as by `fill_three`, and live at
-/// 0/2000.
+/// New copies of the three, filled as by `fill_three`, and live at 0/2000.
 async fn three_live(server: &PgServer, schema: &str) -> PostgresDest {
-    let (mut dest, _) = open_three(server, schema).await;
+    let (mut dest, _) = open_three(server, schema, Standing::New).await;
     fill_three(&mut dest).await;
-    dest.fill_end(pos("0/2000")).await.unwrap();
     dest.progress(pos("0/2000")).await.unwrap();
     dest.flush().await.unwrap();
     dest
@@ -1129,9 +993,9 @@ fn contents(server: &PgServer, table: &str) -> Vec<String> {
 
 /// `contents` of each of the three copies, which are live or hidden.
 fn three_contents(server: &PgServer, schema: &str, live: bool) -> [Vec<String>; 3] {
-    NAMES.map(|model| match live {
-        true => contents(server, &format!("{schema}.{model}")),
-        false => contents(server, &hidden(schema, model)),
+    NAMES.map(|copy| match live {
+        true => contents(server, &format!("{schema}.{copy}")),
+        false => contents(server, &hidden(schema, copy)),
     })
 }
 
@@ -1143,14 +1007,14 @@ const FILLED: [&[&str]; 3] = [
 ];
 
 #[tokio::test(flavor = "multi_thread")]
-async fn each_model_has_its_copy_and_status_row() {
+async fn each_copy_has_its_table() {
     let server = shared();
     let schema = "apply_three";
-    let (_dest, opened) = open_three(server, schema).await;
-    assert_eq!(opened, filling(None, 0));
-    let copies = NAMES.map(|model| {
-        assert!(!exists(server, &format!("{schema}.{model}")), "{model}");
-        let table = hidden(schema, model);
+    let (_dest, found) = open_three(server, schema, Standing::New).await;
+    assert_eq!(found, Reached::default());
+    let copies = NAMES.map(|copy| {
+        assert!(!exists(server, &format!("{schema}.{copy}")), "{copy}");
+        let table = hidden(schema, copy);
         (columns_of(server, &table), key_of(server, &table))
     });
     let copies = copies.each_ref().map(|(columns, key)| (&**columns, &**key));
@@ -1171,159 +1035,25 @@ async fn each_model_has_its_copy_and_status_row() {
             ),
         ]
     );
-    assert_eq!(
-        status_of(server, schema),
-        status(&[
-            ("a_all", "filling", 0),
-            ("a_doubled", "filling", 0),
-            ("b_all", "waiting", 0)
-        ])
-    );
-
-    let rows = |sql: &str| contents(server, &format!("({sql})"));
-    let tables = "select source_table, table_id, key::text, columns::text, filled \
-                  from apply_three._slip_stream_tables";
-    let quoted = |text: &str| text.replace('"', "\"\"");
-    assert_eq!(
-        rows(tables),
-        [
-            format!(
-                "(public.a,501,\"{}\",\"{}\",f)",
-                quoted(r#"["id"]"#),
-                quoted(
-                    r#"[{"id": 1, "name": "id", "type": "bigint"}, {"id": 2, "name": "n", "type": "integer"}, {"id": 3, "name": "note", "type": "text"}]"#
-                )
-            ),
-            format!(
-                "(public.b,502,\"{}\",\"{}\",f)",
-                quoted(r#"["id", "region"]"#),
-                quoted(
-                    r#"[{"id": 1, "name": "region", "type": "text"}, {"id": 2, "name": "total", "type": "numeric(10,2)"}, {"id": 3, "name": "id", "type": "integer"}]"#
-                )
-            ),
-        ]
-    );
-    assert_eq!(
-        fills(server, schema),
-        ["public.a: 0 rows", "public.b: 0 rows"]
-    );
-    let models = "select model || ' of ' || source_table || ': ' || sql \
-                  from apply_three._slip_stream_models";
-    let quoted_rows = [
-        "public.a: select * from a",
-        "public.a: select n * 2 as doubled, id as a_id from a where n > 0",
-        "public.b: select total, id, region from b",
-    ];
-    let want: Vec<String> = NAMES
-        .iter()
-        .zip(quoted_rows)
-        .map(|(model, row)| format!("{model} of {row}"))
-        .collect();
-    let got: Vec<String> = blocking(|| server.admin_db("slip_dest").query(models, &[]).unwrap())
-        .iter()
-        .map(|row| row.get(0))
-        .collect();
-    assert_eq!(got, want);
+    let recorded = contents(server, &format!("{schema}._slip_stream_copies"));
+    assert_eq!(recorded, NAMES.map(|copy| format!("({copy})")));
 }
 
-/// Stopped inside a table, between two, and after the last one before the
-/// fill's end: each time the next start goes on from there.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_fill_moves_table_by_table_and_resumes() {
-    let server = shared();
-    let schema = "apply_tables";
-    let opened_at = |done, after, rows_read, table_rows| Opened::Filling {
-        done,
-        after,
-        rows_read,
-        table_rows,
-    };
-    let (mut dest, _) = open_three(server, schema).await;
-    read_of(&mut dest, 0, key(2), (2, 2), a_rows(&[(1, 5), (2, -1)])).await;
-    dest.flush().await.unwrap();
-    assert_eq!(
-        status_of(server, schema),
-        status(&[
-            ("a_all", "filling", 2),
-            ("a_doubled", "filling", 2),
-            ("b_all", "waiting", 0)
-        ])
-    );
-    drop(dest);
-
-    let (mut dest, opened) = open_three(server, schema).await;
-    assert_eq!(opened, opened_at(0, Some(key(2)), 2, 2));
-    read_of(&mut dest, 0, key(3), (3, 3), a_rows(&[(3, 7)])).await;
-    // nothing flushed the last read: the end of the table does
-    dest.table_filled(0).await.unwrap();
-    assert_eq!(
-        status_of(server, schema),
-        status(&[
-            ("a_all", "catching up", 3),
-            ("a_doubled", "catching up", 3),
-            ("b_all", "filling", 0)
-        ])
-    );
-    assert_eq!(
-        fills(server, schema),
-        [
-            r#"public.a: 3 rows, after {"id": 3}, filled"#,
-            "public.b: 0 rows"
-        ]
-    );
-    drop(dest);
-
-    // between the tables
-    let (mut dest, opened) = open_three(server, schema).await;
-    assert_eq!(opened, opened_at(1, None, 3, 0));
-    read_of(&mut dest, 1, b_key(1), (4, 1), b_rows(&[1])).await;
-    dest.flush().await.unwrap();
-    drop(dest);
-
-    let (mut dest, opened) = open_three(server, schema).await;
-    assert_eq!(opened, opened_at(1, Some(b_key(1)), 4, 1));
-    read_of(&mut dest, 1, b_key(2), (5, 2), b_rows(&[2])).await;
-    dest.table_filled(1).await.unwrap();
-    let all_catching_up = status(&[
-        ("a_all", "catching up", 3),
-        ("a_doubled", "catching up", 3),
-        ("b_all", "catching up", 2),
-    ]);
-    assert_eq!(status_of(server, schema), all_catching_up);
-    assert_eq!(progress_of(server, schema).phase, "filling");
-    drop(dest);
-
-    // after the last one: nothing is left to read, and the end is to be recorded
-    let (mut dest, opened) = open_three(server, schema).await;
-    assert_eq!(opened, opened_at(2, None, 5, 0));
-    dest.fill_end(pos("0/2000")).await.unwrap();
-    assert_eq!(status_of(server, schema), all_catching_up);
-    assert_eq!(progress_of(server, schema).phase, "catching up");
-    drop(dest);
-
-    let (_dest, opened) = open_three(server, schema).await;
-    let fill_end = pos("0/2000");
-    let position = None;
-    assert_eq!(opened, Opened::CatchingUp { fill_end, position });
-    assert_eq!(three_contents(server, schema, false), FILLED);
-}
-
-/// How many of the three copies have their names, and the phases that the
-/// progress row and the models' rows have, all at one moment.
-fn live_and_phases(client: &mut ::postgres::Client, schema: &str) -> (i64, String, String) {
+/// How many of the three copies have their names, and whether the progress row says that
+/// they are live, both at one moment.
+fn live_copies(client: &mut ::postgres::Client, schema: &str) -> (i64, bool) {
     let row = client
         .query_one(
             &format!(
                 "select (select count(*) from pg_class c \
                            join pg_namespace n on n.oid = c.relnamespace \
                           where n.nspname = $1 and c.relname::text = any($2)), \
-                        (select phase from {schema}._slip_stream_progress), \
-                        (select string_agg(distinct phase, ', ') from {schema}._slip_stream_models)"
+                        (select live from {schema}._slip_stream_progress)"
             ),
             &[&schema, &NAMES.map(String::from).to_vec()],
         )
         .unwrap();
-    (row.get(0), row.get(1), row.get(2))
+    (row.get(0), row.get(1))
 }
 
 /// A query on the last hidden copy holds up its rename, after the others are
@@ -1332,9 +1062,8 @@ fn live_and_phases(client: &mut ::postgres::Client, schema: &str) -> (i64, Strin
 async fn all_copies_go_live_in_one_commit() {
     let server = shared();
     let schema = "apply_one_commit";
-    let (mut dest, _) = open_three(server, schema).await;
+    let (mut dest, _) = open_three(server, schema, Standing::New).await;
     fill_three(&mut dest).await;
-    dest.fill_end(pos("0/2000")).await.unwrap();
     // short of the fill's end, nothing takes its name
     dest.progress(pos("0/1fff")).await.unwrap();
     dest.flush().await.unwrap();
@@ -1353,7 +1082,7 @@ async fn all_copies_go_live_in_one_commit() {
         let mut held = false;
         loop {
             assert!(Instant::now() < deadline, "{seen:?}");
-            let state = live_and_phases(&mut client, schema);
+            let state = live_copies(&mut client, schema);
             let live = state.0;
             seen.insert(state);
             if live > 0 {
@@ -1370,7 +1099,7 @@ async fn all_copies_go_live_in_one_commit() {
             if waits && !held {
                 held = true;
                 for _ in 0..20 {
-                    seen.insert(live_and_phases(&mut client, schema));
+                    seen.insert(live_copies(&mut client, schema));
                     thread::sleep(Duration::from_millis(5));
                 }
                 reader.batch_execute("commit").unwrap();
@@ -1381,18 +1110,14 @@ async fn all_copies_go_live_in_one_commit() {
     dest.flush().await.unwrap();
     let (held, seen) = blocking(|| watcher.join().unwrap());
     assert!(held, "the rename never waited for the reader");
-    let state = |live, phase: &str| (live, phase.to_string(), phase.to_string());
-    assert_eq!(
-        seen,
-        BTreeSet::from([state(0, "catching up"), state(3, "current")])
-    );
-    for model in NAMES {
-        assert!(!exists(server, &hidden(schema, model)), "{model}");
+    assert_eq!(seen, BTreeSet::from([(0, false), (3, true)]));
+    for copy in NAMES {
+        assert!(!exists(server, &hidden(schema, copy)), "{copy}");
     }
     assert_eq!(three_contents(server, schema, true), FILLED);
     drop(dest);
-    let (_dest, opened) = open_three(server, schema).await;
-    assert_eq!(opened, current_at("0/2000"));
+    let (_dest, found) = open_three(server, schema, filled(1, "0/2000")).await;
+    assert_eq!(found, reached(Some("0/2000"), 1));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1424,17 +1149,16 @@ async fn one_transaction_reaches_every_copy_at_once() {
             }
         })
     };
-    let plan = three();
-    let gone: &[ValueRef<'_>] = &[ValueRef::Text("eu"), ValueRef::Null, ValueRef::Int(1)];
+    let gone = [ValueRef::Null, ValueRef::Int(1), ValueRef::Text("eu")];
     let changes = [
         a_rows(&[(4, 1), (5, 0), (6, 2)]),
-        writes(&plan, 1, &[(Op::Delete, gone)]),
+        vec![changes(2, &[(Op::Delete, &gone)])],
         // 1 leaves the filter, and 2 enters it
         a_rows(&[(1, -5), (2, 9)]),
         b_rows(&[7, 8]),
     ];
-    for (model, batch) in changes.iter().flatten() {
-        dest.changes(*model, batch).await.unwrap();
+    for (copy, batch) in changes.iter().flatten() {
+        dest.changes(*copy, batch).await.unwrap();
         thread::sleep(Duration::from_millis(5));
     }
     dest.commit(pos("0/3000"), SystemTime::now()).await.unwrap();
@@ -1456,24 +1180,14 @@ async fn one_transaction_reaches_every_copy_at_once() {
         ]
     );
     assert_eq!(progress_of(server, schema).position, Some(pos("0/3000")));
-    // the rows read stay what the fill read
-    assert_eq!(
-        status_of(server, schema),
-        status(&[
-            ("a_all", "current", 3),
-            ("a_doubled", "current", 3),
-            ("b_all", "current", 2)
-        ])
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_truncate_empties_only_the_models_it_is_sent_for() {
+async fn a_truncate_empties_only_the_copies_it_is_sent_for() {
     let server = shared();
     let schema = "apply_truncate_some";
-    let (mut dest, _) = open_three(server, schema).await;
+    let (mut dest, _) = open_three(server, schema, Standing::New).await;
     fill_three(&mut dest).await;
-    dest.fill_end(pos("0/2000")).await.unwrap();
     // while the copies are hidden
     dest.truncate(2).await.unwrap();
     dest.commit(pos("0/1800"), SystemTime::now()).await.unwrap();
@@ -1484,8 +1198,8 @@ async fn a_truncate_empties_only_the_models_it_is_sent_for() {
 
     dest.truncate(0).await.unwrap();
     dest.truncate(1).await.unwrap();
-    for (model, batch) in a_rows(&[(9, 1)]).iter().chain(&b_rows(&[3])) {
-        dest.changes(*model, batch).await.unwrap();
+    for (copy, batch) in a_rows(&[(9, 1)]).iter().chain(&b_rows(&[3])) {
+        dest.changes(*copy, batch).await.unwrap();
     }
     dest.commit(pos("0/2500"), SystemTime::now()).await.unwrap();
     dest.flush().await.unwrap();
@@ -1503,89 +1217,67 @@ async fn a_truncate_empties_only_the_models_it_is_sent_for() {
     );
 }
 
+/// The destination says which column it cannot hold, and what it lacks. What the model can
+/// do about it is not its matter.
 #[tokio::test(flavor = "multi_thread")]
-async fn edited_added_and_removed_models_are_d20() {
+async fn a_missing_extension_is_told_by_its_column() {
     let server = shared();
-    let schema = "apply_d20";
+    let ltree = TypeTree::Extension {
+        extension: "ltree".into(),
+        name: "ltree".into(),
+        modifier: String::new(),
+    };
+    let copies = |tree: TypeTree| {
+        let mut copies = three();
+        copies[1].columns[0].own_type = Some(Arc::new(tree));
+        copies
+    };
+    let refused = async |schema: &str, copies: &[CopyShape], standing| {
+        let mut dest = connect_with(fixture(server, schema), copies).await;
+        let opening = Opening {
+            pairing: pairing(),
+            names: &names(),
+            copies,
+            standing,
+        };
+        dest.look().await.unwrap();
+        match dest.check(&opening).await {
+            Err(OpenError::Column(refused)) => refused,
+            other => panic!("{other:?}"),
+        }
+    };
+    let expected = ColumnRefused {
+        copy: 1,
+        column: 0,
+        reason: format!(
+            "needs the type ltree from the extension ltree, which the destination postgres@127.0.0.1:{}/slip_dest does not have",
+            server.port
+        ),
+        step: "Install it there:\n  CREATE EXTENSION ltree;".into(),
+    };
+    // of new copies, also inside another type, and of ones that are there
+    let schema = "apply_d22";
+    let array = TypeTree::Array(Box::new(ltree.clone()));
+    for tree in [ltree.clone(), array] {
+        let found = refused(schema, &copies(tree), Standing::New).await;
+        assert_eq!(found, expected);
+    }
     drop(three_live(server, schema).await);
-    let tables = || vec![table_a(), table_b()];
-    let changed = plan_over(
-        tables(),
-        &[
-            ("a_all", "select id, note from a"),
-            ("a_new", "select id from a"),
-            MODELS[2],
-        ],
-    );
-    // the steps drop the copies that are there, not the ones asked for now
-    let text = refused(server, schema, &changed).await;
-    assert_eq!(
-        text,
-        format!(
-            "the models are not the ones the copies in schema apply_d20 were made from:\n  edited: a_all\n  added: a_new\n  removed: a_doubled\n  Put the model files back as they were, or start over.{}",
-            steps(schema, &NAMES)
-        )
-    );
-    assert_eq!(three_contents(server, schema, true), FILLED);
-
-    // comments, spacing, and the case of keywords are not an edit
-    let reworded = plan_over(
-        tables(),
-        &[
-            ("a_all", "SELECT *\nFROM public.a; -- all of it"),
-            MODELS[1],
-            ("b_all", "select total,id,region from b"),
-        ],
-    );
-    let mut dest = connect_with(fixture(server, schema), &reworded).await;
-    let opened = open_for(&mut dest, &reworded).await.unwrap();
-    assert_eq!(opened, current_at("0/2000"));
+    let found = refused(schema, &copies(ltree), filled(1, "0/2000")).await;
+    assert_eq!(found, expected);
 }
 
-/// A column that a model only filters by leaves no trace in its copy.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_changed_table_is_d21() {
-    let server = shared();
-    let schema = "apply_d21";
-    let models = [("a_ids", "select id from a where n > 0")];
-    type Change = fn(&mut SourceTable);
-    let plan = |change: Change| {
-        let mut table = table_a();
-        change(&mut table);
-        plan_over(vec![table], &models)
-    };
-    let before = plan(|_| {});
-    let mut dest = connect_with(fixture(server, schema), &before).await;
-    open_for(&mut dest, &before).await.unwrap();
-    drop(dest);
-
-    let changes: [(Change, &str); 3] = [
-        (
-            |table| table.columns[1].spec = hinted("n", ValueKind::Int64, "bigint"),
-            "column `n` was integer and is now bigint",
-        ),
-        (
-            // `n` was dropped, and a new column took its name
-            |table| table.columns[1].id = 4,
-            "column `n` was replaced by another column of that name",
-        ),
-        (|table| table.id = 777, "it was dropped and created again"),
-    ];
-    for (change, difference) in changes {
-        assert_eq!(
-            refused(server, schema, &plan(change)).await,
-            format!(
-                "public.a changed on the source since the copies were made: {difference}. The copies may hold rows that no longer match.{}",
-                steps(schema, &["a_ids"])
-            )
-        );
-    }
-
-    // a column no model reads may change
-    let unread = plan(|table| table.columns[2].id = 9);
-    let mut dest = connect_with(fixture(server, schema), &unread).await;
-    let opened = open_for(&mut dest, &unread).await.unwrap();
-    assert_eq!(opened, filling(None, 0));
+/// Makes the tables that slices 1.6 and 1.7 had beside these copies, as far as slip-stream
+/// looks, in place of `_slip_stream_copies`.
+fn earlier_tables(schema: &str) -> String {
+    let models = NAMES.map(|copy| format!("('{copy}')")).join(", ");
+    format!(
+        "drop table {schema}._slip_stream_copies;
+         create table {schema}._slip_stream_tables (source_table text primary key);
+         create table {schema}._slip_stream_models (model text primary key);
+         insert into {schema}._slip_stream_models values {models};
+         create table {schema}._slip_stream_confirmed (position pg_lsn primary key, recorded_at timestamptz not null);"
+    )
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1611,7 +1303,11 @@ async fn a_format_2_schema_is_d19() {
         text,
         format!(
             "apply_d19_2._slip_stream_progress was written by an earlier slip-stream (format version 2), which copied one table and recorded no models, so slip-stream cannot tell what its copy should hold.{}",
-            earlier_steps("apply_d19_2", &["old"])
+            steps_with(
+                "apply_d19_2",
+                &["old"],
+                &["_slip_stream_progress", "_slip_stream_confirmed"]
+            )
         )
     );
 }
@@ -1626,7 +1322,7 @@ async fn a_format_3_schema_is_d19() {
         server,
         &format!(
             "drop table {schema}._slip_stream_types; update {schema}._slip_stream_progress set version = 3; {}",
-            confirmed_table(schema)
+            earlier_tables(schema)
         ),
     );
     let text = refused(server, schema, &three()).await;
@@ -1634,7 +1330,16 @@ async fn a_format_3_schema_is_d19() {
         text,
         format!(
             "{schema}._slip_stream_progress was written by an earlier slip-stream (format version 3), which kept enums, domains, and other types of the source's own as text, so its columns do not have the types they should.{}",
-            earlier_steps(schema, &NAMES)
+            steps_with(
+                schema,
+                &NAMES,
+                &[
+                    "_slip_stream_progress",
+                    "_slip_stream_tables",
+                    "_slip_stream_models",
+                    "_slip_stream_confirmed"
+                ]
+            )
         )
     );
 }
@@ -1653,9 +1358,11 @@ async fn a_format_4_schema_is_d19() {
                add column source_timeline bigint not null default 1,
                add column slot_start pg_lsn not null default '0/1000',
                alter column position type pg_lsn using '0/2000',
-               alter column fill_end type pg_lsn using '0/2000';
+               drop column live, drop column fill_flush,
+               add column phase text not null default 'current',
+               add column fill_end pg_lsn default '0/2000';
              update {progress} set version = 4; {}",
-            confirmed_table(schema)
+            earlier_tables(schema)
         ),
     );
     let text = refused(server, schema, &three()).await;
@@ -1663,12 +1370,22 @@ async fn a_format_4_schema_is_d19() {
         text,
         format!(
             "{progress} was written by an earlier slip-stream (format version 4), which kept no state file, so slip-stream does not know how to go on from its copies.{}",
-            earlier_steps(schema, &NAMES)
+            steps_with(
+                schema,
+                &NAMES,
+                &[
+                    "_slip_stream_progress",
+                    "_slip_stream_types",
+                    "_slip_stream_tables",
+                    "_slip_stream_models",
+                    "_slip_stream_confirmed"
+                ]
+            )
         )
     );
 }
 
-/// Each change to the schema or the plan makes one more check fail, the last
+/// Each change to the schema or the copies makes one more check fail, the last
 /// one first: what is reported is always the earliest.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_checks_on_a_restart_come_in_order() {
@@ -1697,146 +1414,65 @@ async fn the_checks_on_a_restart_come_in_order() {
         )
     );
 
-    let mut table = table_b();
-    table.id = 777;
-    let recreated = plan_over(vec![table_a(), table.clone()], &MODELS);
-    let text = refused(server, schema, &recreated).await;
-    assert!(
-        text.starts_with("public.b changed on the source since the copies were made: it was"),
-        "{text}"
-    );
-
-    let edited = [MODELS[0], MODELS[1], ("b_all", "select id, region from b")];
-    let edited = plan_over(vec![table_a(), table], &edited);
-    let text = refused(server, schema, &edited).await;
-    assert!(
-        text.contains(" were made from:\n  edited: b_all\n"),
-        "{text}"
+    // a column is of an enum now, which these copies do not have
+    let mut retyped = three();
+    let mood = TypeName {
+        schema: "public".into(),
+        name: "mood".into(),
+    };
+    let mood = TypeTree::Enum(mood, vec!["sad".into()]);
+    retyped[0].columns[2].own_type = Some(Arc::new(mood));
+    assert_eq!(
+        refused(server, schema, &retyped).await,
+        format!(
+            "the type public.mood changed on the source since the copies in schema {schema} were made: the copies do not have it yet. The copies may hold values that no longer match.{steps}"
+        )
     );
 
     run_sql(
         server,
         &format!("update {schema}._slip_stream_progress set version = 2"),
     );
-    let text = refused(server, schema, &edited).await;
+    let text = refused(server, schema, &retyped).await;
     assert!(text.contains(" (format version 2), "), "{text}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bookkeeping_table_that_is_gone_or_changed_is_told() {
     let server = shared();
-    let gone = |schema: &str, table: &str| {
-        format!(
-            "schema {schema} has _slip_stream_progress, but {schema}.{table} is gone: someone dropped it.{}",
-            steps(schema, &NAMES)
-        )
-    };
     for (schema, table) in [
-        ("apply_no_tables", "_slip_stream_tables"),
-        ("apply_no_models", "_slip_stream_models"),
+        ("apply_no_copies", "_slip_stream_copies"),
         ("apply_no_types", "_slip_stream_types"),
     ] {
-        drop(open_three(server, schema).await);
+        drop(three_live(server, schema).await);
         run_sql(server, &format!("drop table {schema}.{table}"));
-        let text = refused(server, schema, &three()).await;
-        assert_eq!(text, gone(schema, table));
-    }
-
-    // without its row, a table's changes would go unnoticed
-    let schema = "apply_no_row";
-    drop(open_three(server, schema).await);
-    for (sql, detail) in [
-        (
-            "update {} set key = '7' where source_table = 'public.a'",
-            "the key of public.a cannot be read",
-        ),
-        (
-            "delete from {} where source_table = 'public.a'",
-            "it has no row for public.a",
-        ),
-    ] {
-        let table = format!("{schema}._slip_stream_tables");
-        run_sql(server, &sql.replace("{}", &table));
+        let rest: Vec<&str> = OWN.into_iter().filter(|own| *own != table).collect();
         assert_eq!(
             refused(server, schema, &three()).await,
             format!(
-                "{table} does not hold the rows slip-stream wrote: {detail}.{}",
+                "schema {schema} has _slip_stream_progress, but {schema}.{table} is gone: someone dropped it.{}",
+                steps_with(schema, &NAMES, &rest)
+            )
+        );
+    }
+
+    let schema = "apply_no_number";
+    drop(three_live(server, schema).await);
+    for (change, detail) in [
+        ("fill_flush = -1", "its fill_flush is -1"),
+        (
+            "position = '0/10'",
+            "its position \"0/10\" is not a position",
+        ),
+    ] {
+        let table = format!("{schema}._slip_stream_progress");
+        run_sql(server, &format!("update {table} set {change}"));
+        assert_eq!(
+            refused(server, schema, &three()).await,
+            format!(
+                "{table} does not hold the one row slip-stream wrote: {detail}.{}",
                 steps(schema, &NAMES)
             )
         );
     }
-}
-
-/// Without their quotes, `"a.b".c` and `a."b.c"` would share a name, and so a
-/// row of `_slip_stream_tables`.
-#[tokio::test(flavor = "multi_thread")]
-async fn tables_whose_names_need_their_quotes_keep_their_own_rows() {
-    let server = shared();
-    let schema = "apply_quoted_tables";
-    let named = |schema: &str, name: &str| TableShape {
-        table: TableName {
-            schema: schema.into(),
-            name: name.into(),
-        },
-        ..shape()
-    };
-    let plan = plan_over(
-        vec![
-            source_table(1, &named("a", "b.c")),
-            source_table(2, &named("a.b", "c")),
-        ],
-        &[
-            ("one", r#"select id from a."b.c""#),
-            ("two", r#"select id from "a.b".c"#),
-        ],
-    );
-    let mut dest = connect_with(fixture(server, schema), &plan).await;
-    open_for(&mut dest, &plan).await.unwrap();
-    let after = RowKey(vec![KeyValue::Int(5)]);
-    for (table, rows_read, table_rows) in [(0, 2, 2), (1, 3, 1)] {
-        let read = FillRows {
-            table,
-            after: &after,
-            rows_read,
-            table_rows,
-            writes: &[],
-        };
-        dest.fill_rows(&read).await.unwrap();
-        if table == 0 {
-            dest.table_filled(table).await.unwrap();
-        }
-    }
-    dest.flush().await.unwrap();
-    drop(dest);
-
-    let recorded = |query: &str| -> Vec<String> {
-        let query = query.replace("{s}", schema);
-        let rows = blocking(|| server.admin_db("slip_dest").query(&query, &[]).unwrap());
-        rows.iter().map(|row| row.get(0)).collect()
-    };
-    assert_eq!(
-        recorded(
-            "select format('%s %s %s', source_table, rows_read, filled) \
-             from {s}._slip_stream_tables order by table_id"
-        ),
-        [r#"a."b.c" 2 t"#, r#""a.b".c 1 f"#]
-    );
-    assert_eq!(
-        recorded(
-            "select format('%s %s %s', model, source_table, phase) \
-             from {s}._slip_stream_models order by model"
-        ),
-        [r#"one a."b.c" catching up"#, r#"two "a.b".c filling"#]
-    );
-    let mut dest = connect_with(fixture(server, schema), &plan).await;
-    let opened = open_for(&mut dest, &plan).await.unwrap();
-    assert_eq!(
-        opened,
-        Opened::Filling {
-            done: 1,
-            after: Some(after),
-            rows_read: 3,
-            table_rows: 1,
-        }
-    );
 }

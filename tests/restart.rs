@@ -10,14 +10,14 @@ use std::process::{Command, Output};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use slip_stream::position::Position;
-use slip_stream::state::{Saved, State, StateDir};
+use slip_stream::state::{Saved, State, StateDir, TableFill};
 use support::copy::{Rows, copy_rows, hidden, source_rows, wait_rows};
 use support::pg::PgServer;
 use support::stream::{
-    Running, Slot, StreamFixture, complete_lines, confirmed_flush_lsn, dest_url, position_in,
-    replay, wait_confirmed, wait_schema_unlocked, wait_slot_inactive,
+    HeldReads, Running, Slot, StreamFixture, complete_lines, confirmed_flush_lsn, dest_url,
+    position_in, replay, wait_confirmed, wait_schema_unlocked, wait_slot_inactive,
 };
 use support::*;
 
@@ -33,8 +33,8 @@ enum To {
 
 const BOTH: [To; 2] = [To::File, To::Postgres];
 
-/// A pipeline of one table, `(id bigint primary key, note text)`. The table, its model,
-/// the publication, the slot, and the schema of the copy are all called `name`.
+/// A pipeline of one table with the columns `id`, its key, and `note`. The table, its
+/// model, the publication, the slot, and the schema of the copy are all called `name`.
 struct Pipe<'a> {
     server: &'a PgServer,
     to: To,
@@ -52,16 +52,22 @@ fn sql(server: &PgServer, text: &str) {
 impl<'a> Pipe<'a> {
     /// `name` gets an ending for each kind of destination. The slot is not made.
     fn new(server: &'a PgServer, to: To, name: &str) -> Pipe<'a> {
+        let table = "create table {t} (id bigint primary key, note text);
+             insert into {t} values (1, 'one'), (2, 'two');";
+        Pipe::over(server, to, name, table)
+    }
+
+    /// The same with this table, whose name is `{t}`.
+    fn over(server: &'a PgServer, to: To, name: &str, table: &str) -> Pipe<'a> {
         let name = match to {
             To::File => format!("{name}_f"),
             To::Postgres => format!("{name}_p"),
         };
+        sql(server, &table.replace("{t}", &name));
         sql(
             server,
             &format!(
-                "create table {name} (id bigint primary key, note text);
-                 alter table {name} replica identity full;
-                 insert into {name} values (1, 'one'), (2, 'two');
+                "alter table {name} replica identity full;
                  create publication {name} for table {name};"
             ),
         );
@@ -142,17 +148,95 @@ impl<'a> Pipe<'a> {
         }
     }
 
-    /// The error a run ends with, and that it changed neither the state nor the copies.
+    /// All that the destination has beside the rows: the change file's bytes, or the
+    /// progress row. `None` when there is none, and for an empty file, which holds nothing.
+    fn recorded(&self) -> Option<Vec<u8>> {
+        match self.to {
+            To::File => {
+                let bytes = fs::read(self.f.changes_path()).ok()?;
+                Some(bytes).filter(|bytes| !bytes.is_empty())
+            }
+            To::Postgres => {
+                let progress = format!("{}._slip_stream_progress", self.name);
+                let mut client = self.server.admin_db(&self.database);
+                let there = client.query_one("select to_regclass($1) is not null", &[&progress]);
+                if !there.unwrap().get::<_, bool>(0) {
+                    return None;
+                }
+                let query = format!("select to_jsonb(p)::text from {progress} p");
+                let row: String = client.query_one(&query, &[]).unwrap().get(0);
+                Some(row.into_bytes())
+            }
+        }
+    }
+
+    /// The error a run ends with, and that it changed neither the state nor what the
+    /// destination has.
     fn refused(&self) -> String {
-        let before = (self.state(), self.rows());
+        let before = (self.state(), self.rows(), self.recorded());
         let error = error_of(&self.f.run_binary(TIMEOUT));
-        assert_eq!(
-            (self.state(), self.rows()),
-            before,
-            "{:?}: {error}",
+        let after = (self.state(), self.rows(), self.recorded());
+        assert!(
+            after == before,
+            "{:?}: it changed something: {error}",
             self.to
         );
         error
+    }
+
+    /// Runs until the fill has read one more batch of the table, and stops there. Gives
+    /// what the run wrote to stderr.
+    fn fill_one_read(&self) -> String {
+        let mut held = HeldReads::of(self.server, &format!("public.{}", self.name));
+        let running = self.f.spawn();
+        held.wait_for_the_fill(TIMEOUT);
+        let mut held = held.release_one_read();
+        held.wait_for_the_fill(TIMEOUT);
+        let stderr = self.stop(running);
+        // The read that waits still does, and would be taken for the next run's.
+        held.release();
+        stderr
+    }
+
+    /// Gives it a database of its own, for `back_up` and `put_back`.
+    fn in_database(mut self, database: &str) -> Pipe<'a> {
+        if self.to == To::Postgres {
+            on_databases(self.server, &format!("create database {database}"));
+            self.database = database.to_string();
+            let url = dest_url(self.server, "postgres", database);
+            self.f = self.f.with_dest_url(&url);
+        }
+        self
+    }
+
+    /// Keeps a copy of the destination as it is.
+    fn back_up(&self) {
+        match self.to {
+            To::File => {
+                fs::copy(self.f.changes_path(), self.f.path("backup.jsonl")).unwrap();
+            }
+            To::Postgres => on_databases(
+                self.server,
+                &format!("create database {0}_backup template {0}", self.database),
+            ),
+        }
+    }
+
+    /// Puts that copy in the destination's place.
+    fn put_back(&self) {
+        match self.to {
+            To::File => {
+                fs::copy(self.f.path("backup.jsonl"), self.f.changes_path()).unwrap();
+            }
+            To::Postgres => {
+                let database = &self.database;
+                on_databases(self.server, &format!("drop database {database}"));
+                on_databases(
+                    self.server,
+                    &format!("alter database {database}_backup rename to {database}"),
+                );
+            }
+        }
     }
 
     /// What a message calls the place of the copies.
@@ -173,7 +257,7 @@ impl<'a> Pipe<'a> {
         let destination = match self.to {
             To::File => self.f.move_aside(),
             To::Postgres => format!(
-                "in the destination:\n    DROP TABLE IF EXISTS {name}.{name}, {}, {name}._slip_stream_progress, {name}._slip_stream_tables, {name}._slip_stream_models, {name}._slip_stream_types;",
+                "in the destination:\n    DROP TABLE IF EXISTS {name}.{name}, {}, {name}._slip_stream_progress, {name}._slip_stream_copies, {name}._slip_stream_types;",
                 hidden(name, name)
             ),
         };
@@ -325,13 +409,18 @@ fn dropped_copies_are_t6() {
         let _slot = pipe.slot();
         pipe.run();
         pipe.drop_copies();
+        // Nothing is there, so slip-stream's own tables are not named.
+        let name = &pipe.name;
+        let own = format!(
+            ", {name}._slip_stream_progress, {name}._slip_stream_copies, {name}._slip_stream_types"
+        );
         assert_eq!(
             pipe.refused(),
             format!(
                 "error: {} has the state of copies that are not in {}. If the destination's settings changed, put them back. Otherwise start over.{}",
                 pipe.state_dir().display(),
                 pipe.place(),
-                pipe.steps()
+                pipe.steps().replace(&own, "")
             )
         );
     }
@@ -361,6 +450,52 @@ fn the_state_of_another_run_is_t5() {
             )
         );
         assert_no_steps(&error);
+    }
+}
+
+/// An earlier slip-stream kept no state, so this one belongs to other copies. It can be
+/// another pipeline's, and is not to be deleted.
+#[test]
+fn a_state_beside_earlier_copies_is_t5_and_they_alone_have_steps() {
+    let server = PgServer::shared();
+    for to in BOTH {
+        let pipe = Pipe::new(server, to, "rs_earlier");
+        let _slot = pipe.slot();
+        pipe.run();
+        let lacks = match to {
+            To::File => {
+                let path = pipe.f.changes_path();
+                let written = fs::read_to_string(&path).unwrap();
+                fs::write(&path, written.replacen("\"version\":4", "\"version\":3", 1)).unwrap();
+                format!(
+                    "{} was written by an earlier slip-stream (format version 3), which kept no state file, so slip-stream does not know how to go on from the file.",
+                    path.display()
+                )
+            }
+            To::Postgres => {
+                let progress = format!("{}._slip_stream_progress", pipe.name);
+                let mut client = server.admin_db(&pipe.database);
+                client
+                    .batch_execute(&format!("update {progress} set version = 4"))
+                    .unwrap();
+                format!(
+                    "{progress} was written by an earlier slip-stream (format version 4), which kept no state file, so slip-stream does not know how to go on from its copies."
+                )
+            }
+        };
+        let error = pipe.refused();
+        assert_eq!(
+            error,
+            format!(
+                "error: the state in {} belongs to other copies than the ones in {}. Correct `state_dir` or the destination's settings. If both are this pipeline's, start over as \"Starting over\" in docs/postgres-destination-setup.md says.\n",
+                pipe.state_dir().display(),
+                pipe.place()
+            )
+        );
+        assert_no_steps(&error);
+
+        fs::remove_dir_all(pipe.state_dir()).unwrap();
+        assert_eq!(pipe.refused(), format!("error: {lacks}{}", pipe.steps()));
     }
 }
 
@@ -585,35 +720,16 @@ fn on_databases(server: &PgServer, text: &str) {
 fn a_destination_put_back_after_the_fill_is_t7() {
     let server = PgServer::shared();
     for to in BOTH {
-        let mut pipe = Pipe::new(server, to, "rs_t7");
+        let pipe = Pipe::new(server, to, "rs_t7").in_database("rs_t7");
         let _slot = pipe.slot();
-        if to == To::Postgres {
-            on_databases(server, "create database rs_t7");
-            pipe.database = "rs_t7".to_string();
-            pipe.f = pipe.f.with_dest_url(&dest_url(server, "postgres", "rs_t7"));
-        }
         pipe.run();
-        let backup = pipe.f.path("backup.jsonl");
-        match to {
-            To::File => {
-                fs::copy(pipe.f.changes_path(), &backup).unwrap();
-            }
-            To::Postgres => on_databases(server, "create database rs_t7_backup template rs_t7"),
-        }
+        pipe.back_up();
         let position = pipe.position().unwrap();
         pipe.insert(3);
         pipe.run();
         let saved = pipe.saved();
         assert!(position < saved, "{position} is not before {saved}");
-        match to {
-            To::File => {
-                fs::copy(&backup, pipe.f.changes_path()).unwrap();
-            }
-            To::Postgres => {
-                on_databases(server, "drop database rs_t7");
-                on_databases(server, "alter database rs_t7_backup rename to rs_t7");
-            }
-        }
+        pipe.put_back();
         assert_eq!(
             pipe.refused(),
             format!(
@@ -623,6 +739,167 @@ fn a_destination_put_back_after_the_fill_is_t7() {
                 pipe.steps()
             )
         );
+    }
+}
+
+/// A table that takes a fill several reads, for `Pipe::over`.
+const MANY_ROWS: &str = "create table {t} (id bigint primary key, note text);
+     insert into {t} select g, 'row ' || g from generate_series(1, 4000) g;";
+
+/// Without the flush's number the fill would go on after rows that the copy does not have.
+#[test]
+fn a_destination_put_back_during_the_fill_is_t7() {
+    let server = PgServer::shared();
+    for to in BOTH {
+        let pipe = Pipe::over(server, to, "rs_t7_fill", MANY_ROWS).in_database("rs_t7_fill");
+        let _slot = pipe.slot();
+        pipe.fill_one_read();
+        pipe.back_up();
+        let stderr = pipe.fill_one_read();
+        assert!(
+            stderr.contains("\ninfo: resuming the fill after 1024 rows\n"),
+            "{stderr}"
+        );
+        let saved = pipe.state().unwrap();
+        assert_eq!((saved.flush, saved.fill[0].rows_read), (2, 2048));
+        pipe.put_back();
+
+        let error = pipe.refused();
+        assert_eq!(
+            error,
+            format!(
+                "error: {} is behind the state in {}: it has flush 1 of the first copy, and the state flush 2, for example after a restore of the destination. Rows are missing from it. Start over.{}",
+                pipe.place(),
+                pipe.state_dir().display(),
+                pipe.steps()
+            )
+        );
+        // the copy is still hidden, and the steps drop it all the same
+        follow_steps(&pipe, &error);
+        pipe.run();
+        assert_eq!(pipe.rows().len(), 4000);
+    }
+}
+
+#[test]
+fn edited_models_are_t9() {
+    let server = PgServer::shared();
+    for to in BOTH {
+        let mut pipe = Pipe::new(server, to, "rs_t9");
+        let _slot = pipe.slot();
+        pipe.run();
+        let name = pipe.name.clone();
+        let filtered = format!("select * from {name} where id > 1");
+        let ids = format!("select id from {name}");
+        pipe.f.with_models(&[(&name, &filtered), ("more", &ids)]);
+        assert_eq!(
+            pipe.refused(),
+            format!(
+                "error: the models are not the ones the copies in {} were made from:\n  edited: {name}\n  added: more\n  Put the model files back as they were, or start over.{}",
+                pipe.place(),
+                // the copy that is there, and not the ones asked for now
+                pipe.steps()
+            )
+        );
+
+        // comments, spacing, and the case of keywords are not an edit
+        let reworded = format!("SELECT *\nFROM public.{name}; -- all of it");
+        pipe.f.with_models(&[(&name, &reworded)]);
+        pipe.insert(3);
+        pipe.run();
+    }
+}
+
+/// Every name and type is as it was, so only the state can tell.
+#[test]
+fn a_changed_source_table_is_t10() {
+    let server = PgServer::shared();
+    for to in BOTH {
+        for (name, change, difference) in [
+            (
+                // two columns of one type swap their names
+                "rs_t10_swapped",
+                "alter table {t} rename note to spare;
+                 alter table {t} rename other to note;
+                 alter table {t} rename spare to other;",
+                "column `note` was replaced by another column of that name",
+            ),
+            (
+                // the publication has to be told of the new one
+                "rs_t10_again",
+                "drop table {t};
+                 create table {t} (id bigint primary key, note text, other text);
+                 alter table {t} replica identity full;
+                 alter publication {t} add table {t};",
+                "it was dropped and created again",
+            ),
+        ] {
+            let table = "create table {t} (id bigint primary key, note text, other text);
+                 insert into {t} values (1, 'one', 'eins')";
+            let mut pipe = Pipe::over(server, to, name, table);
+            let _slot = pipe.slot();
+            let name = pipe.name.clone();
+            let model = format!("select id, note from {name}");
+            pipe.f.with_models(&[(&name, &model)]);
+            pipe.run();
+            sql(server, &change.replace("{t}", &name));
+            assert_eq!(
+                pipe.refused(),
+                format!(
+                    "error: public.{name} changed on the source since the copies were made: {difference}. The copies may hold rows that no longer match.{}",
+                    pipe.steps()
+                )
+            );
+        }
+    }
+}
+
+/// The state file has the last key that the fill read, and that is a customer's value.
+#[test]
+fn no_output_has_a_key_value() {
+    const SECRET: &str = "s3cret";
+    let server = PgServer::shared();
+    for to in BOTH {
+        let table = "create table {t} (id text primary key, note text);
+             insert into {t} select 's3cret ' || lpad(g::text, 5, '0'), 'n' from generate_series(1, 4000) g;";
+        let pipe = Pipe::over(server, to, "rs_secret", table);
+        let _slot = pipe.slot();
+        let stopped = pipe.fill_one_read();
+        let resumed = pipe.fill_one_read();
+        let resuming = "\ninfo: resuming the fill after 1024 rows\n";
+        assert!(resumed.contains(resuming), "{resumed}");
+
+        // a key that is not one of the table
+        let dir = StateDir::new(&pipe.state_dir());
+        let backup = pipe.f.path("backup.redb");
+        fs::copy(pipe.f.state_path(), &backup).unwrap();
+        let mut state = State::open(&dir).unwrap().unwrap();
+        let (flush, fill) = (state.saved().flush, state.saved().fill[0].clone());
+        let key = fill.after.as_ref().unwrap()["id"].as_str().unwrap();
+        assert_eq!(key, format!("{SECRET} 02048"));
+        let altered = TableFill {
+            after: Some(json!({ "code": key })),
+            ..fill
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(state.filled(flush, 0, altered)).unwrap();
+        drop(state);
+        let error = pipe.refused();
+        assert_eq!(
+            error,
+            format!(
+                "error: the state file {} is damaged: its entry `fill` cannot be read. If it is this pipeline's, delete it and start slip-stream again: it then gives the steps to start over.\n",
+                pipe.f.state_path().display()
+            )
+        );
+
+        fs::copy(&backup, pipe.f.state_path()).unwrap();
+        pipe.wait_free();
+        let ended = pipe.run();
+        assert!(ended.contains("\ninfo: copied 1952 rows in "), "{ended}");
+        for output in [stopped, resumed, error, ended] {
+            assert!(!output.contains(SECRET), "{to:?}: {output}");
+        }
     }
 }
 

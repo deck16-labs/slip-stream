@@ -11,9 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use support::copy::{
-    Rows, copy_rows, hidden, model_status, progress, source_rows, wait_phase, wait_rows,
-};
+use support::copy::{Rows, copy_rows, hidden, progress, source_rows, wait_live, wait_rows};
 use support::pg::PgServer;
 use support::stream::{
     HeldReads, Rng, Running, Slot, StreamFixture, complete_lines, replay, wait_for,
@@ -124,7 +122,7 @@ impl Pipe {
                 wait_for(&self.f, filled, TIMEOUT);
             }
             To::Postgres => {
-                wait_phase(self.server, &self.name, "current", TIMEOUT);
+                wait_live(self.server, &self.name, TIMEOUT);
             }
         }
     }
@@ -182,7 +180,7 @@ impl Pipe {
                     .iter()
                     .map(|model| format!("{name}.{model}, {}, ", hidden(name, model)));
                 format!(
-                    "in the destination:\n    DROP TABLE IF EXISTS {}{name}._slip_stream_progress, {name}._slip_stream_tables, {name}._slip_stream_models, {name}._slip_stream_types;",
+                    "in the destination:\n    DROP TABLE IF EXISTS {}{name}._slip_stream_progress, {name}._slip_stream_copies, {name}._slip_stream_types;",
                     copies.collect::<String>()
                 )
             }
@@ -309,17 +307,6 @@ fn several_models_over_two_tables_reach_postgres() {
     };
     let running = pipe.live();
     equal();
-    let live = |model: &str, rows| (model.to_string(), "current".to_string(), rows);
-    assert_eq!(
-        model_status(pipe.server, &pipe.name),
-        [
-            live("dbt", 20),
-            live("kept", 1500),
-            live("nobody", 20),
-            live("shaped", 20),
-            live("whole", 1500)
-        ]
-    );
     for change in [
         "update {t} set n = -n, flag = not flag where id < 40",
         "insert into {t}_b values (100, 5, true, 'x'), (101, null, null, null)",
@@ -340,6 +327,8 @@ fn several_models_over_two_tables_reach_postgres() {
         ),
         "{stderr}"
     );
+    // every row of both tables was read, once for all the models of each
+    assert!(stderr.contains("\ninfo: copied 1520 rows in "), "{stderr}");
 
     // the recorded source names no table
     let recorded = copy_rows(
@@ -679,7 +668,6 @@ fn a_filter_that_keeps_nothing_still_fills_resumes_and_goes_live() {
         "{t}",
         &[("nothing", "select id from {t} where n < 0")],
     );
-    let status = || model_status(pipe.server, &pipe.name);
     let table = format!("public.{}", pipe.name);
     let mut held = HeldReads::of(pipe.server, &table);
     let running = pipe.f.spawn();
@@ -693,11 +681,10 @@ fn a_filter_that_keeps_nothing_still_fills_resumes_and_goes_live() {
         ),
         "{stderr}"
     );
-    assert_eq!(status(), [("nothing".into(), "filling".into(), 1024)]);
+    assert!(!progress(pipe.server, &pipe.name).unwrap().live);
     held.release();
 
     let running = pipe.live();
-    assert_eq!(status(), [("nothing".into(), "current".into(), 5000)]);
     assert!(pipe.rows("nothing", "id").is_empty());
     // and the first row it keeps arrives
     pipe.sql("update {t} set n = -1 where id = 7");
@@ -708,6 +695,7 @@ fn a_filter_that_keeps_nothing_still_fills_resumes_and_goes_live() {
         stderr.contains("\ninfo: resuming the fill after 1024 rows\n"),
         "{stderr}"
     );
+    assert!(stderr.contains("\ninfo: copied 3976 rows in "), "{stderr}");
 }
 
 #[test]
@@ -809,18 +797,14 @@ fn a_restart_with_other_models_is_refused_and_names_them() {
             ("new", "select id from {t}"),
             ("same", "select id, n + 1 as more from {t}"),
         ]);
-        let of = match to {
+        let place = match to {
             To::File => pipe.f.changes_path().display().to_string(),
-            To::Postgres => format!("the copies in schema {} were", pipe.name),
-        };
-        let of = match to {
-            To::File => format!("{of} was"),
-            To::Postgres => of,
+            To::Postgres => format!("schema {}", pipe.name),
         };
         assert_eq!(
             pipe.error(pipe.f.spawn()),
             format!(
-                "error: the models are not the ones {of} made from:\n  edited: edited\n  added: new\n  removed: gone\n  Put the model files back as they were, or start over.{}",
+                "error: the models are not the ones the copies in {place} were made from:\n  edited: edited\n  added: new\n  removed: gone\n  Put the model files back as they were, or start over.{}",
                 pipe.start_over(&["edited", "gone", "same"])
             ),
             "{to:?}"
@@ -860,14 +844,10 @@ fn a_filter_column_retyped_while_stopped_is_refused() {
         let running = pipe.live();
         pipe.stop(running);
         pipe.sql("alter table {t} alter column n type bigint using -n");
-        let holds = match to {
-            To::File => format!("{} ", pipe.f.changes_path().display()),
-            To::Postgres => "The copies ".to_string(),
-        };
         assert_eq!(
             pipe.error(pipe.f.spawn()),
             format!(
-                "error: public.{} changed on the source since the copies were made: column `n` was integer and is now bigint. {holds}may hold rows that no longer match.{}",
+                "error: public.{} changed on the source since the copies were made: column `n` was integer and is now bigint. The copies may hold rows that no longer match.{}",
                 pipe.name,
                 pipe.start_over(&["kept"])
             ),
@@ -1376,8 +1356,10 @@ fn what_is_replaced_during_the_fill_stops_it_before_the_copies_go_live() {
                     assert!(last.starts_with(r#"{"fill":"done""#), "{name}: {last}");
                 }
                 To::Postgres => {
-                    let phase = progress(pipe.server, &pipe.name).unwrap().phase;
-                    assert_eq!(phase, "catching up", "{name}");
+                    let progress = progress(pipe.server, &pipe.name).unwrap();
+                    assert!(!progress.live, "{name}");
+                    // the reads were flushed, the table's end, and the fill's
+                    assert!(progress.fill_flush >= 2, "{name}: {progress:?}");
                 }
             }
             let again = pipe.error(pipe.f.spawn());

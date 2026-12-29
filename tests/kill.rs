@@ -12,7 +12,8 @@ mod support;
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -21,13 +22,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use slip_stream::position::Position;
+use slip_stream::state::{State, StateDir};
 use support::assert_no_secrets;
 use support::compare::{Table, compare, read};
-use support::copy::{Rows, model_status, progress};
+use support::copy::Rows;
 use support::harness::{Side, Sides, model_files, models};
 use support::pg::PgServer;
 use support::stream::{
-    Rng, Running, Slot, StreamFixture, complete_lines, is_change_of, position_in, replay, wait_for,
+    Rng, Running, Slot, StreamFixture, complete_lines, is_change_of, replay, wait_for,
     wait_schema_unlocked, wait_slot_inactive,
 };
 use support::workload::{Batch, Change, MARKER_ID, Workload};
@@ -63,13 +65,13 @@ const CONFIRMS: Duration = Duration::from_millis(1100);
 enum Kill {
     /// This long after the fill has started to read.
     DuringFill(Duration),
-    /// The same, but by SIGTERM: the run records the rows it copied, so the
+    /// The same, but by SIGTERM: the run saves the rows it copied, so the
     /// next one resumes after them.
     StopDuringFill(Duration),
     /// This long after the fill has started on the second table. No later run
     /// may read the first.
     InSecondTable(Duration),
-    /// As soon as the fill's end is recorded.
+    /// As soon as the fill's end is saved.
     AtFillEnd,
     /// As soon as the slot's confirmed position is past where it was. A
     /// restart then finds the slot inside the file, or past it if the run
@@ -98,11 +100,10 @@ fn expected(kills: &[Kill]) -> Duration {
         .sum()
 }
 
-/// What the destination had recorded when a run ended.
+/// How far the state was when a run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    /// The fill: how many tables are recorded as filled, and how many rows of
-    /// them all are recorded.
+    /// The fill: how many tables are filled, and how many rows of them all are read.
     Filling {
         filled: usize,
         rows: u64,
@@ -112,77 +113,22 @@ enum Phase {
     Current,
 }
 
-/// Where the changes go.
-enum Dest<'a> {
-    File(PathBuf),
-    /// A Postgres schema.
-    Copy {
-        server: &'a PgServer,
-        schema: String,
-    },
-}
-
-impl Dest<'_> {
-    fn phase(&self) -> Phase {
-        match self {
-            Dest::File(path) => file_phase(path),
-            Dest::Copy { server, schema } => match progress(server, schema) {
-                None => Phase::Filling { filled: 0, rows: 0 },
-                Some(progress) => match progress.phase.as_str() {
-                    "filling" => copy_filling(server, schema),
-                    "catching up" => Phase::CatchingUp,
-                    _ => Phase::Current,
-                },
-            },
-        }
-    }
-}
-
-/// How far the fill of the copies in `schema` is, from the status rows of one
-/// model of each table.
-fn copy_filling(server: &PgServer, schema: &str) -> Phase {
-    let status = model_status(server, schema);
-    assert_eq!(status.len(), SHAPES.len(), "the models in {schema}");
-    let of = |model: String| {
-        let found = status.iter().find(|(name, _, _)| *name == model);
-        found.unwrap_or_else(|| panic!("no model {model} in {schema}"))
-    };
-    let tables = [of(schema.to_string()), of(format!("{schema}_shaped"))];
-    Phase::Filling {
-        filled: tables
-            .iter()
-            .filter(|(_, phase, _)| phase == "catching up")
-            .count(),
-        rows: tables.iter().map(|(_, _, rows)| *rows as u64).sum(),
-    }
-}
-
-fn file_phase(path: &Path) -> Phase {
-    let (mut filled, mut rows_read) = (0, 0);
-    let mut fill_end = None;
-    for line in complete_lines(path) {
-        // a row, which is most lines, says nothing here
-        if line.starts_with(r#"{"model":"#) {
-            continue;
-        }
-        let line: Value = serde_json::from_str(&line).unwrap();
-        if let Some(rows) = line["rows_read"].as_u64() {
-            rows_read = rows;
-            if line["fill"] == "table" {
-                filled += 1;
-            }
-        } else if line["fill"] == "done" {
-            fill_end = position_in(&line, "end");
-        } else if position_in(&line, "commit").or(position_in(&line, "progress")) >= fill_end {
-            return Phase::Current;
-        }
-    }
-    match fill_end {
+/// Reads a copy of the state file that the last run of `f` left. After a kill, opening the
+/// file repairs it, and that is for the next run to do.
+fn phase(f: &StreamFixture) -> Phase {
+    let dir = tempfile::tempdir().unwrap();
+    fs::copy(f.state_path(), dir.path().join("state.redb")).unwrap();
+    let state = State::open(&StateDir::new(dir.path())).unwrap();
+    let state = state.expect("the run made its state file");
+    let saved = state.saved();
+    assert_eq!(saved.fill.len(), 2, "the tables in the state");
+    match saved.fill_end {
         None => Phase::Filling {
-            filled,
-            rows: rows_read,
+            filled: saved.fill.iter().filter(|table| table.done).count(),
+            rows: saved.fill.iter().map(|table| table.rows_read).sum(),
         },
-        Some(_) => Phase::CatchingUp,
+        Some(end) if saved.position < end => Phase::CatchingUp,
+        Some(_) => Phase::Current,
     }
 }
 
@@ -260,15 +206,15 @@ impl fmt::Display for Ended {
     }
 }
 
-/// Runs the writer's `sql` against the source while `f`, with slot `slot`, is
-/// started and ended as `kills` say; then starts the last run, waits for the
+/// Runs the writer's `sql` against the source while `f`, with slot `slot` and, for a
+/// Postgres destination, `schema`, is started and ended as `kills` say; then starts the last run, waits for the
 /// writer to finish, and returns that run, still going, with how the others
 /// ended.
 fn kill_and_restart(
     f: &StreamFixture,
     server: &PgServer,
     slot: &str,
-    dest: &Dest,
+    schema: Option<&str>,
     sql: Vec<String>,
     kills: &[Kill],
     seed: u64,
@@ -377,15 +323,15 @@ fn kill_and_restart(
         }
         first_done |= matches!(kill, Kill::InSecondTable(_));
         wait_slot_inactive(server, slot);
-        if let Dest::Copy { schema, .. } = dest {
+        if let Some(schema) = schema {
             wait_schema_unlocked(server, schema);
         }
 
-        let phase = dest.phase();
+        let phase = phase(f);
         match phase {
             Phase::Filling { filled: 0, .. } => ended.first_fill += 1,
             Phase::Filling { filled: 1, .. } => ended.second_fill += 1,
-            // both tables are filled, and the fill's end is not recorded
+            // both tables are filled, and the fill's end is not saved
             Phase::Filling { .. } => {}
             Phase::CatchingUp => ended.catching_up += 1,
             Phase::Current => ended.current += 1,
@@ -409,7 +355,7 @@ fn kill_and_restart(
                 )
             }
             (Kill::AtFillEnd, Phase::Filling { .. }) => {
-                panic!("seed {seed}: the fill logged its end before recording it")
+                panic!("seed {seed}: the fill logged its end before it was saved")
             }
             _ => {}
         }
@@ -518,8 +464,7 @@ fn kills_leave_a_complete_file(name: &str, truncates: bool) {
     sql.push(workload.marker().ensure);
     changes.push(vec![(0, Change::Insert(MARKER_ID))]);
     let kills = random_kills(&mut rng);
-    let dest = Dest::File(f.changes_path());
-    let (running, ended) = kill_and_restart(&f, server, name, &dest, sql, &kills, seed);
+    let (running, ended) = kill_and_restart(&f, server, name, None, sql, &kills, seed);
     wait_for(&f, has_last_transaction, TIMEOUT);
     let out = running.stop();
     assert_no_secrets(&out);
@@ -636,11 +581,7 @@ fn kills_leave_an_equal_copy(name: &str, truncates: bool) {
 
     let sql = writes(&mut workload, &mut rng, truncates).sql;
     let kills = random_kills(&mut rng);
-    let dest = Dest::Copy {
-        server,
-        schema: name.to_string(),
-    };
-    let (mut running, ended) = kill_and_restart(&f, server, name, &dest, sql, &kills, seed);
+    let (mut running, ended) = kill_and_restart(&f, server, name, Some(name), sql, &kills, seed);
 
     let mut sides = Sides::new(server, name, models);
     // before the stop, so that a failure still shows what slip-stream wrote
@@ -671,9 +612,8 @@ fn replay_keeps_only_complete_transactions() {
         // the fill: a row that changes later, and one that does not
         r#"{"model":"t","op":"upsert","key":{"id":1},"row":{"id":1,"n":0,"s":null,"amount":null,"flag":null}}"#,
         r#"{"model":"t","op":"upsert","key":{"id":9},"row":{"id":9,"n":9,"s":null,"amount":null,"flag":null}}"#,
-        r#"{"fill":"rows","table":"public.t","after":{"id":9},"rows_read":2,"table_rows":2}"#,
-        r#"{"fill":"table","table":"public.t","rows_read":2}"#,
-        r#"{"fill":"done","end":"00000000000000000000000000000018"}"#,
+        r#"{"fill":"rows","flush":1}"#,
+        r#"{"fill":"done","flush":2,"end":"00000000000000000000000000000018"}"#,
         // another model's change is not this one's
         r#"{"model":"u","op":"truncate"}"#,
         r#"{"model":"t","op":"upsert","key":{"id":1},"row":{"id":1,"n":-5,"s":"a\"b","amount":"1.50","flag":true}}"#,

@@ -1,7 +1,8 @@
 //! A fake source, destination, and state store for the engine's tests: they play a
 //! script and record every call, with the milliseconds since the test began. After
 //! every call that moves one of the three positions, the order the slice is about is
-//! asserted: the slot's, then the saved one, then the destination's.
+//! asserted: the slot's, then the saved one, then the destination's. So is the order of
+//! the fill's flushes: the state never has one that the destination has not.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -14,8 +15,8 @@ use tokio::time::Instant;
 
 use crate::change::{ChangeBatch, ChangeBatchBuilder, ColumnSpec, Op, ValueKind, ValueRef};
 use crate::config::TableName;
-use crate::dest::{Destination, Found, Opening};
-use crate::fill::{FillReport, FillRows, FillStage, KeyValue, Opened, RowKey};
+use crate::dest::{Destination, Found, OpenError, Opening, Reached, Standing};
+use crate::fill::{FillReport, FillStage, KeyValue, RowKey};
 use crate::model::{Plan, plan_over};
 use crate::pairing::PairingId;
 use crate::position::Position;
@@ -31,9 +32,9 @@ use crate::state::{NewPipeline, State, StateDir};
 pub(crate) enum Call {
     /// The destination was asked whose copies it has.
     Look,
-    /// The destination was asked to check its copies, or, when this is true, whether it
-    /// can have new ones.
-    CheckCopies(bool),
+    /// The destination was asked to check its copies, or whether it can have new ones,
+    /// with the state here.
+    CheckCopies(Standing),
     /// The source was asked where a new pipeline begins.
     Begin,
     /// The source was asked whether it can go on from this saved position, with the
@@ -53,13 +54,17 @@ pub(crate) enum Call {
     BeginFill(u64),
     /// A read of this table's rows after this id, recorded when it starts.
     Read(usize, Option<i64>),
-    /// The destination was given a read of this table, whose last row has this
-    /// id. `FakeDest::filled` has the rest of it.
+    /// This copy was given rows of the fill, the last of which has this id.
+    /// `FakeDest::filled` has them all.
     FillRows(usize, i64),
-    /// The destination was told that every row of this table is read.
-    TableFilled(usize),
-    /// The destination was told where the fill ended.
-    FillEnd(u64),
+    /// The destination made the fill's rows durable, with this number.
+    FillFlush(u64),
+    /// The state was told that the destination has that flush.
+    SaveFill(u64),
+    /// The destination was told that the fill ended, with this number, and where.
+    FillEnd(u64, u64),
+    /// The state was told the same.
+    SaveFillEnd(u64, u64),
     /// The source was checked: the rows read while copying, `None` while
     /// catching up.
     Check(Option<u64>),
@@ -93,6 +98,9 @@ struct Positions {
     slot: Option<Position>,
     saved: Option<Position>,
     destination: Option<Position>,
+    /// The last flush of the fill that the state has, and that the destination has.
+    saved_flush: u64,
+    flush: u64,
 }
 
 impl Recorder {
@@ -123,6 +131,11 @@ impl Recorder {
         self.calls.lock().unwrap().clear();
     }
 
+    /// The destination has this flush of the fill.
+    pub(crate) fn flushed(&self, number: u64) {
+        self.moved(|at| at.flush = number);
+    }
+
     /// Moves one of the positions, and asserts that they are still in order.
     fn moved(&self, change: impl FnOnce(&mut Positions)) {
         let mut positions = self.positions.lock().unwrap();
@@ -131,10 +144,13 @@ impl Recorder {
             slot,
             saved,
             destination,
+            saved_flush,
+            flush,
         } = *positions;
         // Before it has a position of its own, a destination is where the state began.
         let destination = destination.or(saved);
         assert!(slot <= saved && saved <= destination, "{positions:?}");
+        assert!(saved_flush <= flush, "{positions:?}");
     }
 }
 
@@ -300,6 +316,7 @@ impl Source for FakeSource {
 
     async fn start(&mut self, after: Position) -> Result<(), FakeError> {
         self.recorder.record(Call::Start(after.0));
+        self.recorder.moved(|at| at.slot = Some(after));
         Ok(())
     }
 
@@ -337,7 +354,7 @@ fn remembered(saved: Position) -> Vec<RecordChange> {
 pub(crate) enum Fail {
     Commit,
     Flush,
-    /// Every save of a position.
+    /// Every save of a position, or of how far the fill is.
     Save,
 }
 
@@ -350,18 +367,9 @@ pub(crate) struct FakeDest {
     /// What `look` gives, once.
     pub(crate) found: Result<Option<Found<FakeError>>, FakeError>,
     /// What `check` gives.
-    pub(crate) checked: Result<Opened, FakeError>,
-    /// What each `fill_rows` brought.
-    pub(crate) filled: Vec<Filled>,
-}
-
-/// What a `fill_rows` brought besides its table and key.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Filled {
-    pub(crate) rows_read: u64,
-    pub(crate) table_rows: u64,
-    /// Each model with the ids it was given.
-    pub(crate) writes: Vec<(usize, Vec<i64>)>,
+    pub(crate) checked: Result<Reached, OpenError<FakeError>>,
+    /// What each `fill_rows` brought: each copy with the ids it was given.
+    pub(crate) filled: Vec<Vec<(usize, Vec<i64>)>>,
 }
 
 impl FakeDest {
@@ -373,7 +381,10 @@ impl FakeDest {
             last,
             fail: None,
             found: Ok(None),
-            checked: Ok(Opened::Current { position: last }),
+            checked: Ok(Reached {
+                position: last,
+                flush: None,
+            }),
             filled: Vec::new(),
         }
     }
@@ -387,48 +398,52 @@ impl Destination for FakeDest {
         std::mem::replace(&mut self.found, Ok(None))
     }
 
-    async fn check(&mut self, opening: &Opening<'_>) -> Result<Opened, FakeError> {
-        self.recorder.record(Call::CheckCopies(opening.new));
+    async fn check(&mut self, opening: &Opening<'_>) -> Result<Reached, OpenError<FakeError>> {
+        self.recorder.record(Call::CheckCopies(opening.standing));
         self.checked.clone()
     }
 
     async fn open(&mut self, opening: &Opening<'_>) -> Result<(), FakeError> {
-        self.recorder.record(Call::Open(opening.new));
-        Ok(())
-    }
-
-    async fn fill_rows(&mut self, rows: &FillRows<'_>) -> Result<(), FakeError> {
         self.recorder
-            .record(Call::FillRows(rows.table, id_of(rows.after)));
-        self.filled.push(Filled {
-            rows_read: rows.rows_read,
-            table_rows: rows.table_rows,
-            writes: rows
-                .writes
-                .iter()
-                .map(|(model, batch)| (*model, ids(batch)))
-                .collect(),
-        });
+            .record(Call::Open(opening.standing == Standing::New));
         Ok(())
     }
 
-    async fn table_filled(&mut self, table: usize) -> Result<(), FakeError> {
-        self.recorder.record(Call::TableFilled(table));
+    async fn fill_rows(&mut self, writes: &[(usize, ChangeBatch)]) -> Result<(), FakeError> {
+        let writes: Vec<(usize, Vec<i64>)> = writes
+            .iter()
+            .map(|(copy, batch)| (*copy, ids(batch)))
+            .collect();
+        for (copy, ids) in &writes {
+            let last = ids.last().expect("no copy is given no rows");
+            self.recorder.record(Call::FillRows(*copy, *last));
+        }
+        self.filled.push(writes);
         Ok(())
     }
 
-    async fn fill_end(&mut self, end: Position) -> Result<(), FakeError> {
-        self.recorder.record(Call::FillEnd(end.0));
+    async fn fill_flush(&mut self, number: u64) -> Result<(), FakeError> {
+        if self.fail == Some(Fail::Flush) {
+            return Err(FAILURE);
+        }
+        self.recorder.record(Call::FillFlush(number));
+        self.recorder.flushed(number);
         Ok(())
     }
 
-    async fn changes(&mut self, model: usize, batch: &ChangeBatch) -> Result<(), FakeError> {
-        self.recorder.record(Call::Changes(model, ids(batch)[0]));
+    async fn fill_end(&mut self, number: u64, end: Position) -> Result<(), FakeError> {
+        self.recorder.record(Call::FillEnd(number, end.0));
+        self.recorder.flushed(number);
         Ok(())
     }
 
-    async fn truncate(&mut self, model: usize) -> Result<(), FakeError> {
-        self.recorder.record(Call::Truncate(model));
+    async fn changes(&mut self, copy: usize, batch: &ChangeBatch) -> Result<(), FakeError> {
+        self.recorder.record(Call::Changes(copy, ids(batch)[0]));
+        Ok(())
+    }
+
+    async fn truncate(&mut self, copy: usize) -> Result<(), FakeError> {
+        self.recorder.record(Call::Truncate(copy));
         Ok(())
     }
 
@@ -553,6 +568,9 @@ impl FakeStore {
             assert_eq!(put_in(writes, "source", b"saved").map(position), saved);
             self.recorder.moved(|at| at.saved = saved);
         }
+        if let Some(flush) = put_in(writes, "meta", b"flush").map(number) {
+            self.recorder.moved(|at| at.saved_flush = flush);
+        }
     }
 }
 
@@ -572,6 +590,10 @@ fn position(bytes: &[u8]) -> Position {
     Position::from_bytes(bytes.try_into().unwrap())
 }
 
+fn number(bytes: &[u8]) -> u64 {
+    u64::from_be_bytes(bytes.try_into().unwrap())
+}
+
 impl Store for FakeStore {
     fn get(&self, table: Table, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         Ok(self.entries.get(&(table, key.to_vec())).cloned())
@@ -585,16 +607,22 @@ impl Store for FakeStore {
 
     fn save(&mut self, writes: &[Write]) -> Result<(), StoreError> {
         let made_again = put_in(writes, "meta", b"pairing").is_some();
-        let call = match put_in(writes, "meta", b"position").map(position) {
-            Some(_) if made_again => Call::MakeAgain,
-            Some(_) if self.fail == Some(Fail::Save) => {
-                return Err(StoreError::Io(io::Error::other("disk full")));
-            }
-            Some(position) => Call::Save(position.0),
-            None => {
+        let saved = put_in(writes, "meta", b"position").map(position);
+        let flush = put_in(writes, "meta", b"flush").map(number);
+        let fill_end = put_in(writes, "meta", b"fill_end").map(position);
+        let call = match (saved, flush, fill_end) {
+            _ if made_again => Call::MakeAgain,
+            (None, None, None) => {
                 assert_eq!(put_in(writes, "meta", b"made"), Some(&[1][..]));
                 Call::Made
             }
+            _ if self.fail == Some(Fail::Save) => {
+                return Err(StoreError::Io(io::Error::other("disk full")));
+            }
+            (Some(position), None, None) => Call::Save(position.0),
+            (None, Some(flush), None) => Call::SaveFill(flush),
+            (None, Some(flush), Some(end)) => Call::SaveFillEnd(flush, end.0),
+            other => panic!("no state saves these together: {other:?}"),
         };
         self.recorder.record(call);
         self.write(writes);
@@ -652,11 +680,6 @@ fn ids(batch: &ChangeBatch) -> Vec<i64> {
         other => panic!("the fake models give an id first, not {other:?}"),
     };
     (0..batch.num_rows()).map(id).collect()
-}
-
-/// The key of the row with this id.
-pub(crate) fn key(id: i64) -> RowKey {
-    RowKey(vec![KeyValue::Int(id)])
 }
 
 fn id_of(key: &RowKey) -> i64 {

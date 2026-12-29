@@ -170,50 +170,10 @@ fn lines(f: &StreamFixture) -> Vec<String> {
     out
 }
 
-/// The header's `tables` and `models` for one whole table keyed by `id`, given
-/// as `schema.table`.
-fn records(server: &PgServer, table: &str) -> (String, String) {
-    let (schema, name) = table.split_once('.').expect("schema.table");
-    let columns = server
-        .admin()
-        .query(
-            "select c.oid::bigint, a.attname::text, \
-             pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnum::bigint \
-             from pg_catalog.pg_class c \
-             join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
-             join pg_catalog.pg_attribute a on a.attrelid = c.oid \
-             where n.nspname = $1 and c.relname = $2 and a.attnum > 0 and not a.attisdropped \
-             order by a.attnum",
-            &[&schema, &name],
-        )
-        .unwrap();
-    let oid: i64 = columns[0].get(0);
-    let columns: Vec<String> = columns
-        .iter()
-        .map(|column| {
-            format!(
-                "{{\"name\":{},\"type\":{},\"id\":{}}}",
-                json!(column.get::<_, String>(1)),
-                json!(column.get::<_, String>(2)),
-                column.get::<_, i64>(3)
-            )
-        })
-        .collect();
-    let table = format!(
-        "{{\"table\":\"{table}\",\"id\":{oid},\"key\":[\"id\"],\"columns\":[{}]}}",
-        columns.join(",")
-    );
-    let model = format!(
-        "{{\"model\":\"{name}\",\"table\":\"{schema}.{name}\",\"sql\":\"select * from {schema}.{name}\"}}"
-    );
-    (table, model)
-}
-
-/// The header slip-stream writes for `table` and `slot` on `server`.
-fn header(server: &PgServer, table: &str, slot: &str, pairing: PairingId) -> String {
-    let (tables, models) = records(server, table);
+/// The header slip-stream writes for `slot` on `server`, whose copies are `copies`.
+fn header(server: &PgServer, slot: &str, pairing: PairingId, copies: &str) -> String {
     format!(
-        "{{\"slip_stream\":\"changes\",\"version\":4,\"pairing\":\"{}\",\"system_id\":\"{}\",\"database\":\"slip\",\"slot\":\"{slot}\",\"tables\":[{tables}],\"models\":[{models}]}}",
+        "{{\"slip_stream\":\"changes\",\"version\":4,\"pairing\":\"{}\",\"system_id\":\"{}\",\"database\":\"slip\",\"slot\":\"{slot}\",\"copies\":[{copies}]}}",
         pairing.to_hex(),
         server.system_id()
     )
@@ -278,9 +238,9 @@ fn each_kind_of_change_reaches_the_file() {
         header_line(&f),
         header(
             server,
-            "public.e2e_kinds",
             "e2e_kinds",
-            state.saved().pairing
+            state.saved().pairing,
+            r#"{"name":"e2e_kinds","columns":[{"name":"id","type":"bigint"},{"name":"n","type":"integer"}],"key":["id"]}"#
         )
     );
     assert_eq!(state.saved().first, slot_start);
@@ -756,12 +716,28 @@ fn a_table_whose_name_needs_quoting_streams() {
         "{stderr}"
     );
     let header: Value = serde_json::from_str(&header_line(&f)).unwrap();
-    // which table it is, only the records say
-    assert_eq!(header.get("table"), None);
-    // they quote a name that is not plain
-    assert_eq!(header["tables"][0]["table"], r#"public."Order Lines""#);
-    assert_eq!(header["models"][0]["model"], "changes");
-    assert_eq!(header["models"][0]["table"], r#"public."Order Lines""#);
+    // it has the copies, and nothing of where they come from
+    let members: Vec<&String> = header.as_object().unwrap().keys().collect();
+    assert_eq!(
+        members,
+        [
+            "copies",
+            "database",
+            "pairing",
+            "slip_stream",
+            "slot",
+            "system_id",
+            "version"
+        ]
+    );
+    assert_eq!(
+        header["copies"],
+        serde_json::json!([{
+            "name": "changes",
+            "columns": [{"name": "id", "type": "bigint"}, {"name": "n", "type": "integer"}],
+            "key": ["id"],
+        }])
+    );
     assert_eq!(
         lines(&f),
         [
@@ -809,8 +785,7 @@ fn a_new_column_is_ignored_while_running() {
     let stderr = failed(&f.run_binary(TIMEOUT));
     assert!(
         stderr.ends_with(&format!(
-            "\nerror: public.e2e_newcol changed on the source since the copies were made: the models now read column `extra`, which is new. {path} may hold rows that no longer match.{steps}\n",
-            path = f.changes_path().display(),
+            "\nerror: public.e2e_newcol changed on the source since the copies were made: the models now read column `extra`, which is new. The copies may hold rows that no longer match.{steps}\n",
             steps = f.start_over(&f.move_aside(), "e2e_newcol")
         )),
         "{stderr}"
@@ -1054,18 +1029,29 @@ fn the_rows_a_table_already_holds_are_written_first() {
 
     let end = fill_end(&found).unwrap();
     let text = fs::read_to_string(f.changes_path()).unwrap();
-    let first: Vec<&str> = text.lines().skip(1).take(6).collect();
+    let (rows, rest) = text.split_once("\n{\"fill\":").unwrap();
+    let rows: Vec<&str> = rows.lines().skip(1).collect();
     assert_eq!(
-        first,
+        rows,
         [
             r#"{"model":"e2e_held","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
             r#"{"model":"e2e_held","op":"upsert","key":{"id":2},"row":{"id":2,"n":null}}"#,
             r#"{"model":"e2e_held","op":"upsert","key":{"id":3},"row":{"id":3,"n":30}}"#,
-            r#"{"fill":"rows","table":"public.e2e_held","after":{"id":3},"rows_read":3,"table_rows":3}"#,
-            r#"{"fill":"table","table":"public.e2e_held","rows_read":3}"#,
-            &format!(r#"{{"fill":"done","end":"{}"}}"#, end.to_hex()),
         ]
     );
+    // one flush for the table's end, after another one if the read took a second
+    let mut flush = 1;
+    let mut rest = rest;
+    while let Some(after) = rest.strip_prefix(&format!("\"rows\",\"flush\":{flush}}}\n{{\"fill\":"))
+    {
+        (rest, flush) = (after, flush + 1);
+    }
+    assert!(flush > 1, "{text}");
+    let done = format!(
+        "\"done\",\"flush\":{flush},\"end\":\"{}\"}}\n",
+        end.to_hex()
+    );
+    assert!(rest.starts_with(&done), "{text}");
     // the rows are from before the slot, so the stream does not repeat them
     assert_eq!(
         lines(&f)[3..],
@@ -1168,7 +1154,7 @@ fn an_empty_table_is_filled_at_once_and_streams() {
     );
     let running = f.spawn();
     let found = wait_for(&f, is_filled, TIMEOUT);
-    assert_eq!(found[0]["fill"], "table", "{found:?}");
+    assert_eq!(found[0]["fill"], "rows", "{found:?}");
     assert_eq!(found[1]["fill"], "done", "{found:?}");
     sql(server, "insert into e2e_empty values (1)");
     wait_for(&f, |lines| commits(lines) == 1, TIMEOUT);

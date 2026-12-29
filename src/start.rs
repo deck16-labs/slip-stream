@@ -1,5 +1,6 @@
-//! Starting: whose the state and the copies are, whether they belong together, and
-//! whether the stream can go on from them. A new pipeline is made here too.
+//! Starting: whose the state and the copies are, whether they belong together, whether
+//! the models and tables are still the ones they were made from, and whether the stream
+//! can go on from them. A new pipeline is made here too.
 
 // A start ends with one `RunError`, once, so its size costs nothing.
 #![expect(clippy::result_large_err)]
@@ -9,8 +10,9 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 
-use crate::dest::{Destination, Found, Opening};
-use crate::fill::Opened;
+use crate::config::names::quote_ident;
+use crate::dest::{ColumnRefused, Destination, Found, OpenError, Opening, Reached, Standing};
+use crate::model::{Expr, ModelsChanged, Plan, TableChanged};
 use crate::pairing::PairingId;
 use crate::position::Position;
 use crate::run::{Failed, RunError};
@@ -21,7 +23,8 @@ use crate::state::{self, NewPipeline, Saved, State, StateDir, StateError};
 /// A pipeline that is ready to go on.
 pub struct Started {
     pub state: State,
-    pub opened: Opened,
+    /// How far the destination is.
+    pub reached: Reached,
 }
 
 /// Pairs `state`, the one in `dir`, with the destination's copies, and lets each side
@@ -62,27 +65,35 @@ pub async fn start<S: Source, D: Destination>(
         return Err(RunError::new(error, Failed::Start, None));
     }
 
-    let pairing = match found {
-        Some(found) => Some(found.pairing.map_err(|error| {
-            let steps = StartOver::of(dir, source, dest);
-            RunError::new(error, Failed::destination, Some(steps))
-        })?),
-        None => None,
-    };
     let (place, folder) = (dest.place(), dir.path().to_path_buf());
-    let refused = match (state, pairing) {
-        (None, Some(_)) => StartError::StateLost { place, folder },
-        (Some(state), Some(pairing)) if state.saved().pairing != pairing => {
-            StartError::OtherCopies { place, folder }
+    let refused = match (state, found.map(|found| found.pairing)) {
+        (None, Some(Ok(_))) => StartError::StateLost { place, folder },
+        (None, Some(Err(error))) => {
+            return Err(refuse(error, Failed::destination, dir, source, dest));
         }
+        (Some(state), Some(Ok(pairing))) if state.saved().pairing == pairing => {
+            return resume(source, dest, dir, state, stop).await;
+        }
+        // Copies whose pairing cannot be told never had this state, whatever made them.
+        (Some(_), Some(_)) => StartError::OtherCopies { place, folder },
         (Some(state), None) if state.saved().destination_made => {
             StartError::CopiesGone { place, folder }
         }
-        (Some(state), Some(_)) => return resume(source, dest, dir, state, stop).await,
         (state, None) => return make(source, dest, dir, state).await.map(Some),
     };
-    let steps = StartOver::of(dir, source, dest);
-    Err(RunError::new(refused, Failed::Start, Some(steps)))
+    Err(refuse(refused, Failed::Start, dir, source, dest))
+}
+
+/// The start ends with `error`, which `what` makes a failure of. It is known that the
+/// state and the copies carry this stream's names, so the steps follow if it says so.
+fn refuse<E: StartsOver>(
+    error: E,
+    what: impl FnOnce(E) -> Failed,
+    dir: &StateDir,
+    source: &impl Source,
+    dest: &impl Destination,
+) -> RunError {
+    RunError::new(error, what, Some(StartOver::of(dir, source, dest)))
 }
 
 /// Goes on with a state and the copies it belongs to.
@@ -95,37 +106,33 @@ async fn resume<S: Source, D: Destination>(
 ) -> Result<Option<Started>, RunError> {
     let (names, plan) = (source.names().clone(), source.plan().clone());
     let saved = state.saved().position;
+    if let Err(changed) = compare(&plan, state.saved(), dest.place()) {
+        return Err(refuse(changed, Failed::Start, dir, source, dest));
+    }
     let opening = Opening {
         pairing: state.saved().pairing,
         names: &names,
-        plan: &plan,
-        new: false,
-        saved,
+        copies: &plan.copies(),
+        standing: standing(state.saved()),
     };
-    let opened = match dest.check(&opening).await {
-        Ok(opened) => opened,
-        Err(error) => {
-            let steps = StartOver::of(dir, source, dest);
-            return Err(RunError::new(error, Failed::destination, Some(steps)));
+    let reached = match dest.check(&opening).await {
+        Ok(reached) => reached,
+        Err(OpenError::Other(error)) => {
+            return Err(refuse(error, Failed::destination, dir, source, dest));
+        }
+        Err(OpenError::Column(refused)) => {
+            let refused = column_refused(&plan, refused);
+            return Err(refuse(refused, Failed::Start, dir, source, dest));
         }
     };
-    let position = opened.position();
-    // Without a position the copies are where the pipeline began.
-    if position.unwrap_or(state.saved().first) < saved {
-        let behind = StartError::Behind {
-            place: dest.place(),
-            folder: dir.path().to_path_buf(),
-            position,
-            saved,
-        };
-        let steps = StartOver::of(dir, source, dest);
-        return Err(RunError::new(behind, Failed::Start, Some(steps)));
+    if let Err(behind) = compare_reached(&reached, state.saved(), dest.place(), dir) {
+        return Err(refuse(behind, Failed::Start, dir, source, dest));
     }
     let judged = {
         let records = state.records();
         let resume = Resume {
             saved,
-            destination: position,
+            destination: reached.position,
             records: &records,
         };
         tokio::select! {
@@ -135,21 +142,86 @@ async fn resume<S: Source, D: Destination>(
         }
     };
     judged.map_err(|error| match error {
-        ResumeError::Source(error) => {
-            let steps = StartOver::of(dir, source, dest);
-            RunError::new(error, Failed::source, Some(steps))
-        }
+        ResumeError::Source(error) => refuse(error, Failed::source, dir, source, dest),
         ResumeError::State(error) => RunError::from(error),
     })?;
     if let Err(error) = dest.open(&opening).await {
-        let steps = StartOver::of(dir, source, dest);
-        return Err(RunError::new(error, Failed::destination, Some(steps)));
+        return Err(refuse(error, Failed::destination, dir, source, dest));
     }
     // A run may have died after it made the copies, before it could note that.
     if !state.saved().destination_made {
         state.destination_made().await?;
     }
-    Ok(Some(Started { state, opened }))
+    Ok(Some(Started { state, reached }))
+}
+
+/// T9 and T10: whether the models and the tables they read are still the ones that the
+/// copies in `place` were made from.
+fn compare(plan: &Plan, saved: &Saved, place: String) -> Result<(), StartError> {
+    plan.compare_models(&saved.models)
+        .map_err(|changed| StartError::ModelsChanged { place, changed })?;
+    plan.compare_tables(&saved.tables)
+        .map_err(|changed| StartError::TableChanged { changed })
+}
+
+/// Where the state stands, for the destination.
+fn standing(saved: &Saved) -> Standing {
+    let flush = saved.flush;
+    match saved.fill_end {
+        None => Standing::Filling { flush },
+        Some(fill_end) => Standing::Filled {
+            flush,
+            fill_end,
+            saved: saved.position,
+        },
+    }
+}
+
+/// T7: whether the destination has everything that the state says it has.
+fn compare_reached(
+    reached: &Reached,
+    saved: &Saved,
+    place: String,
+    dir: &StateDir,
+) -> Result<(), StartError> {
+    let folder = dir.path().to_path_buf();
+    if let Some(flush) = reached.flush.filter(|flush| *flush < saved.flush) {
+        return Err(StartError::BehindInFill {
+            place,
+            folder,
+            flush,
+            saved: saved.flush,
+        });
+    }
+    // Without a position the copies are where the pipeline began.
+    if reached.position.unwrap_or(saved.first) < saved.position {
+        return Err(StartError::Behind {
+            place,
+            folder,
+            position: reached.position,
+            saved: saved.position,
+        });
+    }
+    Ok(())
+}
+
+/// D22: the destination knows what it lacks for a column, and the plan what the model can
+/// do about it.
+fn column_refused(plan: &Plan, refused: ColumnRefused) -> StartError {
+    let model = &plan.models[refused.copy];
+    let output = &model.outputs[refused.column];
+    let column = match &output.expr {
+        Expr::Column(column) => column,
+        // An enum that is computed, from a column that is one.
+        _ => &output.spec.name,
+    };
+    StartError::ColumnRefused {
+        model: model.name.clone(),
+        column: column.clone(),
+        casts_to_text: output.casts_to_text,
+        reason: refused.reason,
+        step: refused.step,
+    }
 }
 
 /// Makes a new pipeline, in place of the one in `state` if there is one: that one's
@@ -171,12 +243,17 @@ async fn make<S: Source, D: Destination>(
     let opening = Opening {
         pairing,
         names: &names,
-        plan: &plan,
-        new: true,
-        saved: position,
+        copies: &plan.copies(),
+        standing: Standing::New,
     };
+    // There is nothing yet to start over from.
     let destination = |error| RunError::new(error, Failed::destination, None);
-    let opened = dest.check(&opening).await.map_err(destination)?;
+    let reached = dest.check(&opening).await.map_err(|error| match error {
+        OpenError::Other(error) => destination(error),
+        OpenError::Column(refused) => {
+            RunError::new(column_refused(&plan, refused), Failed::Start, None)
+        }
+    })?;
     let new = NewPipeline {
         pairing,
         names: names.clone(),
@@ -194,7 +271,7 @@ async fn make<S: Source, D: Destination>(
     };
     dest.open(&opening).await.map_err(destination)?;
     state.destination_made().await?;
-    Ok(Started { state, opened })
+    Ok(Started { state, reached })
 }
 
 /// `steps`, unless they could delete another pipeline's state or copies: `None` when the
@@ -244,12 +321,37 @@ pub enum StartError {
         position: Option<Position>,
         saved: Position,
     },
+    /// T7, for the rows of the first copy.
+    BehindInFill {
+        place: String,
+        folder: PathBuf,
+        /// The last flush that the destination has, and the state.
+        flush: u64,
+        saved: u64,
+    },
     /// T8
     OtherStream {
         holder: Holder,
         name: String,
         recorded: String,
         now: String,
+    },
+    /// T9
+    ModelsChanged {
+        place: String,
+        changed: ModelsChanged,
+    },
+    /// T10
+    TableChanged { changed: TableChanged },
+    /// D22: the destination cannot hold a column as it is.
+    ColumnRefused {
+        model: String,
+        column: String,
+        /// Whether the model can select the column's text instead.
+        casts_to_text: bool,
+        /// As `ColumnRefused` has them.
+        reason: String,
+        step: String,
     },
 }
 
@@ -291,6 +393,40 @@ impl fmt::Display for StartError {
                     ", and the state at {saved}, for example after a restore of the destination. The changes in between are missing from it. Start over."
                 )
             }
+            StartError::BehindInFill {
+                place,
+                folder,
+                flush,
+                saved,
+            } => write!(
+                f,
+                "{place} is behind the state in {}: it has flush {flush} of the first copy, and the state flush {saved}, for example after a restore of the destination. Rows are missing from it. Start over.",
+                folder.display()
+            ),
+            StartError::ModelsChanged { place, changed } => write!(
+                f,
+                "the models are not the ones the copies in {place} were made from:{changed}\n  Put the model files back as they were, or start over."
+            ),
+            StartError::TableChanged { changed } => write!(
+                f,
+                "{changed}. The copies may hold rows that no longer match."
+            ),
+            StartError::ColumnRefused {
+                model,
+                column,
+                casts_to_text,
+                reason,
+                step,
+            } => {
+                write!(
+                    f,
+                    "column {column}, which model {model} selects, {reason}. {step}\n  or "
+                )?;
+                match casts_to_text {
+                    true => write!(f, "have the model select {}::text", quote_ident(column)),
+                    false => write!(f, "leave the column out of the model"),
+                }
+            }
             StartError::OtherStream {
                 holder,
                 name,
@@ -317,9 +453,14 @@ impl StartsOver for StartError {
         match self {
             StartError::StateLost { .. }
             | StartError::CopiesGone { .. }
-            | StartError::Behind { .. } => true,
+            | StartError::Behind { .. }
+            | StartError::BehindInFill { .. }
+            | StartError::ModelsChanged { .. }
+            | StartError::TableChanged { .. } => true,
             // One of the two may be another pipeline's.
             StartError::OtherCopies { .. } | StartError::OtherStream { .. } => false,
+            // The destination can get what it lacks.
+            StartError::ColumnRefused { .. } => false,
         }
     }
 }
@@ -329,6 +470,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::change::ValueKind;
     use crate::engine::fake::*;
     use Call::*;
 
@@ -354,19 +496,55 @@ mod tests {
         let recorder = Recorder::new();
         let source = FakeSource::new(&recorder, 0x100);
         let mut dest = FakeDest::new(&recorder, None);
-        dest.checked = Ok(Opened::NOTHING_FILLED);
+        dest.checked = Ok(Reached::default());
         (source, dest)
     }
 
-    /// The same with this pipeline's copies, which are at `position`.
+    /// The same with this pipeline's copies, which are at `position` and have every flush
+    /// that `state_of` has.
     fn sides_at(position: u64) -> (FakeSource, FakeDest) {
         let (source, mut dest) = sides();
         dest.found = copies("slot_a", PAIRING);
-        dest.checked = Ok(Opened::Current {
-            position: Some(Position(position)),
-        });
+        dest.checked = reached(Some(position), Some(2));
         (source, dest)
     }
+
+    fn reached(position: Option<u64>, flush: Option<u64>) -> Result<Reached, OpenError<FakeError>> {
+        Ok(Reached {
+            position: position.map(Position),
+            flush,
+        })
+    }
+
+    /// The state of such copies, saved at `saved`. The first copy ended at 0/180, with
+    /// flush 2.
+    async fn state_of(source: &FakeSource, saved: u64) -> State {
+        filled(state_at(source, saved, None).await, source).await
+    }
+
+    /// The same before it is noted that the destination has its copies.
+    async fn unmade_state_of(source: &FakeSource, saved: u64) -> State {
+        filled(unmade_state_at(source, saved, None).await, source).await
+    }
+
+    async fn filled(mut state: State, source: &FakeSource) -> State {
+        source.recorder.flushed(2);
+        state.fill_ended(2, Position(0x180)).await.unwrap();
+        source.recorder.clear();
+        state
+    }
+
+    /// The check that a start with `state_of` asks for.
+    fn check_filled(saved: u64) -> Call {
+        CheckCopies(Standing::Filled {
+            flush: 2,
+            fill_end: Position(0x180),
+            saved: Position(saved),
+        })
+    }
+
+    /// The one for new copies.
+    const CHECK_NEW: Call = CheckCopies(Standing::New);
 
     /// Starts, and gives what was called.
     async fn run(
@@ -398,10 +576,10 @@ mod tests {
             sides_.0.plan.recorded_models(),
         );
         let (started, calls) = run(sides_, None).await;
-        let Started { state, opened } = started.unwrap();
-        let new_pipeline = [Look, Begin, CheckCopies(true), Make, Open(true), Made];
+        let Started { state, reached } = started.unwrap();
+        let new_pipeline = [Look, Begin, CHECK_NEW, Make, Open(true), Made];
         assert_eq!(calls, new_pipeline);
-        assert_eq!(opened, Opened::NOTHING_FILLED);
+        assert_eq!(reached, Reached::default());
         let saved = state.saved();
         assert_eq!(saved.names, names("slot_a"));
         assert_eq!((&saved.tables, &saved.models), (&tables, &models));
@@ -418,24 +596,24 @@ mod tests {
 
         // there, and copies with its pairing ID: go on
         let sides_ = sides_at(0x300);
-        let state = state_at(&sides_.0, 0x200, None).await;
+        let state = state_of(&sides_.0, 0x200).await;
         let (started, calls) = run(sides_, Some(state)).await;
-        let Started { state, opened } = started.unwrap();
+        let Started { state, reached } = started.unwrap();
         let goes_on = [
             Look,
-            CheckCopies(false),
+            check_filled(0x200),
             CheckResume(0x200, Some(0x300)),
             Open(false),
         ];
         assert_eq!(calls, goes_on);
-        assert_eq!(opened.position(), Some(Position(0x300)));
+        assert_eq!(reached.position, Some(Position(0x300)));
         assert_eq!(state.saved().pairing, PairingId::from_bytes(PAIRING));
         // It jumps nowhere.
         assert_eq!(state.saved().position, Position(0x200));
 
         // The run that made them died before it could note that.
         let sides_ = sides_at(0x300);
-        let state = unmade_state_at(&sides_.0, 0x200, None).await;
+        let state = unmade_state_of(&sides_.0, 0x200).await;
         let (started, calls) = run(sides_, Some(state)).await;
         assert!(started.unwrap().state.saved().destination_made);
         assert_eq!(calls, [&goes_on[..], &[Made]].concat());
@@ -445,8 +623,8 @@ mod tests {
             let (source, mut dest) = sides_at(0x300);
             dest.found = copies("slot_a", [8; 16]);
             let state = match made {
-                true => state_at(&source, 0x200, None).await,
-                false => unmade_state_at(&source, 0x200, None).await,
+                true => state_of(&source, 0x200).await,
+                false => unmade_state_of(&source, 0x200).await,
             };
             let (started, calls) = run((source, dest), Some(state)).await;
             assert_eq!(refused(started), T5);
@@ -465,10 +643,7 @@ mod tests {
         let state = unmade_state_at(&sides_.0, 0x50, None).await;
         let (started, calls) = run(sides_, Some(state)).await;
         let state = started.unwrap().state;
-        assert_eq!(
-            calls,
-            [Look, Begin, CheckCopies(true), MakeAgain, Open(true), Made]
-        );
+        assert_eq!(calls, [Look, Begin, CHECK_NEW, MakeAgain, Open(true), Made]);
         assert_ne!(state.saved().pairing, PairingId::from_bytes(PAIRING));
         assert_eq!(state.saved().first, Position(0x100));
         assert!(state.saved().destination_made);
@@ -540,6 +715,15 @@ mod tests {
             position,
             saved: Position(0x300),
         };
+        let refused_column = |casts_to_text| {
+            StartError::ColumnRefused {
+            model: "orders".into(),
+            column: "Tags".into(),
+            casts_to_text,
+            reason: "needs the type hstore from the extension hstore, which the destination postgres@db:5432/search does not have".into(),
+            step: "Install it there:\n  CREATE EXTENSION hstore;".into(),
+        }
+        };
         let other = |holder, name: &str, recorded: &str, now: &str| StartError::OtherStream {
             holder,
             name: name.into(),
@@ -580,6 +764,48 @@ mod tests {
                 behind(None),
                 "schema search is behind the state in /srv/slip/state: it has no position, and the state at 0/300, for example after a restore of the destination. The changes in between are missing from it. Start over.",
                 true,
+            ),
+            (
+                StartError::BehindInFill {
+                    place: place(),
+                    folder: folder(),
+                    flush: 7,
+                    saved: 12,
+                },
+                "schema search is behind the state in /srv/slip/state: it has flush 7 of the first copy, and the state flush 12, for example after a restore of the destination. Rows are missing from it. Start over.",
+                true,
+            ),
+            (
+                StartError::ModelsChanged {
+                    place: place(),
+                    changed: ModelsChanged {
+                        edited: vec!["Order Lines".into()],
+                        added: vec!["b".into(), "c".into()],
+                        removed: vec!["orders".into()],
+                    },
+                },
+                "the models are not the ones the copies in schema search were made from:\n  edited: Order Lines\n  added: b, c\n  removed: orders\n  Put the model files back as they were, or start over.",
+                true,
+            ),
+            (
+                StartError::TableChanged {
+                    changed: TableChanged {
+                        table: "public.orders".into(),
+                        difference: "column `n` was integer and is now bigint".into(),
+                    },
+                },
+                "public.orders changed on the source since the copies were made: column `n` was integer and is now bigint. The copies may hold rows that no longer match.",
+                true,
+            ),
+            (
+                refused_column(true),
+                "column Tags, which model orders selects, needs the type hstore from the extension hstore, which the destination postgres@db:5432/search does not have. Install it there:\n  CREATE EXTENSION hstore;\n  or have the model select \"Tags\"::text",
+                false,
+            ),
+            (
+                refused_column(false),
+                "column Tags, which model orders selects, needs the type hstore from the extension hstore, which the destination postgres@db:5432/search does not have. Install it there:\n  CREATE EXTENSION hstore;\n  or leave the column out of the model",
+                false,
             ),
             (
                 other(Holder::State(folder()), "database", "shop", "app"),
@@ -726,47 +952,244 @@ mod tests {
                 "schema search is behind the state in /srv/slip/state: it {it}, and the state at 0/200, for example after a restore of the destination. The changes in between are missing from it. Start over.{STEPS}"
             )
         };
-        let without = Opened::CatchingUp {
-            fill_end: Position(0x150),
-            position: None,
-        };
-        let at = |position| Opened::Current {
-            position: Some(Position(position)),
-        };
-        for (first, checked, expected) in [
-            (0x100, without.clone(), Some(behind("has no position"))),
-            (
-                0x100,
-                Opened::NOTHING_FILLED,
-                Some(behind("has no position")),
-            ),
-            (0x100, at(0x1FF), Some(behind("is at 0/1FF"))),
-            (0x100, at(0x200), None),
+        for (first, position, expected) in [
+            (0x100, None, Some(behind("has no position"))),
+            (0x100, Some(0x1FF), Some(behind("is at 0/1FF"))),
+            (0x100, Some(0x200), None),
             // The state is still where the pipeline began.
-            (0x200, without, None),
-            (0x200, Opened::NOTHING_FILLED, None),
+            (0x200, None, None),
         ] {
             let (mut source, mut dest) = sides_at(0x200);
-            let mut state = state_at(&source, first, None).await;
+            let mut state = state_of(&source, first).await;
             if first < 0x200 {
                 let records = source.remember(Position(0x200));
                 state.save(Position(0x200), records).await.unwrap();
             }
             source.recorder.clear();
-            let position = checked.position().map(|position| position.0);
-            dest.checked = Ok(checked);
+            dest.checked = reached(position, Some(2));
             let (started, calls) = run((source, dest), Some(state)).await;
             match expected {
                 Some(expected) => {
                     assert_eq!(refused(started), expected);
-                    assert_eq!(calls, [Look, CheckCopies(false)]);
+                    assert_eq!(calls, [Look, check_filled(0x200)]);
                 }
                 None => {
                     assert!(started.is_ok(), "{first:x}");
                     let resumed = CheckResume(0x200, position);
-                    assert_eq!(calls, [Look, CheckCopies(false), resumed, Open(false)]);
+                    assert_eq!(calls, [Look, check_filled(0x200), resumed, Open(false)]);
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_destination_with_fewer_flushes_is_t7() {
+        let behind = |flush: u64| {
+            format!(
+                "schema search is behind the state in /srv/slip/state: it has flush {flush} of the first copy, and the state flush 2, for example after a restore of the destination. Rows are missing from it. Start over.{STEPS}"
+            )
+        };
+        // During the fill, and after it: then before its position is told, which it has
+        // lost too.
+        for after_fill in [false, true] {
+            for (flush, expected) in [
+                (Some(0), Some(behind(0))),
+                (Some(1), Some(behind(1))),
+                (Some(2), None),
+                // A run died before the state had its last one.
+                (Some(3), None),
+                // It has them all, and cannot say their number.
+                (None, None),
+            ] {
+                let (source, mut dest) = sides_at(0x200);
+                let (state, check) = match after_fill {
+                    true => (state_of(&source, 0x200).await, check_filled(0x200)),
+                    false => {
+                        let mut state = state_at(&source, 0x200, None).await;
+                        source.recorder.flushed(2);
+                        let begun = state.saved().fill[0].clone();
+                        state.filled(2, 0, begun).await.unwrap();
+                        source.recorder.clear();
+                        (state, CheckCopies(Standing::Filling { flush: 2 }))
+                    }
+                };
+                dest.checked = reached(None, flush);
+                let (started, calls) = run((source, dest), Some(state)).await;
+                match expected {
+                    Some(expected) => {
+                        assert_eq!(refused(started), expected);
+                        assert_eq!(calls, [Look, check]);
+                    }
+                    None => {
+                        assert_eq!(started.unwrap().reached.flush, flush);
+                        assert_eq!(calls, [Look, check, CheckResume(0x200, None), Open(false)]);
+                    }
+                }
+            }
+        }
+
+        // Rows are missing too when the position tells already that changes are.
+        let (source, mut dest) = sides_at(0x100);
+        dest.checked = reached(Some(0x100), Some(1));
+        let state = state_of(&source, 0x200).await;
+        let (started, _) = run((source, dest), Some(state)).await;
+        assert_eq!(refused(started), behind(1));
+    }
+
+    /// Copies of an earlier format never had a state, so this one is of others: which of
+    /// the two is this pipeline's, nobody can say. Without a state they are, by their
+    /// names, and the steps are the way on.
+    #[tokio::test]
+    async fn a_state_beside_copies_of_an_earlier_format_is_t5() {
+        let earlier = || {
+            Ok(Some(Found {
+                names: names("slot_a"),
+                pairing: Err(FakeError { starts_over: true }),
+            }))
+        };
+        for made in [true, false] {
+            let (source, mut dest) = sides();
+            dest.found = earlier();
+            let state = match made {
+                true => state_of(&source, 0x200).await,
+                false => unmade_state_at(&source, 0x200, None).await,
+            };
+            let (started, calls) = run((source, dest), Some(state)).await;
+            assert_eq!(refused(started), T5);
+            assert_eq!(calls, [Look]);
+        }
+
+        let (source, mut dest) = sides();
+        dest.found = earlier();
+        let (started, calls) = run((source, dest), None).await;
+        assert_eq!(refused(started), format!("fake failure{STEPS}"));
+        assert_eq!(calls, [Look]);
+    }
+
+    /// Two models over public.orders, whose key is `id`.
+    fn models(sql: &str) -> std::sync::Arc<Plan> {
+        plan(
+            &["orders"],
+            &[("orders", sql), ("same", "select id from orders")],
+        )
+    }
+
+    #[tokio::test]
+    async fn other_models_are_t9() {
+        let made_from = "select id from orders where id > 0";
+        for made in [true, false] {
+            let (mut source, dest) = sides_at(0x300);
+            source.plan = models(made_from);
+            // Also when only the note is missing that the copies were made.
+            let state = match made {
+                true => state_of(&source, 0x200).await,
+                false => unmade_state_of(&source, 0x200).await,
+            };
+            source.plan = plan(
+                &["orders"],
+                &[
+                    ("new", "select id from orders"),
+                    ("orders", "select id from orders where id > 1"),
+                ],
+            );
+            let (started, calls) = run((source, dest), Some(state)).await;
+            assert_eq!(
+                refused(started),
+                format!(
+                    "the models are not the ones the copies in schema search were made from:\n  edited: orders\n  added: new\n  removed: same\n  Put the model files back as they were, or start over.{STEPS}"
+                )
+            );
+            assert_eq!(calls, [Look]);
+        }
+
+        // The same models, written another way.
+        let (mut source, dest) = sides_at(0x300);
+        source.plan = models(made_from);
+        let state = state_of(&source, 0x200).await;
+        source.plan = models("SELECT id -- the key\nFROM public.orders WHERE (id > 0)");
+        let (started, _) = run((source, dest), Some(state)).await;
+        assert!(started.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_changed_table_is_t10() {
+        let sql = "select * from orders";
+        let retyped = |kind| {
+            let mut shape = plan(&["orders"], &[("orders", sql)]).tables[0].clone();
+            shape.columns[0].kind = kind;
+            crate::model::plan_over(vec![shape], &[("orders", sql)])
+        };
+        let (mut source, dest) = sides_at(0x300);
+        source.plan = retyped(ValueKind::Int32);
+        let state = state_of(&source, 0x200).await;
+        source.plan = retyped(ValueKind::Int64);
+        let (started, calls) = run((source, dest), Some(state)).await;
+        assert_eq!(
+            refused(started),
+            format!(
+                "public.orders changed on the source since the copies were made: column `id` was integer and is now bigint. The copies may hold rows that no longer match.{STEPS}"
+            )
+        );
+        assert_eq!(calls, [Look]);
+    }
+
+    /// Nothing was made from the models it began with.
+    #[tokio::test]
+    async fn a_start_that_was_cut_short_takes_other_models() {
+        let (mut source, dest) = sides();
+        let state = unmade_state_at(&source, 0x50, None).await;
+        source.plan = models("select id from orders where id > 0");
+        let now = source.plan.recorded_models();
+        let (started, calls) = run((source, dest), Some(state)).await;
+        assert_eq!(started.unwrap().state.saved().models, now);
+        assert_eq!(calls, [Look, Begin, CHECK_NEW, MakeAgain, Open(true), Made]);
+    }
+
+    /// The destination knows what it lacks, and the plan the model: together they say
+    /// which column it is and what else can be done.
+    #[tokio::test]
+    async fn a_missing_extension_offers_the_text() {
+        let refusal = || {
+            Err(OpenError::Column(ColumnRefused {
+                copy: 1,
+                column: 0,
+                reason: "needs the type ltree from the extension ltree, which it does not have"
+                    .into(),
+                step: "Install it there:\n  CREATE EXTENSION ltree;".into(),
+            }))
+        };
+        let expected = |instead: &str| {
+            format!(
+                "column id, which model same selects, needs the type ltree from the extension ltree, which it does not have. Install it there:\n  CREATE EXTENSION ltree;\n  or {instead}"
+            )
+        };
+        let sql = "select id as k from orders";
+        // Whether the column's text is what a cast gives, only the source knows.
+        for (casts_to_text, instead) in [
+            (true, "have the model select id::text"),
+            (false, "leave the column out of the model"),
+        ] {
+            let the_plan = || {
+                let mut plan = (*plan(&["orders"], &[("orders", sql), ("same", sql)])).clone();
+                plan.models[1].outputs[0].casts_to_text = casts_to_text;
+                std::sync::Arc::new(plan)
+            };
+            // For new copies, where nothing is made, and for ones that are there. The
+            // extension can be had, so nobody has to start over.
+            let (mut source, mut dest) = sides();
+            source.plan = the_plan();
+            dest.checked = refusal();
+            let (started, calls) = run((source, dest), None).await;
+            assert_eq!(refused(started), expected(instead));
+            assert_eq!(calls, [Look, Begin, CHECK_NEW]);
+
+            let (mut source, mut dest) = sides_at(0x300);
+            source.plan = the_plan();
+            dest.checked = refusal();
+            let state = state_of(&source, 0x200).await;
+            let (started, calls) = run((source, dest), Some(state)).await;
+            assert_eq!(refused(started), expected(instead));
+            assert_eq!(calls, [Look, check_filled(0x200)]);
         }
     }
 
@@ -783,33 +1206,33 @@ mod tests {
 
             let (source, mut dest) = sides_at(0x300);
             dest.found = Err(error);
-            let state = state_at(&source, 0x200, None).await;
+            let state = state_of(&source, 0x200).await;
             let (started, calls) = run((source, dest), Some(state)).await;
             assert_eq!(refused(started), "fake failure");
             assert_eq!(calls, [Look]);
 
             let (source, mut dest) = sides_at(0x300);
-            dest.checked = Err(error);
-            let state = state_at(&source, 0x200, None).await;
+            dest.checked = Err(OpenError::Other(error));
+            let state = state_of(&source, 0x200).await;
             let (started, calls) = run((source, dest), Some(state)).await;
             assert_eq!(refused(started), expected);
-            assert_eq!(calls, [Look, CheckCopies(false)]);
+            assert_eq!(calls, [Look, check_filled(0x200)]);
 
             let (mut source, dest) = sides_at(0x300);
             source.refuses = Some(error);
             // Also what is only a note.
-            let state = unmade_state_at(&source, 0x200, None).await;
+            let state = unmade_state_of(&source, 0x200).await;
             let (started, calls) = run((source, dest), Some(state)).await;
             assert_eq!(refused(started), expected);
             let asked = CheckResume(0x200, Some(0x300));
-            assert_eq!(calls, [Look, CheckCopies(false), asked]);
+            assert_eq!(calls, [Look, check_filled(0x200), asked]);
 
             // A new pipeline has nothing to start over from.
             let (source, mut dest) = sides();
-            dest.checked = Err(error);
+            dest.checked = Err(OpenError::Other(error));
             let (started, calls) = run((source, dest), None).await;
             assert_eq!(refused(started), "fake failure");
-            assert_eq!(calls, [Look, Begin, CheckCopies(true)]);
+            assert_eq!(calls, [Look, Begin, CHECK_NEW]);
         }
     }
 
@@ -817,7 +1240,7 @@ mod tests {
     async fn a_stop_while_the_source_is_asked_ends_the_start() {
         let (mut source, mut dest) = sides_at(0x300);
         source.resume_takes = Duration::from_secs(3600);
-        let state = state_at(&source, 0x200, None).await;
+        let state = state_of(&source, 0x200).await;
         let recorder = source.recorder.clone();
         let dir = state_dir(&recorder, None);
         let stop = std::pin::pin!(tokio::time::sleep(Duration::from_millis(300)));
@@ -826,7 +1249,7 @@ mod tests {
         let asked = CheckResume(0x200, Some(0x300));
         assert_eq!(
             recorder.calls(),
-            [(0, Look), (0, CheckCopies(false)), (0, asked)]
+            [(0, Look), (0, check_filled(0x200)), (0, asked)]
         );
     }
 }

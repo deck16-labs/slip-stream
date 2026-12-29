@@ -3,9 +3,8 @@
 
 use std::fmt;
 
-use super::sql::{CopyColumn, OWN_TABLES, PROGRESS, TABLES, hidden_name};
+use super::sql::{CopyColumn, PROGRESS, hidden_name};
 use crate::config::names::quote_ident;
-use crate::model::{ModelsChanged, TableChanged};
 use crate::pg::{Endpoint, ServerInstance};
 use crate::start_over::StartsOver;
 
@@ -13,12 +12,12 @@ use crate::start_over::StartsOver;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Drops {
     pub schema: String,
-    /// The models whose copies the schema holds.
-    pub models: Vec<String>,
+    /// The names of the copies it holds.
+    pub copies: Vec<String>,
+    /// The tables beside them that it holds, whichever slip-stream made them.
+    pub tables: Vec<String>,
     /// The types slip-stream made there.
     pub types: Vec<String>,
-    /// The tables it has that only an earlier slip-stream made.
-    pub earlier: Vec<String>,
 }
 
 impl fmt::Display for Drops {
@@ -26,12 +25,11 @@ impl fmt::Display for Drops {
         let s = quote_ident(&self.schema);
         // a copy has one of its two names
         let copies = self
-            .models
+            .copies
             .iter()
-            .flat_map(|model| [model.clone(), hidden_name(model)]);
+            .flat_map(|copy| [copy.clone(), hidden_name(copy)]);
         let tables: Vec<String> = copies
-            .chain(OWN_TABLES.map(String::from))
-            .chain(self.earlier.iter().cloned())
+            .chain(self.tables.iter().cloned())
             .map(|table| format!("{s}.{}", quote_ident(&table)))
             .collect();
         write!(
@@ -113,35 +111,10 @@ pub enum DestError {
         schema: String,
         detail: String,
     },
-    TablesUnreadable {
-        schema: String,
-        detail: String,
-    },
     /// D19
     FromEarlierSlice {
         schema: String,
         version: i32,
-    },
-    /// D20
-    ModelsChanged {
-        schema: String,
-        changed: ModelsChanged,
-    },
-    /// D21
-    TableChanged {
-        changed: TableChanged,
-    },
-    /// D22
-    ExtensionMissing {
-        at: Box<Endpoint>,
-        /// A model, and the column it selects that needs it.
-        model: String,
-        column: String,
-        /// Whether the model can select the column's text instead.
-        casts_to_text: bool,
-        /// The type, and the extension it belongs to.
-        name: String,
-        extension: String,
     },
     /// D23
     TypeChanged {
@@ -266,10 +239,6 @@ impl fmt::Display for DestError {
                 f,
                 "{schema}.{PROGRESS} does not hold the one row slip-stream wrote: {detail}."
             ),
-            DestError::TablesUnreadable { schema, detail } => write!(
-                f,
-                "{schema}.{TABLES} does not hold the rows slip-stream wrote: {detail}."
-            ),
             DestError::FromEarlierSlice { schema, version } => {
                 let lacks = match version {
                     4 => {
@@ -288,34 +257,6 @@ impl fmt::Display for DestError {
                 write!(
                     f,
                     "{schema}.{PROGRESS} was written by an earlier slip-stream (format version {version}), which {lacks}."
-                )
-            }
-            DestError::ModelsChanged { schema, changed } => write!(
-                f,
-                "the models are not the ones the copies in schema {schema} were made from:{changed}\n  Put the model files back as they were, or start over."
-            ),
-            DestError::TableChanged { changed } => {
-                write!(
-                    f,
-                    "{changed}. The copies may hold rows that no longer match."
-                )
-            }
-            DestError::ExtensionMissing {
-                at,
-                model,
-                column,
-                casts_to_text,
-                name,
-                extension,
-            } => {
-                let instead = match casts_to_text {
-                    true => format!("have the model select {}::text", quote_ident(column)),
-                    false => "leave the column out of the model".to_string(),
-                };
-                write!(
-                    f,
-                    "column {column}, which model {model} selects, needs the type {name} from the extension {extension}, which the destination {at} does not have. Install it there:\n  CREATE EXTENSION {};\n  or {instead}",
-                    quote_ident(extension)
                 )
             }
             DestError::TypeChanged {
@@ -347,10 +288,7 @@ impl StartsOver for DestError {
             DestError::CopyMissing { .. }
             | DestError::CopyDiffers { .. }
             | DestError::ProgressUnreadable { .. }
-            | DestError::TablesUnreadable { .. }
             | DestError::FromEarlierSlice { .. }
-            | DestError::ModelsChanged { .. }
-            | DestError::TableChanged { .. }
             | DestError::TypeChanged { .. } => true,
             DestError::CannotConnect { .. }
             | DestError::LoginRejected { .. }
@@ -362,7 +300,6 @@ impl StartsOver for DestError {
             | DestError::MissingPrivileges { .. }
             | DestError::SameDatabase { .. }
             | DestError::Encoding { .. }
-            | DestError::ExtensionMissing { .. }
             | DestError::ValueRefused { .. }
             | DestError::Failed { .. } => false,
         }
@@ -468,7 +405,7 @@ pub fn lock_key(schema: &str) -> (i32, i32) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::sql::CopyColumn;
+    use super::super::sql::{CopyColumn, OWN_TABLES};
     use super::*;
     use crate::pg::{Endpoint, ServerInstance};
 
@@ -484,9 +421,9 @@ mod tests {
     fn drops() -> Drops {
         Drops {
             schema: "search".into(),
-            models: vec!["Order Lines".into(), "orders".into()],
+            copies: vec!["Order Lines".into(), "orders".into()],
+            tables: OWN_TABLES.map(String::from).to_vec(),
             types: vec!["order_status".into()],
-            earlier: Vec::new(),
         }
     }
 
@@ -494,19 +431,19 @@ mod tests {
     fn the_steps_drop_every_table_and_type() {
         assert_eq!(
             drops().to_string(),
-            "in the destination:\n    DROP TABLE IF EXISTS search.\"Order Lines\", search.\"_slip_stream_fill_Order Lines_7bf0ae0c\", search.orders, search._slip_stream_fill_orders_325e96ec, search._slip_stream_progress, search._slip_stream_tables, search._slip_stream_models, search._slip_stream_types;\n    DROP TYPE IF EXISTS search.order_status;"
+            "in the destination:\n    DROP TABLE IF EXISTS search.\"Order Lines\", search.\"_slip_stream_fill_Order Lines_7bf0ae0c\", search.orders, search._slip_stream_fill_orders_325e96ec, search._slip_stream_progress, search._slip_stream_copies, search._slip_stream_types;\n    DROP TYPE IF EXISTS search.order_status;"
         );
-        // Without types, there is nothing to say of them. What an earlier slip-stream
-        // made goes too.
+        // Without types, there is nothing to say of them. The other tables are the ones
+        // that are there, such as those of the first slip-stream.
         let no_types = Drops {
-            models: vec!["orders".into()],
+            copies: vec!["orders".into()],
+            tables: vec![PROGRESS.into(), "_slip_stream_confirmed".into()],
             types: Vec::new(),
-            earlier: vec!["_slip_stream_confirmed".into()],
             ..drops()
         };
         assert_eq!(
             no_types.to_string(),
-            "in the destination:\n    DROP TABLE IF EXISTS search.orders, search._slip_stream_fill_orders_325e96ec, search._slip_stream_progress, search._slip_stream_tables, search._slip_stream_models, search._slip_stream_types, search._slip_stream_confirmed;"
+            "in the destination:\n    DROP TABLE IF EXISTS search.orders, search._slip_stream_fill_orders_325e96ec, search._slip_stream_progress, search._slip_stream_confirmed;"
         );
     }
 
@@ -651,13 +588,6 @@ mod tests {
             "search._slip_stream_progress does not hold the one row slip-stream wrote: it has 2 rows."
         );
         assert_eq!(
-            starting_over(DestError::TablesUnreadable {
-                detail: s("it has no row for public.orders"),
-                schema: s("search")
-            }),
-            "search._slip_stream_tables does not hold the rows slip-stream wrote: it has no row for public.orders."
-        );
-        assert_eq!(
             starting_over(DestError::FromEarlierSlice {
                 version: 1,
                 schema: s("search")
@@ -677,26 +607,6 @@ mod tests {
                 schema: s("search")
             }),
             "search._slip_stream_progress was written by an earlier slip-stream (format version 4), which kept no state file, so slip-stream does not know how to go on from its copies."
-        );
-        assert_eq!(
-            starting_over(DestError::ModelsChanged {
-                changed: ModelsChanged {
-                    edited: vec![s("Order Lines")],
-                    added: vec![s("b"), s("c")],
-                    removed: vec![s("orders")],
-                },
-                schema: s("search")
-            }),
-            "the models are not the ones the copies in schema search were made from:\n  edited: Order Lines\n  added: b, c\n  removed: orders\n  Put the model files back as they were, or start over."
-        );
-        assert_eq!(
-            starting_over(DestError::TableChanged {
-                changed: TableChanged {
-                    table: s("public.orders"),
-                    difference: s("column `n` was integer and is now bigint"),
-                },
-            }),
-            "public.orders changed on the source since the copies were made: column `n` was integer and is now bigint. The copies may hold rows that no longer match."
         );
         assert_eq!(
             starting_over(DestError::TypeChanged {

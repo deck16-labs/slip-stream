@@ -228,6 +228,11 @@ impl State {
         Ok(())
     }
 
+    /// The error for a table's last key that is not one of the table.
+    pub fn fill_unreadable(&self) -> StateError {
+        unreadable(&self.path, FILL)
+    }
+
     async fn write(&self, writes: Vec<Write>) -> Result<(), StateError> {
         let store = self.store.clone();
         blocking(move || store.lock().unwrap().save(&writes))

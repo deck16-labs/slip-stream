@@ -120,7 +120,7 @@ impl Sides {
         loop {
             let found = read_progress(&mut self.copy, &self.schema);
             if let Some(progress) = &found
-                && progress.phase == "current"
+                && progress.live
                 && progress.position > Some(past)
             {
                 return Ok(());
@@ -172,7 +172,7 @@ impl Sides {
 /// Why a copy did not pass.
 #[derive(Debug)]
 pub enum Failure {
-    /// The copy was not current and past `past` in time.
+    /// The copy was not live and past `past` in time.
     Late {
         past: Position,
         /// Boxed to keep the error small.
@@ -203,14 +203,15 @@ impl fmt::Display for Failure {
                 match found {
                     None => write!(f, "has no progress row")?,
                     Some(found) => {
-                        write!(f, "is {} ", found.phase)?;
+                        let live = if found.live { "live" } else { "hidden" };
+                        write!(f, "is {live} ")?;
                         match found.position {
                             None => write!(f, "with no position")?,
                             Some(position) => write!(f, "at {position}")?,
                         }
                     }
                 }
-                write!(f, ", and should be current and past {past}")
+                write!(f, ", and should be live and past {past}")
             }
             Failure::Exited(status) => write!(f, "slip-stream exited by itself: {status}"),
             Failure::Differs { model, differences } => {

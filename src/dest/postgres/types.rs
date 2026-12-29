@@ -72,12 +72,12 @@ pub fn extension_types(trees: &[Arc<TypeTree>]) -> Vec<ExtensionType> {
 }
 
 impl TypeNames {
-    /// Names what `trees` need in `schema`, where every one of `models` has a table.
+    /// Names what `trees` need in `schema`, where every one of `copies` has a table.
     /// `extensions` gives the schema of each extension type.
     pub fn new(
         schema: &str,
         trees: &[Arc<TypeTree>],
-        models: &[String],
+        copies: &[String],
         extensions: BTreeMap<ExtensionType, String>,
     ) -> TypeNames {
         let mut made: Vec<(&TypeName, &TypeTree)> = Vec::new();
@@ -92,7 +92,7 @@ impl TypeNames {
         }
         // A table has a type of its name too.
         let is_taken = |name: &str| {
-            models.iter().any(|m| m == name || hidden_name(m) == name) || OWN_TABLES.contains(&name)
+            copies.iter().any(|c| c == name || hidden_name(c) == name) || OWN_TABLES.contains(&name)
         };
         let mut names: BTreeMap<TypeName, String> = BTreeMap::new();
         for (of, _) in &made {
@@ -282,14 +282,14 @@ mod tests {
         TypeTree::Enum(name(schema, "mood"), vec!["sad".into(), "it's ok".into()])
     }
 
-    fn types(trees: Vec<TypeTree>, models: &[&str]) -> TypeNames {
+    fn types(trees: Vec<TypeTree>, copies: &[&str]) -> TypeNames {
         let trees: Vec<Arc<TypeTree>> = trees.into_iter().map(Arc::new).collect();
-        let models: Vec<String> = models.iter().map(|m| m.to_string()).collect();
+        let copies: Vec<String> = copies.iter().map(|c| c.to_string()).collect();
         let extensions = extension_types(&trees)
             .into_iter()
             .map(|of| (of, "Ext".to_string()))
             .collect();
-        TypeNames::new("search", &trees, &models, extensions)
+        TypeNames::new("search", &trees, &copies, extensions)
     }
 
     #[test]
@@ -329,8 +329,8 @@ mod tests {
 
     #[test]
     fn a_name_that_is_taken_gets_its_schema_in_front() {
-        let named = |trees, models: &[&str]| -> Vec<String> {
-            types(trees, models)
+        let named = |trees, copies: &[&str]| -> Vec<String> {
+            types(trees, copies)
                 .own
                 .into_iter()
                 .map(|t| t.name)

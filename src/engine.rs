@@ -2,7 +2,8 @@
 //! then over the source's events. A position goes from one side to the next in this
 //! order: the destination makes it durable, the state file saves it, and only then the
 //! source is told. So the slot is never past the saved position, and that never past the
-//! destination's, whenever slip-stream dies.
+//! destination's, whenever slip-stream dies. While the fill has no position yet, the
+//! numbers of its flushes keep the same order between the destination and the state.
 
 #[cfg(test)]
 pub(crate) mod fake;
@@ -22,7 +23,7 @@ use crate::state::{State, StateError};
 
 use models::Models;
 
-pub use fill::{FillStart, fill};
+pub use fill::fill;
 pub use models::{ModelError, RowAt};
 
 /// When the engine flushes, saves, records a quiet stream's progress, and reports on a

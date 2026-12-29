@@ -7,13 +7,32 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use crate::change::ChangeBatch;
-use crate::fill::{FillRows, Opened};
-use crate::model::Plan;
+use crate::change::{ChangeBatch, ColumnSpec};
 use crate::pairing::PairingId;
 use crate::position::Position;
 use crate::source::StreamNames;
 use crate::start_over::StartsOver;
+use crate::types::TypeTree;
+
+/// One of the copies a destination holds. How its rows come about is not the
+/// destination's matter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyShape {
+    pub name: String,
+    pub columns: Vec<CopyField>,
+    /// Indices into `columns`, in key order.
+    pub key: Vec<usize>,
+}
+
+/// A column of a copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyField {
+    pub spec: ColumnSpec,
+    /// What its type is made of, when it is one of the source's own.
+    pub own_type: Option<Arc<TypeTree>>,
+    /// Its type for a reader: the source's name for it, or its kind's.
+    pub type_name: String,
+}
 
 /// Whose copies a destination holds.
 #[derive(Debug)]
@@ -24,27 +43,76 @@ pub struct Found<E> {
     pub pairing: Result<PairingId, E>,
 }
 
+/// Where the state stands. A destination that is behind it has lost something. What it
+/// has beyond it is written again, or cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// The copies are still to be made.
+    New,
+    /// The rows are being copied. The state has them up to this flush.
+    Filling { flush: u64 },
+    /// The rows are copied; `flush` was the last one of them. The copies go live at the
+    /// first flush at or past `fill_end`, unless they are. `saved` is the saved position.
+    Filled {
+        flush: u64,
+        fill_end: Position,
+        saved: Position,
+    },
+}
+
 /// What a destination is opened for.
 #[derive(Debug, Clone, Copy)]
 pub struct Opening<'a> {
     /// The destination keeps this and the names with its copies.
     pub pairing: PairingId,
     pub names: &'a StreamNames,
-    pub plan: &'a Arc<Plan>,
-    /// Whether the copies are still to be made.
-    pub new: bool,
-    /// The saved position. The destination has had everything up to it.
-    pub saved: Position,
+    /// Its copies. Whatever is written later names one by its index here.
+    pub copies: &'a [CopyShape],
+    pub standing: Standing,
+}
+
+/// How far a destination is by itself. New copies have reached nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reached {
+    pub position: Option<Position>,
+    /// Its last fill flush; `None` when it can only tell that it has them all.
+    pub flush: Option<u64>,
+}
+
+/// Why a destination cannot be opened for its copies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenError<E> {
+    Column(ColumnRefused),
+    Other(E),
+}
+
+impl<E> From<E> for OpenError<E> {
+    fn from(error: E) -> OpenError<E> {
+        OpenError::Other(error)
+    }
+}
+
+/// A column it cannot hold as it is. Whoever knows how the column is made says what else
+/// can be done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnRefused {
+    /// Indices into the copies, and into its columns.
+    pub copy: usize,
+    pub column: usize,
+    /// The rest of a sentence that starts with the column.
+    pub reason: String,
+    /// What to do at the destination.
+    pub step: String,
 }
 
 /// Is asked first, in this order, whose copies it has (`look`), whether they fit
 /// (`check`), and to make or take up its copies (`open`).
 ///
-/// Then receives the models' rows, when `check` gave `Filling`: for each source table
-/// in the plan's order `fill_rows`, then `table_filled`, and after the last one
-/// `fill_end`. Then a stream's changes in order: change batches and truncates, each
-/// transaction ended by `commit`, and `progress` between transactions. `table` and
-/// `model` are indices into the plan's tables and models.
+/// Then receives the rows of the first copy, unless the state has them all: `fill_rows`
+/// as often as there are some, a `fill_flush` now and then, and `fill_end` once. Then a
+/// stream's changes in order: change batches and truncates, each transaction ended by
+/// `commit`, and `progress` between transactions. `copy` is an index into the copies it
+/// was opened for.
 pub trait Destination {
     type Error: StartsOver + std::error::Error + Send + Sync + 'static;
     /// Whose copies are here; `None` when there are none. Changes nothing. An error says
@@ -52,38 +120,38 @@ pub trait Destination {
     fn look(
         &mut self,
     ) -> impl Future<Output = Result<Option<Found<Self::Error>>, Self::Error>> + Send;
-    /// Checks its copies for `opening`, and says where they stand. Changes nothing.
+    /// Checks its copies for `opening`, and says how far it is. Changes nothing.
     fn check(
         &mut self,
         opening: &Opening<'_>,
-    ) -> impl Future<Output = Result<Opened, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<Reached, OpenError<Self::Error>>> + Send;
     /// Makes the copies, or makes the ones it has ready for more. Only after `check`.
-    /// The position `check` gave is durable when it returns.
+    /// What `check` gave is durable when it returns.
     fn open(
         &mut self,
         opening: &Opening<'_>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
-    /// One read of the table being filled: its models' upserts, and how far it has come.
-    /// A flush makes them durable together.
+    /// Rows for the copies, by their index. The same row may come again after a restart.
     fn fill_rows(
         &mut self,
-        rows: &FillRows<'_>,
+        writes: &[(usize, ChangeBatch)],
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
-    /// Every row of the table is read. Durable when it returns, with what `fill_rows` sent.
-    fn table_filled(
+    /// Makes the rows received durable, together with `number`. The numbers only grow.
+    fn fill_flush(&mut self, number: u64) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    /// Every row is there. Durable when it returns, with `number`.
+    fn fill_end(
         &mut self,
-        table: usize,
+        number: u64,
+        end: Position,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
-    /// Every table is filled. Records the fill end durably.
-    fn fill_end(&mut self, end: Position) -> impl Future<Output = Result<(), Self::Error>> + Send;
-    /// A model's upserts and deletes, in its columns.
+    /// A copy's upserts and deletes, in its columns.
     fn changes(
         &mut self,
-        model: usize,
+        copy: usize,
         batch: &ChangeBatch,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
-    /// The model's source table was emptied.
-    fn truncate(&mut self, model: usize) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    /// The copy is to be emptied.
+    fn truncate(&mut self, copy: usize) -> impl Future<Output = Result<(), Self::Error>> + Send;
     fn commit(
         &mut self,
         end: Position,
@@ -93,8 +161,8 @@ pub trait Destination {
         &mut self,
         position: Position,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
-    /// Only between transactions, or during the fill. Makes everything received durable,
-    /// and returns the last position now durable.
+    /// Only between transactions, after the fill. Makes everything received durable, and
+    /// returns the last position now durable.
     fn flush(&mut self) -> impl Future<Output = Result<Option<Position>, Self::Error>> + Send;
     /// Instead of a flush, on a stop inside a transaction: nothing received since the last
     /// flush may become durable as a whole transaction.

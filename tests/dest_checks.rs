@@ -1,4 +1,4 @@
-//! The Postgres destination's startup checks (D1 to D10, and D16 to D21), each run through
+//! The Postgres destination's startup checks (D1 to D10, and D16 to D19), each run through
 //! the binary against a throwaway Postgres. The destination is database
 //! `slip_dest` unless a test needs another.
 
@@ -7,7 +7,7 @@ mod support;
 use std::process::Output;
 use std::time::Duration;
 
-use support::copy::{copy_rows, hidden, progress, source_rows, wait_phase, wait_rows};
+use support::copy::{copy_rows, hidden, progress, source_rows, wait_live, wait_rows};
 use support::pg::{PG_PASSWORD, PgServer, free_port};
 use support::stream::{HeldReads, Slot, StreamFixture, dest_url, wait_slot_inactive};
 use support::*;
@@ -254,8 +254,8 @@ fn missing_table_privileges_are_d8() {
     );
 }
 
-/// The tables that hold what slip-stream records are its own too, and so are a
-/// model's hidden copy.
+/// The tables that hold what slip-stream records are its own too, also those of an
+/// earlier one, and so is a hidden copy.
 #[test]
 fn a_missing_privilege_on_any_of_slip_streams_tables_is_d8() {
     let server = PgServer::shared();
@@ -267,12 +267,14 @@ fn a_missing_privilege_on_any_of_slip_streams_tables_is_d8() {
             "create schema d8o;
              create table {hidden} (x int);
              create table d8o._slip_stream_progress (x int);
+             create table d8o._slip_stream_copies (x int);
              create table d8o._slip_stream_tables (x int);
              create table d8o._slip_stream_models (x int);
              create table d8o._slip_stream_confirmed (x int);
              grant usage, create on schema d8o to d8o_user;
              grant select, insert, update, delete, truncate on all tables in schema d8o to d8o_user;
              revoke truncate on {hidden} from d8o_user;
+             revoke delete on d8o._slip_stream_copies from d8o_user;
              revoke insert on d8o._slip_stream_tables from d8o_user;
              revoke update on d8o._slip_stream_models from d8o_user;"
         ),
@@ -283,7 +285,7 @@ fn a_missing_privilege_on_any_of_slip_streams_tables_is_d8() {
     assert_eq!(
         stderr,
         format!(
-            "error: role d8o_user lacks privileges slip-stream needs in schema d8o of the destination {}: TRUNCATE on {hidden}, INSERT on d8o._slip_stream_tables, UPDATE on d8o._slip_stream_models\n  GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA d8o TO d8o_user;\n",
+            "error: role d8o_user lacks privileges slip-stream needs in schema d8o of the destination {}: TRUNCATE on {hidden}, DELETE on d8o._slip_stream_copies, INSERT on d8o._slip_stream_tables, UPDATE on d8o._slip_stream_models\n  GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA d8o TO d8o_user;\n",
             at(server, "d8o_user", "slip_dest")
         )
     );
@@ -326,7 +328,7 @@ fn a_latin1_destination_is_d10() {
     );
 }
 
-// ---- the checks against an existing copy (D16 to D21), and R6 ----
+// ---- the checks against an existing copy (D16 to D19), and R6 ----
 
 /// The usual source of an existing-copy test: table, publication, and slot
 /// `name`, schema `name` in the destination.
@@ -351,7 +353,7 @@ fn copy_made(f: &StreamFixture, server: &PgServer, table: &str) {
 /// Waits until the copy `schema.copy` is live and equals the source table
 /// `public.{table}`.
 fn wait_copy(server: &PgServer, schema: &str, table: &str) {
-    wait_phase(server, schema, "current", TIMEOUT);
+    wait_live(server, schema, TIMEOUT);
     let expected = source_rows(server, &format!("public.{table}"), "id, note");
     wait_rows(
         || {
@@ -383,7 +385,7 @@ fn error_of(stderr: &str) -> String {
 /// The start-over text for copy `name` in schema `name` with slot `slot`.
 fn start_over(f: &StreamFixture, name: &str, slot: &str) -> String {
     let drops = format!(
-        "in the destination:\n    DROP TABLE IF EXISTS {name}.{name}, {}, {name}._slip_stream_progress, {name}._slip_stream_tables, {name}._slip_stream_models, {name}._slip_stream_types;",
+        "in the destination:\n    DROP TABLE IF EXISTS {name}.{name}, {}, {name}._slip_stream_progress, {name}._slip_stream_copies, {name}._slip_stream_types;",
         hidden(name, name)
     );
     format!("{}\n", f.start_over(&drops, slot))
@@ -421,8 +423,35 @@ fn a_changed_copy_is_d17() {
     );
 }
 
+/// The steps would leave out what the table names, so whoever follows them is told.
+#[test]
+fn a_table_the_steps_need_that_cannot_be_read_is_a_warning() {
+    let server = PgServer::shared();
+    let (f, _slot) = simple(server, "d16_warned");
+    copy_made(&f, server, "d16_warned");
+    setup_dest(
+        server,
+        "alter table d16_warned._slip_stream_copies rename copy to other;
+         drop table d16_warned.d16_warned",
+    );
+    let stderr = failed(&f.run_binary(TIMEOUT));
+    let warnings: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("warning: "))
+        .collect();
+    assert_eq!(
+        warnings,
+        [
+            "warning: cannot read d16_warned._slip_stream_copies: server error: column \"copy\" does not exist (SQLSTATE 42703). If steps to start over follow, they may leave out some of what to drop in schema d16_warned"
+        ]
+    );
+    // the names of the models are the best guess
+    let steps = start_over(&f, "d16_warned", "d16_warned");
+    assert!(stderr.ends_with(&steps), "{stderr}");
+}
+
 /// Runs until the fill waits to read the table, and stops there: the copy
-/// is left hidden, in phase `filling`.
+/// is left hidden.
 fn stopped_during_the_fill(f: &StreamFixture, server: &PgServer, table: &str) {
     let mut held = HeldReads::of(server, &format!("public.{table}"));
     let run = f.spawn();
@@ -432,7 +461,7 @@ fn stopped_during_the_fill(f: &StreamFixture, server: &PgServer, table: &str) {
     assert_eq!(out.status.code(), Some(0), "{:?}", out.stderr);
     held.release();
     wait_slot_inactive(server, table);
-    assert_eq!(progress(server, table).unwrap().phase, "filling");
+    assert!(!progress(server, table).unwrap().live);
 }
 
 #[test]
@@ -491,71 +520,11 @@ fn a_copy_from_slice_1_3_is_d19() {
         stderr,
         format!(
             "error: d19._slip_stream_progress was written by an earlier slip-stream (format version 1), which did not copy the rows the table already held, so the copy is missing every row that has not changed since its slot was made.{}",
+            // the tables that are there, and no other
             start_over(&f, "d19", "d19").replace(
-                "d19._slip_stream_types;",
-                "d19._slip_stream_types, d19._slip_stream_confirmed;"
+                "d19._slip_stream_copies, d19._slip_stream_types;",
+                "d19._slip_stream_confirmed;"
             )
-        )
-    );
-}
-
-/// Two columns of one type swap their names while slip-stream is stopped. Every
-/// name and type is as it was, and the copy holds each one's values under the
-/// other's name.
-#[test]
-fn columns_that_swap_names_while_stopped_are_d21() {
-    let server = PgServer::shared();
-    server
-        .admin()
-        .batch_execute(
-            "create table public.d21 (id bigint primary key, note text, other text);
-             alter table public.d21 replica identity full;
-             create publication d21 for table public.d21;",
-        )
-        .unwrap();
-    let _slot = Slot::logical(server, "d21");
-    let f = StreamFixture::postgres(server, "public.d21", "d21", "d21", "d21");
-    copy_made(&f, server, "d21");
-    server
-        .admin()
-        .batch_execute(
-            "alter table public.d21 rename note to spare;
-             alter table public.d21 rename other to note;
-             alter table public.d21 rename spare to other;",
-        )
-        .unwrap();
-    let stderr = error_of(&failed(&f.run_binary(TIMEOUT)));
-    assert_eq!(
-        stderr,
-        format!(
-            "error: public.d21 changed on the source since the copies were made: column `note` was replaced by another column of that name. The copies may hold rows that no longer match.{}",
-            start_over(&f, "d21", "d21")
-        )
-    );
-}
-
-/// A table dropped and created again has other rows than the copy, though it
-/// looks the same. The publication has to be told of the new one.
-#[test]
-fn a_table_made_again_while_stopped_is_d21() {
-    let server = PgServer::shared();
-    let (f, _slot) = simple(server, "d21_again");
-    copy_made(&f, server, "d21_again");
-    server
-        .admin()
-        .batch_execute(
-            "drop table public.d21_again;
-             create table public.d21_again (id bigint primary key, note text);
-             alter table public.d21_again replica identity full;
-             alter publication d21_again add table public.d21_again;",
-        )
-        .unwrap();
-    let stderr = error_of(&failed(&f.run_binary(TIMEOUT)));
-    assert_eq!(
-        stderr,
-        format!(
-            "error: public.d21_again changed on the source since the copies were made: it was dropped and created again. The copies may hold rows that no longer match.{}",
-            start_over(&f, "d21_again", "d21_again")
         )
     );
 }

@@ -5,9 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use crate::change::{ChangeBatch, Op, ValueRef};
-use crate::model::{
-    Plan, RecordedModel, RecordedTable, columns_from_json, columns_to_json, key_from_json,
-};
+use crate::dest::{CopyField, CopyShape};
 use crate::pairing::PairingId;
 use crate::position::Position;
 use crate::source::StreamNames;
@@ -23,13 +21,9 @@ pub struct Header {
 /// What a header says besides its stream's names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Made {
-    /// Version 4, the one that is written.
-    Now {
-        pairing: PairingId,
-        /// The source tables and the models the file was made from.
-        tables: Vec<RecordedTable>,
-        models: Vec<RecordedModel>,
-    },
+    /// Version 4, the one that is written, by the pipeline with this ID. The copies
+    /// it has too are for whoever reads the file.
+    Now(PairingId),
     /// By an earlier slip-stream, in this version. 3 kept no state file; 2 followed one
     /// table; and 1 also did not copy the rows the table already held.
     Earlier(u32),
@@ -40,21 +34,8 @@ pub enum Line {
     Change,
     Commit(Position),
     Progress(Position),
-    /// The fill's rows of `table` up to the key `after` are in the file:
-    /// `table_rows` of this table, and `rows_read` of every table so far.
-    FillRows {
-        table: String,
-        after: Value,
-        rows_read: u64,
-        table_rows: u64,
-    },
-    /// Every row of `table` is in the file.
-    Table {
-        table: String,
-        rows_read: u64,
-    },
-    /// Every row is in the file, as the table was at some time up to here.
-    FillDone(Position),
+    /// A flush of the fill, by its number: also the one that ended it.
+    Fill(u64),
 }
 
 fn string(s: &str, out: &mut Vec<u8>) {
@@ -126,30 +107,17 @@ pub fn write_progress(position: Position, out: &mut Vec<u8>) {
     out.extend_from_slice(format!("{{\"progress\":\"{position}\"}}\n").as_bytes());
 }
 
-pub fn write_fill_rows(
-    table: &str,
-    after: &Value,
-    rows_read: u64,
-    table_rows: u64,
-    out: &mut Vec<u8>,
-) {
-    out.extend_from_slice(b"{\"fill\":\"rows\",");
-    name_field("table", table, out);
-    out.extend_from_slice(
-        format!(",\"after\":{after},\"rows_read\":{rows_read},\"table_rows\":{table_rows}}}\n")
-            .as_bytes(),
-    );
+/// The rows before it are in the file, as the flush `number`.
+pub fn write_fill_rows(number: u64, out: &mut Vec<u8>) {
+    out.extend_from_slice(format!("{{\"fill\":\"rows\",\"flush\":{number}}}\n").as_bytes());
 }
 
-pub fn write_fill_table(table: &str, rows_read: u64, out: &mut Vec<u8>) {
-    out.extend_from_slice(b"{\"fill\":\"table\",");
-    name_field("table", table, out);
-    out.extend_from_slice(format!(",\"rows_read\":{rows_read}}}\n").as_bytes());
-}
-
-pub fn write_fill_done(end: Position, out: &mut Vec<u8>) {
+/// Every row is in the file, as the tables were at some time up to `end`.
+pub fn write_fill_done(number: u64, end: Position, out: &mut Vec<u8>) {
     let end = end.to_hex();
-    out.extend_from_slice(format!("{{\"fill\":\"done\",\"end\":\"{end}\"}}\n").as_bytes());
+    out.extend_from_slice(
+        format!("{{\"fill\":\"done\",\"flush\":{number},\"end\":\"{end}\"}}\n").as_bytes(),
+    );
 }
 
 fn name_field(name: &str, v: &str, out: &mut Vec<u8>) {
@@ -170,58 +138,42 @@ fn array<T>(items: &[T], out: &mut Vec<u8>, item: impl Fn(&T, &mut Vec<u8>)) {
     out.push(b']');
 }
 
-fn recorded_table(table: &RecordedTable, out: &mut Vec<u8>) {
+fn field(field: &CopyField, out: &mut Vec<u8>) {
     out.push(b'{');
-    name_field("table", &table.table, out);
-    out.extend_from_slice(format!(",\"id\":{},\"key\":", table.id).as_bytes());
-    array(&table.key, out, |name, out| string(name, out));
+    name_field("name", &field.spec.name, out);
+    out.push(b',');
+    name_field("type", &field.type_name, out);
+    out.push(b'}');
+}
+
+/// `{"name":"orders","columns":[{"name":"id","type":"bigint"}],"key":["id"]}`
+fn copy(copy: &CopyShape, out: &mut Vec<u8>) {
+    out.push(b'{');
+    name_field("name", &copy.name, out);
     out.extend_from_slice(b",\"columns\":");
-    out.extend_from_slice(columns_to_json(&table.columns).as_bytes());
+    array(&copy.columns, out, field);
+    out.extend_from_slice(b",\"key\":");
+    array(&copy.key, out, |&column, out| {
+        string(&copy.columns[column].spec.name, out);
+    });
     out.push(b'}');
 }
 
-fn recorded_model(model: &RecordedModel, out: &mut Vec<u8>) {
-    out.push(b'{');
-    name_field("model", &model.name, out);
-    out.push(b',');
-    name_field("table", &model.table, out);
-    out.push(b',');
-    name_field("sql", &model.sql, out);
-    out.push(b'}');
-}
-
-pub fn write_header(pairing: PairingId, names: &StreamNames, plan: &Plan, out: &mut Vec<u8>) {
+pub fn write_header(
+    pairing: PairingId,
+    names: &StreamNames,
+    copies: &[CopyShape],
+    out: &mut Vec<u8>,
+) {
     out.extend_from_slice(b"{\"slip_stream\":\"changes\",\"version\":4,");
     name_field("pairing", &pairing.to_hex(), out);
     for (name, v) in &names.0 {
         out.push(b',');
         name_field(name, v, out);
     }
-    out.extend_from_slice(b",\"tables\":");
-    array(&plan.recorded_tables(), out, recorded_table);
-    out.extend_from_slice(b",\"models\":");
-    array(&plan.recorded_models(), out, recorded_model);
+    out.extend_from_slice(b",\"copies\":");
+    array(copies, out, copy);
     out.extend_from_slice(b"}\n");
-}
-
-/// Reads an entry of the header's `tables`.
-fn table_from_json(value: &Value) -> Option<RecordedTable> {
-    Some(RecordedTable {
-        table: value.get("table")?.as_str()?.to_string(),
-        id: value.get("id")?.as_i64()?,
-        key: key_from_json(value.get("key")?)?,
-        columns: columns_from_json(value.get("columns")?)?,
-    })
-}
-
-/// Reads an entry of the header's `models`.
-fn model_from_json(value: &Value) -> Option<RecordedModel> {
-    let text = |name| Some(value.get(name)?.as_str()?.to_string());
-    Some(RecordedModel {
-        name: text("model")?,
-        table: text("table")?,
-        sql: text("sql")?,
-    })
 }
 
 /// The members of a JSON object in file order, which `serde_json::Map` does not
@@ -267,19 +219,13 @@ pub fn parse_header(line: &[u8]) -> Option<Header> {
     let mut version = None;
     let mut pairing = None;
     let mut names = Vec::new();
-    let mut tables: Option<Vec<RecordedTable>> = None;
-    let mut models: Option<Vec<RecordedModel>> = None;
+    let mut has_copies = false;
     for (key, v) in members {
         match (key.as_str(), v) {
             ("slip_stream", Value::String(s)) => marker = s == "changes",
             ("version", v) => version = v.as_u64().filter(|v| (1..=4).contains(v)),
             ("pairing", Value::String(s)) => pairing = Some(PairingId::from_hex(&s)?),
-            ("tables", Value::Array(entries)) => {
-                tables = entries.iter().map(table_from_json).collect();
-            }
-            ("models", Value::Array(entries)) => {
-                models = entries.iter().map(model_from_json).collect();
-            }
+            ("copies", Value::Array(_)) => has_copies = true,
             // Only the earlier versions have it.
             ("slot_start", _) => {}
             (_, Value::String(s)) => names.push((key, s)),
@@ -290,11 +236,8 @@ pub fn parse_header(line: &[u8]) -> Option<Header> {
         return None;
     }
     let made = match version? {
-        4 => Made::Now {
-            pairing: pairing?,
-            tables: tables?,
-            models: models?,
-        },
+        4 if has_copies => Made::Now(pairing?),
+        4 => return None,
         earlier => Made::Earlier(earlier as u32),
     };
     Some(Header {
@@ -315,22 +258,13 @@ pub fn parse_line(line: &[u8]) -> Option<Line> {
         return position("progress").map(Line::Progress);
     }
     if let Some(fill) = map.get("fill") {
-        let table = || Some(map.get("table")?.as_str()?.to_string());
-        let rows_read = || map.get("rows_read")?.as_u64();
-        return match fill.as_str()? {
-            "rows" => Some(Line::FillRows {
-                table: table()?,
-                after: map.get("after")?.clone(),
-                rows_read: rows_read()?,
-                table_rows: map.get("table_rows")?.as_u64()?,
-            }),
-            "table" => Some(Line::Table {
-                table: table()?,
-                rows_read: rows_read()?,
-            }),
-            "done" => position("end").map(Line::FillDone),
-            _ => None,
+        let is_whole = match fill.as_str()? {
+            "rows" => true,
+            "done" => position("end").is_some(),
+            _ => false,
         };
+        let number = map.get("flush")?.as_u64()?;
+        return is_whole.then_some(Line::Fill(number));
     }
     (map.get("model")?.is_string() && map.get("op")?.is_string()).then_some(Line::Change)
 }
@@ -365,16 +299,11 @@ pub fn rfc3339_micros(t: SystemTime) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::time::{Duration, UNIX_EPOCH};
-
-    use serde_json::json;
 
     use super::*;
     use crate::change::{ChangeBatchBuilder, ColumnSpec, Op, ValueKind, ValueRef};
     use crate::config::TableName;
-    use crate::model::{RecordedColumn, plan_over};
-    use crate::source::TableShape;
 
     fn table() -> TableName {
         TableName::parse("public.orders").unwrap()
@@ -389,14 +318,18 @@ mod tests {
         }
     }
 
-    /// One model, `sql`, over public.orders, which has `id` and `note`.
-    fn plan(sql: &str) -> Arc<Plan> {
-        let shape = TableShape {
-            table: table(),
-            columns: vec![spec("id", ValueKind::Int64), spec("note", ValueKind::Text)],
-            key: vec![0],
-        };
-        plan_over(vec![shape], &[("paid_orders", sql)])
+    /// A copy with these columns, each a name and its type for a reader.
+    fn copy(name: &str, columns: &[(&str, &str)], key: &[usize]) -> CopyShape {
+        let columns = columns.iter().map(|(name, type_name)| CopyField {
+            spec: spec(name, ValueKind::Text),
+            own_type: None,
+            type_name: type_name.to_string(),
+        });
+        CopyShape {
+            name: name.to_string(),
+            columns: columns.collect(),
+            key: key.to_vec(),
+        }
     }
 
     fn names(names: &[(&str, &str)]) -> StreamNames {
@@ -495,84 +428,61 @@ mod tests {
             ("database", "app"),
             ("slot", "slip_stream_app"),
         ]);
-        let plan = plan("select id from orders");
-        let line = text(|o| write_header(pairing(), &names, &plan, o));
+        let copies = [
+            copy("orders", &[("id", "bigint")], &[0]),
+            copy(
+                "Order Lines",
+                &[
+                    ("order_id", "bigint"),
+                    ("status", "public.order_status"),
+                    ("line", "integer"),
+                ],
+                &[2, 0],
+            ),
+        ];
+        let line = text(|o| write_header(pairing(), &names, &copies[..1], o));
         assert_eq!(
             line,
-            "{\"slip_stream\":\"changes\",\"version\":4,\"pairing\":\"000102030405060708090a0b0c0d0e0f\",\"system_id\":\"7381234567890123456\",\"database\":\"app\",\"slot\":\"slip_stream_app\",\"tables\":[{\"table\":\"public.orders\",\"id\":1,\"key\":[\"id\"],\"columns\":[{\"name\":\"id\",\"type\":\"bigint\",\"id\":1}]}],\"models\":[{\"model\":\"paid_orders\",\"table\":\"public.orders\",\"sql\":\"select id from orders\"}]}\n"
+            "{\"slip_stream\":\"changes\",\"version\":4,\"pairing\":\"000102030405060708090a0b0c0d0e0f\",\"system_id\":\"7381234567890123456\",\"database\":\"app\",\"slot\":\"slip_stream_app\",\"copies\":[{\"name\":\"orders\",\"columns\":[{\"name\":\"id\",\"type\":\"bigint\"}],\"key\":[\"id\"]}]}\n"
         );
-        let tables = plan.recorded_tables();
-        assert_eq!(
-            tables[0].columns,
-            [RecordedColumn {
-                name: "id".into(),
-                source_type: "bigint".into(),
-                id: 1,
-            }]
+        let made = Made::Now(pairing());
+        let header = Header { names, made };
+        assert_eq!(parse_header(line.as_bytes()), Some(header.clone()));
+        // The key's columns are in key order.
+        let line = text(|o| write_header(pairing(), &header.names, &copies, o));
+        assert!(
+            line.ends_with(
+                ",{\"name\":\"Order Lines\",\"columns\":[{\"name\":\"order_id\",\"type\":\"bigint\"},{\"name\":\"status\",\"type\":\"public.order_status\"},{\"name\":\"line\",\"type\":\"integer\"}],\"key\":[\"line\",\"order_id\"]}]}\n"
+            ),
+            "{line}"
         );
-        let made = Made::Now {
-            pairing: pairing(),
-            tables,
-            models: plan.recorded_models(),
-        };
-        assert_eq!(parse_header(line.as_bytes()), Some(Header { names, made }));
+        assert_eq!(parse_header(line.as_bytes()), Some(header));
     }
 
     #[test]
     fn fill_lines_are_written_and_read_back() {
-        let after = json!({"id": 3072});
-        let line = text(|o| write_fill_rows("public.orders", &after, 4096, 3072, o));
-        assert_eq!(
-            line,
-            "{\"fill\":\"rows\",\"table\":\"public.orders\",\"after\":{\"id\":3072},\"rows_read\":4096,\"table_rows\":3072}\n"
-        );
-        assert_eq!(
-            parse_line(line.as_bytes()),
-            Some(Line::FillRows {
-                table: "public.orders".into(),
-                after,
-                rows_read: 4096,
-                table_rows: 3072
-            })
-        );
+        let line = text(|o| write_fill_rows(12, o));
+        assert_eq!(line, "{\"fill\":\"rows\",\"flush\":12}\n");
+        assert_eq!(parse_line(line.as_bytes()), Some(Line::Fill(12)));
 
-        // A name that SQL quotes is quoted in the JSON string too.
-        let line = text(|o| write_fill_table("public.\"Order Lines\"", 4000, o));
+        let line = text(|o| write_fill_done(13, Position(0x16B3748), o));
         assert_eq!(
             line,
-            "{\"fill\":\"table\",\"table\":\"public.\\\"Order Lines\\\"\",\"rows_read\":4000}\n"
+            "{\"fill\":\"done\",\"flush\":13,\"end\":\"000000000000000000000000016b3748\"}\n"
         );
-        assert_eq!(
-            parse_line(line.as_bytes()),
-            Some(Line::Table {
-                table: "public.\"Order Lines\"".into(),
-                rows_read: 4000
-            })
-        );
-
-        let line = text(|o| write_fill_done(Position(0x16C4000), o));
-        assert_eq!(
-            line,
-            "{\"fill\":\"done\",\"end\":\"000000000000000000000000016c4000\"}\n"
-        );
-        assert_eq!(
-            parse_line(line.as_bytes()),
-            Some(Line::FillDone(Position(0x16C4000)))
-        );
+        assert_eq!(parse_line(line.as_bytes()), Some(Line::Fill(13)));
 
         for other in [
-            &b"{\"fill\":\"other\"}"[..],
-            b"{\"fill\":5}",
-            b"{\"fill\":\"rows\",\"table\":\"t\",\"after\":{\"id\":1},\"table_rows\":1}",
-            b"{\"fill\":\"rows\",\"table\":\"t\",\"after\":{\"id\":1},\"rows_read\":1}",
-            b"{\"fill\":\"rows\",\"table\":\"t\",\"rows_read\":1,\"table_rows\":1}",
-            b"{\"fill\":\"rows\",\"after\":{\"id\":1},\"rows_read\":1,\"table_rows\":1}",
-            b"{\"fill\":\"table\",\"rows_read\":1}",
-            b"{\"fill\":\"table\",\"table\":\"t\"}",
-            b"{\"fill\":\"done\"}",
-            b"{\"fill\":\"done\",\"end\":\"0/16C4000\"}",
+            &b"{\"fill\":\"other\",\"flush\":1}"[..],
+            b"{\"fill\":5,\"flush\":1}",
+            b"{\"fill\":\"rows\"}",
+            b"{\"fill\":\"rows\",\"flush\":-1}",
+            b"{\"fill\":\"rows\",\"flush\":\"1\"}",
+            b"{\"fill\":\"done\",\"flush\":1}",
+            b"{\"fill\":\"done\",\"end\":\"000000000000000000000000016b3748\"}",
+            b"{\"fill\":\"done\",\"flush\":1,\"end\":\"0/16B3748\"}",
             // a fill marker is never a change, whatever else it says
-            b"{\"fill\":\"other\",\"model\":\"m\",\"op\":\"truncate\"}",
+            b"{\"fill\":\"other\",\"flush\":1,\"model\":\"m\",\"op\":\"truncate\"}",
         ] {
             let shown = String::from_utf8_lossy(other);
             assert_eq!(parse_line(other), None, "{shown}");
@@ -609,29 +519,17 @@ mod tests {
             let line = format!("{{\"slip_stream\":\"changes\",\"version\":{version}{records}}}");
             parse_header(line.as_bytes()).is_some()
         };
-        let whole = format!(
-            ",\"pairing\":\"{}\",\"tables\":[],\"models\":[]",
-            pairing().to_hex()
-        );
+        let whole = format!(",\"pairing\":\"{}\",\"copies\":[]", pairing().to_hex());
         assert!(parses("4", &whole));
         for other in ["0", "5", "-1", "1.5", "\"4\"", "null", "4294967300"] {
             assert!(!parses(other, &whole), "{other}");
         }
-        // Version 4 has the three, each entry whole.
+        // Version 4 has both.
         for (part, instead) in [
             ("\"pairing\"", "\"other\""),
             ("000102", "0X0102"),
-            ("\"tables\"", "\"other\""),
-            ("\"models\"", "\"other\""),
-            ("\"tables\":[]", "\"tables\":{}"),
-            (
-                "\"tables\":[]",
-                "\"tables\":[{\"table\":\"public.a\",\"key\":[\"id\"],\"columns\":[]}]",
-            ),
-            (
-                "\"models\":[]",
-                "\"models\":[{\"model\":\"m\",\"table\":\"public.a\"}]",
-            ),
+            ("\"copies\"", "\"other\""),
+            ("\"copies\":[]", "\"copies\":{}"),
         ] {
             let records = whole.replace(part, instead);
             assert_ne!(records, whole);
@@ -656,18 +554,22 @@ mod tests {
         assert_eq!(parse_line(line.as_bytes()), Some(Line::Change));
 
         let names = names(&[("system_id", "1"), ("database", name)]);
-        // A model's SQL with quotes and line breaks, on the header's one line.
-        let sql = "select id,\n  note as \"Say \"\"hi\"\"\" -- it's a \\ note\r\nfrom orders\n";
-        let plan = plan(sql);
-        let header = text(|o| write_header(pairing(), &names, &plan, o));
+        // Names with quotes and line breaks, on the header's one line.
+        let odd = "Say \"hi\"\r\n -- it's a \\ note";
+        let copies = [copy(name, &[(odd, "public.\"Mood\"")], &[0])];
+        let header = text(|o| write_header(pairing(), &names, &copies, o));
         assert_eq!(header.matches('\n').count(), 1);
         assert!(!header.contains('\r'), "{header}");
-        let parsed = parse_header(header.as_bytes()).unwrap();
-        assert_eq!(parsed.names, names);
-        let Made::Now { models, .. } = parsed.made else {
-            panic!("{parsed:?}");
-        };
-        assert_eq!(models[0].sql, sql);
+        assert_eq!(parse_header(header.as_bytes()).unwrap().names, names);
+        let read: Value = serde_json::from_str(&header).unwrap();
+        assert_eq!(
+            read["copies"][0],
+            serde_json::json!({
+                "name": name,
+                "columns": [{ "name": odd, "type": "public.\"Mood\"" }],
+                "key": [odd],
+            })
+        );
     }
 
     #[test]

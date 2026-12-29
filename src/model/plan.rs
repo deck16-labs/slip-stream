@@ -1,5 +1,5 @@
-//! What a run copies: the checked models, the source tables they read, and how
-//! both compare with what a destination recorded.
+//! What a run copies: the checked models, the source tables they read, how both
+//! compare with what the state has of them, and the copies they give.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -10,6 +10,7 @@ use super::check::check_models;
 use super::expr::{Expr, kind_name};
 use crate::change::ColumnSpec;
 use crate::config::TableName;
+use crate::dest::{CopyField, CopyShape};
 use crate::source::TableShape;
 use crate::types::TypeTree;
 use crate::value::text::CaseMap;
@@ -81,10 +82,15 @@ pub struct SourceColumn {
 impl SourceColumn {
     /// Its type as its source writes it.
     pub(super) fn declared(&self) -> &str {
-        match &self.spec.source_type {
-            Some(source) => &source.name,
-            None => kind_name(self.spec.kind),
-        }
+        type_name(&self.spec)
+    }
+}
+
+/// A column's type as its source writes it, or else what its kind is called.
+fn type_name(column: &ColumnSpec) -> &str {
+    match &column.source_type {
+        Some(source) => &source.name,
+        None => kind_name(column.kind),
     }
 }
 
@@ -218,6 +224,21 @@ impl Plan {
         (0..self.models.len())
             .filter(|&model| self.models[model].table == *name)
             .collect()
+    }
+
+    /// What a destination is told: the copy of each model, in the models' order.
+    pub fn copies(&self) -> Vec<CopyShape> {
+        let column = |output: &Output| CopyField {
+            spec: output.spec.clone(),
+            own_type: output.own_type.clone(),
+            type_name: type_name(&output.spec).to_string(),
+        };
+        let copy = |model: &CheckedModel| CopyShape {
+            name: model.name.clone(),
+            columns: model.outputs.iter().map(column).collect(),
+            key: model.key.clone(),
+        };
+        self.models.iter().map(copy).collect()
     }
 
     pub fn recorded_models(&self) -> Vec<RecordedModel> {
@@ -385,7 +406,7 @@ fn difference(before: &RecordedTable, now: &RecordedTable) -> Option<String> {
     })
 }
 
-/// A model as a destination records it.
+/// A model as the state records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedModel {
     pub name: String,
@@ -395,7 +416,7 @@ pub struct RecordedModel {
     pub sql: String,
 }
 
-/// A source table as a destination records it.
+/// A source table as the state records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedTable {
     /// The table's name, as `TableName::recorded` writes it.
@@ -413,7 +434,7 @@ impl RecordedTable {
     }
 }
 
-/// A column of a source table as a destination records it.
+/// A column of a source table as the state records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedColumn {
     pub name: String,
@@ -423,7 +444,7 @@ pub struct RecordedColumn {
     pub id: i64,
 }
 
-/// A table's columns as a destination records them, in this form:
+/// A table's columns as the state records them, in this form:
 /// `[{"name":"id","type":"bigint","id":1}]`.
 pub fn columns_to_json(columns: &[RecordedColumn]) -> String {
     // Written by hand to keep the members in this order.
@@ -453,7 +474,7 @@ pub fn columns_from_json(value: &Value) -> Option<Vec<RecordedColumn>> {
     value.as_array()?.iter().map(column).collect()
 }
 
-/// A table's key as a destination records it: `["id"]`.
+/// A table's key as the state records it: `["id"]`.
 pub fn key_from_json(value: &Value) -> Option<Vec<String>> {
     let name = |value: &Value| Some(value.as_str()?.to_string());
     value.as_array()?.iter().map(name).collect()
@@ -507,6 +528,7 @@ pub(super) mod tests {
     use super::super::check::tests::{catalog, column, table_name};
     use super::*;
     use crate::change::ValueKind;
+    use crate::types::TypeName;
 
     /// The plan of `models`, each a name and its SQL, over `tables` in database
     /// `app`, for the tests of what runs one.
@@ -620,6 +642,60 @@ pub(super) mod tests {
         assert_eq!(plan.models_of(0), [1]);
         assert_eq!(plan.models_of(1), [0, 3]);
         assert_eq!(plan.models_of(2), [2]);
+    }
+
+    #[test]
+    fn copies_have_names_columns_types_and_keys() {
+        let mood = Arc::new(TypeTree::Enum(
+            TypeName {
+                schema: "public".into(),
+                name: "order_state".into(),
+            },
+            vec!["new".into(), "paid".into()],
+        ));
+        let mut catalog = catalog();
+        let orders = &mut catalog.tables[0];
+        orders.key = vec!["code".into(), "id".into()];
+        let phase = orders.columns.iter_mut().find(|c| c.spec.name == "phase");
+        phase.unwrap().own_type = Some(mood.clone());
+        let plan = plan_in(
+            catalog,
+            &[
+                (
+                    "b",
+                    "select id as k, phase, quantity * 2 as doubled, code from orders",
+                ),
+                ("a", "select id from customers where email is not null"),
+            ],
+        );
+        let copies = plan.copies();
+
+        // One for each model, in the models' order, so that an index means the same.
+        let names: Vec<&str> = copies.iter().map(|copy| copy.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        // Of a filter's column there is no trace.
+        assert_eq!(copies[0].columns.len(), 1);
+        assert_eq!(copies[0].key, [0]);
+
+        let b = &copies[1];
+        let columns: Vec<(&str, ValueKind, &str)> = b
+            .columns
+            .iter()
+            .map(|c| (c.spec.name.as_str(), c.spec.kind, c.type_name.as_str()))
+            .collect();
+        assert_eq!(
+            columns,
+            [
+                ("k", ValueKind::Int64, "bigint"),
+                ("phase", ValueKind::Enum, "order_state"),
+                // computed, so the source has no name for it
+                ("doubled", ValueKind::Int32, "integer"),
+                ("code", ValueKind::Text, "character varying(10)"),
+            ]
+        );
+        assert_eq!(b.key, [3, 0]);
+        let own: Vec<_> = b.columns.iter().map(|c| c.own_type.as_ref()).collect();
+        assert_eq!(own, [None, Some(&mood), None, None]);
     }
 
     fn recorded(name: &str, source_type: &str, id: i64) -> RecordedColumn {

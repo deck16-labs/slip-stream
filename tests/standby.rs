@@ -11,7 +11,7 @@ use slip_stream::source::postgres::PostgresSource;
 use slip_stream::source::postgres::error::StreamError;
 use slip_stream::source::postgres::resume::ResumeFault;
 use slip_stream::source::{Resume, ResumeError, Source};
-use support::copy::{copy_rows, source_rows, wait_phase, wait_rows};
+use support::copy::{copy_rows, source_rows, wait_live, wait_rows};
 use support::pg::PgServer;
 use support::stream::{Slot, StreamFixture, Writer, dest_url, new_state};
 use support::{SourceKind, assert_no_secrets};
@@ -90,7 +90,7 @@ fn a_fill_from_a_standby_ends_equal_to_the_primarys_table() {
     let writer = Writer::start(&primary, "far", ROWS, false);
     let run = f.spawn();
     // so that the writer goes on through the fill and the catch-up
-    wait_phase(&primary, "far", "current", TIMEOUT);
+    wait_live(&primary, "far", TIMEOUT);
     writer.finish();
     wait_replayed(&standby, &primary);
 
