@@ -445,7 +445,7 @@ pub async fn stream<S, D>(source: &mut S, dest: &mut D, state: &mut State, held:
 
 **Starting** (the spec's "Starting"). `run_pipeline` opens the state before it connects to anything, once for each turn of its loop. `start` then goes in this order:
 1. Compare `source.names()` with the state's names, then with `Found.names` (T8).
-2. Give `Found.pairing`'s error, if it has one.
+2. When `Found.pairing` is an error: T5 if there is a state, because these copies are not the ones it belongs to, and the state may be another pipeline's. Otherwise that error, with its steps.
 3. Pair them by the spec's table. A state whose destination was not made, with none there, is a new pipeline: step 6 then does `make_again` in place of `State::make`. `check` runs for a new pipeline too.
 4. `check`. T7 when `opened.position()`, or `first` when it has none, is below the saved position.
 5. `source.check_resume`, unless the pipeline is new.
@@ -605,7 +605,7 @@ _slip_stream_types (type_name text PRIMARY KEY, source_type text NOT NULL, defin
 
 - [ ] **Step 1: Write the failing tests.**
   - `engine/fill.rs`: `Call` gets `FillFlush(u64)` and `SaveFill(u64)`, in that order each time. `an_empty_table_is_a_flush_too`, `numbers_go_on_from_the_higher_one`, `progress_is_saved_for_the_right_table` (two tables that the plan and the state have in different orders), `a_stop_saves_what_it_flushed`, `a_failed_save_ends_the_fill`. Those on resuming start from a `State`.
-  - `start.rs`: `other_models_are_t9`, `a_changed_table_is_t10`, `a_missing_extension_offers_the_text`, `a_destination_with_fewer_flushes_is_t7`, `a_start_that_was_cut_short_takes_other_models`.
+  - `start.rs`: `a_state_beside_copies_of_an_earlier_format_is_t5` (no steps; without a state it stays D19 or F8 with its steps), `other_models_are_t9`, `a_changed_table_is_t10`, `a_missing_extension_offers_the_text`, `a_destination_with_fewer_flushes_is_t7`, `a_start_that_was_cut_short_takes_other_models`.
   - `plan.rs`: `copies_have_names_columns_types_and_keys`.
   - `lines.rs`, `recover.rs`: the header and markers above; `a_fill_is_cut_back_to_the_states_marker`, `a_missing_marker_says_what_is_there`, `a_file_without_the_fills_end_says_so`.
   - `tests/dest_apply.rs`: opens with `CopyShape`s and no plan. `rows_and_their_number_are_durable_together`, `rows_past_the_states_number_are_written_again`, `all_copies_go_live_in_one_commit`.
