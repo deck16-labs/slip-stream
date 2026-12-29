@@ -140,18 +140,28 @@ pub trait Store: Send {
     /// Durable together when it returns, or not at all.
     fn save(&mut self, writes: &[Write]) -> Result<(), StoreError>;
 }
+/// What makes and opens stores, so that a test can put its own in place.
+pub trait Stores: Send + Sync {
+    /// `None` when there is no file.
+    fn open(&self, path: &Path) -> Result<Option<Box<dyn Store>>, StoreError>;
+    /// A new file that holds `first` from the moment it has its name.
+    fn make(&self, path: &Path, first: &[Write]) -> Result<Box<dyn Store>, StoreError>;
+}
 
 // src/state/redb.rs
-impl RedbStore {
-    /// `None` when there is no file.
-    pub fn open(path: &Path) -> Result<Option<RedbStore>, StoreError>;
-    /// A new file that holds `first` from the moment it has its name.
-    pub fn make(path: &Path, first: &[Write]) -> Result<RedbStore, StoreError>;
-}
+pub struct RedbStores;                              // impl Stores; its store is `RedbStore`
 
 // src/state/mod.rs
 pub const FORMAT: u32 = 1;
 pub fn file_in(dir: &Path) -> PathBuf;              // dir/state.redb
+/// A `state_dir`, and what keeps the state in it.
+#[derive(Clone)]
+pub struct StateDir { .. }
+impl StateDir {
+    pub fn new(dir: &Path) -> StateDir;             // with `RedbStores`
+    pub fn kept_by(dir: &Path, stores: Arc<dyn Stores>) -> StateDir;
+    pub fn path(&self) -> &Path;                    // the folder
+}
 pub struct NewPipeline {
     pub pairing: PairingId, pub names: StreamNames,
     pub models: Vec<RecordedModel>, pub tables: Vec<RecordedTable>,
@@ -169,10 +179,8 @@ pub struct Saved {
     pub first: Position, pub position: Position,
 }
 impl State {
-    pub fn open(dir: &Path) -> Result<Option<State>, StateError>;
-    pub async fn make(dir: &Path, new: NewPipeline) -> Result<State, StateError>;
-    /// Over a store that is open already; `None` when it holds nothing.
-    pub fn over(path: &Path, store: Arc<Mutex<dyn Store>>) -> Result<Option<State>, StateError>;
+    pub fn open(dir: &StateDir) -> Result<Option<State>, StateError>;
+    pub async fn make(dir: &StateDir, new: NewPipeline) -> Result<State, StateError>;
     pub fn path(&self) -> &Path;
     pub fn saved(&self) -> &Saved;
     pub fn records(&self) -> impl Records + '_;
@@ -417,7 +425,7 @@ pub struct Opening<'a> {
 // src/start.rs
 pub struct Started { pub state: State, pub opened: Opened }
 pub async fn start<S: Source, D: Destination>(
-    source: &mut S, dest: &mut D, dir: &Path, state: Option<State>,
+    source: &mut S, dest: &mut D, dir: &StateDir, state: Option<State>,
 ) -> Result<Started, RunError>;
 /// `None` when the state or the copies carry other names than `names`.
 pub fn steps_if_ours(names: &StreamNames, state: Option<&StreamNames>,
@@ -425,7 +433,7 @@ pub fn steps_if_ours(names: &StreamNames, state: Option<&StreamNames>,
 pub enum StartError { /* T4 to T8 here; T9, T10, and D22 in Task 5 */ }
 
 // src/run.rs; `Failed` gains `State(StateError)` and `Start(StartError)`
-pub async fn run_with<S, D>(source: S, dest: D, dir: &Path, state: Option<State>,
+pub async fn run_with<S, D>(source: S, dest: D, dir: &StateDir, state: Option<State>,
     timings: Timings, stop: impl Future<Output = ()>) -> Result<(), RunError>;
 
 // src/engine.rs; `EngineError` gains `State(StateError)`
@@ -438,7 +446,7 @@ pub async fn stream<S, D>(source: &mut S, dest: &mut D, state: &mut State, held:
 **Starting** (the spec's "Starting"). `run_pipeline` opens the state before it connects to anything, once for each turn of its loop. `start` then goes in this order:
 1. Compare `source.names()` with the state's names, then with `Found.names` (T8).
 2. Give `Found.pairing`'s error, if it has one.
-3. Pair them by the spec's table. A state whose destination was not made, with none there, is a new pipeline: `make_again`.
+3. Pair them by the spec's table. A state whose destination was not made, with none there, is a new pipeline: step 6 then does `make_again` in place of `State::make`. `check` runs for a new pipeline too.
 4. `check`. T7 when `opened.position()`, or `first` when it has none, is below the saved position.
 5. `source.check_resume`, unless the pipeline is new.
 6. New: `source.begin`, `State::make`, `dest.open`, `state.destination_made`. Otherwise `dest.open`, and `destination_made` if the state does not say so yet.
@@ -450,6 +458,7 @@ An error that starts over gets the steps, except from `look` itself: whose copie
 - The engine knows three positions: `processed` (the last `Commit.end` or `Progress` it went through), `durable` (what `flush` returned, `held` at first), and the saved one. It may save `min(processed, durable)`, when that is past the saved one: `source.remember`, `state.save`, `source.confirm`, in that order.
 - It saves when a flush finds `confirm_every` passed since the last save, when that time comes with something to save, and on a clean stop between transactions. A stop inside a transaction saves nothing. A failed save ends the run.
 - A replay without writes makes no flush, so the timer alone moves the saved position.
+- A save is never dropped half-way, so it is awaited in the body of a `select!` branch and not as one of its branches. The blocking thread would go on, and keep the file locked.
 
 **Destinations:**
 - Postgres, format 5: `_slip_stream_progress (version integer, pairing_id text, source jsonb, position text, last_commit_at timestamptz, phase text, fill_end text)`, positions as `to_hex`. `_slip_stream_confirmed` goes, and its name is only dropped by the steps when the schema has it.
@@ -565,8 +574,8 @@ pub async fn fill<S, D>(source: &mut S, dest: &mut D, state: &mut State, flush: 
 - `RowKey::from_json` reads the last key with the table's key names. When it does not fit, that is T1, `Damaged`, without the value.
 
 **`start.rs`:**
-- After pairing, and before `check`: `plan.compare_models` (T9) and `compare_tables` (T10) with the state's. Not for a state whose destination was never made.
-- `check` runs for a new pipeline too, for D22. The engine words that one from the plan: `column {column}, which model {model} selects, {reason}. {step}\n  or have the model select {column}::text`, or `\n  or leave the column out of the model`, as today.
+- After pairing, and before `check`: `plan.compare_models` (T9) and `compare_tables` (T10) with the state's. Not for a pipeline that is made again (`make_again`). A state that only missed the note that its destination was made is compared.
+- The engine words D22, which `check` finds for a new pipeline too, from the plan: `column {column}, which model {model} selects, {reason}. {step}\n  or have the model select {column}::text`, or `\n  or leave the column out of the model`, as today.
 - `Standing` is `Filling` until the state has a fill end, and `Filled` after. `run_with` gives `stream` that end while the destination has no position or one below it. An end at or before `held` is written as progress at once, as today, so that the copies go live.
 - T7 also when `Reached.flush` is below the state's number.
 
@@ -655,7 +664,7 @@ Rules:
 - Modify: `src/run.rs`
 
 **Interfaces:**
-- Consumes: `run_with`, `State::over`, and both contracts as they are after Task 6.
+- Consumes: `run_with`, `StateDir::kept_by`, `Stores`, and both contracts as they are after Task 6.
 - Produces nothing for later tasks.
 
 **The world** is a source, a destination, and a store that outlive a run:
