@@ -1,7 +1,8 @@
 //! The comparison harness: runs of the real binary under a random workload over
 //! two tables, with each model's copy compared with its SQL on the source at
-//! checkpoints; and tests of the harness
-//! itself, that it tells a wrong copy from a right one, and from a late one.
+//! checkpoints, some of them with slip-stream killed and started again on the
+//! way; and tests of the harness itself, that it tells a wrong copy from a right
+//! one, and from a late one.
 //! Prints its seeds; `SLIP_STREAM_TEST_SEED` repeats a run.
 
 mod support;
@@ -12,9 +13,9 @@ use std::time::{Duration, Instant};
 
 use support::compare::{self, Difference, Table, compare};
 use support::copy::{copy_rows, source_rows};
-use support::harness::{Failure, Harness, Sides, TIMEOUT, model_files, models};
+use support::harness::{Failure, Harness, Kill, Sides, TIMEOUT, model_files, models};
 use support::pg::PgServer;
-use support::stream::{Rng, Slot, StreamFixture};
+use support::stream::{Rng, Slot, StreamFixture, one_at_a_time};
 use support::workload::{Batch, COLUMNS, Change, Kind, MARKER_ID, Workload};
 
 fn table(columns: &[&str], rows: &[&[Option<&str>]]) -> Table {
@@ -207,7 +208,10 @@ fn the_workloads_account_matches_the_table() {
     let mut admin = server.admin();
     const TABLES: [&str; 2] = ["account", "account_b"];
     let mut workload = Workload::half_full(&mut rng, &TABLES, IDS);
-    admin.batch_execute(&workload.setup_sql()).unwrap();
+    {
+        let _alone = one_at_a_time();
+        admin.batch_execute(&workload.setup_sql()).unwrap();
+    }
     let before = TABLES.map(|table| source_rows(server, table, COLUMNS));
     for rows in &before {
         assert!(
@@ -270,13 +274,17 @@ fn the_workloads_account_matches_the_table() {
 fn harness(name: &str, rng: &mut Rng, seed: u64, checkpoints: usize) -> (Workload, Slot, Harness) {
     let server = PgServer::shared();
     let workload = Workload::half_full(rng, &[name, &format!("{name}_b")], IDS);
-    server.admin().batch_execute(&workload.setup_sql()).unwrap();
-    let slot = Slot::logical(server, name);
+    let slot = {
+        let _alone = one_at_a_time();
+        server.admin().batch_execute(&workload.setup_sql()).unwrap();
+        Slot::logical(server, name)
+    };
     let mut fixture = StreamFixture::postgres(server, name, name, name, name);
     let models = models(name);
     fixture.with_models(&model_files(&models));
     let sides = Sides::new(server, name, models);
-    let harness = Harness::new(fixture, sides, workload.marker(), seed, checkpoints);
+    let mut harness = Harness::new(fixture, sides, workload.marker(), seed, checkpoints);
+    harness.slot = Some((server, name.to_string()));
     (workload, slot, harness)
 }
 
@@ -298,6 +306,7 @@ fn dbt_filter(row: &str) -> String {
 /// removes are not seen.
 fn count_moves(server: &PgServer, table: &str, filter: Filter) {
     let (old, new) = (filter("old"), filter("new"));
+    let _alone = one_at_a_time();
     server
         .admin()
         .batch_execute(&format!(
@@ -353,7 +362,52 @@ fn move_across_the_filter(table: &str) -> [String; 2] {
     ]
 }
 
-fn a_whole_copy_passes(name: &str, checkpoints: usize, transactions: usize, truncates: bool) {
+/// A kill, or none, for each of `checkpoints` checkpoints: a quarter of each
+/// kind and a quarter without, in a drawn order. The first checkpoint has no
+/// run before its batch, so it draws only a kill while catching up, or none.
+fn drawn_kills(rng: &mut Rng, checkpoints: usize) -> Vec<Option<Kill>> {
+    let mut kills: Vec<Option<Kill>> = (0..checkpoints)
+        .map(|i| match i % 4 {
+            0 => Some(Kill::BeforeTheBatch),
+            1 => Some(Kill::DuringTheBatch),
+            2 => Some(Kill::WhileCatchingUp(Duration::from_micros(
+                rng.below(50_001),
+            ))),
+            _ => None,
+        })
+        .collect();
+    for i in (1..kills.len()).rev() {
+        kills.swap(i, rng.below(i as u64 + 1) as usize);
+    }
+    let may_be_first: Vec<usize> = (0..kills.len())
+        .filter(|&i| matches!(kills[i], None | Some(Kill::WhileCatchingUp(_))))
+        .collect();
+    kills.swap(
+        0,
+        may_be_first[rng.below(may_be_first.len() as u64) as usize],
+    );
+    kills
+}
+
+/// How many of `kills` are of each kind.
+fn count_kills(kills: &[Option<Kill>]) -> String {
+    let count = |of: fn(&Option<Kill>) -> bool| kills.iter().filter(|kill| of(kill)).count();
+    format!(
+        "{} kills before a batch, {} during one, {} while catching up, {} checkpoints without",
+        count(|kill| matches!(kill, Some(Kill::BeforeTheBatch))),
+        count(|kill| matches!(kill, Some(Kill::DuringTheBatch))),
+        count(|kill| matches!(kill, Some(Kill::WhileCatchingUp(_)))),
+        count(Option::is_none),
+    )
+}
+
+fn a_whole_copy_passes(
+    name: &str,
+    checkpoints: usize,
+    transactions: usize,
+    truncates: bool,
+    kills: bool,
+) {
     let started = Instant::now();
     let (mut rng, seed) = Rng::from_env();
     let (mut workload, _slot, mut harness) = harness(name, &mut rng, seed, checkpoints);
@@ -368,8 +422,12 @@ fn a_whole_copy_passes(name: &str, checkpoints: usize, transactions: usize, trun
     for &(table, filter) in &filtered {
         count_moves(server, table, filter);
     }
+    let kills = match kills {
+        true => drawn_kills(&mut rng, checkpoints),
+        false => vec![None; checkpoints],
+    };
     let (mut changes, mut rows) = (0, 0);
-    for checkpoint in 1..=checkpoints {
+    for (checkpoint, &kill) in (1..).zip(&kills) {
         let mut batch = workload.batch(&mut rng, transactions, truncates);
         let changed: usize = batch.changes.iter().map(Vec::len).sum();
         // one transaction alone may be rolled back, or find no rows
@@ -383,7 +441,7 @@ fn a_whole_copy_passes(name: &str, checkpoints: usize, transactions: usize, trun
             batch.sql.extend(move_across_the_filter(name));
         }
         rows += harness
-            .checkpoint(&batch.sql)
+            .checkpoint_with(&batch.sql, kill)
             .unwrap_or_else(|failed| panic!("{failed}"));
     }
     assert!(changes > 0, "seed {seed}: the whole run changed nothing");
@@ -413,25 +471,26 @@ fn a_whole_copy_passes(name: &str, checkpoints: usize, transactions: usize, trun
     }
     harness.stop();
     eprintln!(
-        "seed {seed}: {checkpoints} checkpoints, {} transactions, {changes} changes, {moved}{rows} rows compared, in {:.2?}",
+        "seed {seed}: {checkpoints} checkpoints, {} transactions, {changes} changes, {moved}{rows} rows compared, {}, in {:.2?}",
         checkpoints * transactions,
+        count_kills(&kills),
         started.elapsed()
     );
 }
 
 #[test]
 fn a_whole_table_copy_passes() {
-    a_whole_copy_passes("whole", 20, 30, false);
+    a_whole_copy_passes("whole", 20, 30, false, true);
 }
 
 #[test]
 fn a_whole_table_copy_passes_with_truncates() {
-    a_whole_copy_passes("whole_truncates", 20, 30, true);
+    a_whole_copy_passes("whole_truncates", 20, 30, true, true);
 }
 
 #[test]
 fn a_whole_table_copy_passes_after_every_transaction() {
-    a_whole_copy_passes("whole_each", 40, 1, false);
+    a_whole_copy_passes("whole_each", 40, 1, false, false);
 }
 
 #[test]

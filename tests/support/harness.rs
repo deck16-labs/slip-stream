@@ -1,7 +1,8 @@
 //! Runs slip-stream on a source that changes, and compares the copy with the
 //! source at checkpoints: it commits a batch, waits until the copy's recorded
 //! position is past it, and compares once. It is given the SQL, the models, and
-//! the marker, and knows nothing else of the tables.
+//! the marker, and knows nothing else of the tables. A checkpoint can kill
+//! slip-stream on the way, and start it again.
 
 use std::fmt;
 use std::process::ExitStatus;
@@ -16,7 +17,7 @@ use super::assert_no_secrets;
 use super::compare::{Differences, compare, read};
 use super::copy::{Progress, read_progress};
 use super::pg::PgServer;
-use super::stream::{Running, StreamFixture};
+use super::stream::{Running, StreamFixture, wait_schema_unlocked, wait_slot_inactive};
 use super::workload::Marker;
 
 /// The most a checkpoint waits for the copy.
@@ -161,7 +162,7 @@ impl Sides {
             if !differences.is_empty() {
                 return Err(Failure::Differs {
                     model: model.clone(),
-                    differences,
+                    differences: Box::new(differences),
                 });
             }
             rows += source.rows.len();
@@ -184,7 +185,8 @@ pub enum Failure {
     Exited(ExitStatus),
     Differs {
         model: String,
-        differences: Differences,
+        /// Boxed to keep the error small.
+        differences: Box<Differences>,
     },
 }
 
@@ -222,6 +224,29 @@ impl fmt::Display for Failure {
     }
 }
 
+/// Where a checkpoint kills slip-stream with SIGKILL, and when it starts it
+/// again.
+#[derive(Clone, Copy, Debug)]
+pub enum Kill {
+    /// Before the batch's first transaction; started again after its first
+    /// half.
+    BeforeTheBatch,
+    /// After the first half; started again after the rest.
+    DuringTheBatch,
+    /// This long after the batch's last transaction; started again at once.
+    WhileCatchingUp(Duration),
+}
+
+impl fmt::Display for Kill {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Kill::BeforeTheBatch => write!(f, "killed before the batch"),
+            Kill::DuringTheBatch => write!(f, "killed during the batch"),
+            Kill::WhileCatchingUp(delay) => write!(f, "killed {delay:?} after the batch"),
+        }
+    }
+}
+
 /// Drives slip-stream one checkpoint at a time, so that a test can act in
 /// between.
 pub struct Harness {
@@ -230,6 +255,9 @@ pub struct Harness {
     pub running: Option<Running>,
     /// `TIMEOUT`, unless a test changes it.
     pub timeout: Duration,
+    /// The source's server and the name of its slot, which a kill waits for.
+    /// A checkpoint with a kill needs them.
+    pub slot: Option<(&'static PgServer, String)>,
     fixture: StreamFixture,
     sides: Sides,
     marker: Marker,
@@ -253,6 +281,7 @@ impl Harness {
         Harness {
             running: None,
             timeout: TIMEOUT,
+            slot: None,
             fixture,
             sides,
             marker,
@@ -268,17 +297,24 @@ impl Harness {
     /// so that the first batch begins before it does and may go on during its
     /// fill.
     pub fn checkpoint(&mut self, sql: &[String]) -> Result<usize, FailedCheckpoint> {
+        self.checkpoint_with(sql, None)
+    }
+
+    /// Like `checkpoint`, with slip-stream killed and started again on the way.
+    /// A kill needs a run to kill: before the first checkpoint's batch there is
+    /// none.
+    pub fn checkpoint_with(
+        &mut self,
+        sql: &[String],
+        kill: Option<Kill>,
+    ) -> Result<usize, FailedCheckpoint> {
         self.checkpoint += 1;
         let first = self.transactions + 1;
-        let (before, after) = sql.split_at(sql.len().div_ceil(2));
-        self.commit(before);
-        let fixture = &self.fixture;
-        self.running.get_or_insert_with(|| fixture.spawn());
-        self.commit(after);
-
-        let running = self.running.as_mut().unwrap();
-        self.sides
-            .catch_up(&self.marker, running, self.timeout)
+        self.commit_batch(sql, kill)
+            .and_then(|()| {
+                let running = self.running.as_mut().unwrap();
+                self.sides.catch_up(&self.marker, running, self.timeout)
+            })
             .and_then(|()| self.sides.compare())
             .map_err(|why| FailedCheckpoint {
                 why,
@@ -287,7 +323,63 @@ impl Harness {
                 checkpoints: self.checkpoints,
                 first,
                 last: self.transactions,
+                kill,
             })
+    }
+
+    /// Commits `sql`, with slip-stream killed and started where `kill` says.
+    /// It runs afterwards.
+    fn commit_batch(&mut self, sql: &[String], kill: Option<Kill>) -> Result<(), Failure> {
+        let (before, after) = sql.split_at(sql.len().div_ceil(2));
+        match kill {
+            None => {
+                self.commit(before);
+                self.start();
+                self.commit(after);
+            }
+            Some(Kill::BeforeTheBatch) => {
+                self.kill()?;
+                self.commit(before);
+                self.start();
+                self.commit(after);
+            }
+            Some(Kill::DuringTheBatch) => {
+                self.commit(before);
+                self.kill()?;
+                self.commit(after);
+                self.start();
+            }
+            Some(Kill::WhileCatchingUp(delay)) => {
+                self.commit(before);
+                self.start();
+                self.commit(after);
+                thread::sleep(delay);
+                self.kill()?;
+                self.start();
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts slip-stream, unless it runs.
+    fn start(&mut self) {
+        let fixture = &self.fixture;
+        self.running.get_or_insert_with(|| fixture.spawn());
+    }
+
+    /// Kills slip-stream, and waits until the next run can have the slot and
+    /// the destination's schema. A run that has ended by itself is a failure,
+    /// not a kill.
+    fn kill(&mut self) -> Result<(), Failure> {
+        let running = self.running.as_mut().expect("a run to kill");
+        if let Some(status) = running.exited() {
+            return Err(Failure::Exited(status));
+        }
+        assert_no_secrets(&self.running.take().unwrap().kill());
+        let (server, slot) = self.slot.as_ref().expect("the slot a kill waits for");
+        wait_slot_inactive(server, slot);
+        wait_schema_unlocked(server, &self.sides.schema);
+        Ok(())
     }
 
     /// A transaction that fails is a mistake in the test.
@@ -329,6 +421,7 @@ pub struct FailedCheckpoint {
     /// The batch's first and last transaction, counted from the run's start.
     first: usize,
     last: usize,
+    kill: Option<Kill>,
 }
 
 impl fmt::Display for FailedCheckpoint {
@@ -340,12 +433,16 @@ impl fmt::Display for FailedCheckpoint {
             checkpoints,
             first,
             last,
+            kill,
         } = self;
         write!(f, "seed {seed}: checkpoint {checkpoint} of {checkpoints} ")?;
         if first == last {
             write!(f, "(transaction {first})")?;
         } else {
             write!(f, "(transactions {first} to {last})")?;
+        }
+        if let Some(kill) = kill {
+            write!(f, ", with slip-stream {kill}")?;
         }
         write!(f, ": {why}\nrepeat with SLIP_STREAM_TEST_SEED={seed}")
     }
