@@ -8,6 +8,7 @@
 mod support;
 
 use std::fmt;
+use std::fs;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -15,6 +16,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::{Value, json};
 use slip_stream::change::{BATCH_ROWS, ChangeBatch};
 use slip_stream::dest::jsonl::JsonlFile;
+use slip_stream::dest::jsonl::lines::{Made, parse_header};
 use slip_stream::dest::postgres::PostgresDest;
 use slip_stream::dest::{Destination, Found, OpenError, Opening, Reached};
 use slip_stream::engine::Timings;
@@ -451,7 +453,14 @@ impl Pipe {
     fn reached(&self) -> (Option<Position>, u64) {
         match self.to {
             To::File => {
-                assert!(self.f.changes_path().exists(), "there is no change file");
+                // A run makes the file first, and its copies with a whole first line.
+                let file = fs::read_to_string(self.f.changes_path()).unwrap();
+                let first = file.split_once('\n').map(|(first, _)| first);
+                let made = first.and_then(|line| Some(parse_header(line.as_bytes())?.made));
+                assert!(
+                    matches!(made, Some(Made::Now(_))),
+                    "there are no copies: {made:?}"
+                );
                 let (mut position, mut flush) = (None, 0);
                 for line in complete_lines(&self.f.changes_path()) {
                     let line: Value = serde_json::from_str(&line).unwrap();
@@ -477,6 +486,7 @@ impl Pipe {
         let done: Vec<bool> = saved.fill.iter().map(|table| table.done).collect();
         let left = format!("at {position:?} with flush {flush}, the slot at {slot:?}: {saved:?}");
         assert_eq!(saved.destination_made, gap != Gap::Open, "{left}");
+        assert!(slot <= saved.position, "the slot is past the state: {left}");
         let in_the_fill = match gap {
             Gap::Open => Some((0, 0, [false, false])),
             Gap::FillFlush => Some((0, 1, [false, false])),
@@ -503,6 +513,11 @@ impl Pipe {
             _ => saved.first < slot && slot < saved.position && saved.position <= position,
         };
         assert!(is_there, "{left}");
+        // So the copies are live. A change file has only its position to say that.
+        if self.to == To::Postgres {
+            let progress = progress(self.server, &self.name).unwrap();
+            assert!(progress.live, "the copies are not live: {left}");
+        }
     }
 
     /// What the destination holds of `model`, one of its rows' columns after another.

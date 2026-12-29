@@ -213,7 +213,7 @@ enum Step {
     Confirm,
 }
 
-/// Each kind that a run without a death makes.
+/// Each kind that a run without a death makes, unless the source is quiet.
 const KINDS: [Step; 13] = [
     Step::MakeState,
     Step::MakeCopies,
@@ -360,7 +360,7 @@ impl Lasting {
     fn assert_in_order(&self) {
         let slot = self.slot;
         let Some(state) = &self.state else {
-            assert_eq!(slot, at(FIRST), "nothing is saved");
+            assert_eq!(slot, self.told[0], "nothing is saved");
             return;
         };
         let bytes = |key: &str| &state[&("meta", key.as_bytes().to_vec())][..];
@@ -498,6 +498,19 @@ impl World {
             plan: plan_over(TABLES.iter().map(shape).collect(), &MODELS),
             lasting: Arc::new(Mutex::new(lasting)),
         }
+    }
+
+    /// The same, but everything is committed before the slot is made, and nothing comes
+    /// after. So the fill ends where the slot began, and the stream brings nothing.
+    fn quiet() -> World {
+        let world = World::new();
+        {
+            let mut now = world.now();
+            now.committed = TRANSACTIONS.len();
+            now.slot = now.head();
+            now.told = vec![now.slot];
+        }
+        world
     }
 
     /// Another world that is as this one is now.
@@ -1131,25 +1144,57 @@ impl Store for WorldStore {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_run_that_dies_after_any_step_is_resumed() {
-    for meanwhile in MEANWHILE {
-        for steps in 0.. {
-            let world = World::new();
+/// Lets the first run of a `new` world die after any number of its steps, and the next one
+/// go on. Gives the steps of a run that did not die.
+async fn die_after_any_step(new: fn() -> World, meanwhile: Meanwhile) -> Vec<Step> {
+    let mut steps = 0;
+    loop {
+        let world = new();
+        let _show = ShowRuns(&world, meanwhile);
+        if world.run(Some(Fuse(steps))).await {
+            let world = world.now();
+            world.assert_current();
+            let whole = &world.runs[0];
+            assert_eq!(whole.len(), steps);
+            eprintln!("{steps} steps: {whole:?}");
+            return whole.clone();
+        }
+        world.now().wait_for_the_next_run(meanwhile);
+        world.assert_resumes().await;
+        steps += 1;
+    }
+}
+
+/// The same with a second run that dies too, after any number of its own steps.
+async fn die_twice(new: fn() -> World, meanwhile: Meanwhile) {
+    let mut pairs = 0;
+    for first in 0.. {
+        let once = new();
+        if once.run(Some(Fuse(first))).await {
+            break;
+        }
+        once.now().wait_for_the_next_run(meanwhile);
+        for second in 0.. {
+            let world = once.copy();
             let _show = ShowRuns(&world, meanwhile);
-            if world.run(Some(Fuse(steps))).await {
-                let world = world.now();
-                world.assert_current();
-                let whole = &world.runs[0];
-                assert_eq!(whole.len(), steps);
-                eprintln!("{steps} steps: {whole:?}");
-                for kind in KINDS {
-                    assert!(whole.contains(&kind), "no {kind:?}: {whole:?}");
-                }
+            if world.run(Some(Fuse(second))).await {
+                world.now().assert_current();
                 break;
             }
             world.now().wait_for_the_next_run(meanwhile);
             world.assert_resumes().await;
+            pairs += 1;
+        }
+    }
+    eprintln!("on the source between two runs: {meanwhile:?}; {pairs} pairs of deaths");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_that_dies_after_any_step_is_resumed() {
+    for meanwhile in MEANWHILE {
+        let whole = die_after_any_step(World::new, meanwhile).await;
+        for kind in KINDS {
+            assert!(whole.contains(&kind), "no {kind:?}: {whole:?}");
         }
     }
 }
@@ -1157,25 +1202,21 @@ async fn a_run_that_dies_after_any_step_is_resumed() {
 #[tokio::test(start_paused = true)]
 async fn a_run_that_dies_twice_is_resumed() {
     for meanwhile in MEANWHILE {
-        let mut pairs = 0;
-        for first in 0.. {
-            let once = World::new();
-            if once.run(Some(Fuse(first))).await {
-                break;
-            }
-            once.now().wait_for_the_next_run(meanwhile);
-            for second in 0.. {
-                let world = once.copy();
-                let _show = ShowRuns(&world, meanwhile);
-                if world.run(Some(Fuse(second))).await {
-                    world.now().assert_current();
-                    break;
-                }
-                world.now().wait_for_the_next_run(meanwhile);
-                world.assert_resumes().await;
-                pairs += 1;
-            }
-        }
-        eprintln!("on the source between two runs: {meanwhile:?}; {pairs} pairs of deaths");
+        die_twice(World::new, meanwhile).await;
     }
+}
+
+/// Nothing happens on a quiet source between two runs either: its slot was told only one
+/// position, so it has none to fall back to.
+#[tokio::test(start_paused = true)]
+async fn a_run_on_a_quiet_source_that_dies_after_any_step_is_resumed() {
+    let whole = die_after_any_step(World::quiet, Meanwhile::Nothing).await;
+    // The copies go live at once, where the slot began: no other position is saved after.
+    let at_once = [Step::SaveFillEnd, Step::GoLive];
+    assert!(whole.ends_with(&at_once), "{whole:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_on_a_quiet_source_that_dies_twice_is_resumed() {
+    die_twice(World::quiet, Meanwhile::Nothing).await;
 }

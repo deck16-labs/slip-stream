@@ -960,6 +960,8 @@ mod tests {
             let (mut source, mut dest) = sides_at(0x200);
             let mut state = state_of(&source, first).await;
             if first < 0x200 {
+                // The destination had it then. What it has now comes below.
+                source.recorder.reached(at(0x200));
                 let records = source.remember(at(0x200));
                 state.save(at(0x200), records).await.unwrap();
             }

@@ -96,6 +96,8 @@ pub(crate) struct Recorder {
 #[derive(Debug, Default)]
 struct Positions {
     source: Option<Position>,
+    /// Where the state began.
+    first: Option<Position>,
     saved: Option<Position>,
     destination: Option<Position>,
     /// The last flush of the fill that the state has, and that the destination has.
@@ -136,19 +138,25 @@ impl Recorder {
         self.moved(|at| at.flush = number);
     }
 
+    /// The destination has everything up to `position`.
+    pub(crate) fn reached(&self, position: Position) {
+        self.moved(|at| at.destination = Some(position));
+    }
+
     /// Moves one of the positions, and asserts that they are still in order.
     fn moved(&self, change: impl FnOnce(&mut Positions)) {
         let mut positions = self.positions.lock().unwrap();
         change(&mut positions);
         let Positions {
             source,
+            first,
             saved,
             destination,
             saved_flush,
             flush,
         } = *positions;
         // Before it has a position of its own, a destination is where the state began.
-        let destination = destination.or(saved);
+        let destination = destination.or(first);
         assert!(source <= saved && saved <= destination, "{positions:?}");
         assert!(saved_flush <= flush, "{positions:?}");
     }
@@ -591,7 +599,12 @@ impl FakeStore {
         if saved.is_some() {
             // What the source remembers of it goes with it.
             assert_eq!(put_in(writes, "source", b"saved").map(position), saved);
-            self.recorder.moved(|at| at.saved = saved);
+            // Only the write that makes the state has this one.
+            let first = put_in(writes, "meta", b"first").map(position);
+            self.recorder.moved(|at| {
+                at.first = first.or(at.first);
+                at.saved = saved;
+            });
         }
         if let Some(flush) = put_in(writes, "meta", b"flush").map(number) {
             self.recorder.moved(|at| at.saved_flush = flush);

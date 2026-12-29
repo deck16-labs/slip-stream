@@ -482,7 +482,7 @@ mod tests {
 
     /// A run died after a flush of the destination and before the state had it.
     #[tokio::test(start_paused = true)]
-    async fn numbers_go_on_from_the_higher_one() {
+    async fn numbers_go_on_from_the_given_one_and_rows_from_the_states_key() {
         let mut source = source_of(vec![rows(&[8])]);
         let mut state = state_with(&source, &[part(5, 7)], None).await;
         source.recorder.flushed(4);
