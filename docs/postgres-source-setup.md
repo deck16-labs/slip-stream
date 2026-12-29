@@ -404,9 +404,9 @@ SELECT pg_drop_replication_slot('slip_stream_app');
 SELECT pg_create_logical_replication_slot('slip_stream_app', 'pgoutput');
 ```
 
-If slip-stream has run already, start the destination over too (see "Starting
-over" in `docs/postgres-destination-setup.md`). What was written from the old
-slot does not match the new one.
+If slip-stream has run already, delete its state file and start the destination
+over too (see "Starting over" in `docs/postgres-destination-setup.md`). What was
+written from the old slot does not match the new one.
 
 A slot keeps WAL until slip-stream confirms it. If slip-stream is stopped for
 a long time, the WAL piles up on the source's disk (see steps 7 and 8).
@@ -844,6 +844,35 @@ They can share the role and the publication, which must hold the tables of them
 all. Each slot keeps WAL for itself, and Postgres reads the WAL once for each.
 Only the copies of one pipeline show a source transaction at the same moment.
 
+### The state folder
+
+slip-stream keeps a file of its own, `state.redb`, in the folder that `state_dir`
+names, and makes the folder if there is none. The file holds what slip-stream
+needs to resume: how far the first copy has come, up to where the destination
+has the source's changes, and the models and tables that the copies were made
+from. slip-stream saves it after the destination has the changes, and before it
+confirms them to the source. So the next start also resumes after a crash or a
+`kill -9`, and no change is lost.
+
+Nothing else holds what this file does:
+
+- **Losing it means starting over.** slip-stream refuses copies that it has no
+  state for. Starting over copies the tables of every model again, and readers
+  have no copies until all of them are current. So put `state_dir` on a disk that
+  outlasts the process. In a container, that is a volume: the container's own
+  files go when it does.
+- **It belongs on a disk of one machine,** not on a network share such as NFS.
+  slip-stream locks the file, so that no second process uses it, and relies on
+  what it has flushed being on disk. Not every share keeps to both.
+- **Do not restore it from a backup, and do not restore the destination
+  either.** The source forgets a change once both have it. A backup lacks the
+  changes since, so after restoring one of them, or both, you have to start over.
+  slip-stream refuses to go on when it sees that they do not fit together, but it
+  cannot see every case.
+- **It holds key values of your rows,** such as the last key copied of each
+  table. Only the user slip-stream runs as can read it (mode 0600). Take the same
+  care of any copy of it. It holds no password.
+
 ### What slip-stream asks the source at startup
 
 slip-stream reads Postgres's catalogs to check the steps above. It also has
@@ -893,12 +922,12 @@ With `kind = "jsonl"`, slip-stream writes one JSON object a line. A file gets
 the copied rows first, and then the changes made since the slot was made, some
 of which are in the copied rows already.
 
-The first line, the header, says what the file was made from: the server, the
-database, the slot, each source table with its key and the columns the models
-read, and each model with its SQL. This one is cut short:
+The first line, the header, says whose file it is and what is in it: an ID that
+the state file has too, the server, the database, the slot, and for each model
+its name, its columns with their types, and its key. This one is cut short:
 
 ```json
-{"slip_stream":"changes","version":3,"system_id":"7555012345678901234","timeline":1,"database":"app","slot":"slip_stream_app","slot_start":"0/1A2B3C8","tables":[{"table":"public.customers","id":16389,"key":["id"],"columns":[{"name":"id","type":"bigint","id":1}]}],"models":[{"model":"customers","table":"public.customers","sql":"select id, name, email from customers\n"}]}
+{"slip_stream":"changes","version":4,"pairing":"60c1e74dfb63385cfae8e0a129cf6e96","system_id":"7555012345678901234","database":"app","slot":"slip_stream_app","copies":[{"name":"customers","columns":[{"name":"id","type":"bigint"},{"name":"name","type":"text"},{"name":"email","type":"text"}],"key":["id"]}]}
 ```
 
 Every change names its model:
@@ -912,17 +941,20 @@ Every change names its model:
 Integers and booleans are JSON's own. Every other value is a string, as
 Postgres writes it, and `NULL` is `null`.
 
-The other lines are markers. They say how far the first copy has come, in one
-table and with a whole one, where it ended, where a source transaction ended,
-and how far a quiet source has come:
+The other lines are markers. They say that a part of the first copy is written,
+that all of it is, where a source transaction ended, and how far a quiet source
+has come:
 
 ```json
-{"fill":"rows","table":"public.orders","after":{"id":3},"rows_read":5,"table_rows":3}
-{"fill":"table","table":"public.orders","rows_read":5}
-{"fill":"done","end":"0/1A2B4F0"}
-{"commit":"0/1A2B5A8","committed_at":"2026-12-09T14:03:11.204517Z"}
-{"progress":"0/1A2B600"}
+{"fill":"rows","flush":4}
+{"fill":"done","flush":5,"end":"00000000000000000000000001a2b4f0"}
+{"commit":"00000000000000000000000001a2b5a8","committed_at":"2026-12-09T14:03:11.204517Z"}
+{"progress":"00000000000000000000000001a2b600"}
 ```
+
+`end`, `commit`, and `progress` hold a position in the source's changes. All
+positions are equally long, so compare them as texts: the greater one is later.
+The numbers in `flush` are for slip-stream itself. They grow, and can skip some.
 
 Replay the file for each model by itself. Take the lines with the model's name,
 in order, and keep its rows by their key: an `upsert` puts its row in place, a
@@ -938,6 +970,9 @@ reached the `end` of the `"fill":"done"` line.
   before its one `commit` line. Do not use changes that have no `commit` line
   after them yet. If slip-stream ended in the middle, its next start cuts them
   off and reads them again.
+- Until the first `commit` or `progress` line, a start can cut off more, `"fill"`
+  lines too, and read those rows again. A program that follows the file as it
+  grows should begin only once that line is there.
 
 ## Changing the source's tables
 
@@ -1032,3 +1067,6 @@ DROP PUBLICATION slip_stream;
 
 Dropping a slot that slip-stream is still connected to fails. Stop slip-stream
 first.
+
+Delete `state.redb` in the pipeline's `state_dir` too. It holds key values of
+your rows, and no other pipeline can use it.

@@ -71,8 +71,8 @@ the meantime. Then it gives every table its real name, in one commit. So
 readers never see part of a copy, and all copies appear at once. A small one
 waits for the largest. Until then a query on `search.orders` fails, because
 there is no such table. The hidden tables are slip-stream's own: do not read
-them, change them, or build anything on them. Step 7 shows how far the copies
-have got.
+them, change them, or build anything on them. Step 7 says how to see that the
+copies are there.
 
 From then on, one source transaction reaches all copies in one transaction. A
 query that joins two copies sees all of it or nothing of it.
@@ -195,30 +195,35 @@ Any of these can make slip-stream's writes fail, or make a copy wrong:
 
 Add indexes (step 4) and views (step 5) only.
 
-## 7. Check how far and how fresh the copies are
+## 7. See that the copies are live, and how fresh they are
 
-One row for each model says how far its first copy has got:
+A copy is live once there is a table with its real name. All of them get their
+names together, so it is enough to ask for one:
 
 ```sql
-SELECT model, phase, rows_read FROM search._slip_stream_models;
+SELECT to_regclass('search.orders');
 ```
 
-`phase` is one of these:
+This gives the table's name when the copies are live, and `NULL` before that.
+Until then, slip-stream's output says how far it is, about every 10 seconds:
 
-- `waiting`: slip-stream copies one source table after another, and has not
-  come to this model's table yet.
-- `filling`: the table's rows are being copied. `rows_read` says how many rows
-  of the source table have been read, and grows about once a second. The copy
-  can have fewer, because the model's `WHERE` leaves rows out.
-- `catching up`: every row of the table is copied. The other tables are still
-  being copied, or the changes made in the meantime are being applied.
-- `current`: the copy has its real name and follows the source. All models
-  become `current` together.
+```
+info: copied 576512 of about 2000000 rows of public.orders, table 2 of 2, 40759 rows a second; the slot holds 42 MB of WAL
+info: copied 2050000 rows in 58.1 s; the fill ended at 0/1E46E000
+info: catching up: at 0/1C2A6D10 of the fill end 0/1E46E000; the slot holds 34 MB of WAL
+info: the copy search.customers is live
+info: the copy search.orders is live
+```
+
+slip-stream copies one source table after another. The rows it counts are those
+of the source's tables. A copy can have fewer, because the model's `WHERE`
+leaves rows out. Then slip-stream catches up on the changes made in the
+meantime, and the copies go live.
 
 If slip-stream stops before that, its next start resumes where it was. It does
 not read a table again that is already copied.
 
-Once the copies are current, see how fresh they are:
+Once the copies are live, see how fresh they are:
 
 ```sql
 SELECT last_commit_at FROM search._slip_stream_progress;
@@ -229,10 +234,9 @@ transaction slip-stream applied. It holds for all copies together, and is null
 before the first one. Quiet tables leave it unchanged, so an old value means no
 changes arrived, not that slip-stream is behind.
 
-You may query these columns. The others, and slip-stream's tables
-`_slip_stream_tables`, `_slip_stream_types`, and `_slip_stream_confirmed`, are its
-own bookkeeping.
-Read them if you like, but never change any of them.
+You may query this column. The others, and slip-stream's tables
+`_slip_stream_copies` and `_slip_stream_types`, are its own bookkeeping. Read
+them if you like, but never change any of them.
 
 ## 8. Long queries can hold slip-stream up
 
@@ -308,12 +312,16 @@ the source guide).
 
 `example/` in this repository holds the whole pipeline of both guides.
 
+The copies go with the state file that slip-stream keeps in `state_dir`: it
+cannot go on with one and without the other. "The state folder" in the source
+guide says where to keep it.
+
 ## When a restart is refused
 
-slip-stream records the models it copied and the tables they read. At every
-start it compares them with the model files and with the source, and does not
-go on when they differ. This message and the next go on with the SQL to start
-over, which is left out here:
+slip-stream records the models it copied and the tables they read, in its state
+file. At every start it compares them with the model files and with the source,
+and does not go on when they differ. This message and the next go on with the
+steps to start over, which are left out here:
 
 ```
 error: the models are not the ones the copies in schema search were made from:
@@ -344,12 +352,31 @@ The way on is then to start over. "Changing the source's tables" in the source
 guide says which changes matter. A type of your own that changed on the source is
 refused in the same way, unless it is an enum that only got new labels.
 
+### The state file and the copies
+
+The state file and the copies belong together, and to one slot. slip-stream
+refuses to start, and leaves both as they are, when it finds
+
+- **copies and no state file.** The state folder was lost or moved, or
+  `state_dir` names another one. Point `state_dir` at the right folder, or start
+  over.
+- **a state file and no copies.** The destination's settings changed, or the
+  copies were dropped. Put the settings back, or start over.
+- **copies that are behind the state file.** The destination was restored from a
+  backup, or failed over to a replica that was behind. Rows or changes are
+  missing from the copies. Start over.
+- **a state file of other copies,** or one of the two from another server,
+  database, or slot. Most likely the config was copied from another pipeline, and
+  still names its folder or schema. "When the message has no steps" below says
+  what to do.
+
 ## Starting over
 
 Some problems cannot be repaired in place: a model or a source table changed, a
 model could not compute a row, the source failed over or was restored, the slot
-was replaced or invalidated, a copy was dropped or changed, or the copies were
-made by an earlier slip-stream. The error message says so. Then:
+was replaced or invalidated, a copy was dropped or changed, the state file was
+lost, the destination was restored, or the copies were made by an earlier
+slip-stream. The error message says so. Then:
 
 1. Make your changes first, while readers still have the old copies. Edit the
    models. If they now read another table or column, do steps 2 to 5 of the
@@ -366,50 +393,64 @@ made by an earlier slip-stream. The error message says so. Then:
 2. Stop slip-stream if it runs, and start it once with the old copies still
    there. It checks the models, the tables, the publication, the slot, and the
    grants before it looks at the copies. Fix what it reports and start it again,
-   until what it refuses is the slot or the copies themselves: as above, or
-   because a copy is gone, was made by an earlier slip-stream, or belongs to
-   another server or slot. If it stops at the same error as before, go on to the
-   next step. The copies stay as they are, and the message about them has the SQL
-   for steps 3 and 4 with your names filled in. If slip-stream runs instead,
-   stop it again.
+   until what it refuses is the slot, the state file, or the copies themselves:
+   as above, or because a copy is gone or was made by an earlier slip-stream. If
+   it stops at the same error as before, go on to the next step. The copies stay
+   as they are, and the message has steps 3 to 5 with your names filled in. If
+   slip-stream runs instead, stop it again.
 
    When it refuses the slot, it has not checked the grants yet. Then check
    yourself that the role may read every table (step 2 of the source guide).
-3. Drop your views on the copies (step 5 of the setup). Then, in the
-   destination, as `slip_stream` (the tables' owner) or a member of it, drop
-   every model's copy, under its real name and its hidden one, and
-   slip-stream's five tables. Then drop the types it made, if there are any:
+3. Delete the state file, `state.redb` in this pipeline's `state_dir`:
 
-   ```sql
-   DROP TABLE IF EXISTS search.customers, search._slip_stream_fill_customers_c09344de, search.orders, search._slip_stream_fill_orders_325e96ec, search._slip_stream_progress, search._slip_stream_tables, search._slip_stream_models, search._slip_stream_types, search._slip_stream_confirmed;
-   DROP TYPE IF EXISTS search.order_status;
+   ```
+   rm -f /srv/slip/state/state.redb
    ```
 
-   The end of a hidden name depends on the model's name. These list the tables in
-   the schema, with yours if they are there, and the types slip-stream made:
+4. Drop your views on the copies (step 5 of the setup). Then, in the
+   destination, as `slip_stream` (the tables' owner) or a member of it, drop
+   every model's copy, under its real name and its hidden one, and
+   slip-stream's three tables. Then drop the types it made, if there are any.
+   The message has the names. Without it, these list the tables in the schema,
+   with yours if they are there, and the types slip-stream made:
 
    ```sql
    SELECT tablename FROM pg_tables WHERE schemaname = 'search';
    SELECT type_name FROM search._slip_stream_types;
    ```
 
-4. On the source, drop the slot and create it again:
+   For the two models of the example:
+
+   ```sql
+   DROP TABLE IF EXISTS search.customers, search._slip_stream_fill_customers_c09344de, search.orders, search._slip_stream_fill_orders_325e96ec, search._slip_stream_progress, search._slip_stream_copies, search._slip_stream_types;
+   ```
+
+   With a type of your own, such as `order_status`, its copy goes too:
+
+   ```sql
+   DROP TYPE IF EXISTS search.order_status;
+   ```
+
+5. On the source, drop the slot and create it again:
 
    ```sql
    SELECT pg_drop_replication_slot('slip_stream_app');
    SELECT pg_create_logical_replication_slot('slip_stream_app', 'pgoutput');
    ```
 
-5. Start slip-stream. It copies every table again. Readers have none of the
+6. Start slip-stream. It copies every table again. Readers have none of the
    copies until all of them are current. Then run the grants of the setup's step
    3 again unless a default privilege covers them, and create your indexes and
    views again.
 
-The slot has to be replaced. Its backlog would otherwise replay the changes
-that caused the problem. Make the new one after you change the publication, not
-before: a slot gives each change as the publication was at that time.
+Do all of steps 3 to 5. If only the state file or only the copies are gone, the
+next start says so and gives the steps again. It does not notice that the slot is
+still the old one. But the slot has to be replaced: its backlog would otherwise
+replay the changes that caused the problem. Make the new one after you change the
+publication, not before: a slot gives each change as the publication was at that
+time.
 
-Use the SQL from the message when you have it. After you removed or renamed a
+Use the steps from the message when you have it. After you removed or renamed a
 model file, it still names the old copies, which the schema holds.
 
 ### With a change file
@@ -421,32 +462,70 @@ tables:
 2. Stop slip-stream if it runs, and start it once, as in step 2 above. It
    refuses the old file and leaves it as it is, or it stops at the same error as
    before.
-3. Move the change file aside, or delete it.
-4. On the source, drop the slot and create it again, as in step 4 above.
-5. Start slip-stream. It writes a new file.
+3. Delete the state file, as in step 3 above.
+4. Move the change file aside, or delete it:
+
+   ```
+   mv /srv/slip/changes.jsonl /srv/slip/changes.jsonl.old
+   ```
+
+5. On the source, drop the slot and create it again, as in step 5 above.
+6. Start slip-stream. It writes a new file.
 
 A crash of the machine right after slip-stream made the file can lose its first
 line. The next start then says that the file
 `is not a slip-stream change file; slip-stream will not write to it`. Check that
-`path` names the right file. If it does, delete the file and start over.
+`path` names the right file. If it does, delete the file and start slip-stream
+again.
+
+### When the message has no steps
+
+slip-stream leaves the steps out when they could delete what belongs to another
+pipeline. That is so when the state file belongs to other copies, and when the
+state file or the copies are of another server, database, or slot.
+
+First compare `state_dir` and the settings of the source and the destination with
+those of your other pipelines. Each pipeline needs a `state_dir`, a slot, and a
+schema or a change file of its own. If one of them is wrong, correct it and start
+slip-stream again. Nothing is lost.
+
+They can all be right, for example when you restored the state file or the copies
+from before you last started over, or gave the pipeline another slot. Start over
+then:
+
+- **If the state file belongs to other copies,** do step 3 above, and start
+  slip-stream once more. The copies then have no state, and the message about
+  that has the other steps.
+- **If the server, the database, or the slot is another one,** do steps 3 to 6
+  above with the names of this pipeline. Drop the old slot too, if you made a new
+  one: it keeps holding WAL.
 
 ### After an upgrade
 
-Copies made before slip-stream restored types cannot be carried on. The message says
-that they were `written by an earlier slip-stream (format version 3)`. Start over
-with the models as they are. If one of them reads a type from an extension, install
-the extension first. Change files of that version carry on, with one difference: a
-column whose type is a domain over an integer type or `boolean` was a string in
-them, and is a JSON number or boolean from then on.
+Copies and change files from before slip-stream kept a state file cannot be
+carried on. The message about them names the format, 1 to 4 for copies and 1 to 3
+for a change file. It goes on with the steps, which are left out here:
 
-Copies and change files from before slip-stream had models cannot be carried on.
-The message says that they were
-`written by an earlier slip-stream (format version 2)`, or `1`. Take the `table`
-setting out of the config, write a model for the table, and start over. The
-model `select * from orders`, in `orders.sql`, gives the copy that `table`
-gave.
+```
+error: search._slip_stream_progress was written by an earlier slip-stream (format version 4), which kept no state file, so slip-stream does not know how to go on from its copies.
+```
+
+Start over with the models as they are. For the older formats there is more to do
+first:
+
+- **Copies of format version 3** are from before slip-stream restored types. If a
+  model reads a type from an extension, install the extension first ("Types of
+  your own" above).
+- **Copies and change files of format version 1 or 2** are from before slip-stream
+  had models. Take the `table` setting out of the config, and write a model for
+  the table. The model `select * from orders`, in `orders.sql`, gives the copy
+  that `table` gave.
+
+In a change file, a column whose type is a domain over an integer type or
+`boolean` was a string before slip-stream restored types. It is a JSON number or
+boolean now.
 
 ## Retiring a pipeline
 
-Drop the slot on the source (see the source guide). The copies stay in the
-destination until you drop them.
+Drop the slot on the source, and delete the state file (see the source guide).
+The copies stay in the destination until you drop them.

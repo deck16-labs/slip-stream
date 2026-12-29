@@ -29,7 +29,7 @@ how we know it is done. How it is built is decided in that slice's brainstorm.
 | 1.5 | Comparison test harness | A repeatable test that runs random inserts, updates, and deletes against the source, and compares the destination with the source at checkpoints during the run, not only at the end. The kill tests share its workload and comparison. | The harness passes for a whole-table copy. It fails when a change is deliberately dropped. |
 | 1.6 | SQL models on one table | Model files replace the configured table list. A model selects columns, computes expressions, and filters with `WHERE` over one table, and different models may read different tables. Expressions cover integers, booleans, and equality on text; slice 1.7 adds the other types. DataFusion parses the SQL and computes the rows; slip-stream checks names and types itself. The output key comes from the table's key: its primary key, or its replica identity index. A pipeline can hold several models, which share one position and go live together. | The harness passes for filtered and reshaped models, including rows that move into and out of a filter. Unsupported SQL is refused at startup with a message naming the model and the construct. |
 | 1.7 | Postgres type coverage | A defined mapping from Postgres types to Arrow and back. Common types are covered fully. All other types travel as text and are restored at a Postgres destination. Since slice 1.3, built-in types already keep their declared type at a Postgres destination. This slice widens the Arrow mapping and restores the remaining types: enums, domains, composite types, and extension types. Models can then compute and compare with the types it maps, and use text functions and text ordering. | A table with a column of every listed type arrives with identical values, including NULLs and extreme values. Expressions over the mapped types give what Postgres gives. |
-| 1.8 | Restart and crash recovery | A local state file (redb behind the storage interface) with everything the engine needs to resume, saved together with the source position. It is saved after the destination has the changes and before they are confirmed to the source, so it never gets ahead of the destination. It also makes positions opaque to everything but the source, takes the Postgres timeline out of the shared stream identity, and moves the resume checks (the file's F4, F6, and F7, and the destination's D12 to D15) from the destinations to the source side, before mirrors save positions too. A destination is told only its copies' names, columns, and keys, and no longer the models or the source tables. A state folder that is lost, or belongs to other copies, is refused with the steps to start over. | The harness passes with the process killed at random points and restarted, with checkpoints between the kills. |
+| 1.8 | Restart and crash recovery | A local state file (redb behind the storage interface) with everything the engine needs to resume, saved together with the source position. It is saved after the destination has the changes and before they are confirmed to the source, so it never gets ahead of the destination. It also makes positions opaque to everything but the source, takes the Postgres timeline out of the shared stream identity, and moves the resume checks (the file's F4 and F7, and the destination's D12 to D15) from the destinations to the source side, before mirrors save positions too. D15 replaces the file's F6. A destination is told only its copies' names, columns, and keys, and no longer the models or the source tables. A state folder that is lost is refused with the steps to start over. One that belongs to other copies is refused without them, because it may be another pipeline's. | The harness passes with the process killed at random points and restarted, with checkpoints between the kills. |
 | 1.9 | Lag measurement | Lag per model, measured from source commit to destination commit, reported in the logs. | Reported lag matches the lag the harness measures independently. |
 
 Known limit until slice 2.1: Postgres leaves unchanged large values out of
@@ -51,8 +51,8 @@ Known limits with no slice yet:
   destination must be a copy of the whole table.
 
 Known limit until slice 4.6: after a failover or a restore of the source, a
-pipeline must start over with a new slot and a new file. slip-stream detects
-both cases and refuses to continue, rather than skip changes.
+pipeline must start over. slip-stream detects both cases and refuses to
+continue, rather than skip changes.
 
 Known limit until slice 4.7: the publication is checked only at startup. If it
 is changed, while slip-stream runs or is stopped, so that it leaves out the
@@ -80,21 +80,18 @@ Known limits from slice 1.3, the Postgres destination:
   type is caught, at the table's next change or at the next start. The rewrite
   stays unseen, also by the next start, and also when a model only filters by
   the column. The fix is to start over after one.
-- The slot check (D15) lets a replaced slot through when its position is
-  older than both the copy's `slot_start` and every position in
-  `_slip_stream_confirmed`. It can also stop a pipeline that is fine: after a
-  source crash, the slot can come back at a position slip-stream confirmed
-  more than 7 days before and no longer has on record. Postgres saves a slot's
-  position only now and then, and an open source transaction holds that
-  back, so this takes a source transaction left open for over 7 days.
+- The slot check (D15, and S30 since slice 1.8) lets a replaced slot through when
+  its position is older than every one in the state file's records, the slot's
+  first one included. It can also stop a pipeline that is fine: after a source
+  crash, the slot can come back at a position slip-stream confirmed more than 7
+  days before and no longer has on record. Postgres saves a slot's position only
+  now and then, and an open source transaction holds that back, so this takes a
+  source transaction left open for over 7 days.
 - A stop request waits while a destination statement waits for a lock, for
   example a `TRUNCATE` behind a long reader query. After a forced kill, the
   old destination session can hold the schema's lock for a moment, so a
   restart straight away may stop with "another slip-stream process is writing
   to schema" (D5); the next try works.
-- The file's slot check (F6) can stop a pipeline after an ordinary source
-  crash, when the slot comes back more than a million markers behind the file
-  or behind `slot_start`. Slice 1.8 fixes it.
 - Readers must not write to the copy, add columns, unique indexes, foreign keys
   pointing at it, triggers, or rules.
 - A very large source transaction is applied correctly but slowly, delays the
@@ -166,15 +163,22 @@ Known limits from slice 1.7, type coverage:
   Slice 4.3 gives every buffer a limit.
 - Renaming a label of an enum, or changing a composite type's fields, means starting
   over a `postgres` destination.
-- Copies made by earlier slices must start over. Change files carry on.
+- Copies made by earlier slices must start over.
 
 Known limits from slice 1.8, restart and crash recovery:
 
-- Losing the state folder means starting over. So does restoring only one of the state
-  and the destination from a backup, and a destination that fails over to a replica that
-  was behind. Put `state_dir` on a disk that outlasts the process.
+- Losing the state folder means starting over. So does restoring the state, the
+  destination, or both from a backup, and a destination that fails over to a replica
+  that was behind. Put `state_dir` on a disk that outlasts the process.
 - Copies and change files made by earlier slices must start over.
 - Until slice 4.8, only the log tells how far the first copy is.
+- S27, the check that the source's history went another way, does not wait for a
+  standby that restarted from before a timeline change. It can refuse a pipeline
+  there that is fine. D12 had the same limit.
+- slip-stream cannot tell a source from a clone made of its files, nor a physical
+  standby from its primary: they have the same system identifier. When a config was
+  copied to such a clone, S27 can print steps that delete the original's state and
+  copies.
 
 Connection strings: the plan to hand them to the client library's parser was
 dropped in slice 1.2. The replication client has no parser, and
