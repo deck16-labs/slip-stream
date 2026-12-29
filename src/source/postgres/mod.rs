@@ -16,7 +16,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use pgwire_replication::{Lsn, PgWireError, ReplicationClient};
+use pgwire_replication::{IdentifySystem, Lsn, PgWireError, ReplicationClient};
 
 use checks::{
     CheckError, Row, SERVER, TableInfo, Tables, catalog, check_large_values, check_left_out,
@@ -24,7 +24,7 @@ use checks::{
     recollated, server_instance,
 };
 use collations::read_collations;
-use connect::{Endpoint, classify_connect, replication_config, sqlstate};
+use connect::{ConnectError, Endpoint, classify_connect, replication_config, sqlstate};
 use describe::describe;
 use error::StreamError;
 use fill::{KeyOperators, Reader};
@@ -116,7 +116,7 @@ impl PostgresSource {
     pub async fn connect(
         config: &PostgresSourceConfig,
         models: &[Model],
-    ) -> Result<PostgresSource, CheckError> {
+    ) -> Result<PostgresSource, ConnectError> {
         connect_within(config, models, CONNECT_LIMIT).await
     }
 
@@ -132,16 +132,40 @@ impl PostgresSource {
     async fn connect_and_check(
         config: &PostgresSourceConfig,
         models: &[Model],
-    ) -> Result<PostgresSource, CheckError> {
+    ) -> Result<PostgresSource, ConnectError> {
         let at = Endpoint::from(&config.conn);
-        let fail = |error| classify_connect(error, &at);
+        let fail = |error| ConnectError {
+            error: Box::new(classify_connect(error, &at)),
+            names: None,
+        };
         let mut client = ReplicationClient::connect_gated(replication_config(config))
             .await
             .map_err(fail)?;
         // A gated client connects in the background; its first command
         // reports a failure to connect, log in, or open the session.
         let system = client.identify_system().await.map_err(fail)?;
+        let name = |name: &str, value: &str| (name.to_string(), value.to_string());
+        let names = StreamNames(vec![
+            name("system_id", &system.system_id),
+            name("database", &config.conn.database),
+            name("slot", &config.slot),
+        ]);
+        let checked = PostgresSource::check(client, system, names.clone(), config, models).await;
+        checked.map_err(|error| ConnectError {
+            error: Box::new(error),
+            names: Some(names),
+        })
+    }
 
+    /// The checks, on a server that has said which one it is.
+    async fn check(
+        mut client: ReplicationClient,
+        system: IdentifySystem,
+        names: StreamNames,
+        config: &PostgresSourceConfig,
+        models: &[Model],
+    ) -> Result<PostgresSource, CheckError> {
+        let at = Endpoint::from(&config.conn);
         let version_num = show(&mut client, "server_version_num", "the server version").await?;
         let server_version = show(&mut client, "server_version", "the server version").await?;
         let version_num = version_num.parse().map_err(|_| CheckError::Query {
@@ -183,12 +207,6 @@ impl PostgresSource {
         )
         .await?;
 
-        let name = |name: &str, value: String| (name.to_string(), value);
-        let names = StreamNames(vec![
-            name("system_id", system.system_id),
-            name("database", database.clone()),
-            name("slot", config.slot.clone()),
-        ]);
         let startup = SlotNow {
             timeline: system.timeline,
             confirmed,
@@ -556,12 +574,15 @@ async fn connect_within(
     config: &PostgresSourceConfig,
     models: &[Model],
     limit: Duration,
-) -> Result<PostgresSource, CheckError> {
+) -> Result<PostgresSource, ConnectError> {
     match tokio::time::timeout(limit, PostgresSource::connect_and_check(config, models)).await {
         Ok(connected) => connected,
-        Err(_) => Err(CheckError::CannotConnect {
-            at: Endpoint::from(&config.conn),
-            reason: no_answer(limit),
+        Err(_) => Err(ConnectError {
+            error: Box::new(CheckError::CannotConnect {
+                at: Endpoint::from(&config.conn),
+                reason: no_answer(limit),
+            }),
+            names: None,
         }),
     }
 }
@@ -827,10 +848,14 @@ mod tests {
             .expect("connecting gave up within 5 s");
         let elapsed = started.elapsed();
 
-        let Err(error) = connected else {
+        let Err(ConnectError { error, names }) = connected else {
             panic!("connected to a listener that never answers");
         };
-        assert!(matches!(error, CheckError::CannotConnect { .. }), "{error}");
+        assert!(
+            matches!(*error, CheckError::CannotConnect { .. }),
+            "{error}"
+        );
+        assert_eq!(names, None);
         assert_eq!(
             error.to_string(),
             format!("cannot connect to rep@127.0.0.1:{port}/app: no answer within 200 ms")

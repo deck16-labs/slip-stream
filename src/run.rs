@@ -8,9 +8,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
-use crate::config::{
-    DestinationKind, Pipeline, PostgresDestConfig, PostgresSourceConfig, SourceKind,
-};
+use crate::config::{DestinationKind, Pipeline, PostgresDestConfig, SourceKind};
 use crate::dest::Destination;
 use crate::dest::jsonl::JsonlFile;
 use crate::dest::postgres::PostgresDest;
@@ -20,6 +18,7 @@ use crate::fill::Opened;
 use crate::position::Position;
 use crate::source::postgres::PostgresSource;
 use crate::source::postgres::checks::CheckError;
+use crate::source::postgres::connect::ConnectError;
 use crate::source::postgres::slot::recreate_steps;
 use crate::source::{Source, StreamNames};
 use crate::start::{StartError, Started, start, steps_if_ours};
@@ -261,12 +260,15 @@ async fn connect_source(
             };
             let source = match source {
                 Ok(source) => source,
-                Err(error) => {
-                    let steps = match error.starts_over() {
-                        true => steps_without_source(config, dir, state, dest).await,
-                        false => None,
+                Err(ConnectError { error, names }) => {
+                    let steps = match names {
+                        Some(names) if error.starts_over() => {
+                            let source = recreate_steps(&config.slot);
+                            steps_without_source(&names, source, dir, state, dest).await
+                        }
+                        _ => None,
                     };
-                    return Err(RunError::new(error, Failed::source, steps));
+                    return Err(RunError::new(*error, Failed::source, steps));
                 }
             };
             eprintln!(
@@ -286,32 +288,23 @@ async fn connect_source(
     }
 }
 
-/// The steps to start over for a source that could not be connected to. Only the config
-/// says which stream it would have been. `None` when the state or the copies are of
-/// another one, or cannot say of which.
+/// The steps to start over for a source that failed its checks. `names` is what its
+/// stream is called, and `source` its part of the steps. `None` when the state and the
+/// copies are not both that stream's, or cannot say whose they are.
 async fn steps_without_source(
-    config: &PostgresSourceConfig,
+    names: &StreamNames,
+    source: String,
     dir: &StateDir,
     state: Option<&State>,
     dest: &mut impl Destination,
 ) -> Option<StartOver> {
     let found = dest.look().await.ok()?;
-    let name = |name: &str, value: &str| (name.to_string(), value.to_string());
-    let names = StreamNames(vec![
-        name("database", &config.conn.database),
-        name("slot", &config.slot),
-    ]);
     let steps = StartOver {
         state: state::file_in(dir.path()),
         destination: dest.start_over(),
-        source: recreate_steps(&config.slot),
+        source,
     };
-    steps_if_ours(
-        &names,
-        state.map(|state| &state.saved().names),
-        found.as_ref().map(|found| &found.names),
-        steps,
-    )
+    steps_if_ours(names, state.map(State::saved), found.as_ref(), steps)
 }
 
 /// The run itself, for any source and destination: pairs `state`, the one in `dir`, with

@@ -9,14 +9,14 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 
-use crate::dest::{Destination, Opening};
+use crate::dest::{Destination, Found, Opening};
 use crate::fill::Opened;
 use crate::pairing::PairingId;
 use crate::position::Position;
 use crate::run::{Failed, RunError};
 use crate::source::{Resume, ResumeError, Source, StreamNames};
 use crate::start_over::{StartOver, StartsOver};
-use crate::state::{self, NewPipeline, State, StateDir, StateError};
+use crate::state::{self, NewPipeline, Saved, State, StateDir, StateError};
 
 /// A pipeline that is ready to go on.
 pub struct Started {
@@ -197,17 +197,24 @@ async fn make<S: Source, D: Destination>(
     Ok(Started { state, opened })
 }
 
-/// `steps`, unless they would delete another pipeline's state or copies: `None` when the
-/// state or the copies carry other names than `names`.
-pub fn steps_if_ours(
+/// `steps`, unless they could delete another pipeline's state or copies: `None` when the
+/// state or the copies carry other names than `names`, or when both are there and are not
+/// a pair (T5). `names` must be all that the stream is called, its server too.
+pub fn steps_if_ours<E>(
     names: &StreamNames,
-    state: Option<&StreamNames>,
-    copies: Option<&StreamNames>,
+    state: Option<&Saved>,
+    copies: Option<&Found<E>>,
     steps: StartOver,
 ) -> Option<StartOver> {
-    let mut recorded = [state, copies].into_iter().flatten();
-    let ours = recorded.all(|recorded| names.difference(recorded).is_none());
-    ours.then_some(steps)
+    let is_ours = |recorded: &StreamNames| names.difference(recorded).is_none();
+    let ours = state.is_none_or(|state| is_ours(&state.names))
+        && copies.is_none_or(|copies| is_ours(&copies.names));
+    let paired = match (state, copies) {
+        // Copies of an earlier slip-stream have no state.
+        (Some(state), Some(copies)) => matches!(&copies.pairing, Ok(id) if *id == state.pairing),
+        _ => true,
+    };
+    (ours && paired).then_some(steps)
 }
 
 /// What carries the names of another stream.
@@ -322,7 +329,6 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::dest::Found;
     use crate::engine::fake::*;
     use Call::*;
 
@@ -592,36 +598,123 @@ mod tests {
         }
     }
 
-    /// T5 and T8 are in the tests above.
-    #[test]
-    fn messages_about_another_pipeline_have_no_steps() {
+    /// T5 and T8 are in the tests above. These are the steps of an error that came
+    /// before anything was paired.
+    #[tokio::test]
+    async fn messages_about_another_pipeline_have_no_steps() {
         let steps = || StartOver {
             state: "/srv/slip/state/state.redb".into(),
             destination: "in the destination:\n    DROP TABLE search.orders;".into(),
             source: "on the source:\n    SELECT drop_the_slot('slot_a');".into(),
         };
-        // The config has no system identifier, and earlier copies name their table.
-        let ours = names("slot_a");
-        let mut recorded = names("slot_a");
-        recorded.0.push(("system_id".into(), "7555".into()));
-        recorded.0.push(("table".into(), "public.orders".into()));
-        let other = names("slot_b");
-        let (ours, recorded, other) = (&ours, Some(&recorded), Some(&other));
-        for (state, copies, printed) in [
-            (None, None, true),
-            (recorded, None, true),
-            (None, recorded, true),
-            (recorded, recorded, true),
-            (other, None, false),
-            (None, other, false),
-            (other, recorded, false),
-            (recorded, other, false),
-            (other, other, false),
+        let stream = |server: &str, slot: &str| {
+            let mut names = names(slot);
+            names.0.insert(0, ("system_id".into(), server.into()));
+            names
+        };
+        let saved = state_at(&sides().0, 0x100, None).await.saved().clone();
+        let state = |server: &str, slot: &str| {
+            let names = stream(server, slot);
+            Some(Saved {
+                names,
+                ..saved.clone()
+            })
+        };
+        let copies = |server: &str, slot: &str, pairing: Result<[u8; 16], FakeError>| {
+            Some(Found {
+                names: stream(server, slot),
+                pairing: pairing.map(PairingId::from_bytes),
+            })
+        };
+        let earlier = || Err(FakeError { starts_over: true });
+        // Earlier copies name their table too.
+        let mut with_table = copies("7555", "slot_a", earlier());
+        let names = &mut with_table.as_mut().unwrap().names;
+        names.0.push(("table".into(), "public.orders".into()));
+
+        let ours = || state("7555", "slot_a");
+        let our_copies = || copies("7555", "slot_a", Ok(PAIRING));
+        for (what, state, copies, printed) in [
+            ("nothing", None, None, true),
+            ("our state", ours(), None, true),
+            ("our copies", None, our_copies(), true),
+            ("both", ours(), our_copies(), true),
+            ("our earlier copies", None, with_table, true),
+            ("another slot's state", state("7555", "slot_b"), None, false),
+            (
+                "another slot's state, our copies",
+                state("7555", "slot_b"),
+                our_copies(),
+                false,
+            ),
+            (
+                "another slot's copies",
+                None,
+                copies("7555", "slot_b", Ok(PAIRING)),
+                false,
+            ),
+            (
+                "our state, another slot's copies",
+                ours(),
+                copies("7555", "slot_b", Ok(PAIRING)),
+                false,
+            ),
+            (
+                "another slot's state and copies",
+                state("7555", "slot_b"),
+                copies("7555", "slot_b", Ok(PAIRING)),
+                false,
+            ),
+            // The database and the slot have the same names there.
+            (
+                "another server's state",
+                state("7556", "slot_a"),
+                None,
+                false,
+            ),
+            (
+                "another server's state, our copies",
+                state("7556", "slot_a"),
+                our_copies(),
+                false,
+            ),
+            (
+                "another server's copies",
+                None,
+                copies("7556", "slot_a", Ok(PAIRING)),
+                false,
+            ),
+            (
+                "our state, another server's copies",
+                ours(),
+                copies("7556", "slot_a", Ok(PAIRING)),
+                false,
+            ),
+            (
+                "another server's state and copies",
+                state("7556", "slot_a"),
+                copies("7556", "slot_a", Ok(PAIRING)),
+                false,
+            ),
+            // T5
+            (
+                "our state, the copies of another run",
+                ours(),
+                copies("7555", "slot_a", Ok([8; 16])),
+                false,
+            ),
+            (
+                "our state, earlier copies",
+                ours(),
+                copies("7555", "slot_a", earlier()),
+                false,
+            ),
         ] {
+            let ours = stream("7555", "slot_a");
             assert_eq!(
-                steps_if_ours(ours, state, copies, steps()),
+                steps_if_ours(&ours, state.as_ref(), copies.as_ref(), steps()),
                 printed.then(steps),
-                "{state:?} {copies:?}"
+                "{what}"
             );
         }
     }

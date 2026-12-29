@@ -8,6 +8,7 @@ use pgwire_replication::{Lsn, PgWireError, ReplicationConfig};
 use super::checks::CheckError;
 use crate::config::PostgresSourceConfig;
 use crate::pg::{APPLICATION_NAME, OPTIONS, tls_config};
+use crate::source::StreamNames;
 
 /// How often the server hears from slip-stream, with or without something new
 /// to confirm. The replies matter while nothing happens too: a server whose
@@ -16,6 +17,15 @@ use crate::pg::{APPLICATION_NAME, OPTIONS, tls_config};
 const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 
 pub use crate::pg::Endpoint;
+
+/// Why the source cannot be used.
+#[derive(Debug)]
+pub struct ConnectError {
+    pub error: Box<CheckError>,
+    /// What its stream is called, for whoever has to know whose state and copies those
+    /// are. `None` when the server has not said which one it is.
+    pub names: Option<StreamNames>,
+}
 
 /// The client's settings for `source`. The result holds the password and
 /// derives `Debug`: never format it.

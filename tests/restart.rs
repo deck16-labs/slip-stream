@@ -431,11 +431,40 @@ fn a_config_copied_from_another_pipeline_is_refused_without_steps() {
     }
 }
 
-/// Connecting to the source fails before anybody knows its names, so the config has to
-/// say whose the state and the copies are.
+/// A server that keeps little WAL for its slots, for `lose_slots`.
+fn forgetful_server() -> PgServer {
+    PgServer::start(&["--wal-segsize=1"], &[("max_slot_wal_keep_size", "1MB")])
+}
+
+/// Writes WAL until `server`, a `forgetful_server`, has invalidated all of its slots.
+fn lose_slots(server: &PgServer) {
+    sql(server, "create table lose_slots (x text)");
+    let deadline = Instant::now() + TIMEOUT;
+    let kept = "select exists (select 1 from pg_replication_slots where wal_status <> 'lost')";
+    while server.admin().query_one(kept, &[]).unwrap().get(0) {
+        assert!(Instant::now() < deadline, "the slots are not lost");
+        // about 8 MB of WAL
+        sql(
+            server,
+            "insert into lose_slots select repeat('x', 1000) from generate_series(1, 8000)",
+        );
+        sql(server, "select pg_switch_wal()");
+        sql(server, "checkpoint");
+    }
+}
+
+/// S17, up to the steps.
+fn lost(slot: &str) -> String {
+    format!(
+        "error: replication slot {slot} has been invalidated, so the changes it held are lost. The usual cause is max_slot_wal_keep_size. Start over with a new slot."
+    )
+}
+
+/// Connecting to the source fails before anything is paired, so whose the state and the
+/// copies are has to be asked for the steps alone.
 #[test]
 fn a_lost_slot_prints_the_steps_for_its_own_copies_only() {
-    let server = PgServer::start(&["--wal-segsize=1"], &[("max_slot_wal_keep_size", "1MB")]);
+    let server = forgetful_server();
     let mut pipes = BOTH.map(|to| Pipe::new(&server, to, "rs_s17"));
     for pipe in &pipes {
         for slot in [pipe.name.clone(), format!("{}_other", pipe.name)] {
@@ -444,25 +473,8 @@ fn a_lost_slot_prints_the_steps_for_its_own_copies_only() {
         }
         pipe.run();
     }
-    sql(&server, "create table rs_s17_wal (x text)");
-    let deadline = Instant::now() + TIMEOUT;
-    let kept = "select exists (select 1 from pg_replication_slots where wal_status <> 'lost')";
-    while server.admin().query_one(kept, &[]).unwrap().get(0) {
-        assert!(Instant::now() < deadline, "the slots are not lost");
-        // about 8 MB of WAL
-        sql(
-            &server,
-            "insert into rs_s17_wal select repeat('x', 1000) from generate_series(1, 8000)",
-        );
-        sql(&server, "select pg_switch_wal()");
-        sql(&server, "checkpoint");
-    }
+    lose_slots(&server);
 
-    let lost = |slot: &str| {
-        format!(
-            "error: replication slot {slot} has been invalidated, so the changes it held are lost. The usual cause is max_slot_wal_keep_size. Start over with a new slot."
-        )
-    };
     for pipe in &mut pipes {
         let expected = format!("{}{}", lost(&pipe.name), pipe.steps());
         assert_eq!(pipe.refused(), expected);
@@ -483,6 +495,53 @@ fn a_lost_slot_prints_the_steps_for_its_own_copies_only() {
         fs::rename(&aside, pipe.f.state_path()).unwrap();
         pipe.drop_copies();
         assert_eq!(pipe.refused(), without_steps);
+    }
+}
+
+/// A config that was copied from staging to production, where the database, the slot,
+/// and the tables have the same names. Only the server tells the two apart.
+#[test]
+fn a_lost_slot_prints_no_steps_for_another_servers_copies() {
+    let staging = PgServer::shared();
+    let production = forgetful_server();
+    let pipes = BOTH.map(|to| {
+        let theirs = Pipe::new(staging, to, "rs_server");
+        let slot = theirs.slot();
+        theirs.run();
+        let ours = Pipe::new(&production, to, "rs_server");
+        let make = format!(
+            "select pg_create_logical_replication_slot('{}', 'pgoutput')",
+            ours.name
+        );
+        sql(&production, &make);
+        (theirs, slot, ours)
+    });
+    lose_slots(&production);
+
+    for (theirs, _slot, mut ours) in pipes {
+        let before = (theirs.state(), theirs.rows());
+        let refused = |ours: &Pipe<'_>, what: &str| {
+            let error = error_of(&ours.f.run_binary(TIMEOUT));
+            assert_no_steps(&error);
+            assert_eq!(error, format!("{}\n", lost(&ours.name)), "{what}");
+            assert_eq!((theirs.state(), theirs.rows()), before, "{what}");
+        };
+        // staging's state, beside a destination without copies
+        let own_state = "state_dir  = \"./state\"";
+        keep_state_where(&mut ours, &theirs);
+        refused(&ours, "the state alone");
+
+        write_where(&mut ours, &theirs);
+        if ours.to == To::Postgres {
+            ours.f = ours
+                .f
+                .with_dest_url(&dest_url(staging, "postgres", &theirs.database));
+        }
+        refused(&ours, "both");
+
+        let its_state = format!("state_dir  = \"{}\"", theirs.state_dir().display());
+        ours.f.replace(&its_state, own_state);
+        refused(&ours, "the copies alone");
     }
 }
 
