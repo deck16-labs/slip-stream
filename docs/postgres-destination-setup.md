@@ -354,21 +354,35 @@ refused in the same way, unless it is an enum that only got new labels.
 
 ### The state file and the copies
 
-The state file and the copies belong together, and to one slot. slip-stream
-refuses to start, and leaves both as they are, when it finds
+The state file and the copies belong together, and to one slot. When they do not
+fit, slip-stream refuses to start and leaves both as they are.
 
-- **copies and no state file.** The state folder was lost or moved, or
-  `state_dir` names another one. Point `state_dir` at the right folder, or start
-  over.
-- **a state file and no copies.** The destination's settings changed, or the
-  copies were dropped. Put the settings back, or start over.
+First make sure that they are this pipeline's. slip-stream tells pipelines apart
+by the source's server, the database, and the slot, and by nothing else. A config
+that was copied from another pipeline and still names its slot passes for that
+pipeline. The message then prints steps that delete what the other one has: its
+state file or its copies, and its slot. Do not run them. Give the copied config a
+`slot`, a `state_dir`, and a schema or a change file of its own. A clone made of
+the source's files, and a physical standby, pass for the same server.
+
+If they are this pipeline's, slip-stream has found
+
+- **copies and no state file.** The state folder was moved or lost, another
+  volume is mounted there, or `state_dir` names another folder. Bring the right
+  one back. If it is lost, start over.
+- **a state file and no copies.** The destination's settings changed, its host
+  name leads to another server, or the copies were dropped. Put the settings or
+  the address right. If the copies are gone, start over.
 - **copies that are behind the state file.** The destination was restored from a
-  backup, or failed over to a replica that was behind. Rows or changes are
-  missing from the copies. Start over.
-- **a state file of other copies,** or one of the two from another server,
-  database, or slot. Most likely the config was copied from another pipeline, and
-  still names its folder or schema. "When the message has no steps" below says
-  what to do.
+  backup, failed over to a replica that was behind, or the address leads to an
+  older server. Rows or changes are missing from the copies. Put the address
+  right, or start over.
+- **a state file that is behind the slot.** It is an older copy, or another
+  program has read from the slot. The source no longer has the changes in
+  between. Bring the newest state file back, or start over if there is none.
+- **a state file or copies of something else:** the state file belongs to other
+  copies, or one of the two is of another server, database, or slot. The message
+  prints no steps then. "When the message has no steps" below says what to do.
 
 ## Starting over
 
@@ -376,7 +390,8 @@ Some problems cannot be repaired in place: a model or a source table changed, a
 model could not compute a row, the source failed over or was restored, the slot
 was replaced or invalidated, a copy was dropped or changed, the state file was
 lost, the destination was restored, or the copies were made by an earlier
-slip-stream. The error message says so. Then:
+slip-stream. The error message says so, and prints the steps. **If it prints none,
+delete nothing,** and read "When the message has no steps" below first.
 
 1. Make your changes first, while readers still have the old copies. Edit the
    models. If they now read another table or column, do steps 2 to 5 of the
@@ -394,13 +409,17 @@ slip-stream. The error message says so. Then:
    there. It checks the models, the tables, the publication, the slot, and the
    grants before it looks at the copies. Fix what it reports and start it again,
    until what it refuses is the slot, the state file, or the copies themselves:
-   as above, or because a copy is gone or was made by an earlier slip-stream. If
-   it stops at the same error as before, go on to the next step. The copies stay
-   as they are, and the message has steps 3 to 5 with your names filled in. If
-   slip-stream runs instead, stop it again.
+   as above, or because a copy is gone or was made by an earlier slip-stream. It
+   can also stop at the same error as before. The copies stay as they are, and
+   the message prints steps 3 to 5 with your names filled in.
 
    When it refuses the slot, it has not checked the grants yet. Then check
    yourself that the role may read every table (step 2 of the source guide).
+
+   **Go on only if the message printed the steps, and no other pipeline's config
+   names this slot.** If slip-stream runs instead, stop it again and go on. In any
+   other case the state file or the copies can be another pipeline's. Delete
+   nothing, and read "When the message has no steps" below.
 3. Delete the state file, `state.redb` in this pipeline's `state_dir`:
 
    ```
@@ -461,13 +480,21 @@ tables:
 1. Make your changes first, as in step 1 above.
 2. Stop slip-stream if it runs, and start it once, as in step 2 above. It
    refuses the old file and leaves it as it is, or it stops at the same error as
-   before.
+   before. **Go on only if the message printed the steps, and no other pipeline's
+   config names this slot.** If slip-stream runs instead, stop it again and go on.
+   In any other case delete nothing, and read "When the message has no steps"
+   below.
 3. Delete the state file, as in step 3 above.
-4. Move the change file aside, or delete it:
+4. Move the change file aside, with the `mv` from the message. It has a name that
+   no file has yet, such as `changes.jsonl.old2` when there is a
+   `changes.jsonl.old`. If you choose the name, take one that is free, because
+   `mv` replaces a file. With `-i` it asks first:
 
    ```
-   mv /srv/slip/changes.jsonl /srv/slip/changes.jsonl.old
+   mv -i /srv/slip/changes.jsonl /srv/slip/changes.jsonl.old
    ```
+
+   You can also delete the change file instead.
 
 5. On the source, drop the slot and create it again, as in step 5 above.
 6. Start slip-stream. It writes a new file.
@@ -480,25 +507,70 @@ again.
 
 ### When the message has no steps
 
-slip-stream leaves the steps out when they could delete what belongs to another
-pipeline. That is so when the state file belongs to other copies, and when the
-state file or the copies are of another server, database, or slot.
+slip-stream leaves the steps out when it sees that the state file or the copies
+may be another pipeline's. All settings of this pipeline can be right all the
+same: in containers, for example, every pipeline can have `state_dir = "/state"`,
+and the volume of another one is mounted there. So delete nothing before you know
+whose they are. (Steps are no proof that they are this pipeline's: see "The state
+file and the copies" above.) How to go on depends on the message.
 
-First compare `state_dir` and the settings of the source and the destination with
-those of your other pipelines. Each pipeline needs a `state_dir`, a slot, and a
-schema or a change file of its own. If one of them is wrong, correct it and start
+**It says that something is in use,** or that another slip-stream process writes
+there: the state file, the change file, the schema, or the slot. If this pipeline
+still runs, stop it. Otherwise that is another pipeline's, and is needed: correct
+the mount or the setting. This is never a reason to delete anything.
+
+**It says what the state or the copies are of:**
+
+```
+error: the state in /state is of a stream with slot slip_stream_billing, but the source has slot slip_stream_app. Each pipeline needs its own `state_dir` and destination.
+```
+
+The first name is what the state file, or the copies, were made for. The second is
+this pipeline's. If the first belongs to another pipeline, then so does the state
+file, or the schema or change file, whatever the settings say. Mount the right
+volume, or correct the setting or the address that leads there, and start
 slip-stream again. Nothing is lost.
 
-They can all be right, for example when you restored the state file or the copies
-from before you last started over, or gave the pipeline another slot. Start over
-then:
+A message has only the first name that differs. All names of the copies are in the
+first line of a change file, and in a Postgres destination here:
 
-- **If the state file belongs to other copies,** do step 3 above, and start
-  slip-stream once more. The copies then have no state, and the message about
-  that has the other steps.
-- **If the server, the database, or the slot is another one,** do steps 3 to 6
-  above with the names of this pipeline. Drop the old slot too, if you made a new
-  one: it keeps holding WAL.
+```sql
+SELECT source FROM search._slip_stream_progress;
+```
+
+`system_id` stands for the server. On a source, this gives its number:
+
+```sql
+SELECT system_identifier FROM pg_control_system();
+```
+
+Only if the first name is this pipeline's own from before, because you moved it to
+another server, database, or slot, start over: do steps 3 to 6 above with the names
+of this pipeline. Drop the old slot too, because it keeps holding WAL.
+
+**It says that the state belongs to other copies,** that the state file is
+damaged, or that the slot was invalidated. Then no name tells whose the state file
+is. First make sure that the right folder or volume is at `state_dir`. If it is,
+the file can still be from before you last started over, for example because you
+restored it, or the copies. Move it aside, and do not delete it:
+
+```
+mv -i /srv/slip/state/state.redb /srv/slip/state/state.redb.aside
+```
+
+Start slip-stream once more. The copies have no state now, and the message prints
+the steps. Before you follow them, make sure that no other pipeline's config names
+this slot, or this schema or change file. If one does, or if there are still no
+steps, move the file back, and correct `state_dir` or the destination:
+
+```
+mv -i /srv/slip/state/state.redb.aside /srv/slip/state/state.redb
+```
+
+If you started over, keep the file that you moved aside until all your other
+pipelines have started again. One that now finds copies and no state file misses
+it: move it back for that one. After that, delete the file, because it holds key
+values of your rows.
 
 ### After an upgrade
 
