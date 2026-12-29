@@ -544,7 +544,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_row_a_model_cannot_compute_ends_with_the_destinations_steps() {
+    async fn a_row_a_model_cannot_compute_ends_with_all_three_steps() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("changes.jsonl");
         let dest = JsonlFile::lock(&path).unwrap();
