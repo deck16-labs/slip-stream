@@ -215,7 +215,7 @@ Layout, all in one redb file, every table `&[u8]` to `&[u8]`:
 Rules:
 - `make` works on `{path}.new-{16 random hex digits}`, created new with mode 0600. It saves `first` there, hard-links it to `path`, removes the working name, and syncs the folder. When the link fails and `path` exists, that is `InUse`.
 - `open`, once it holds the lock, removes any `{path}.new-*` beside the file.
-- `DatabaseAlreadyOpen` is `InUse`. `Corrupted`, and an `Io` of kind `InvalidData`, are `Damaged`. So is a value `State` cannot decode, whose reason names the entry and not its content: ``its entry `fill` cannot be read``.
+- `DatabaseAlreadyOpen` is `InUse`. `Corrupted`, and an `Io` of kind `InvalidData` or `UnexpectedEof`, are `Damaged`: a file cut short gives any of the three. So is a value `State` cannot decode, whose reason names the entry and not its content: ``its entry `fill` cannot be read``.
 - Every save runs in `tokio::task::spawn_blocking` on the shared store. `Saved` changes only after the save succeeded.
 - `version` is read first, before anything else is decoded.
 
@@ -571,6 +571,7 @@ pub async fn fill<S, D>(source: &mut S, dest: &mut D, state: &mut State, flush: 
 **The fill:**
 - Every flush of it is `dest.fill_flush(n)`, then `state.filled(n, table, ...)`: about once a second, at the end of each table (also of an empty one), and on a stop. The end is `dest.fill_end(n, end)`, then `state.fill_ended(n, end)`. Only then does the log say that the fill ended.
 - `n` goes on from the higher of the state's number and `Reached.flush`.
+- `State::filled` takes an index into `Saved.tables`, which are sorted by recorded name. That is not always the plan's order: `public."a b"` comes before `public.a`. The engine finds each of the plan's tables there by name.
 - `RowKey::from_json` reads the last key with the table's key names. When it does not fit, that is T1, `Damaged`, without the value.
 
 **`start.rs`:**
@@ -603,7 +604,7 @@ _slip_stream_types (type_name text PRIMARY KEY, source_type text NOT NULL, defin
 - `Filled`: the anchor is a commit or progress marker at or below `saved` (then `flush` is `None`), or the last fill marker (then its number). Then forward to the last whole marker, as today.
 
 - [ ] **Step 1: Write the failing tests.**
-  - `engine/fill.rs`: `Call` gets `FillFlush(u64)` and `SaveFill(u64)`, in that order each time. `an_empty_table_is_a_flush_too`, `numbers_go_on_from_the_higher_one`, `a_stop_saves_what_it_flushed`, `a_failed_save_ends_the_fill`. Those on resuming start from a `State`.
+  - `engine/fill.rs`: `Call` gets `FillFlush(u64)` and `SaveFill(u64)`, in that order each time. `an_empty_table_is_a_flush_too`, `numbers_go_on_from_the_higher_one`, `progress_is_saved_for_the_right_table` (two tables that the plan and the state have in different orders), `a_stop_saves_what_it_flushed`, `a_failed_save_ends_the_fill`. Those on resuming start from a `State`.
   - `start.rs`: `other_models_are_t9`, `a_changed_table_is_t10`, `a_missing_extension_offers_the_text`, `a_destination_with_fewer_flushes_is_t7`, `a_start_that_was_cut_short_takes_other_models`.
   - `plan.rs`: `copies_have_names_columns_types_and_keys`.
   - `lines.rs`, `recover.rs`: the header and markers above; `a_fill_is_cut_back_to_the_states_marker`, `a_missing_marker_says_what_is_there`, `a_file_without_the_fills_end_says_so`.
