@@ -499,8 +499,12 @@ impl<'a> HeldReads<'a> {
     pub fn wait_for_the_fill(&mut self, timeout: Duration) {
         let mut admin = self.server.admin();
         let deadline = Instant::now() + timeout;
+        // The two views are not read at the same moment, so a read that has just begun to
+        // wait can be shown with the statement before it. What still waits at the next look
+        // is shown as it is.
+        let mut startup_waits = false;
         loop {
-            let waiting = admin
+            let waiting: Option<bool> = admin
                 .query_opt(
                     "select a.query like 'SELECT % FROM ONLY %' from pg_locks l \
                      join pg_stat_activity a using (pid) \
@@ -508,15 +512,17 @@ impl<'a> HeldReads<'a> {
                      and a.application_name = 'slip-stream'",
                     &[&self.table],
                 )
-                .unwrap();
-            match waiting.map(|row| row.get(0)) {
+                .unwrap()
+                .map(|row| row.get(0));
+            match waiting {
                 Some(true) => return,
-                Some(false) => {
+                Some(false) if startup_waits => {
                     let (server, table) = (self.server, self.table.clone());
                     let next = HeldReads::of_after(server, &table, &mut self.session);
                     self.session = next;
+                    startup_waits = false;
                 }
-                None => {}
+                _ => startup_waits = waiting.is_some(),
             }
             assert!(
                 Instant::now() < deadline,
