@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use slip_stream::position::Position;
 use slip_stream::source::postgres::PostgresSource;
 use slip_stream::source::postgres::error::StreamError;
+use slip_stream::source::postgres::lsn;
 use slip_stream::source::postgres::resume::ResumeFault;
 use slip_stream::source::{Resume, ResumeError, Source};
 use support::copy::{copy_rows, source_rows, wait_live, wait_rows};
@@ -37,27 +38,29 @@ fn slot_on(standby: &PgServer, primary: &PgServer, name: &str) -> Slot {
     })
 }
 
-fn lsn(server: &PgServer, function: &str) -> Position {
+fn wal_lsn(server: &PgServer, function: &str) -> Position {
     let text: String = server
         .admin()
         .query_one(&format!("select {function}()::text"), &[])
         .unwrap()
         .get(0);
-    text.parse().unwrap()
+    lsn::parse(&text).unwrap()
 }
 
 /// Waits until `standby` has replayed everything `primary` has written.
 fn wait_replayed(standby: &PgServer, primary: &PgServer) {
-    let written = lsn(primary, "pg_current_wal_lsn");
+    let written = wal_lsn(primary, "pg_current_wal_lsn");
     let deadline = Instant::now() + TIMEOUT;
     loop {
-        let replayed = lsn(standby, "pg_last_wal_replay_lsn");
+        let replayed = wal_lsn(standby, "pg_last_wal_replay_lsn");
         if replayed >= written {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "the standby replayed up to {replayed}, not {written}, within {TIMEOUT:?}"
+            "the standby replayed up to {replayed}, not {written}, within {TIMEOUT:?}",
+            replayed = lsn::show(replayed),
+            written = lsn::show(written)
         );
         thread::sleep(Duration::from_millis(20));
     }
@@ -138,7 +141,7 @@ fn a_standby_that_is_behind_is_waited_for() {
         let state = new_state(&mut source, dir.path()).await;
         (source, state)
     });
-    let ahead = Position(lsn(&primary, "pg_current_wal_lsn").0 + (1 << 20));
+    let ahead = lsn::position(lsn::lsn(wal_lsn(&primary, "pg_current_wal_lsn")) + (1 << 20));
     let records = state.records();
     let resume = Resume {
         saved: state.saved().position,
@@ -163,11 +166,13 @@ fn a_standby_that_is_behind_is_waited_for() {
         panic!("{error:?}");
     };
     assert_eq!((*position, *waited), (ahead, Some(limit)));
-    assert!(head < position, "{head} is not before {position}");
+    assert!(head < position, "{head:?} is not before {position:?}");
     assert_eq!(
         error.to_string(),
         format!(
-            "the source's WAL ends at {head}, before the copies' position {ahead}: the source has lost changes the copies hold, for example in a restore. This source is a standby, and may only be behind: it did not get there in 2 s. If so, start slip-stream again once it has caught up. Otherwise start over."
+            "the source's WAL ends at {head}, before the copies' position {ahead}: the source has lost changes the copies hold, for example in a restore. This source is a standby, and may only be behind: it did not get there in 2 s. If so, start slip-stream again once it has caught up. Otherwise start over.",
+            head = lsn::show(*head),
+            ahead = lsn::show(ahead)
         )
     );
     // as long again for the last answer at most
@@ -193,6 +198,81 @@ fn a_standby_that_is_behind_is_waited_for() {
     let took = started.elapsed();
     assert_eq!(judged, Ok(()));
     let expected = Duration::from_secs(1)..Duration::from_secs(8);
+    assert!(expected.contains(&took), "took {took:?}");
+    runtime.block_on(source.shutdown());
+}
+
+/// A standby that is promoted while it is waited for comes to another timeline, and the
+/// answer is then about that and not about how far it is.
+#[test]
+fn a_standby_that_is_promoted_while_waited_for_is_told_of_its_timeline() {
+    let primary = PgServer::start(&[], &[]);
+    if primary.version_num < 160_000 {
+        eprintln!("skipped: logical slots on a standby need Postgres 16");
+        return;
+    }
+    primary
+        .admin()
+        .batch_execute(
+            "create table promoted (id bigint primary key);
+             create publication promoted for table promoted;",
+        )
+        .unwrap();
+    let standby = primary.standby_of("standby_phys");
+    let _slot = slot_on(&standby, &primary, "promoted");
+    let pipeline = StreamFixture::new(&standby, "promoted", "promoted", "promoted")
+        .load()
+        .unwrap();
+    let SourceKind::Postgres(config) = &pipeline.source.kind;
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (source, state) = runtime.block_on(async {
+        let source = PostgresSource::connect(config, &pipeline.models).await;
+        let mut source = source.unwrap();
+        let state = new_state(&mut source, dir.path()).await;
+        (source, state)
+    });
+    // far past what the promotion writes, so that only the timeline can end the wait
+    let written = lsn::lsn(wal_lsn(&primary, "pg_current_wal_lsn"));
+    let records = state.records();
+    let resume = Resume {
+        saved: state.saved().position,
+        destination: Some(lsn::position(written + (1 << 30))),
+        records: &records,
+    };
+
+    let mut source = source.answer_within(TIMEOUT);
+    let timeline = source.startup().timeline;
+    let started = Instant::now();
+    let judged = thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(Duration::from_secs(1));
+            let promoted: bool = standby
+                .admin()
+                .query_one("select pg_promote()", &[])
+                .unwrap()
+                .get(0);
+            assert!(promoted, "the standby was not promoted in time");
+        });
+        let judged = runtime.block_on(source.check_resume(&resume));
+        judged.map_err(Box::new)
+    });
+    let took = started.elapsed();
+    let Err(error) = judged else {
+        panic!("the slot was judged fit to go on");
+    };
+    let ResumeError::Source(StreamError::Resume(fault)) = *error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(
+        fault,
+        ResumeFault::Timeline {
+            recorded: timeline,
+            source: timeline + 1,
+        }
+    );
+    // it was still waiting when the standby was promoted
+    let expected = Duration::from_secs(1)..TIMEOUT;
     assert!(expected.contains(&took), "took {took:?}");
     runtime.block_on(source.shutdown());
 }

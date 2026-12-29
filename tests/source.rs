@@ -13,6 +13,7 @@ use slip_stream::position::Position;
 use slip_stream::source::postgres::PostgresSource;
 use slip_stream::source::postgres::describe::describe;
 use slip_stream::source::postgres::error::StreamError;
+use slip_stream::source::postgres::lsn;
 use slip_stream::source::postgres::resume::ResumeFault;
 use slip_stream::source::postgres::slot::SlotLoss;
 use slip_stream::source::{RecordChange, Resume, ResumeError, Source, SourceEvent};
@@ -65,7 +66,7 @@ impl Slot {
                 .unwrap()
                 .get(0)
         });
-        text.parse().unwrap()
+        lsn::parse(&text).unwrap()
     }
 }
 
@@ -261,7 +262,7 @@ fn wal_lsn(server: &PgServer, which: &str) -> Position {
             .unwrap()
             .get(0)
     });
-    text.parse().unwrap()
+    lsn::parse(&text).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -310,9 +311,10 @@ async fn inserts_updates_and_deletes_arrive_as_whole_transactions() {
     for t in &transactions {
         assert!(
             last <= t.commit && t.commit < t.end,
-            "positions out of order: {last}, then {} to {}",
-            t.commit,
-            t.end
+            "positions out of order: {}, then {} to {}",
+            lsn::show(last),
+            lsn::show(t.commit),
+            lsn::show(t.end)
         );
         last = t.end;
     }
@@ -609,7 +611,10 @@ async fn the_fill_end_is_at_or_past_every_commit_a_read_saw() {
     let after = wal_lsn(server, "insert");
     assert!(
         before <= end && end <= after,
-        "the fill end {end} is not between {before} and {after}"
+        "the fill end {} is not between {} and {}",
+        lsn::show(end),
+        lsn::show(before),
+        lsn::show(after)
     );
 }
 
@@ -855,7 +860,7 @@ async fn a_slot_another_consumer_moved_is_s20() {
         panic!("{error:?}");
     };
     assert_eq!(*startup, source.startup().confirmed);
-    assert!(now > startup, "{now} is not past {startup}");
+    assert!(now > startup, "{now:?} is not past {startup:?}");
     let text = error.to_string();
     assert!(text.contains("moved from"), "{text}");
 }
@@ -930,7 +935,7 @@ async fn a_resume_is_judged_against_the_slot() {
     assert_eq!(judged, Ok(()));
 
     // S28
-    let position = Position(head.0 + (1 << 20));
+    let position = lsn::position(lsn::lsn(head) + (1 << 20));
     let behind = ResumeFault::SourceBehind {
         head,
         position,
@@ -981,9 +986,9 @@ async fn a_start_tells_the_slot_the_saved_position() {
     sql(server, "insert into src_told values (1)");
     let mut source = connect(server, "src_told").await;
     let (found, saved) = (source.startup().confirmed, source.startup().head);
-    assert!(found < saved, "{found} is not before {saved}");
+    assert!(found < saved, "{found:?} is not before {saved:?}");
     let remembers = |source: &mut PostgresSource, position: Position| {
-        let changes = source.remember(Position(saved.0 + 1));
+        let changes = source.remember(lsn::position(lsn::lsn(saved) + 1));
         changes.iter().any(|change| match change {
             RecordChange::Put { key, .. } => key.ends_with(&position.to_bytes()),
             RecordChange::DeleteRange { .. } => false,
@@ -995,13 +1000,17 @@ async fn a_start_tells_the_slot_the_saved_position() {
     assert!(remembers(&mut source, found) && remembers(&mut source, saved));
     let deadline = Instant::now() + TIMEOUT;
     while slot.confirmed_flush_lsn() != saved {
-        assert!(Instant::now() < deadline, "the slot was not told {saved}");
+        assert!(
+            Instant::now() < deadline,
+            "the slot was not told {}",
+            lsn::show(saved)
+        );
         // the client goes on only as long as somebody reads
         let _ = tokio::time::timeout(Duration::from_millis(50), source.next()).await;
     }
 
     // Once a later one was saved with them, only that one is news.
-    let later = Position(saved.0 + 1);
+    let later = lsn::position(lsn::lsn(saved) + 1);
     source.confirm(later);
     assert!(!remembers(&mut source, found) && !remembers(&mut source, saved));
     source.shutdown().await;
@@ -1508,7 +1517,7 @@ async fn a_server_that_does_not_answer_before_the_stream_ends_the_run_at_the_lim
     let records = state.records();
     let behind = Resume {
         saved: state.saved().position,
-        destination: Some(Position(u64::MAX)),
+        destination: Some(lsn::position(u64::MAX)),
         records: &records,
     };
     signal(session, "-STOP");

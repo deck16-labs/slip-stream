@@ -6,6 +6,7 @@ use std::fmt;
 use std::time::Duration;
 
 use super::checks::CheckError;
+use super::lsn;
 use super::resume::ResumeFault;
 use super::slot::{SlotLoss, limit_bytes, size};
 use crate::config::TableName;
@@ -35,7 +36,6 @@ pub enum StreamError {
         what: &'static str,
         /// The change it came in; `None` for a row of the first copy.
         position: Option<Position>,
-        slot: String,
     },
     /// R4, as a Relation message shows it: a column of the key is not as it was,
     /// or not in the replica identity any more.
@@ -53,11 +53,7 @@ pub enum StreamError {
         slot: String,
     },
     /// The fill read a table in the order of its key, and that order changed.
-    KeyRecollated {
-        table: TableName,
-        column: String,
-        slot: String,
-    },
+    KeyRecollated { table: TableName, column: String },
     /// R6: a column a model reads, in a change the slot holds, is not as it
     /// was at startup.
     ColumnChanged {
@@ -113,7 +109,6 @@ pub enum StreamError {
         table: TableName,
         at: String,
         code: String,
-        slot: String,
     },
     /// S22: every try of a read was cancelled because it held up WAL replay
     /// on a standby.
@@ -174,11 +169,13 @@ impl fmt::Display for StreamError {
                 position,
             } => write!(
                 f,
-                "{table}: a change at {position} left out the value of {column}, and slip-stream has no copy of it, so this change cannot be recovered. Set REPLICA IDENTITY FULL on {table}, then start over."
+                "{table}: a change at {} left out the value of {column}, and slip-stream has no copy of it, so this change cannot be recovered. Set REPLICA IDENTITY FULL on {table}, then start over.",
+                lsn::show(*position)
             ),
             StreamError::Decode { position, detail } => write!(
                 f,
-                "cannot decode a change from the replication stream at {position}: {detail}"
+                "cannot decode a change from the replication stream at {}: {detail}",
+                lsn::show(*position)
             ),
             StreamError::NoPlace {
                 table,
@@ -188,7 +185,7 @@ impl fmt::Display for StreamError {
                 ..
             } => {
                 let place = match position {
-                    Some(position) => format!("in the change at {position}"),
+                    Some(position) => format!("in the change at {}", lsn::show(*position)),
                     None => "while the table was being copied".to_string(),
                 };
                 write!(
@@ -214,7 +211,7 @@ impl fmt::Display for StreamError {
                 "{table}: its key was ({}) and is now {now}, and slot {slot} holds changes from before and after that. slip-stream cannot follow a change of a table's key.",
                 before.join(", ")
             ),
-            StreamError::KeyRecollated { table, column, .. } => write!(
+            StreamError::KeyRecollated { table, column } => write!(
                 f,
                 "{table}: the collation of key column {column} changed while its rows were copied, so rows may be missing."
             ),
@@ -272,7 +269,9 @@ impl fmt::Display for StreamError {
             ),
             StreamError::SlotMoved { slot, startup, now } => write!(
                 f,
-                "replication slot {slot} moved from {startup} to {now} while slip-stream was copying the tables: another program is reading from it. A slot cannot be shared, and the changes in between are lost to slip-stream."
+                "replication slot {slot} moved from {} to {} while slip-stream was copying the tables: another program is reading from it. A slot cannot be shared, and the changes in between are lost to slip-stream.",
+                lsn::show(*startup),
+                lsn::show(*now)
             ),
             StreamError::SlotLost {
                 slot,
@@ -356,13 +355,13 @@ mod tests {
                 StreamError::MissingValue {
                     table: orders(),
                     column: "note".into(),
-                    position: Position(0x16B3748),
+                    position: lsn::position(0x16B3748),
                 },
                 "public.orders: a change at 0/16B3748 left out the value of note, and slip-stream has no copy of it, so this change cannot be recovered. Set REPLICA IDENTITY FULL on public.orders, then start over.",
             ),
             (
                 StreamError::Decode {
-                    position: Position(0x16B3748),
+                    position: lsn::position(0x16B3748),
                     detail: "truncated pgoutput message: missing datum bytes".into(),
                 },
                 "cannot decode a change from the replication stream at 0/16B3748: truncated pgoutput message: missing datum bytes",
@@ -372,8 +371,7 @@ mod tests {
                     table: Box::new(orders()),
                     column: "total".into(),
                     what: "NaN in a numeric with a size",
-                    position: Some(Position(0x16B3748)),
-                    slot: "slot_a".into(),
+                    position: Some(lsn::position(0x16B3748)),
                 },
                 "public.orders: column total of a row holds NaN in a numeric with a size, in the change at 0/16B3748, and slip-stream cannot carry that. A restart meets the same row again. Correct the row on the source, or have no model read the column.",
             ),
@@ -398,7 +396,6 @@ mod tests {
                 StreamError::KeyRecollated {
                     table: orders(),
                     column: "code".into(),
-                    slot: "slot_a".into(),
                 },
                 "public.orders: the collation of key column code changed while its rows were copied, so rows may be missing.",
             ),
@@ -498,7 +495,6 @@ mod tests {
             table: orders(),
             at: "rep@db:5432/app".into(),
             code: "22P02".into(),
-            slot: "slot_a".into(),
         };
         assert!(rejected.starts_over());
         assert_eq!(
@@ -511,8 +507,8 @@ mod tests {
     fn s20_and_s21_read_as_specified() {
         let moved = StreamError::SlotMoved {
             slot: "slot_a".into(),
-            startup: Position(0x16B3748),
-            now: Position(0x16B5000),
+            startup: lsn::position(0x16B3748),
+            now: lsn::position(0x16B5000),
         };
         assert!(moved.starts_over());
         assert_eq!(

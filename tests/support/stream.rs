@@ -18,6 +18,7 @@ use serde_json::Value;
 use slip_stream::dest::postgres::checks::lock_key;
 use slip_stream::pairing::PairingId;
 use slip_stream::position::Position;
+use slip_stream::source::postgres::lsn;
 use slip_stream::source::{Source, StreamNames};
 use slip_stream::state::{NewPipeline, State, StateDir};
 
@@ -709,7 +710,7 @@ pub fn confirmed_flush_lsn(server: &PgServer, slot: &str) -> Position {
         )
         .unwrap()
         .get(0);
-    text.parse().unwrap()
+    lsn::parse(&text).unwrap()
 }
 
 /// Polls until the slot's `confirmed_flush_lsn` is `position`, for up to

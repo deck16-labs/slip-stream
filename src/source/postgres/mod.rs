@@ -6,6 +6,7 @@ pub mod connect;
 pub mod describe;
 pub mod error;
 pub mod fill;
+pub mod lsn;
 pub mod mapper;
 pub mod pgoutput;
 pub mod resume;
@@ -197,7 +198,7 @@ impl PostgresSource {
         let (mut plan, tables) = check_plan(&mut client, config, models, version_num).await?;
         let confirmed = check_slot(&mut client, &config.slot, database, version_num).await?;
         check_readable(&mut client, &tables, &config.conn.user).await?;
-        let reader = Reader::open(&config.conn, &config.slot).await?;
+        let reader = Reader::open(&config.conn).await?;
         let application_name = config.conn.application_name.as_deref();
         describe(
             reader.session(),
@@ -210,7 +211,7 @@ impl PostgresSource {
         let startup = SlotNow {
             timeline: system.timeline,
             confirmed,
-            head: Position(system.xlogpos.0),
+            head: lsn::position(system.xlogpos.0),
         };
         let shapes = plan.tables.iter().cloned();
         let followed = tables.iter().cloned().zip(shapes).collect();
@@ -429,7 +430,6 @@ impl PostgresSource {
                 return Err(StreamError::KeyRecollated {
                     table: info.table.clone(),
                     column: column.clone(),
-                    slot: self.slot.clone(),
                 });
             }
         }
@@ -465,13 +465,13 @@ impl PostgresSource {
     /// received or replayed it, whichever is further. Only before the stream starts.
     async fn wal_end(&mut self) -> Result<(u32, Position), StreamError> {
         let system = answer(self.reader.limit, self.client.identify_system()).await?;
-        Ok((system.timeline, Position(system.xlogpos.0)))
+        Ok((system.timeline, lsn::position(system.xlogpos.0)))
     }
 
     /// Tells the slot that it may forget what is before `position`. The client sends it
     /// within its status interval.
     fn tell(&mut self, position: Position) {
-        self.client.update_applied_lsn(Lsn(position.0));
+        self.client.update_applied_lsn(Lsn(lsn::lsn(position)));
         self.told = self.told.max(Some(position));
     }
 
@@ -615,6 +615,10 @@ impl Source for PostgresSource {
 
     fn names(&self) -> &StreamNames {
         &self.names
+    }
+
+    fn show(&self, position: Position) -> String {
+        lsn::show(position)
     }
 
     fn begin(&mut self) -> (Position, Vec<RecordChange>) {
@@ -764,10 +768,10 @@ impl Source for PostgresSource {
         }
         // The client's stop sends no confirmation of its own, so wait until
         // a status update has carried the last one.
-        if let Some(told) = self.told {
+        if let Some(told) = self.told.map(lsn::lsn) {
             let metrics = self.client.metrics();
             let deadline = Instant::now() + CONFIRM_WAIT;
-            while metrics.last_applied_lsn().0 < told.0
+            while metrics.last_applied_lsn().0 < told
                 && self.client.is_running()
                 && Instant::now() < deadline
             {

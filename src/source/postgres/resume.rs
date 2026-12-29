@@ -9,6 +9,7 @@ use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::position::Position;
+use crate::source::postgres::lsn;
 use crate::source::{RecordChange, Records, Resume};
 use crate::state::StateError;
 
@@ -61,7 +62,9 @@ impl fmt::Display for ResumeFault {
             } => {
                 write!(
                     f,
-                    "the source's WAL ends at {head}, before the copies' position {position}: the source has lost changes the copies hold, for example in a restore."
+                    "the source's WAL ends at {}, before the copies' position {}: the source has lost changes the copies hold, for example in a restore.",
+                    lsn::show(*head),
+                    lsn::show(*position)
                 )?;
                 match waited {
                     Some(waited) => write!(
@@ -74,11 +77,15 @@ impl fmt::Display for ResumeFault {
             }
             ResumeFault::SlotPast { confirmed, saved } => write!(
                 f,
-                "the source's slot has confirmed position {confirmed}, past the state's position {saved}: the changes in between are missing from the copies. Another program may have read from the slot, or the state folder is an older copy."
+                "the source's slot has confirmed position {}, past the state's position {}: the changes in between are missing from the copies. Another program may have read from the slot, or the state folder is an older copy.",
+                lsn::show(*confirmed),
+                lsn::show(*saved)
             ),
             ResumeFault::SlotReplaced { confirmed, saved } => write!(
                 f,
-                "the source's slot has confirmed position {confirmed}, behind the state's position {saved}, at a position slip-stream never confirmed: the slot was most likely replaced, and continuing could skip changes."
+                "the source's slot has confirmed position {}, behind the state's position {}, at a position slip-stream never confirmed: the slot was most likely replaced, and continuing could skip changes.",
+                lsn::show(*confirmed),
+                lsn::show(*saved)
             ),
         }
     }
@@ -265,18 +272,18 @@ mod tests {
     impl Pipeline {
         /// Made with its slot at `first`, on timeline 1.
         fn begun(first: u64, at: SystemTime) -> Pipeline {
-            let first = Position(first);
+            let first = lsn::position(first);
             let mut pipeline = Pipeline {
                 records: Entries::new(),
                 saved: first,
                 seen: vec![first],
             };
-            pipeline.write(begin(&slot(first.0), at));
+            pipeline.write(begin(&slot(lsn::lsn(first)), at));
             pipeline
         }
 
         fn save(&mut self, saved: u64, at: SystemTime) {
-            self.saved = Position(saved);
+            self.saved = lsn::position(saved);
             self.write(remember(self.saved, &self.seen, at));
             self.seen = vec![self.saved];
         }
@@ -298,7 +305,7 @@ mod tests {
         fn judge(&self, now: SlotNow, destination: Option<u64>) -> Result<(), ResumeFault> {
             let resume = Resume {
                 saved: self.saved,
-                destination: destination.map(Position),
+                destination: destination.map(lsn::position),
                 records: &self.records,
             };
             judge(&now, &resume).unwrap()
@@ -311,7 +318,7 @@ mod tests {
 
         fn replaced(&self, confirmed: u64) -> Result<(), ResumeFault> {
             Err(ResumeFault::SlotReplaced {
-                confirmed: Position(confirmed),
+                confirmed: lsn::position(confirmed),
                 saved: self.saved,
             })
         }
@@ -322,8 +329,8 @@ mod tests {
     fn slot(confirmed: u64) -> SlotNow {
         SlotNow {
             timeline: 1,
-            confirmed: Position(confirmed),
-            head: Position(0x10000),
+            confirmed: lsn::position(confirmed),
+            head: lsn::position(0x10000),
         }
     }
 
@@ -348,7 +355,7 @@ mod tests {
         );
         // seven days before is 0x00FB
         assert_eq!(
-            remember(Position(0x2000), &[Position(0x1234)], at),
+            remember(lsn::position(0x2000), &[lsn::position(0x1234)], at),
             [
                 put(on(2, [0x20, 0x00]), Vec::new()),
                 put(on(2, [0x12, 0x34]), Vec::new()),
@@ -375,9 +382,9 @@ mod tests {
     fn each_fault_is_found_and_reads_as_specified() {
         let mut pipeline = Pipeline::begun(0x100, day(100));
         pipeline.save(0x500, day(100));
-        let position = Position;
+        let position = lsn::position;
         let behind = SlotNow {
-            head: Position(0x400),
+            head: lsn::position(0x400),
             ..slot(0x500)
         };
         let ahead = "the source's WAL ends at 0/400, before the copies' position 0/600: the source has lost changes the copies hold, for example in a restore.";
@@ -462,22 +469,22 @@ mod tests {
             (
                 0x501,
                 ResumeFault::SlotPast {
-                    confirmed: Position(0x501),
-                    saved: Position(0x500),
+                    confirmed: lsn::position(0x501),
+                    saved: lsn::position(0x500),
                 },
             ),
             (
                 0x300,
                 ResumeFault::SlotReplaced {
-                    confirmed: Position(0x300),
-                    saved: Position(0x500),
+                    confirmed: lsn::position(0x300),
+                    saved: lsn::position(0x500),
                 },
             ),
         ] {
             let mut now = SlotNow {
                 timeline: 2,
-                confirmed: Position(confirmed),
-                head: Position(0x400),
+                confirmed: lsn::position(confirmed),
+                head: lsn::position(0x400),
             };
             let timeline = ResumeFault::Timeline {
                 recorded: 1,
@@ -486,12 +493,12 @@ mod tests {
             assert_eq!(pipeline.judge(now, None), Err(timeline));
             now.timeline = 1;
             let behind = ResumeFault::SourceBehind {
-                head: Position(0x400),
-                position: Position(0x500),
+                head: lsn::position(0x400),
+                position: lsn::position(0x500),
                 waited: None,
             };
             assert_eq!(pipeline.judge(now, None), Err(behind));
-            now.head = Position(0x500);
+            now.head = lsn::position(0x500);
             assert_eq!(pipeline.judge(now, None), Err(last));
         }
     }
@@ -519,7 +526,7 @@ mod tests {
         // before all of them
         assert_eq!(pipeline.found(0x80), Ok(()));
         // and, once it was seen there, not between that one and the others
-        pipeline.seen = vec![Position(0x80)];
+        pipeline.seen = vec![lsn::position(0x80)];
         pipeline.save(0x700, day(300));
         assert_eq!(pipeline.found(0x80), Ok(()));
         assert_eq!(pipeline.found(0x90), pipeline.replaced(0x90));
@@ -543,7 +550,7 @@ mod tests {
         let mut pipeline = Pipeline::begun(0x100, day(100));
         pipeline.save(0x200, day(100));
         pipeline.save(0x300, day(100));
-        pipeline.seen = vec![Position(0x200), Position(0x300)];
+        pipeline.seen = vec![lsn::position(0x200), lsn::position(0x300)];
         pipeline.save(0x400, day(108));
         assert_eq!(pipeline.found(0x200), Ok(()));
         assert_eq!(pipeline.found(0x300), Ok(()));
@@ -573,11 +580,11 @@ mod tests {
         pipeline.save(0x200, day(100));
         let days = [100 + 365, 100 + 365, 100, 101, 109, 109 + 365, 0, 110];
         for (n, on) in (0..).zip(days) {
-            let told = pipeline.seen[0].0;
+            let told = lsn::lsn(pipeline.seen[0]);
             pipeline.save(0x300 + n * 0x100, day(on));
             // The slot may not have got the new one, or lose it in a crash.
             assert_eq!(pipeline.found(told), Ok(()), "{told:x} on day {on}");
-            let saved = pipeline.saved.0;
+            let saved = lsn::lsn(pipeline.saved);
             assert_eq!(pipeline.found(saved), Ok(()), "{saved:x} on day {on}");
             let between = told + 1;
             assert_eq!(pipeline.found(between), pipeline.replaced(between));

@@ -304,6 +304,7 @@ mod tests {
     use super::*;
     use crate::change::{ChangeBatchBuilder, ColumnSpec, Op, ValueKind, ValueRef};
     use crate::config::TableName;
+    use crate::position::at as position_at;
 
     fn table() -> TableName {
         TableName::parse("public.orders").unwrap()
@@ -416,11 +417,11 @@ mod tests {
     fn markers_and_the_header_match_the_spec() {
         let at = UNIX_EPOCH + Duration::from_micros(1_796_824_991_204_517);
         assert_eq!(
-            text(|o| write_commit(Position(0x16B3748), at, o)),
+            text(|o| write_commit(position_at(0x16B3748), at, o)),
             "{\"commit\":\"000000000000000000000000016b3748\",\"committed_at\":\"2026-12-09T14:03:11.204517Z\"}\n"
         );
         assert_eq!(
-            text(|o| write_progress(Position(0x16C0000), o)),
+            text(|o| write_progress(position_at(0x16C0000), o)),
             "{\"progress\":\"000000000000000000000000016c0000\"}\n"
         );
         let names = names(&[
@@ -465,7 +466,7 @@ mod tests {
         assert_eq!(line, "{\"fill\":\"rows\",\"flush\":12}\n");
         assert_eq!(parse_line(line.as_bytes()), Some(Line::Fill(12)));
 
-        let line = text(|o| write_fill_done(13, Position(0x16B3748), o));
+        let line = text(|o| write_fill_done(13, position_at(0x16B3748), o));
         assert_eq!(
             line,
             "{\"fill\":\"done\",\"flush\":13,\"end\":\"000000000000000000000000016b3748\"}\n"
@@ -582,11 +583,11 @@ mod tests {
             parse_line(
                 b"{\"commit\":\"000000000000000000000000016b3748\",\"committed_at\":\"2026-12-09T14:03:11.204517Z\"}\n"
             ),
-            Some(Line::Commit(Position(0x16B3748)))
+            Some(Line::Commit(position_at(0x16B3748)))
         );
         assert_eq!(
             parse_line(b"{\"progress\":\"000000000000000000000000016c0000\"}"),
-            Some(Line::Progress(Position(0x16C0000)))
+            Some(Line::Progress(position_at(0x16C0000)))
         );
         assert_eq!(parse_line(b"\0\0\0"), None);
         assert_eq!(parse_line(b"{\"commit\":"), None);

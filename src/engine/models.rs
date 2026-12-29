@@ -9,14 +9,13 @@ use crate::change::ChangeBatch;
 use crate::config::TableName;
 use crate::fill::RowKey;
 use crate::model::{Evaluator, Failure, FailureKind, Place, Plan};
-use crate::position::Position;
 use crate::start_over::StartsOver;
 
 /// Where a run met a row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowAt {
-    /// In the source transaction that ends here.
-    Commit(Position),
+    /// In the source transaction that ends here, as the source shows it.
+    Commit(String),
     Filling,
 }
 
@@ -42,7 +41,7 @@ impl fmt::Display for ModelError {
             FailureKind::Other => "a value it cannot compute",
         };
         write!(f, " for a row of {}: {kind}, ", self.table)?;
-        match self.at {
+        match &self.at {
             RowAt::Commit(end) => write!(f, "in the transaction that ends at {end}")?,
             RowAt::Filling => write!(f, "while copying the table")?,
         }
@@ -153,13 +152,15 @@ impl Models {
         models
     }
 
-    /// The transaction ends at `end`. The error is the first failure that is
-    /// still held.
-    pub fn commit(&self, end: Position) -> Result<(), ModelError> {
+    /// The transaction ends where `end` says, which is asked only for the error. That is
+    /// the first failure that is still held.
+    pub fn commit(&self, end: impl FnOnce() -> String) -> Result<(), ModelError> {
         let held = self.held.iter().enumerate();
         let held = held.flat_map(|(model, rows)| rows.values().map(move |held| (model, held)));
         match held.min_by_key(|(_, held)| held.nth) {
-            Some((model, held)) => Err(self.error(model, held.failure.clone(), RowAt::Commit(end))),
+            Some((model, held)) => {
+                Err(self.error(model, held.failure.clone(), RowAt::Commit(end())))
+            }
             None => Ok(()),
         }
     }
@@ -279,7 +280,10 @@ mod tests {
         writes.pop().map(|(_, rows)| rows).unwrap_or_default()
     }
 
-    const END: Position = Position(0x16B3748);
+    /// Where the transactions of these tests end.
+    fn end() -> String {
+        "0/16B3748".to_string()
+    }
 
     #[test]
     fn a_failure_is_reported_only_at_the_commit() {
@@ -289,7 +293,7 @@ mod tests {
             ["upsert 1 2"]
         );
         assert_eq!(wrote(&mut models, &[(Upsert, 3, 10)]), ["upsert 3 1"]);
-        let error = models.commit(END).unwrap_err();
+        let error = models.commit(end).unwrap_err();
         assert_eq!(
             error,
             ModelError {
@@ -299,7 +303,7 @@ mod tests {
                     place: Place::Column("x".into()),
                     kind: FailureKind::DivisionByZero,
                 },
-                at: RowAt::Commit(END),
+                at: RowAt::Commit(end()),
             }
         );
         assert_eq!(
@@ -324,18 +328,18 @@ mod tests {
             let mut models = models(&[TENTH]);
             assert_eq!(wrote(&mut models, &[(Insert, 1, 0)]), Vec::<String>::new());
             assert_eq!(wrote(&mut models, &fix), written);
-            assert_eq!(models.commit(END), Ok(()), "{fix:?}");
+            assert_eq!(models.commit(end), Ok(()), "{fix:?}");
 
             let mut together = vec![(Insert, 1, 0)];
             together.extend(&fix);
             assert_eq!(wrote(&mut models, &together), written);
-            assert_eq!(models.commit(END), Ok(()), "{fix:?}");
+            assert_eq!(models.commit(end), Ok(()), "{fix:?}");
         }
 
         let mut models = models(&[TENTH]);
         wrote(&mut models, &[(Insert, 1, 0)]);
         assert_eq!(models.truncate(&TableName::parse("t").unwrap()), [0]);
-        assert_eq!(models.commit(END), Ok(()));
+        assert_eq!(models.commit(end), Ok(()));
     }
 
     #[test]
@@ -345,9 +349,9 @@ mod tests {
         assert_eq!(wrote(&mut models, &moved), ["delete 1"]);
         // It is the new key's: another change to the old one leaves it.
         wrote(&mut models, &[(Insert, 1, 5)]);
-        assert!(models.commit(END).is_err());
+        assert!(models.commit(end).is_err());
         assert_eq!(wrote(&mut models, &[(Upsert, 2, 5)]), ["upsert 2 2"]);
-        assert_eq!(models.commit(END), Ok(()));
+        assert_eq!(models.commit(end), Ok(()));
     }
 
     #[test]
@@ -358,11 +362,11 @@ mod tests {
         for row in failing {
             wrote(&mut models, &[row]);
         }
-        assert!(models.commit(END).is_err());
+        assert!(models.commit(end).is_err());
 
         let mut models = self::models(&[TENTH]);
         assert_eq!(wrote(&mut models, &failing), ["upsert 1 2"]);
-        assert!(models.commit(END).is_err());
+        assert!(models.commit(end).is_err());
     }
 
     #[test]
@@ -375,7 +379,7 @@ mod tests {
         let mut models = Models::new(plan);
         let mut change = |rows: &[(Op, i64, i64)]| {
             models.changes(&rows_of(&shape, rows));
-            models.commit(END).is_ok()
+            models.commit(end).is_ok()
         };
         assert!(!change(&[(Insert, 3, 3)]));
         assert!(!change(&[(Upsert, 3, 4), (Upsert, 4, 3), (Delete, 4, 4)]));
@@ -396,12 +400,12 @@ mod tests {
                 (1, vec!["upsert 2 2".into()]),
             ]
         );
-        assert_eq!(models.commit(END).unwrap_err().model, "b");
+        assert_eq!(models.commit(end).unwrap_err().model, "b");
     }
 
     #[test]
     fn the_first_failure_still_held_is_the_one_reported() {
-        let place = |models: &mut Models| match models.commit(END).unwrap_err().failure.place {
+        let place = |models: &mut Models| match models.commit(end).unwrap_err().failure.place {
             Place::Column(name) => name,
             Place::Where => "WHERE".into(),
         };
@@ -447,7 +451,7 @@ mod tests {
             show(&models.changes(&batch(&rows[..1]))),
             [(0, vec!["upsert 1".into()])]
         );
-        assert_eq!(models.commit(END), Ok(()));
+        assert_eq!(models.commit(end), Ok(()));
 
         let to_app = rows_of(&other, &rows);
         assert_eq!(
@@ -455,10 +459,10 @@ mod tests {
             [(1, vec!["upsert 2 1".into()])]
         );
         assert_eq!(models.truncate(&shape(&[0]).table), [0, 2]);
-        assert_eq!(models.commit(END).unwrap_err().table, other.table);
+        assert_eq!(models.commit(end).unwrap_err().table, other.table);
         assert_eq!(models.fill(0, &to_app).unwrap_err().table, other.table);
         assert_eq!(models.truncate(&other.table), [1]);
-        assert_eq!(models.commit(END), Ok(()));
+        assert_eq!(models.commit(end), Ok(()));
     }
 
     #[test]
@@ -475,7 +479,7 @@ mod tests {
         const REST: &str = " A restart meets the same row again. Make the model guard against it, for example with a / nullif(b, 0), or fix the row on the source. Then start over.";
         let doubled = || Place::Column("doubled".into());
         assert_eq!(
-            text(doubled(), FailureKind::OutOfRange, RowAt::Commit(END)),
+            text(doubled(), FailureKind::OutOfRange, RowAt::Commit(end())),
             format!(
                 "model paid_orders cannot compute `doubled` for a row of public.orders: a value out of its type's range, in the transaction that ends at 0/16B3748.{REST}"
             )

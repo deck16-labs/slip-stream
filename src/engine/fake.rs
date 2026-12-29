@@ -1,7 +1,7 @@
 //! A fake source, destination, and state store for the engine's tests: they play a
 //! script and record every call, with the milliseconds since the test began. After
 //! every call that moves one of the three positions, the order the slice is about is
-//! asserted: the slot's, then the saved one, then the destination's. So is the order of
+//! asserted: the source's, then the saved one, then the destination's. So is the order of
 //! the fill's flushes: the state never has one that the destination has not.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -19,7 +19,7 @@ use crate::dest::{Destination, Found, OpenError, Opening, Reached, Standing};
 use crate::fill::{FillReport, FillStage, KeyValue, RowKey};
 use crate::model::{Plan, plan_over};
 use crate::pairing::PairingId;
-use crate::position::Position;
+use crate::position::{Position, at};
 use crate::source::{
     RecordChange, Resume, ResumeError, Source, SourceEvent, StreamNames, TableShape,
 };
@@ -95,7 +95,7 @@ pub(crate) struct Recorder {
 /// Where each of the three stands, once it has said so.
 #[derive(Debug, Default)]
 struct Positions {
-    slot: Option<Position>,
+    source: Option<Position>,
     saved: Option<Position>,
     destination: Option<Position>,
     /// The last flush of the fill that the state has, and that the destination has.
@@ -141,7 +141,7 @@ impl Recorder {
         let mut positions = self.positions.lock().unwrap();
         change(&mut positions);
         let Positions {
-            slot,
+            source,
             saved,
             destination,
             saved_flush,
@@ -149,7 +149,7 @@ impl Recorder {
         } = *positions;
         // Before it has a position of its own, a destination is where the state began.
         let destination = destination.or(saved);
-        assert!(slot <= saved && saved <= destination, "{positions:?}");
+        assert!(source <= saved && saved <= destination, "{positions:?}");
         assert!(saved_flush <= flush, "{positions:?}");
     }
 }
@@ -192,7 +192,7 @@ pub(crate) enum ReadStep {
 /// Plays its reads to a fill, then a script of events, then waits forever.
 pub(crate) struct FakeSource {
     pub(crate) names: StreamNames,
-    /// Where its slot is.
+    /// The last position it was told.
     pub(crate) confirmed: Position,
     /// What `check_resume` fails with, if it does.
     pub(crate) refuses: Option<FakeError>,
@@ -219,7 +219,7 @@ impl FakeSource {
     pub(crate) fn new(recorder: &Recorder, confirmed: u64) -> FakeSource {
         FakeSource {
             names: names("slot_a"),
-            confirmed: Position(confirmed),
+            confirmed: at(confirmed),
             refuses: None,
             resume_takes: Duration::ZERO,
             plan: plan(&["orders"], &[("orders", "select id from orders")]),
@@ -228,7 +228,7 @@ impl FakeSource {
             begin_takes: Duration::ZERO,
             reads: Vec::new(),
             checks: VecDeque::new(),
-            fill_end: Position(0),
+            fill_end: at(0),
             estimate: None,
             recorder: recorder.clone(),
         }
@@ -246,6 +246,11 @@ impl Source for FakeSource {
         &self.names
     }
 
+    /// Its own way, so that a test can tell that the source was asked.
+    fn show(&self, position: Position) -> String {
+        format!("at 0x{:X}", number_of(position))
+    }
+
     fn begin(&mut self) -> (Position, Vec<RecordChange>) {
         self.recorder.record(Call::Begin);
         (self.confirmed, remembered(self.confirmed))
@@ -256,9 +261,9 @@ impl Source for FakeSource {
     }
 
     async fn check_resume(&mut self, resume: &Resume<'_>) -> Result<(), ResumeError<FakeError>> {
-        let destination = resume.destination.map(|position| position.0);
+        let destination = resume.destination.map(number_of);
         self.recorder
-            .record(Call::CheckResume(resume.saved.0, destination));
+            .record(Call::CheckResume(number_of(resume.saved), destination));
         if !self.resume_takes.is_zero() {
             tokio::time::sleep(self.resume_takes).await;
         }
@@ -315,8 +320,8 @@ impl Source for FakeSource {
     }
 
     async fn start(&mut self, after: Position) -> Result<(), FakeError> {
-        self.recorder.record(Call::Start(after.0));
-        self.recorder.moved(|at| at.slot = Some(after));
+        self.recorder.record(Call::Start(number_of(after)));
+        self.recorder.moved(|at| at.source = Some(after));
         Ok(())
     }
 
@@ -335,11 +340,16 @@ impl Source for FakeSource {
     }
 
     fn confirm(&mut self, position: Position) {
-        self.recorder.record(Call::Confirm(position.0));
-        self.recorder.moved(|at| at.slot = Some(position));
+        self.recorder.record(Call::Confirm(number_of(position)));
+        self.recorder.moved(|at| at.source = Some(position));
     }
 
     async fn shutdown(self) {}
+}
+
+/// The number a test's position was made from.
+pub(crate) fn number_of(position: Position) -> u64 {
+    u128::from_be_bytes(position.to_bytes()) as u64
 }
 
 /// What the source remembers with a saved position: that position.
@@ -432,7 +442,7 @@ impl Destination for FakeDest {
     }
 
     async fn fill_end(&mut self, number: u64, end: Position) -> Result<(), FakeError> {
-        self.recorder.record(Call::FillEnd(number, end.0));
+        self.recorder.record(Call::FillEnd(number, number_of(end)));
         self.recorder.flushed(number);
         Ok(())
     }
@@ -451,13 +461,13 @@ impl Destination for FakeDest {
         if self.fail == Some(Fail::Commit) {
             return Err(FAILURE);
         }
-        self.recorder.record(Call::Commit(end.0));
+        self.recorder.record(Call::Commit(number_of(end)));
         self.last = Some(end);
         Ok(())
     }
 
     async fn progress(&mut self, position: Position) -> Result<(), FakeError> {
-        self.recorder.record(Call::Progress(position.0));
+        self.recorder.record(Call::Progress(number_of(position)));
         self.last = Some(position);
         Ok(())
     }
@@ -466,7 +476,7 @@ impl Destination for FakeDest {
         if self.fail == Some(Fail::Flush) {
             return Err(FAILURE);
         }
-        self.recorder.record(Call::Flush(self.last.map(|p| p.0)));
+        self.recorder.record(Call::Flush(self.last.map(number_of)));
         self.recorder.moved(|at| at.destination = self.last);
         Ok(self.last)
     }
@@ -522,8 +532,8 @@ pub(crate) async fn unmade_state_at(source: &FakeSource, saved: u64, fail: Optio
         names: source.names.clone(),
         models: source.plan.recorded_models(),
         tables: source.plan.recorded_tables(),
-        position: Position(saved),
-        records: remembered(Position(saved)),
+        position: at(saved),
+        records: remembered(at(saved)),
     };
     let dir = state_dir(&source.recorder, fail);
     let state = State::make(&dir, new).await.unwrap();
@@ -619,9 +629,9 @@ impl Store for FakeStore {
             _ if self.fail == Some(Fail::Save) => {
                 return Err(StoreError::Io(io::Error::other("disk full")));
             }
-            (Some(position), None, None) => Call::Save(position.0),
+            (Some(position), None, None) => Call::Save(number_of(position)),
             (None, Some(flush), None) => Call::SaveFill(flush),
-            (None, Some(flush), Some(end)) => Call::SaveFillEnd(flush, end.0),
+            (None, Some(flush), Some(end)) => Call::SaveFillEnd(flush, number_of(end)),
             other => panic!("no state saves these together: {other:?}"),
         };
         self.recorder.record(call);
@@ -691,7 +701,7 @@ fn id_of(key: &RowKey) -> i64 {
 
 pub(crate) fn begin(commit: u64) -> Step {
     Step::Event(SourceEvent::Begin {
-        commit: Position(commit),
+        commit: at(commit),
         committed_at: UNIX_EPOCH,
     })
 }
@@ -711,14 +721,14 @@ pub(crate) fn truncate() -> Step {
 
 pub(crate) fn commit(end: u64) -> Step {
     Step::Event(SourceEvent::Commit {
-        end: Position(end),
+        end: at(end),
         committed_at: UNIX_EPOCH,
     })
 }
 
 pub(crate) fn progress(position: u64) -> Step {
     Step::Event(SourceEvent::Progress {
-        position: Position(position),
+        position: at(position),
     })
 }
 

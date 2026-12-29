@@ -16,6 +16,7 @@ use slip_stream::engine::Timings;
 use slip_stream::pairing::PairingId;
 use slip_stream::position::Position;
 use slip_stream::run::run_pipeline;
+use slip_stream::source::postgres::lsn;
 use slip_stream::state::{State, StateDir};
 use support::copy::source_rows;
 use support::pg::PgServer;
@@ -139,7 +140,8 @@ fn lines(f: &StreamFixture) -> Vec<String> {
         let position = position_in(value, key).unwrap();
         assert!(
             last.is_none_or(|last| position > last),
-            "marker {position} is not past the one before it: {text}"
+            "marker {} is not past the one before it: {text}",
+            lsn::show(position)
         );
         last = Some(position);
     };
@@ -275,14 +277,14 @@ fn each_kind_of_change_reaches_the_file() {
                 server_version(server)
             ),
             "info: source checks passed for public.e2e_kinds, publication e2e_kinds, slot e2e_kinds".to_string(),
-            format!("info: starting at the source's confirmed position {slot_start}"),
+            format!("info: starting at the source's confirmed position {}", lsn::show(slot_start)),
             "info: copying the rows of public.e2e_kinds, table 1 of 1: its row count is unknown until it is analyzed".to_string(),
             "info: the slot holds .. of WAL; max_slot_wal_keep_size is -1, so the source keeps the slot's WAL on its disk until the catch-up passes it, and its free disk space is the limit".to_string(),
             format!(
                 "info: copied 0 rows in .. s; the fill ended at {}",
-                fill_end(&found).unwrap()
+                lsn::show(fill_end(&found).unwrap())
             ),
-            format!("info: stopped cleanly at {}", last_in_file(&f)),
+            format!("info: stopped cleanly at {}", lsn::show(last_in_file(&f))),
         ]
     );
 }
@@ -496,7 +498,7 @@ fn a_stop_and_restart_resume_without_duplicates() {
     let last = last_in_file(&f);
     let header = header_line(&f);
     assert!(
-        stderr.ends_with(&format!("info: stopped cleanly at {last}\n")),
+        stderr.ends_with(&format!("info: stopped cleanly at {}\n", lsn::show(last))),
         "{stderr}"
     );
     assert_eq!(wait_confirmed(server, "e2e_restart", last), last);
@@ -510,7 +512,7 @@ fn a_stop_and_restart_resume_without_duplicates() {
     let stderr = clean_exit(&running.stop());
 
     assert!(
-        stderr.contains(&format!("\ninfo: resuming after {last}\n")),
+        stderr.contains(&format!("\ninfo: resuming after {}\n", lsn::show(last))),
         "{stderr}"
     );
     let row = |id| {
@@ -557,7 +559,8 @@ fn a_new_file_starts_at_the_slots_position() {
 
     assert!(
         stderr.contains(&format!(
-            "\ninfo: starting at the source's confirmed position {last}\n"
+            "\ninfo: starting at the source's confirmed position {}\n",
+            lsn::show(last)
         )),
         "{stderr}"
     );
@@ -630,13 +633,16 @@ fn a_quiet_tables_slot_moves_forward() {
     };
     assert!(
         confirmed > last,
-        "the slot stayed at {confirmed}, not past {last}"
+        "the slot stayed at {}, not past {}",
+        lsn::show(confirmed),
+        lsn::show(last)
     );
     // a position the file recorded
     let text = fs::read_to_string(f.changes_path()).unwrap();
     assert!(
         text.contains(&format!("{{\"progress\":\"{}\"}}\n", confirmed.to_hex())),
-        "the slot confirmed {confirmed}, which is not a marker in:\n{text}"
+        "the slot confirmed {}, which is not a marker in:\n{text}",
+        lsn::show(confirmed)
     );
 
     let _ = stop.send(());
@@ -1179,7 +1185,7 @@ fn a_change_file_from_slice_1_2_is_f8() {
     let written = format!(
         "{{\"slip_stream\":\"changes\",\"version\":1,\"system_id\":\"{}\",\"timeline\":1,\"database\":\"slip\",\"table\":\"public.e2e_f8\",\"slot\":\"e2e_f8\",\"slot_start\":\"{}\"}}\n",
         server.system_id(),
-        confirmed_flush_lsn(server, "e2e_f8")
+        lsn::show(confirmed_flush_lsn(server, "e2e_f8"))
     );
     fs::write(f.changes_path(), &written).unwrap();
 

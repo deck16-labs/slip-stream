@@ -186,9 +186,10 @@ pub async fn fill<S: Source, D: Destination>(
         .map_err(EngineError::State)?;
     // What this run copied, since the time is this run's too.
     eprintln!(
-        "info: copied {} rows in {:.1} s; the fill ended at {end}",
+        "info: copied {} rows in {:.1} s; the fill ended at {}",
         rows_read - earlier,
-        started.elapsed().as_secs_f64()
+        started.elapsed().as_secs_f64(),
+        source.show(end)
     );
     Ok(Some(end))
 }
@@ -274,6 +275,7 @@ mod tests {
 
     use super::super::fake::*;
     use super::*;
+    use crate::position::at;
     use Call::*;
 
     type Outcome = (
@@ -332,7 +334,7 @@ mod tests {
     fn source_of(reads: Vec<ReadStep>) -> FakeSource {
         let mut source = FakeSource::new(&Recorder::new(), 0x10);
         source.reads = vec![reads.into()];
-        source.fill_end = Position(0x500);
+        source.fill_end = at(0x500);
         source
     }
 
@@ -399,7 +401,7 @@ mod tests {
 
     fn end(result: Result<Option<Position>, EngineError<FakeError, FakeError>>) -> Option<u64> {
         match result {
-            Ok(end) => end.map(|end| end.0),
+            Ok(end) => end.map(number_of),
             Err(error) => panic!("the fill failed: {error:?}"),
         }
     }
@@ -426,10 +428,10 @@ mod tests {
             ]
         );
         let saved = state.saved();
-        assert_eq!((saved.flush, saved.fill_end), (2, Some(Position(0x500))));
+        assert_eq!((saved.flush, saved.fill_end), (2, Some(at(0x500))));
         assert_eq!(saved.fill, [done(3, 3)]);
         // Nothing is streamed yet.
-        assert_eq!(saved.position, Position(0x10));
+        assert_eq!(saved.position, at(0x10));
     }
 
     #[tokio::test(start_paused = true)]

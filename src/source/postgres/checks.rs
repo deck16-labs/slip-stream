@@ -22,6 +22,7 @@ use crate::model::{
 use crate::pg::{ServerInstance, sql_literal};
 use crate::position::Position;
 use crate::source::TableShape;
+use crate::source::postgres::lsn;
 use crate::start_over::StartsOver;
 use crate::types::TypeTree;
 
@@ -2157,7 +2158,7 @@ pub async fn check_slot(
     // A logical slot gets its confirmed position when it is created; only
     // a slot still being created, and so in use, has none.
     match row.get(6)? {
-        Some(confirmed) => parse(confirmed, SLOT),
+        Some(confirmed) => lsn::parse(confirmed).ok_or_else(|| unexpected(confirmed, SLOT)),
         None => Err(CheckError::Query {
             purpose: SLOT,
             reason: format!(

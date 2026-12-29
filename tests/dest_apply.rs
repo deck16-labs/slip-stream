@@ -23,6 +23,7 @@ use slip_stream::dest::{
 use slip_stream::pairing::PairingId;
 use slip_stream::position::Position;
 use slip_stream::source::StreamNames;
+use slip_stream::source::postgres::lsn;
 use slip_stream::start_over::StartsOver;
 use slip_stream::types::{TypeName, TypeTree};
 use support::copy::{Progress, Rows, copy_rows, hidden, progress};
@@ -74,7 +75,7 @@ fn shared() -> &'static PgServer {
 }
 
 fn pos(text: &str) -> Position {
-    text.parse().unwrap()
+    lsn::parse(text).unwrap()
 }
 
 /// The table that a batch says it is of. The destination does not look.

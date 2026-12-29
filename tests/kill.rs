@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use slip_stream::position::Position;
+use slip_stream::source::postgres::lsn;
 use slip_stream::state::{State, StateDir};
 use support::assert_no_secrets;
 use support::compare::{Table, compare, read};
@@ -141,7 +142,7 @@ fn slot_position(admin: &mut postgres::Client, slot: &str) -> Position {
         )
         .unwrap()
         .get(0);
-    text.parse().unwrap()
+    lsn::parse(&text).unwrap()
 }
 
 /// Polls until the slot's confirmed position is past `before`; panics,
@@ -152,7 +153,8 @@ fn wait_slot_past(admin: &mut postgres::Client, slot: &str, before: Position, se
     while slot_position(admin, slot) <= before {
         assert!(
             Instant::now() < deadline,
-            "seed {seed}: slip-stream did not move the slot past {before} within {TIMEOUT:?} of starting"
+            "seed {seed}: slip-stream did not move the slot past {} within {TIMEOUT:?} of starting",
+            lsn::show(before)
         );
         thread::sleep(Duration::from_millis(1));
     }
@@ -512,8 +514,8 @@ fn kills_leave_a_complete_file(name: &str, truncates: bool) {
             assert!(
                 pair[0] < pair[1],
                 "seed {seed}: commit marker {} follows commit marker {}",
-                pair[1],
-                pair[0]
+                lsn::show(pair[1]),
+                lsn::show(pair[0])
             );
         }
         // the fill resumed exactly after the last row it recorded, each time
@@ -644,7 +646,7 @@ fn replay_keeps_only_complete_transactions() {
         rows,
         Rows::from([("1".to_string(), row), ("9".to_string(), filled.to_vec())])
     );
-    let commits: Vec<String> = commits.iter().map(ToString::to_string).collect();
+    let commits: Vec<String> = commits.into_iter().map(lsn::show).collect();
     assert_eq!(commits, ["0/10", "0/20"]);
 }
 

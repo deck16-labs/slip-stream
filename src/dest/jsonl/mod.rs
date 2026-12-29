@@ -383,6 +383,7 @@ mod tests {
     use crate::config::TableName;
     use crate::dest::{CopyField, CopyShape};
     use crate::pairing::PairingId;
+    use crate::position::at as position_at;
     use crate::source::StreamNames;
 
     const PAIRING: PairingId = PairingId::from_bytes([7; 16]);
@@ -429,14 +430,14 @@ mod tests {
     fn filled(flush: u64, saved: u64) -> Standing {
         Standing::Filled {
             flush,
-            fill_end: Position(0x200),
-            saved: Position(saved),
+            fill_end: position_at(0x200),
+            saved: position_at(saved),
         }
     }
 
     fn reached(position: Option<u64>, flush: Option<u64>) -> Reached {
         Reached {
-            position: position.map(Position),
+            position: position.map(position_at),
             flush,
         }
     }
@@ -520,7 +521,7 @@ mod tests {
 
     fn commit(end: u64) -> Vec<u8> {
         let mut out = Vec::new();
-        write_commit(Position(end), at(), &mut out);
+        write_commit(position_at(end), at(), &mut out);
         out
     }
 
@@ -636,26 +637,26 @@ mod tests {
         file.changes(0, &batch()).await.unwrap();
         assert_eq!(file.flush().await.unwrap(), None);
         file.truncate(0).await.unwrap();
-        file.commit(Position(0x10), at()).await.unwrap();
-        file.progress(Position(0x20)).await.unwrap();
-        assert_eq!(file.flush().await.unwrap(), Some(Position(0x20)));
+        file.commit(position_at(0x10), at()).await.unwrap();
+        file.progress(position_at(0x20)).await.unwrap();
+        assert_eq!(file.flush().await.unwrap(), Some(position_at(0x20)));
         // Nothing new since: still the last marker.
-        assert_eq!(file.flush().await.unwrap(), Some(Position(0x20)));
+        assert_eq!(file.flush().await.unwrap(), Some(position_at(0x20)));
 
         let mut expected = header();
         expected.extend(changes());
         write_truncate("orders", &mut expected);
         expected.extend(commit(0x10));
-        write_progress(Position(0x20), &mut expected);
+        write_progress(position_at(0x20), &mut expected);
         assert_eq!(fs::read(&path).unwrap(), expected);
         drop(file);
 
         // 0/10 was saved before the stop: the file is ahead of it.
         let (mut file, found) = reopen(&path, filled(1, 0x10)).await;
         assert_eq!(found, reached(Some(0x20), None));
-        assert_eq!(file.flush().await.unwrap(), Some(Position(0x20)));
-        file.commit(Position(0x30), at()).await.unwrap();
-        assert_eq!(file.flush().await.unwrap(), Some(Position(0x30)));
+        assert_eq!(file.flush().await.unwrap(), Some(position_at(0x20)));
+        file.commit(position_at(0x30), at()).await.unwrap();
+        assert_eq!(file.flush().await.unwrap(), Some(position_at(0x30)));
         expected.extend(commit(0x30));
         assert_eq!(fs::read(&path).unwrap(), expected);
     }
@@ -705,7 +706,7 @@ mod tests {
         assert_eq!(read(), expected);
         file.fill_rows(&[(0, rows(&[4]))]).await.unwrap();
         file.fill_flush(4).await.unwrap();
-        file.fill_end(5, Position(0x200)).await.unwrap();
+        file.fill_end(5, position_at(0x200)).await.unwrap();
         expected += &upsert("orders", 4);
         expected += &marker(4);
         let done = |flush: u64| {
@@ -720,7 +721,7 @@ mod tests {
         let (mut file, found) = open(Standing::Filling { flush: 4 }).await;
         assert_eq!(found, reached(None, Some(5)));
         assert_eq!(read(), expected);
-        file.fill_end(6, Position(0x200)).await.unwrap();
+        file.fill_end(6, position_at(0x200)).await.unwrap();
         expected += &done(6);
         drop(file);
 
@@ -728,8 +729,8 @@ mod tests {
         assert_eq!(found, reached(None, Some(6)));
         file.changes(1, &rows(&[9])).await.unwrap();
         file.truncate(0).await.unwrap();
-        file.commit(Position(0x150), at()).await.unwrap();
-        assert_eq!(file.flush().await.unwrap(), Some(Position(0x150)));
+        file.commit(position_at(0x150), at()).await.unwrap();
+        assert_eq!(file.flush().await.unwrap(), Some(position_at(0x150)));
         expected += &upsert("more", 9);
         expected += "{\"model\":\"orders\",\"op\":\"truncate\"}\n";
         expected += &String::from_utf8(commit(0x150)).unwrap();
@@ -846,8 +847,8 @@ mod tests {
         assert_eq!(found, reached(Some(0x10), None));
         assert_eq!(fs::read(&path).unwrap(), kept);
         file.changes(0, &batch()).await.unwrap();
-        file.commit(Position(0x20), at()).await.unwrap();
-        assert_eq!(file.flush().await.unwrap(), Some(Position(0x20)));
+        file.commit(position_at(0x20), at()).await.unwrap();
+        assert_eq!(file.flush().await.unwrap(), Some(position_at(0x20)));
         kept.extend(changes());
         kept.extend(commit(0x20));
         assert_eq!(fs::read(&path).unwrap(), kept);

@@ -13,6 +13,7 @@ use super::pgoutput::{self, Datum, Message, OldTuple, Relation};
 use crate::change::{BATCH_ROWS, ChangeBatchBuilder, ColumnSpec, Op, ValueKind, ValueRef};
 use crate::config::TableName;
 use crate::position::Position;
+use crate::source::postgres::lsn;
 use crate::source::{SourceEvent, TableShape};
 use crate::written::{self, Unreadable};
 
@@ -161,6 +162,7 @@ impl ChangeMapper {
         out: &mut VecDeque<SourceEvent>,
     ) -> Result<(), StreamError> {
         match event {
+            // A transaction is placed at the start of its commit record.
             ReplicationEvent::Begin {
                 final_lsn,
                 xid,
@@ -174,7 +176,7 @@ impl ChangeMapper {
                 }
                 self.txn = Some(Txn {
                     xid,
-                    commit: Position(final_lsn.0),
+                    commit: lsn::position(final_lsn.0),
                     committed_at: pg_time(commit_time_micros),
                     begun: false,
                 });
@@ -185,7 +187,7 @@ impl ChangeMapper {
                 let at = self
                     .txn
                     .as_ref()
-                    .map_or(Position(wal_start.0), |txn| txn.commit);
+                    .map_or(lsn::position(wal_start.0), |txn| txn.commit);
                 let message = pgoutput::decode(&data).map_err(|detail| decode(at, detail))?;
                 self.on_message(message, at, out)?;
             }
@@ -197,7 +199,7 @@ impl ChangeMapper {
                 for table in &mut self.tables {
                     table.flush(out);
                 }
-                let end = Position(end_lsn.0);
+                let end = lsn::position(end_lsn.0);
                 out.push_back(match self.txn.take() {
                     Some(Txn { begun: true, .. }) => SourceEvent::Commit {
                         end,
@@ -209,7 +211,7 @@ impl ChangeMapper {
             ReplicationEvent::KeepAlive { wal_end, .. } => {
                 if self.txn.is_none() && wal_end.0 > 0 {
                     out.push_back(SourceEvent::Progress {
-                        position: Position(wal_end.0),
+                        position: lsn::position(wal_end.0),
                     });
                 }
             }
@@ -262,7 +264,7 @@ impl ChangeMapper {
                     return Ok(());
                 };
                 let new = table.pick(&new, at)?;
-                let row = table.row(&new, false, at, &self.slot)?;
+                let row = table.row(&new, false, at)?;
                 begin(&mut self.txn, at, out)?;
                 table.push(Op::Insert, &row, out);
                 Ok(())
@@ -289,10 +291,10 @@ impl ChangeMapper {
                 // the old row, when the update moved it to another key
                 let moved = old.filter(|old| table.shape.key.iter().any(|&k| old[k] != new[k]));
                 let deleted = match &moved {
-                    Some(old) => Some(table.row(old, true, at, &self.slot)?),
+                    Some(old) => Some(table.row(old, true, at)?),
                     None => None,
                 };
-                let row = table.row(&new, false, at, &self.slot)?;
+                let row = table.row(&new, false, at)?;
                 begin(&mut self.txn, at, out)?;
                 match deleted {
                     Some(deleted) => {
@@ -311,7 +313,7 @@ impl ChangeMapper {
                     return Ok(());
                 };
                 let old = table.pick(&old, at)?;
-                let row = table.row(&old, true, at, &self.slot)?;
+                let row = table.row(&old, true, at)?;
                 begin(&mut self.txn, at, out)?;
                 table.push(Op::Delete, &row, out);
                 Ok(())
@@ -452,7 +454,6 @@ impl Tracked {
         datums: &[&'a Datum],
         key_only: bool,
         at: Position,
-        slot: &str,
     ) -> Result<Vec<ValueRef<'a>>, StreamError> {
         let table = &self.shape.table;
         self.shape
@@ -475,7 +476,6 @@ impl Tracked {
                         column: column.name.clone(),
                         what,
                         position: Some(at),
-                        slot: slot.to_string(),
                     },
                     Bad::Text(Unreadable::Not(what)) => decode(
                         at,
@@ -783,7 +783,7 @@ mod tests {
         events
             .iter()
             .map(|event| match event {
-                SourceEvent::Begin { commit, .. } => format!("begin {commit}"),
+                SourceEvent::Begin { commit, .. } => format!("begin {}", lsn::show(*commit)),
                 SourceEvent::Changes(batch) => {
                     let rows: Vec<String> = (0..batch.num_rows())
                         .map(|row| {
@@ -804,8 +804,8 @@ mod tests {
                     format!("changes: {}", rows.join("; "))
                 }
                 SourceEvent::Truncate { table } => format!("truncate {table}"),
-                SourceEvent::Commit { end, .. } => format!("commit {end}"),
-                SourceEvent::Progress { position } => format!("progress {position}"),
+                SourceEvent::Commit { end, .. } => format!("commit {}", lsn::show(*end)),
+                SourceEvent::Progress { position } => format!("progress {}", lsn::show(*position)),
             })
             .collect()
     }

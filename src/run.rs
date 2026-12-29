@@ -328,7 +328,8 @@ pub async fn run_with<S: Source, D: Destination>(
     let saved = state.saved().position;
     // Without a position of its own, the destination is where the state is.
     let held = reached.position.unwrap_or(saved);
-    eprintln!("info: {}", started_line(state.saved(), reached.position));
+    let line = started_line(&source, state.saved(), reached.position);
+    eprintln!("info: {line}");
     let fill_end = match state.saved().fill_end {
         Some(end) => still_to_reach(end, reached.position),
         None => {
@@ -369,7 +370,7 @@ pub async fn run_with<S: Source, D: Destination>(
     let stopped = streamed
         .await
         .map_err(|error| run_error(error, dir, &source, &dest))?;
-    eprintln!("info: stopped cleanly at {stopped}");
+    eprintln!("info: stopped cleanly at {}", source.show(stopped));
     // Only after a clean stop. After an error the source is dropped with any
     // confirmation it has not sent: the state is then ahead of the source, which the
     // next start expects.
@@ -383,8 +384,8 @@ fn still_to_reach(fill_end: Position, held: Option<Position>) -> Option<Position
 }
 
 /// Where a run goes on, for the log. `held` is the destination's position.
-fn started_line(state: &Saved, held: Option<Position>) -> String {
-    let saved = state.position;
+fn started_line(source: &impl Source, state: &Saved, held: Option<Position>) -> String {
+    let saved = source.show(state.position);
     let Some(fill_end) = state.fill_end else {
         let nothing = TableFill::default();
         if state.fill.iter().all(|fill| *fill == nothing) {
@@ -394,11 +395,12 @@ fn started_line(state: &Saved, held: Option<Position>) -> String {
         return format!("resuming the fill after {rows_read} rows");
     };
     let mut line = format!("resuming after {saved}");
-    if let Some(held) = held.filter(|held| *held > saved) {
+    if let Some(held) = held.filter(|held| *held > state.position) {
+        let held = source.show(held);
         line += &format!("; the destination already has everything up to {held}");
     }
     if let Some(end) = still_to_reach(fill_end, held) {
-        line += &format!("; catching up to the fill end {end}");
+        line += &format!("; catching up to the fill end {}", source.show(end));
     }
     line
 }
@@ -440,6 +442,7 @@ mod tests {
     use crate::dest::{Reached, Standing};
     use crate::fill::{FillReport, FillStage, RowKey};
     use crate::model::{Plan, plan_over};
+    use crate::position::at;
     use crate::source::{RecordChange, Resume, ResumeError, SourceEvent, TableShape};
 
     impl StartsOver for io::Error {
@@ -493,8 +496,12 @@ mod tests {
             &self.names
         }
 
+        fn show(&self, position: Position) -> String {
+            format!("{position:?}")
+        }
+
         fn begin(&mut self) -> (Position, Vec<RecordChange>) {
-            (Position(0x10), Vec::new())
+            (at(0x10), Vec::new())
         }
 
         fn remember(&mut self, _saved: Position) -> Vec<RecordChange> {
@@ -529,7 +536,7 @@ mod tests {
         }
 
         async fn fill_end(&mut self) -> Result<Position, io::Error> {
-            Ok(Position(0x20))
+            Ok(at(0x20))
         }
 
         async fn check_fill(&mut self, _stage: FillStage) -> Result<FillReport, io::Error> {
@@ -545,7 +552,7 @@ mod tests {
         }
 
         fn confirm(&mut self, position: Position) {
-            panic!("confirmed {position} before streaming");
+            panic!("confirmed {position:?} before streaming");
         }
 
         async fn shutdown(self) {}
@@ -611,9 +618,9 @@ mod tests {
         let mut state = state_at(&source, 0x100, None).await;
         recorder.flushed(1);
         // where the destination is: the copies are live, and nothing has to say so
-        state.fill_ended(1, Position(0x300)).await.unwrap();
+        state.fill_ended(1, at(0x300)).await.unwrap();
         recorder.clear();
-        let mut dest = FakeDest::new(&recorder, Some(Position(0x300)));
+        let mut dest = FakeDest::new(&recorder, Some(at(0x300)));
         dest.found = Ok(Some(Found {
             names: names("slot_a"),
             pairing: Ok(state.saved().pairing),
@@ -628,8 +635,8 @@ mod tests {
                 Call::Look,
                 Call::CheckCopies(Standing::Filled {
                     flush: 1,
-                    fill_end: Position(0x300),
-                    saved: Position(0x100),
+                    fill_end: at(0x300),
+                    saved: at(0x100),
                 }),
                 Call::CheckResume(0x100, Some(0x300)),
                 Call::Open(false),
@@ -652,7 +659,7 @@ mod tests {
             let recorder = Recorder::new();
             let mut source = FakeSource::new(&recorder, 0x100);
             source.reads = vec![vec![ReadStep::Rows(vec![7])].into()];
-            source.fill_end = Position(0x200);
+            source.fill_end = at(0x200);
             let mut state = state_at(&source, 0x100, None).await;
             if state_has == 1 {
                 recorder.flushed(1);
@@ -804,10 +811,10 @@ mod tests {
         let line = |fill: &[TableFill], fill_end: Option<u64>, held: Option<u64>| {
             let state = Saved {
                 fill: fill.to_vec(),
-                fill_end: fill_end.map(Position),
+                fill_end: fill_end.map(at),
                 ..state.clone()
             };
-            started_line(&state, held.map(Position))
+            started_line(&source, &state, held.map(at))
         };
         let nothing = TableFill::default;
         let read = |rows_read, done| TableFill {
@@ -822,7 +829,7 @@ mod tests {
         for (fill, expected) in [
             (
                 [nothing(), nothing()],
-                "starting at the source's confirmed position 0/10",
+                "starting at the source's confirmed position at 0x10",
             ),
             // in a table, between two, and after them
             (
@@ -845,23 +852,26 @@ mod tests {
         for (held, expected) in [
             (
                 Some(0x150),
-                "resuming after 0/10; the destination already has everything up to 0/150; catching up to the fill end 0/200",
+                "resuming after at 0x10; the destination already has everything up to at 0x150; catching up to the fill end at 0x200",
             ),
             (
                 None,
-                "resuming after 0/10; catching up to the fill end 0/200",
+                "resuming after at 0x10; catching up to the fill end at 0x200",
             ),
             (
                 Some(0x200),
-                "resuming after 0/10; the destination already has everything up to 0/200",
+                "resuming after at 0x10; the destination already has everything up to at 0x200",
             ),
             (
                 Some(0x300),
-                "resuming after 0/10; the destination already has everything up to 0/300",
+                "resuming after at 0x10; the destination already has everything up to at 0x300",
             ),
         ] {
             assert_eq!(line(&filled, Some(0x200), held), expected);
         }
-        assert_eq!(line(&filled, Some(0x10), Some(0x10)), "resuming after 0/10");
+        assert_eq!(
+            line(&filled, Some(0x10), Some(0x10)),
+            "resuming after at 0x10"
+        );
     }
 }

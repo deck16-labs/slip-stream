@@ -11,6 +11,7 @@ use slip_stream::change::ValueKind;
 use slip_stream::position::Position;
 use slip_stream::source::Source;
 use slip_stream::source::postgres::PostgresSource;
+use slip_stream::source::postgres::lsn;
 use support::pg::{PG_PASSWORD, PgServer, free_port};
 use support::stream::{StreamFixture, replay, wait_for, wait_slot_inactive};
 use support::*;
@@ -113,7 +114,7 @@ fn confirmed_flush_lsn(server: &PgServer, slot: &str) -> Position {
         )
         .unwrap()
         .get(0);
-    text.parse().unwrap()
+    lsn::parse(&text).unwrap()
 }
 
 #[test]

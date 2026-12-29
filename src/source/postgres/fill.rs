@@ -23,6 +23,7 @@ use crate::pg::{
     APPLICATION_NAME, Endpoint, OPTIONS, SessionError, no_answer, open_session, reason, sql_literal,
 };
 use crate::position::Position;
+use crate::source::postgres::lsn;
 use crate::source::{ANSWER_LIMIT, TableShape};
 use crate::written::{self, Unreadable};
 
@@ -98,15 +99,16 @@ const FILL_END_SQL: &str = "select (case when pg_catalog.pg_is_in_recovery() \
 /// already past the new page's header. The stream reports the record's end, so
 /// on a source nobody writes to it would never reach the insert position.
 fn last_record_end(insert: Position, page_size: u64, segment_size: u64) -> Position {
-    let page = insert.0 - insert.0 % page_size;
+    let next = lsn::lsn(insert);
+    let page = next - next % page_size;
     // a segment's first page has a longer header
     let header = if page.is_multiple_of(segment_size) {
         40
     } else {
         24
     };
-    if insert.0 - page == header {
-        Position(page)
+    if next - page == header {
+        lsn::position(page)
     } else {
         insert
     }
@@ -263,8 +265,6 @@ pub struct Reader {
     /// To open the session again. It holds the password.
     conn: PostgresConn,
     at: Endpoint,
-    /// The source's slot, for messages.
-    slot: String,
     /// How long to ask for what the stream must know before it goes on.
     pub limit: Duration,
     /// Since when `table_now` has asked without an answer.
@@ -274,8 +274,8 @@ pub struct Reader {
 impl Reader {
     /// Opens the session with the source's TLS and `application_name`, and
     /// the settings both sides pin plus `READER_OPTIONS`. Failing to connect
-    /// is S1 and a rejected login S2. `slot` only goes into messages.
-    pub async fn open(conn: &PostgresConn, slot: &str) -> Result<Reader, CheckError> {
+    /// is S1 and a rejected login S2.
+    pub async fn open(conn: &PostgresConn) -> Result<Reader, CheckError> {
         let at = Endpoint::from(conn);
         let client = open_client(conn).await.map_err(|error| match error {
             SessionError::CannotConnect(reason) => CheckError::CannotConnect {
@@ -291,7 +291,6 @@ impl Reader {
             client,
             conn: conn.clone(),
             at,
-            slot: slot.to_string(),
             limit: ANSWER_LIMIT,
             asked: None,
         })
@@ -343,7 +342,6 @@ impl Reader {
                                 table: table.clone(),
                                 at: self.at.to_string(),
                                 code: code.to_string(),
-                                slot: self.slot.clone(),
                             },
                             (Some("42501"), Some(message))
                                 if message.contains("row-level security") =>
@@ -376,7 +374,6 @@ impl Reader {
                     column: column.to_string(),
                     what,
                     position: None,
-                    slot: self.slot.clone(),
                 },
             })?;
             builder.push(Op::Insert, &values);
@@ -405,7 +402,7 @@ impl Reader {
             Err(error) => Err(failed(reason(&error))),
         };
         let text = column(0)?.ok_or_else(|| failed("the server gave no WAL position".into()))?;
-        let position: Position = text.parse().map_err(|_| {
+        let position = lsn::parse(text).ok_or_else(|| {
             failed(format!(
                 "the server gave {text:?} as its WAL position, which is not one"
             ))
@@ -638,7 +635,7 @@ mod tests {
     fn the_last_record_ends_before_the_next_pages_header() {
         const PAGE: u64 = 8192;
         const SEGMENT: u64 = 16 << 20;
-        let end = |insert| last_record_end(Position(insert), PAGE, SEGMENT).0;
+        let end = |insert| lsn::lsn(last_record_end(lsn::position(insert), PAGE, SEGMENT));
         let page = 5 * SEGMENT + 3 * PAGE;
         assert_eq!(end(page + 24), page);
         assert_eq!(end(5 * SEGMENT + 40), 5 * SEGMENT);

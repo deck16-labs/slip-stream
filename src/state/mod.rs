@@ -585,6 +585,7 @@ mod tests {
 
     use super::*;
     use crate::model::RecordedColumn;
+    use crate::position::at;
     use store::Entry;
 
     fn table(name: &str, id: i64, key: &[&str]) -> RecordedTable {
@@ -648,7 +649,7 @@ mod tests {
                 table("public.order", 16389, &["id"]),
                 table("public.\"order lines\"", 16402, &["order", "line"]),
             ],
-            position: Position(0x10),
+            position: at(0x10),
             records: vec![put("t", "1"), put("s", "10")],
         }
     }
@@ -660,7 +661,7 @@ mod tests {
             names: StreamNames(vec![("system_id".to_string(), "7556".to_string())]),
             models: vec![model("users", "public.users", "select * from users")],
             tables: vec![table("public.users", 16500, &["id"])],
-            position: Position(0x50),
+            position: at(0x50),
             records: vec![put("t", "2")],
         }
     }
@@ -710,8 +711,8 @@ mod tests {
             fill: vec![TableFill::default(); 2],
             fill_end: None,
             flush: 0,
-            first: Position(0x10),
-            position: Position(0x10),
+            first: at(0x10),
+            position: at(0x10),
         };
         let state = State::make(&dir, new).await.unwrap();
         assert_eq!(state.path(), folder.path().join("state.redb"));
@@ -745,9 +746,9 @@ mod tests {
         assert_eq!(*state.saved(), expected);
         let mut state = reopen(state, &dir);
 
-        state.fill_ended(3, Position(0x20)).await.unwrap();
+        state.fill_ended(3, at(0x20)).await.unwrap();
         expected.flush = 3;
-        expected.fill_end = Some(Position(0x20));
+        expected.fill_end = Some(at(0x20));
         assert_eq!(*state.saved(), expected);
         let mut state = reopen(state, &dir);
 
@@ -756,8 +757,8 @@ mod tests {
         assert_eq!(records.get(b"u").unwrap(), None);
         drop(records);
         let changes = vec![put("c1", ""), put("c3", "x"), delete("s", "t")];
-        state.save(Position(0x30), changes).await.unwrap();
-        expected.position = Position(0x30);
+        state.save(at(0x30), changes).await.unwrap();
+        expected.position = at(0x30);
         assert_eq!(*state.saved(), expected);
         let state = reopen(state, &dir);
         let records = state.records();
@@ -775,7 +776,7 @@ mod tests {
         let dir = StateDir::new(folder.path());
         let entry =
             |table: Table, key: &str, value: &[u8]| (table, key.to_string(), value.to_vec());
-        let position = |lsn: u64| Position(lsn).to_bytes();
+        let position = |n: u64| at(n).to_bytes();
 
         let mut state = State::make(&dir, pipeline()).await.unwrap();
         drop(state);
@@ -841,8 +842,8 @@ mod tests {
             done: false,
         };
         state.filled(0x1234, 1, fill).await.unwrap();
-        state.fill_ended(0x1235, Position(0x20)).await.unwrap();
-        state.save(Position(0x30), Vec::new()).await.unwrap();
+        state.fill_ended(0x1235, at(0x20)).await.unwrap();
+        state.save(at(0x30), Vec::new()).await.unwrap();
         drop(state);
         assert_eq!(
             contents(&dir),
@@ -863,7 +864,7 @@ mod tests {
         let mut state = State::make(&dir, pipeline()).await.unwrap();
         // More than a start that was cut short leaves.
         state.filled(1, 0, TableFill::default()).await.unwrap();
-        state.fill_ended(2, Position(0x20)).await.unwrap();
+        state.fill_ended(2, at(0x20)).await.unwrap();
         state.make_again(other_pipeline()).await.unwrap();
         let state = reopen(state, &dir);
 
@@ -957,8 +958,8 @@ mod tests {
         };
         assert_eq!(state.destination_made().await, full);
         assert_eq!(state.filled(1, 0, fill).await, full);
-        assert_eq!(state.fill_ended(2, Position(0x20)).await, full);
-        assert_eq!(state.save(Position(0x30), vec![put("t", "2")]).await, full);
+        assert_eq!(state.fill_ended(2, at(0x20)).await, full);
+        assert_eq!(state.save(at(0x30), vec![put("t", "2")]).await, full);
         assert_eq!(state.make_again(other_pipeline()).await, full);
         assert_eq!(*state.saved(), before);
         let record = state.records().get(b"t").unwrap();

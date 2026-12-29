@@ -1,9 +1,13 @@
 //! The engine: runs the models over a source's rows to fill a new destination,
 //! then over the source's events. A position goes from one side to the next in this
 //! order: the destination makes it durable, the state file saves it, and only then the
-//! source is told. So the slot is never past the saved position, and that never past the
-//! destination's, whenever slip-stream dies. While the fill has no position yet, the
-//! numbers of its flushes keep the same order between the destination and the state.
+//! source is told. So what the source was told is never past the saved position, and that
+//! never past the destination's, whenever slip-stream dies. While the fill has no position
+//! yet, the numbers of its flushes keep the same order between the destination and the
+//! state.
+
+// An error ends the run, once, so its size costs nothing.
+#![expect(clippy::result_large_err)]
 
 #[cfg(test)]
 pub(crate) mod fake;
@@ -256,7 +260,8 @@ pub async fn stream<S: Source, D: Destination>(
                         .check_fill(FillStage::CatchingUp)
                         .await
                         .map_err(EngineError::Source)?;
-                    eprintln!("info: {}", catch_up_line(last_marker, end, &report.status));
+                    let (at, end) = (source.show(last_marker), source.show(end));
+                    eprintln!("info: {}", catch_up_line(&at, &end, &report.status));
                     log_warnings(&report);
                     report_at = Instant::now() + timings.report_every;
                 }
@@ -301,7 +306,7 @@ pub async fn stream<S: Source, D: Destination>(
                     }
                     SourceEvent::Commit { end, committed_at } => {
                         if txn != Some(Txn::Skipped) {
-                            models.commit(end).map_err(EngineError::Model)?;
+                            models.commit(|| source.show(end)).map_err(EngineError::Model)?;
                         }
                         if txn == Some(Txn::Written) {
                             dest.commit(end, committed_at)
@@ -343,7 +348,7 @@ pub async fn stream<S: Source, D: Destination>(
 }
 
 /// How far the catch-up has come, for the log.
-fn catch_up_line(at: Position, end: Position, status: &str) -> String {
+fn catch_up_line(at: &str, end: &str, status: &str) -> String {
     with_status(
         format!("catching up: at {at} of the fill end {end}"),
         status,
@@ -387,6 +392,7 @@ async fn finish<S: Source, D: Destination>(
 mod tests {
     use super::fake::*;
     use super::*;
+    use crate::position::at;
 
     type Outcome = (
         Result<Position, EngineError<FakeError, FakeError>>,
@@ -428,7 +434,7 @@ mod tests {
         let mut source = FakeSource::new(&recorder, resume);
         source.script = script.into();
         source.checks = checks.into();
-        play(source, resume, Some(Position(fill_end)), stop_ms, None).await
+        play(source, resume, Some(at(fill_end)), stop_ms, None).await
     }
 
     /// Streams `source` from its confirmed position, where the state is too, into a
@@ -441,9 +447,9 @@ mod tests {
         fail: Option<Fail>,
     ) -> Outcome {
         let recorder = source.recorder.clone();
-        let saved = source.confirmed.0;
+        let saved = number_of(source.confirmed);
         let mut state = state_at(&source, saved, fail).await;
-        let held = Position(held);
+        let held = at(held);
         let mut dest = FakeDest::new(&recorder, Some(held));
         dest.fail = fail;
         let stop = tokio::time::sleep(Duration::from_millis(stop_ms));
@@ -462,7 +468,7 @@ mod tests {
 
     fn position(result: Result<Position, EngineError<FakeError, FakeError>>) -> u64 {
         match result {
-            Ok(position) => position.0,
+            Ok(position) => number_of(position),
             Err(error) => panic!("the stream failed: {error:?}"),
         }
     }
@@ -696,7 +702,7 @@ mod tests {
         };
         assert_eq!(
             error.to_string(),
-            "model m cannot compute `x` for a row of public.orders: division by zero, in the transaction that ends at 0/200. A restart meets the same row again. Make the model guard against it, for example with a / nullif(b, 0), or fix the row on the source. Then start over."
+            "model m cannot compute `x` for a row of public.orders: division by zero, in the transaction that ends at at 0x200. A restart meets the same row again. Make the model guard against it, for example with a / nullif(b, 0), or fix the row on the source. Then start over."
         );
         assert_eq!(
             calls,
@@ -903,7 +909,7 @@ mod tests {
         };
         let error = error.to_string();
         assert!(
-            error.contains(", in the transaction that ends at 0/200. "),
+            error.contains(", in the transaction that ends at at 0x200. "),
             "{error}"
         );
         assert_eq!(calls, []);
@@ -1092,16 +1098,30 @@ mod tests {
     #[test]
     fn the_catch_up_line_reads_as_specified() {
         assert_eq!(
-            catch_up_line(
-                Position(0x150),
-                Position(0x200),
-                "the slot holds 12 MB of WAL"
-            ),
+            catch_up_line("0/150", "0/200", "the slot holds 12 MB of WAL"),
             "catching up: at 0/150 of the fill end 0/200; the slot holds 12 MB of WAL"
         );
         assert_eq!(
-            catch_up_line(Position(0x150), Position(0x200), ""),
+            catch_up_line("0/150", "0/200", ""),
             "catching up: at 0/150 of the fill end 0/200"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn positions_are_shown_as_the_source_shows_them() {
+        let script = vec![begin(0x1F0), inserted(0), commit(0x200)];
+        let recorder = Recorder::new();
+        let mut source = FakeSource::new(&recorder, 0x100);
+        source.plan = plan(
+            &["orders"],
+            &[("orders", "select id, 10 / id as x from orders")],
+        );
+        source.script = script.into();
+        assert_eq!(source.show(at(0x200)), "at 0x200");
+        let (result, _) = play(source, 0x100, None, 1000, None).await;
+        let Err(EngineError::Model(error)) = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(error.at, RowAt::Commit("at 0x200".to_string()));
     }
 }

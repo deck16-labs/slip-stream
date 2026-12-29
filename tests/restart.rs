@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use slip_stream::position::Position;
+use slip_stream::source::postgres::lsn;
 use slip_stream::state::{Saved, State, StateDir, TableFill};
 use support::copy::{Rows, copy_rows, hidden, source_rows, wait_rows};
 use support::pg::PgServer;
@@ -308,7 +309,9 @@ impl<'a> Pipe<'a> {
             }
             assert!(
                 Instant::now() < deadline,
-                "the slot is at {confirmed}, and the destination at {position:?}"
+                "the slot is at {}, and the destination at {:?}",
+                lsn::show(confirmed),
+                position.map(lsn::show)
             );
             thread::sleep(Duration::from_millis(20));
         }
@@ -396,7 +399,7 @@ fn a_lost_state_folder_is_t4_and_its_steps_work() {
         pipe.insert(4);
         let saved = pipe.saved();
         let stderr = pipe.run();
-        let resuming = format!("\ninfo: resuming after {saved}\n");
+        let resuming = format!("\ninfo: resuming after {}\n", lsn::show(saved));
         assert!(stderr.contains(&resuming), "{stderr}");
     }
 }
@@ -728,7 +731,7 @@ fn a_destination_put_back_after_the_fill_is_t7() {
         pipe.insert(3);
         pipe.run();
         let saved = pipe.saved();
-        assert!(position < saved, "{position} is not before {saved}");
+        assert!(position < saved, "{position:?} is not before {saved:?}");
         pipe.put_back();
         assert_eq!(
             pipe.refused(),
@@ -736,7 +739,9 @@ fn a_destination_put_back_after_the_fill_is_t7() {
                 "error: {} is behind the state in {}: it is at {position}, and the state at {saved}, for example after a restore of the destination. The changes in between are missing from it. Start over.{}",
                 pipe.place(),
                 pipe.state_dir().display(),
-                pipe.steps()
+                pipe.steps(),
+                position = lsn::show(position),
+                saved = lsn::show(saved)
             )
         );
     }
@@ -948,7 +953,9 @@ fn what_the_destination_has_is_not_written_again() {
         }
         let running = pipe.f.spawn();
         let resuming = format!(
-            "\ninfo: resuming after {saved}; the destination already has everything up to {held}\n"
+            "\ninfo: resuming after {}; the destination already has everything up to {}\n",
+            lsn::show(saved),
+            lsn::show(held)
         );
         running.wait_stderr(|stderr| stderr.contains(&resuming), TIMEOUT);
         pipe.insert(5);
@@ -983,10 +990,12 @@ fn what_the_destination_has_is_not_written_again() {
 
 /// S29, for a slot that is at `confirmed` with the state at `saved`.
 fn slot_past(pipe: &Pipe<'_>, confirmed: Position, saved: Position) -> String {
-    assert!(saved < confirmed, "{confirmed} is not past {saved}");
+    assert!(saved < confirmed, "{confirmed:?} is not past {saved:?}");
     format!(
         "error: the source's slot has confirmed position {confirmed}, past the state's position {saved}: the changes in between are missing from the copies. Another program may have read from the slot, or the state folder is an older copy.{}",
-        pipe.steps()
+        pipe.steps(),
+        confirmed = lsn::show(confirmed),
+        saved = lsn::show(saved)
     )
 }
 
@@ -1043,12 +1052,14 @@ fn a_replaced_slot_is_s30() {
         drop_slot(server, name);
         copy_slot(server, &between.name, name);
         let (confirmed, saved) = (confirmed_flush_lsn(server, name), pipe.saved());
-        assert!(confirmed < saved, "{confirmed} is not before {saved}");
+        assert!(confirmed < saved, "{confirmed:?} is not before {saved:?}");
         assert_eq!(
             pipe.refused(),
             format!(
                 "error: the source's slot has confirmed position {confirmed}, behind the state's position {saved}, at a position slip-stream never confirmed: the slot was most likely replaced, and continuing could skip changes.{}",
-                pipe.steps()
+                pipe.steps(),
+                confirmed = lsn::show(confirmed),
+                saved = lsn::show(saved)
             )
         );
     }
@@ -1101,11 +1112,11 @@ fn a_source_crash_does_not_stop(to: To) {
     // keep it quiet
     assert!(
         after < saved,
-        "{to:?}: slot {after} not behind the state {saved}"
+        "{to:?}: slot {after:?} not behind the state {saved:?}"
     );
     assert!(
         after > first,
-        "{to:?}: slot {after} not past its first position {first}"
+        "{to:?}: slot {after:?} not past its first position {first:?}"
     );
     let pipe = Pipe {
         server: &server,
@@ -1116,7 +1127,7 @@ fn a_source_crash_does_not_stop(to: To) {
     };
     pipe.insert(6);
     let stderr = pipe.run();
-    let resuming = format!("\ninfo: resuming after {saved}\n");
+    let resuming = format!("\ninfo: resuming after {}\n", lsn::show(saved));
     assert!(stderr.contains(&resuming), "{stderr}");
     assert_eq!(pipe.rows().len(), 6);
 }

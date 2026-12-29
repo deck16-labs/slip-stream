@@ -10,6 +10,7 @@ use std::process::{Command, Output};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use slip_stream::source::postgres::lsn;
 use support::copy::{Rows, copy_rows, hidden, progress, source_rows, wait_live, wait_rows};
 use support::pg::PgServer;
 use support::stream::{
@@ -287,6 +288,7 @@ fn a_stop_and_restart_resume_without_duplicates() {
     wait_equal(server, "resume", "id, note");
     let stderr = clean_exit(&run.stop());
     let p = progress(server, "resume").unwrap().position.unwrap();
+    let p = lsn::show(p);
     assert!(
         stderr.ends_with(&format!("info: stopped cleanly at {p}\n")),
         "{stderr}"

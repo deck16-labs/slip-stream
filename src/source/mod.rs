@@ -112,7 +112,6 @@ pub enum SourceEvent {
     /// position, and does not write one whose `commit` is below the destination's, so
     /// `commit` must never be the transaction's own end: the last transaction written
     /// would then be written again after every restart.
-    /// Postgres uses the commit record's start (`final_lsn`).
     Begin {
         commit: Position,
         committed_at: SystemTime,
@@ -142,6 +141,8 @@ pub trait Source {
     fn start_over(&self) -> String;
     /// What this stream is called.
     fn names(&self) -> &StreamNames;
+    /// The position as a person knows it.
+    fn show(&self, position: Position) -> String;
     /// For a new pipeline: where its stream begins, and what to remember with it.
     fn begin(&mut self) -> (Position, Vec<RecordChange>);
     /// What to save together with `saved`, which it is told next.
@@ -181,7 +182,7 @@ pub trait Source {
     ) -> impl Future<Output = Result<FillReport, Self::Error>> + Send;
     /// Starts the stream after `after`, the saved position. The source may still yield
     /// transactions at or before it; the engine skips them. Fails if the source can no
-    /// longer stream from there, as when another consumer moved its slot.
+    /// longer stream from there, as when another consumer has read past it.
     fn start(&mut self, after: Position) -> impl Future<Output = Result<(), Self::Error>> + Send;
     /// The next event, or `None` when the stream has ended for good. Must be
     /// cancel-safe: the engine polls it in `select!` and drops it when a timer fires.

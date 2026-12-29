@@ -208,6 +208,7 @@ mod tests {
         write_truncate,
     };
     use crate::pairing::PairingId;
+    use crate::position::at as position_at;
     use crate::source::StreamNames;
 
     fn batch(value: &str) -> ChangeBatch {
@@ -247,12 +248,12 @@ mod tests {
     impl File {
         fn commit(&mut self, end: u64) -> &mut Self {
             let at = UNIX_EPOCH + Duration::from_micros(1_796_824_991_204_517);
-            write_commit(Position(end), at, &mut self.bytes);
+            write_commit(position_at(end), at, &mut self.bytes);
             self
         }
 
         fn progress(&mut self, position: u64) -> &mut Self {
-            write_progress(Position(position), &mut self.bytes);
+            write_progress(position_at(position), &mut self.bytes);
             self
         }
 
@@ -262,7 +263,7 @@ mod tests {
         }
 
         fn fill_done(&mut self, number: u64) -> &mut Self {
-            write_fill_done(number, Position(FILL_END), &mut self.bytes);
+            write_fill_done(number, position_at(FILL_END), &mut self.bytes);
             self
         }
 
@@ -301,8 +302,8 @@ mod tests {
     fn filled(saved: u64) -> Standing {
         Standing::Filled {
             flush: 2,
-            fill_end: Position(FILL_END),
-            saved: Position(saved),
+            fill_end: position_at(FILL_END),
+            saved: position_at(saved),
         }
     }
 
@@ -310,7 +311,7 @@ mod tests {
     fn kept(cut: u64, position: u64) -> Recovery {
         Recovery {
             cut,
-            position: Some(Position(position)),
+            position: Some(position_at(position)),
             flush: None,
         }
     }
@@ -552,7 +553,7 @@ mod tests {
         f.commit(0x80);
         let streamed = Recovery {
             cut: f.len(),
-            position: Some(Position(0x80)),
+            position: Some(position_at(0x80)),
             flush: Some(2),
         };
         assert_eq!(f.recover(0x5), streamed);
@@ -601,7 +602,7 @@ mod tests {
             recovered.unwrap(),
             Recovery {
                 cut: f.len(),
-                position: Some(Position(0x263)),
+                position: Some(position_at(0x263)),
                 flush: Some(2),
             }
         );

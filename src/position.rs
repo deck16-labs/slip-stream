@@ -1,22 +1,21 @@
-//! An opaque, ordered position in a source's change stream. For Postgres it is
-//! the WAL location (LSN), printed the way Postgres writes it.
+//! A position in a source's change stream: 16 bytes that sort in stream order. Only the
+//! source makes one from what it knows, reads that back out of it, and shows it to a
+//! person. Everyone else may copy, compare, and store it, and read it back.
 
 use std::fmt;
-use std::str::FromStr;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Position(pub u64);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Position([u8; 16]);
 
 impl Position {
-    /// Bytes that sort as positions do. The LSN is in the last 8, big-endian, and the
-    /// first 8 are 0: another source may need more room.
+    /// Bytes that sort as positions do.
     pub fn to_bytes(self) -> [u8; 16] {
-        u128::from(self.0).to_be_bytes()
+        self.0
     }
 
     /// Reads `to_bytes`' form.
     pub fn from_bytes(bytes: [u8; 16]) -> Position {
-        Position(u128::from_be_bytes(bytes) as u64)
+        Position(bytes)
     }
 
     /// Those bytes as 32 lowercase digits, which sort as positions do.
@@ -27,6 +26,13 @@ impl Position {
     /// Reads `to_hex`'s form.
     pub fn from_hex(text: &str) -> Option<Position> {
         from_hex(text).map(Position::from_bytes)
+    }
+}
+
+/// As `to_hex` writes it: what it stands for only its source knows.
+impl fmt::Debug for Position {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Position({})", self.to_hex())
     }
 }
 
@@ -44,39 +50,10 @@ pub(crate) fn from_hex(text: &str) -> Option<[u8; 16]> {
     Some(u128::from_str_radix(text, 16).ok()?.to_be_bytes())
 }
 
-impl fmt::Display for Position {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:X}/{:X}", self.0 >> 32, self.0 & 0xFFFF_FFFF)
-    }
-}
-
-/// The text is not a position such as `0/16B3748`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsePositionError;
-
-impl fmt::Display for ParsePositionError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("not a position; expected two hex numbers separated by '/', like 0/16B3748")
-    }
-}
-
-impl std::error::Error for ParsePositionError {}
-
-impl FromStr for Position {
-    type Err = ParsePositionError;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let (high, low) = text.split_once('/').ok_or(ParsePositionError)?;
-        let part = |s: &str| {
-            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(ParsePositionError);
-            }
-            u32::from_str_radix(s, 16).map_err(|_| ParsePositionError)
-        };
-        Ok(Position(
-            (u64::from(part(high)?) << 32) | u64::from(part(low)?),
-        ))
-    }
+/// A position for the tests that have no source to make one: a greater `n` is a later one.
+#[cfg(test)]
+pub(crate) fn at(n: u64) -> Position {
+    Position(u128::from(n).to_be_bytes())
 }
 
 #[cfg(test)]
@@ -84,25 +61,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn positions_print_and_parse_like_postgres_lsns() {
-        assert_eq!(Position(0x16B3748).to_string(), "0/16B3748");
-        assert_eq!(Position((0x1 << 32) | 0xA).to_string(), "1/A");
-        assert_eq!(
-            "0/16b3748".parse::<Position>().unwrap(),
-            Position(0x16B3748)
-        );
-        assert!("16B3748".parse::<Position>().is_err() && "0/".parse::<Position>().is_err());
-        assert!(Position(1) < Position(2));
-    }
-    #[test]
     fn positions_travel_as_bytes_and_text() {
-        let position = Position(0x16B3748);
+        let position = at(0x16B3748);
         assert_eq!(position.to_hex(), "000000000000000000000000016b3748");
         assert_eq!(
             position.to_bytes(),
             [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x6B, 0x37, 0x48]
         );
-        for position in [Position(0), position, Position(u64::MAX)] {
+        for position in [at(0), position, at(u64::MAX)] {
             assert_eq!(Position::from_bytes(position.to_bytes()), position);
             assert_eq!(Position::from_hex(&position.to_hex()), Some(position));
         }
@@ -119,11 +85,24 @@ mod tests {
         }
     }
 
+    /// All 16 bytes, also those that no source of today uses.
+    #[test]
+    fn what_is_written_is_what_is_read() {
+        let bytes = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0xFF];
+        let position = Position::from_bytes(bytes);
+        assert_eq!(position.to_bytes(), bytes);
+        assert_eq!(position.to_hex(), "0102030405060708090a0b0c0d0e0fff");
+        assert_eq!(Position::from_hex(&position.to_hex()), Some(position));
+    }
+
     #[test]
     fn the_text_sorts_as_the_positions_do() {
-        let positions = [0, 9, 0xA, 0x10, 0xFF, 0x100, 0x1_0000_0000, u64::MAX].map(Position);
+        let mut positions = [0, 9, 0xA, 0x10, 0xFF, 0x100, 0x1_0000_0000, u64::MAX]
+            .map(at)
+            .to_vec();
+        positions.push(Position([1; 16]));
         assert!(positions.is_sorted());
-        assert!(positions.map(Position::to_hex).is_sorted());
-        assert!(positions.map(Position::to_bytes).is_sorted());
+        assert!(positions.iter().map(|p| p.to_hex()).is_sorted());
+        assert!(positions.iter().map(|p| p.to_bytes()).is_sorted());
     }
 }

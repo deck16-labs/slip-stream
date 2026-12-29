@@ -14,7 +14,6 @@ use crate::config::names::quote_ident;
 use crate::dest::{ColumnRefused, Destination, Found, OpenError, Opening, Reached, Standing};
 use crate::model::{Expr, ModelsChanged, Plan, TableChanged};
 use crate::pairing::PairingId;
-use crate::position::Position;
 use crate::run::{Failed, RunError};
 use crate::source::{Resume, ResumeError, Source, StreamNames};
 use crate::start_over::{StartOver, StartsOver};
@@ -125,7 +124,7 @@ async fn resume<S: Source, D: Destination>(
             return Err(refuse(refused, Failed::Start, dir, source, dest));
         }
     };
-    if let Err(behind) = compare_reached(&reached, state.saved(), dest.place(), dir) {
+    if let Err(behind) = compare_reached(source, &reached, state.saved(), dest.place(), dir) {
         return Err(refuse(behind, Failed::Start, dir, source, dest));
     }
     let judged = {
@@ -179,6 +178,7 @@ fn standing(saved: &Saved) -> Standing {
 
 /// T7: whether the destination has everything that the state says it has.
 fn compare_reached(
+    source: &impl Source,
     reached: &Reached,
     saved: &Saved,
     place: String,
@@ -198,8 +198,8 @@ fn compare_reached(
         return Err(StartError::Behind {
             place,
             folder,
-            position: reached.position,
-            saved: saved.position,
+            position: reached.position.map(|position| source.show(position)),
+            saved: source.show(saved.position),
         });
     }
     Ok(())
@@ -318,8 +318,8 @@ pub enum StartError {
         place: String,
         folder: PathBuf,
         /// The destination's position. `None` when it has none.
-        position: Option<Position>,
-        saved: Position,
+        position: Option<String>,
+        saved: String,
     },
     /// T7, for the rows of the first copy.
     BehindInFill {
@@ -472,6 +472,7 @@ mod tests {
     use super::*;
     use crate::change::ValueKind;
     use crate::engine::fake::*;
+    use crate::position::at;
     use Call::*;
 
     /// The steps of the fakes, as they end a message.
@@ -511,7 +512,7 @@ mod tests {
 
     fn reached(position: Option<u64>, flush: Option<u64>) -> Result<Reached, OpenError<FakeError>> {
         Ok(Reached {
-            position: position.map(Position),
+            position: position.map(at),
             flush,
         })
     }
@@ -529,7 +530,7 @@ mod tests {
 
     async fn filled(mut state: State, source: &FakeSource) -> State {
         source.recorder.flushed(2);
-        state.fill_ended(2, Position(0x180)).await.unwrap();
+        state.fill_ended(2, at(0x180)).await.unwrap();
         source.recorder.clear();
         state
     }
@@ -538,8 +539,8 @@ mod tests {
     fn check_filled(saved: u64) -> Call {
         CheckCopies(Standing::Filled {
             flush: 2,
-            fill_end: Position(0x180),
-            saved: Position(saved),
+            fill_end: at(0x180),
+            saved: at(saved),
         })
     }
 
@@ -583,10 +584,7 @@ mod tests {
         let saved = state.saved();
         assert_eq!(saved.names, names("slot_a"));
         assert_eq!((&saved.tables, &saved.models), (&tables, &models));
-        assert_eq!(
-            (saved.first, saved.position),
-            (Position(0x100), Position(0x100))
-        );
+        assert_eq!((saved.first, saved.position), (at(0x100), at(0x100)));
         assert!(saved.destination_made);
 
         // none, and copies: T4
@@ -606,10 +604,10 @@ mod tests {
             Open(false),
         ];
         assert_eq!(calls, goes_on);
-        assert_eq!(reached.position, Some(Position(0x300)));
+        assert_eq!(reached.position, Some(at(0x300)));
         assert_eq!(state.saved().pairing, PairingId::from_bytes(PAIRING));
         // It jumps nowhere.
-        assert_eq!(state.saved().position, Position(0x200));
+        assert_eq!(state.saved().position, at(0x200));
 
         // The run that made them died before it could note that.
         let sides_ = sides_at(0x300);
@@ -645,7 +643,7 @@ mod tests {
         let state = started.unwrap().state;
         assert_eq!(calls, [Look, Begin, CHECK_NEW, MakeAgain, Open(true), Made]);
         assert_ne!(state.saved().pairing, PairingId::from_bytes(PAIRING));
-        assert_eq!(state.saved().first, Position(0x100));
+        assert_eq!(state.saved().first, at(0x100));
         assert!(state.saved().destination_made);
     }
 
@@ -709,11 +707,11 @@ mod tests {
     fn every_message_reads_as_specified() {
         let place = || "schema search".to_string();
         let folder = || PathBuf::from("/srv/slip/state");
-        let behind = |position| StartError::Behind {
+        let behind = |position: Option<&str>| StartError::Behind {
             place: place(),
             folder: folder(),
-            position,
-            saved: Position(0x300),
+            position: position.map(String::from),
+            saved: "0/300".to_string(),
         };
         let refused_column = |casts_to_text| {
             StartError::ColumnRefused {
@@ -756,7 +754,7 @@ mod tests {
                 true,
             ),
             (
-                behind(Some(Position(0x200))),
+                behind(Some("0/200")),
                 "schema search is behind the state in /srv/slip/state: it is at 0/200, and the state at 0/300, for example after a restore of the destination. The changes in between are missing from it. Start over.",
                 true,
             ),
@@ -949,12 +947,12 @@ mod tests {
     async fn a_destination_without_a_position_is_behind_a_state_that_moved() {
         let behind = |it: &str| {
             format!(
-                "schema search is behind the state in /srv/slip/state: it {it}, and the state at 0/200, for example after a restore of the destination. The changes in between are missing from it. Start over.{STEPS}"
+                "schema search is behind the state in /srv/slip/state: it {it}, and the state at at 0x200, for example after a restore of the destination. The changes in between are missing from it. Start over.{STEPS}"
             )
         };
         for (first, position, expected) in [
             (0x100, None, Some(behind("has no position"))),
-            (0x100, Some(0x1FF), Some(behind("is at 0/1FF"))),
+            (0x100, Some(0x1FF), Some(behind("is at at 0x1FF"))),
             (0x100, Some(0x200), None),
             // The state is still where the pipeline began.
             (0x200, None, None),
@@ -962,8 +960,8 @@ mod tests {
             let (mut source, mut dest) = sides_at(0x200);
             let mut state = state_of(&source, first).await;
             if first < 0x200 {
-                let records = source.remember(Position(0x200));
-                state.save(Position(0x200), records).await.unwrap();
+                let records = source.remember(at(0x200));
+                state.save(at(0x200), records).await.unwrap();
             }
             source.recorder.clear();
             dest.checked = reached(position, Some(2));

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use slip_stream::config::names::quote_ident;
 use slip_stream::position::Position;
+use slip_stream::source::postgres::lsn;
 
 use super::assert_no_secrets;
 use super::compare::{Differences, compare, read};
@@ -111,7 +112,7 @@ impl Sides {
             .query_one("select pg_current_wal_lsn()::text", &[])
             .unwrap()
             .get(0);
-        let past: Position = past.parse().unwrap();
+        let past = lsn::parse(&past).unwrap();
         // everything so far is at or before `past`, so a position greater than
         // it has all of it; without this, a quiet source may never give one
         self.source.batch_execute(&marker.touch).unwrap();
@@ -207,11 +208,11 @@ impl fmt::Display for Failure {
                         write!(f, "is {live} ")?;
                         match found.position {
                             None => write!(f, "with no position")?,
-                            Some(position) => write!(f, "at {position}")?,
+                            Some(position) => write!(f, "at {}", lsn::show(position))?,
                         }
                     }
                 }
-                write!(f, ", and should be live and past {past}")
+                write!(f, ", and should be live and past {}", lsn::show(*past))
             }
             Failure::Exited(status) => write!(f, "slip-stream exited by itself: {status}"),
             Failure::Differs { model, differences } => {
