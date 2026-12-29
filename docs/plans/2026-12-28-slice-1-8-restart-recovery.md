@@ -427,9 +427,9 @@ pub struct Started { pub state: State, pub opened: Opened }
 pub async fn start<S: Source, D: Destination>(
     source: &mut S, dest: &mut D, dir: &StateDir, state: Option<State>,
 ) -> Result<Started, RunError>;
-/// `None` when the state or the copies carry other names than `names`.
-pub fn steps_if_ours(names: &StreamNames, state: Option<&StreamNames>,
-    copies: Option<&StreamNames>, steps: StartOver) -> Option<StartOver>;
+/// `None` when the state or the copies carry other names than `names`, or are no pair.
+pub fn steps_if_ours<E>(names: &StreamNames, state: Option<&Saved>,
+    copies: Option<&Found<E>>, steps: StartOver) -> Option<StartOver>;
 pub enum StartError { /* T4 to T8 here; T9, T10, and D22 in Task 5 */ }
 
 // src/run.rs; `Failed` gains `State(StateError)` and `Start(StartError)`
