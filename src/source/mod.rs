@@ -76,6 +76,26 @@ pub trait Records: Sync {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StateError>;
     /// The first record at or after `from`.
     fn next(&self, from: &[u8]) -> Result<Option<Record>, StateError>;
+    /// The error for a record that is missing, or not as the source writes it.
+    fn unreadable(&self) -> StateError;
+}
+
+/// Where a stream is to go on, and what the source remembers of it.
+#[derive(Clone, Copy)]
+pub struct Resume<'a> {
+    /// The saved position.
+    pub saved: Position,
+    /// The destination's position. `None` when it has none yet.
+    pub destination: Option<Position>,
+    pub records: &'a dyn Records,
+}
+
+/// Why a stream cannot go on, or why that is not known.
+#[derive(Debug)]
+pub enum ResumeError<E> {
+    Source(E),
+    /// The source's records cannot be read.
+    State(StateError),
 }
 
 /// The columns a table's changes will carry, in table order, as the source's
@@ -135,6 +155,16 @@ pub trait Source {
     fn start_over(&self) -> String;
     /// What this stream is. The destination compares it with what it holds.
     fn identity(&self) -> &StreamIdentity;
+    /// For a new pipeline: where its stream begins, and what to remember with it.
+    fn begin(&mut self) -> (Position, Vec<RecordChange>);
+    /// What to save together with `saved`, which it is told next.
+    fn remember(&mut self, saved: Position) -> Vec<RecordChange>;
+    /// Whether its stream can go on from there. It may wait for a source that is only
+    /// behind, up to its answer limit. Must be cancel-safe: a stop drops it.
+    fn check_resume(
+        &mut self,
+        resume: &Resume<'_>,
+    ) -> impl Future<Output = Result<(), ResumeError<Self::Error>>> + Send;
     /// The models to run, and the tables this source follows for them. `table` below is
     /// an index into its tables.
     fn plan(&self) -> &Arc<Plan>;

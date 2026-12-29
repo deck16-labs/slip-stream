@@ -16,7 +16,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use slip_stream::dest::postgres::checks::lock_key;
+use slip_stream::pairing::PairingId;
 use slip_stream::position::Position;
+use slip_stream::source::{Source, StreamNames};
+use slip_stream::state::{NewPipeline, State, StateDir};
 
 use super::pg::{PG_PASSWORD, PgServer};
 use super::{Fixture, TableName, names::is_valid_name};
@@ -747,6 +750,20 @@ impl Drop for Slot {
             thread::sleep(Duration::from_millis(50));
         }
     }
+}
+
+/// The state file of a new pipeline of `source`, in `dir`. It has no models and no tables.
+pub async fn new_state(source: &mut impl Source, dir: &Path) -> State {
+    let (position, records) = source.begin();
+    let new = NewPipeline {
+        pairing: PairingId::random().unwrap(),
+        names: StreamNames(Vec::new()),
+        models: Vec::new(),
+        tables: Vec::new(),
+        position,
+        records,
+    };
+    State::make(&StateDir::new(dir), new).await.unwrap()
 }
 
 /// The change file's lines after the header, up to and including its last

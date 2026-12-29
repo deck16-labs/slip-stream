@@ -1,5 +1,5 @@
-//! A fill from a standby: the source is a physical standby, which holds the
-//! logical slot, while a writer changes the table on its primary.
+//! A source that is a physical standby, which holds the logical slot: a fill from it
+//! while a writer changes the table on its primary, and a resume while it is behind.
 
 mod support;
 
@@ -7,10 +7,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use slip_stream::position::Position;
-use support::assert_no_secrets;
+use slip_stream::source::postgres::PostgresSource;
+use slip_stream::source::postgres::error::StreamError;
+use slip_stream::source::postgres::resume::ResumeFault;
+use slip_stream::source::{Resume, ResumeError, Source};
 use support::copy::{copy_rows, source_rows, wait_phase, wait_rows};
 use support::pg::PgServer;
-use support::stream::{Slot, StreamFixture, Writer, dest_url};
+use support::stream::{Slot, StreamFixture, Writer, dest_url, new_state};
+use support::{SourceKind, assert_no_secrets};
 
 /// The most any wait takes; a passing test is done long before.
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -102,4 +106,92 @@ fn a_fill_from_a_standby_ends_equal_to_the_primarys_table() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
     assert!(!stderr.contains("error:"), "{stderr}");
+}
+
+/// A standby that has just restarted takes connections before it has replayed all that
+/// it sent slip-stream earlier. Here the destination is ahead of the primary instead.
+#[test]
+fn a_standby_that_is_behind_is_waited_for() {
+    let primary = PgServer::start(&[], &[]);
+    if primary.version_num < 160_000 {
+        eprintln!("skipped: logical slots on a standby need Postgres 16");
+        return;
+    }
+    primary
+        .admin()
+        .batch_execute(
+            "create table late (id bigint primary key);
+             create publication late for table late;",
+        )
+        .unwrap();
+    let standby = primary.standby_of("standby_phys");
+    let _slot = slot_on(&standby, &primary, "late");
+    let pipeline = StreamFixture::new(&standby, "late", "late", "late")
+        .load()
+        .unwrap();
+    let SourceKind::Postgres(config) = &pipeline.source.kind;
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (source, state) = runtime.block_on(async {
+        let source = PostgresSource::connect(config, &pipeline.models).await;
+        let mut source = source.unwrap();
+        let state = new_state(&mut source, dir.path()).await;
+        (source, state)
+    });
+    let ahead = Position(lsn(&primary, "pg_current_wal_lsn").0 + (1 << 20));
+    let records = state.records();
+    let resume = Resume {
+        saved: state.saved().position,
+        destination: Some(ahead),
+        records: &records,
+    };
+
+    let limit = Duration::from_secs(2);
+    let mut source = source.answer_within(limit);
+    let started = Instant::now();
+    let judged = runtime.block_on(source.check_resume(&resume));
+    let took = started.elapsed();
+    let Err(ResumeError::Source(error)) = judged else {
+        panic!("{judged:?}");
+    };
+    let StreamError::Resume(ResumeFault::SourceBehind {
+        head,
+        position,
+        waited,
+    }) = &error
+    else {
+        panic!("{error:?}");
+    };
+    assert_eq!((*position, *waited), (ahead, Some(limit)));
+    assert!(head < position, "{head} is not before {position}");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "the source's WAL ends at {head}, before the copies' position {ahead}: the source has lost changes the copies hold, for example in a restore. This source is a standby, and may only be behind: it did not get there in 2 s. If so, start slip-stream again once it has caught up. Otherwise start over."
+        )
+    );
+    assert!((limit..limit * 3).contains(&took), "took {took:?}");
+
+    // A stop drops it while it waits, and that costs the session nothing.
+    let mut source = source.answer_within(Duration::from_secs(10));
+    let dropped = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_millis(700), source.check_resume(&resume)).await
+    });
+    assert!(dropped.is_err(), "{dropped:?}");
+
+    let started = Instant::now();
+    let judged = thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(Duration::from_secs(1));
+            let two_mb = "select pg_logical_emit_message(true, '', repeat('x', 2 << 20))";
+            primary.admin().batch_execute(two_mb).unwrap();
+        });
+        let judged = runtime.block_on(source.check_resume(&resume));
+        judged.map_err(|error| format!("{error:?}"))
+    });
+    let took = started.elapsed();
+    assert_eq!(judged, Ok(()));
+    let expected = Duration::from_secs(1)..Duration::from_secs(8);
+    assert!(expected.contains(&took), "took {took:?}");
+    runtime.block_on(source.shutdown());
 }

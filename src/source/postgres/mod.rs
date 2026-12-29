@@ -8,17 +8,18 @@ pub mod error;
 pub mod fill;
 pub mod mapper;
 pub mod pgoutput;
+pub mod resume;
 pub mod slot;
 mod types;
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use pgwire_replication::{Lsn, PgWireError, ReplicationClient};
 
 use checks::{
-    CheckError, SERVER, TableInfo, Tables, catalog, check_large_values, check_left_out,
+    CheckError, Row, SERVER, TableInfo, Tables, catalog, check_large_values, check_left_out,
     check_publication, check_readable, check_slot, check_version, read_tables, read_tables_again,
     recollated, server_instance,
 };
@@ -28,13 +29,14 @@ use describe::describe;
 use error::StreamError;
 use fill::{KeyOperators, Reader};
 use mapper::ChangeMapper;
+use resume::{ResumeFault, SlotNow};
 use slot::{
     SlotState, fill_start_status, idle_timeout_warning, loss, low_room_warning, progress_text,
     recreate_steps, room_level, share, status,
 };
 use types::read_types;
 
-use super::{Source, SourceEvent, StreamIdentity};
+use super::{RecordChange, Resume, ResumeError, Source, SourceEvent, StreamIdentity};
 use crate::change::{BATCH_ROWS, ChangeBatch};
 use crate::config::{PostgresSourceConfig, TableName};
 use crate::fill::{FillReport, FillStage, RowKey};
@@ -49,6 +51,12 @@ const CONFIRM_POLL: Duration = Duration::from_millis(50);
 
 /// How long connecting and the startup checks may take together.
 const CONNECT_LIMIT: Duration = Duration::from_secs(30);
+
+/// How often to ask a standby that is behind how far it is.
+const STANDBY_POLL: Duration = Duration::from_millis(500);
+
+/// What asking for the WAL's end is for, in an error.
+const WAL_END: &str = "where the source's WAL ends";
 
 /// A checked replication session on a Postgres source, and a second session
 /// that reads its tables. It holds the client, whose settings hold the
@@ -108,8 +116,8 @@ impl PostgresSource {
     }
 
     /// Sets how long to ask the server about the slot and the tables before the
-    /// stream starts, and about the tables while it runs, in place of
-    /// `ANSWER_LIMIT`.
+    /// stream starts, and about the tables while it runs, and how long to wait for a
+    /// standby that is behind, in place of `ANSWER_LIMIT`.
     pub fn answer_within(mut self, limit: Duration) -> PostgresSource {
         self.reader.limit = limit;
         self
@@ -415,6 +423,35 @@ impl PostgresSource {
         Ok(())
     }
 
+    /// The slot and its server as they were at startup.
+    fn slot_now(&self) -> SlotNow {
+        SlotNow {
+            timeline: self.identity.timeline,
+            confirmed: self.identity.confirmed,
+            head: self.identity.head,
+        }
+    }
+
+    /// Whether the server is a standby. Only before the stream starts.
+    async fn is_standby(&mut self) -> Result<bool, StreamError> {
+        const SQL: &str = "select pg_catalog.pg_is_in_recovery()";
+        let rows = answer(self.reader.limit, self.client.simple_query(SQL)).await?;
+        let row = rows.first().ok_or_else(|| {
+            StreamError::Check(CheckError::Query {
+                purpose: WAL_END,
+                reason: "the server's answer has no row".to_string(),
+            })
+        })?;
+        Row::new(row, WAL_END).flag(0).map_err(StreamError::Check)
+    }
+
+    /// The server's timeline, and where its WAL ends: on a standby, how far it has
+    /// received or replayed it, whichever is further. Only before the stream starts.
+    async fn wal_end(&mut self) -> Result<(u32, Position), StreamError> {
+        let system = answer(self.reader.limit, self.client.identify_system()).await?;
+        Ok((system.timeline, Position(system.xlogpos.0)))
+    }
+
     fn stream_error(&self, error: PgWireError) -> StreamError {
         stream_error(error, &self.endpoint, &self.slot, &self.publication)
     }
@@ -554,6 +591,51 @@ impl Source for PostgresSource {
         &self.identity
     }
 
+    fn begin(&mut self) -> (Position, Vec<RecordChange>) {
+        let now = self.slot_now();
+        (now.confirmed, resume::begin(&now, SystemTime::now()))
+    }
+
+    fn remember(&mut self, saved: Position) -> Vec<RecordChange> {
+        let seen = self.confirmed.unwrap_or(self.identity.confirmed);
+        resume::remember(saved, seen, SystemTime::now())
+    }
+
+    async fn check_resume(&mut self, resume: &Resume<'_>) -> Result<(), ResumeError<StreamError>> {
+        let refused = |fault| ResumeError::Source(StreamError::Resume(fault));
+        let mut now = self.slot_now();
+        let judged = resume::judge(&now, resume).map_err(ResumeError::State)?;
+        let is_behind = matches!(judged, Err(ResumeFault::SourceBehind { .. }));
+        if !is_behind || !self.is_standby().await.map_err(ResumeError::Source)? {
+            return judged.map_err(refused);
+        }
+        // A standby that has just restarted takes connections before it has replayed
+        // all that it sent slip-stream earlier. Nothing here outlasts this call, so the
+        // engine may drop it.
+        let limit = self.reader.limit;
+        let since = Instant::now();
+        loop {
+            (now.timeline, now.head) = self.wal_end().await.map_err(ResumeError::Source)?;
+            // All of it again: a standby can also come to another timeline meanwhile.
+            let fault = match resume::judge(&now, resume).map_err(ResumeError::State)? {
+                Ok(()) => return Ok(()),
+                Err(fault) => fault,
+            };
+            let ResumeFault::SourceBehind { head, position, .. } = fault else {
+                return Err(refused(fault));
+            };
+            let left = limit.saturating_sub(since.elapsed());
+            if left.is_zero() {
+                return Err(refused(ResumeFault::SourceBehind {
+                    head,
+                    position,
+                    waited: Some(limit),
+                }));
+            }
+            tokio::time::sleep(STANDBY_POLL.min(left)).await;
+        }
+    }
+
     fn plan(&self) -> &Arc<Plan> {
         &self.plan
     }
@@ -669,6 +751,22 @@ impl Source for PostgresSource {
         }
         let _ = self.client.shutdown().await;
     }
+}
+
+/// What the replication session answers about the WAL's end, giving up after `limit`.
+async fn answer<T>(
+    limit: Duration,
+    asked: impl Future<Output = Result<T, PgWireError>>,
+) -> Result<T, StreamError> {
+    let reason = match tokio::time::timeout(limit, asked).await {
+        Ok(Ok(answer)) => return Ok(answer),
+        Ok(Err(error)) => error.to_string(),
+        Err(_) => no_answer(limit),
+    };
+    Err(StreamError::Check(CheckError::Query {
+        purpose: WAL_END,
+        reason,
+    }))
 }
 
 /// What an error from the replication session means. A change for which the

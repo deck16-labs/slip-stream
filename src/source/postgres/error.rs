@@ -6,6 +6,7 @@ use std::fmt;
 use std::time::Duration;
 
 use super::checks::CheckError;
+use super::resume::ResumeFault;
 use super::slot::{SlotLoss, limit_bytes, size};
 use crate::config::TableName;
 use crate::pg::no_answer;
@@ -135,6 +136,8 @@ pub enum StreamError {
         loss: SlotLoss,
         progress: String,
     },
+    /// S27 to S30: the stream cannot go on from the saved position.
+    Resume(ResumeFault),
     /// A startup check that no longer holds.
     Check(CheckError),
 }
@@ -295,6 +298,7 @@ impl fmt::Display for StreamError {
                     "replication slot {slot} was invalidated; Postgres gives the reason {reason}. {progress}."
                 ),
             },
+            StreamError::Resume(fault) => fmt::Display::fmt(fault, f),
             StreamError::Check(error) => fmt::Display::fmt(error, f),
         }
     }
@@ -315,7 +319,8 @@ impl StartsOver for StreamError {
             | StreamError::PublicationMissing { .. }
             | StreamError::KeyRejected { .. }
             | StreamError::SlotMoved { .. }
-            | StreamError::SlotLost { .. } => true,
+            | StreamError::SlotLost { .. }
+            | StreamError::Resume(_) => true,
             StreamError::Check(error) => error.starts_over(),
             StreamError::Lost { .. }
             | StreamError::Decode { .. }

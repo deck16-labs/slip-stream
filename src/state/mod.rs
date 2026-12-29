@@ -252,6 +252,10 @@ impl Records for SourceRecords<'_> {
         let next = store.lock().unwrap().next(SOURCE, from);
         next.map_err(problem(path, "read"))
     }
+
+    fn unreadable(&self) -> StateError {
+        unreadable(&self.0.path, SOURCE)
+    }
 }
 
 /// What the file of a new pipeline says, and what to write for it.
@@ -411,12 +415,16 @@ impl Reader<'_> {
         }
     }
 
-    /// Names the entry, or its table. A value may be of the customer's, so it stays out.
     fn unreadable(&self, entry: &str) -> StateError {
-        StateError::Damaged {
-            path: self.path.to_path_buf(),
-            reason: format!("its entry `{entry}` cannot be read"),
-        }
+        unreadable(self.path, entry)
+    }
+}
+
+/// Names the entry, or its table. A value may be of the customer's, so it stays out.
+fn unreadable(path: &Path, entry: &str) -> StateError {
+    StateError::Damaged {
+        path: path.to_path_buf(),
+        reason: format!("its entry `{entry}` cannot be read"),
     }
 }
 
@@ -1079,6 +1087,12 @@ mod tests {
         ] {
             assert_eq!(altered(FILL, order, value), damaged("fill"), "{value}");
         }
+
+        // The source's records, which only the source can read.
+        fs::write(&path, &whole).unwrap();
+        let state = State::open(&dir).unwrap().unwrap();
+        assert_eq!(Some(state.records().unreadable()), damaged("source"));
+        drop(state);
 
         // Names that are no text.
         for table in [MODELS, TABLES] {

@@ -13,11 +13,13 @@ use slip_stream::position::Position;
 use slip_stream::source::postgres::PostgresSource;
 use slip_stream::source::postgres::describe::describe;
 use slip_stream::source::postgres::error::StreamError;
+use slip_stream::source::postgres::resume::ResumeFault;
 use slip_stream::source::postgres::slot::SlotLoss;
-use slip_stream::source::{Source, SourceEvent};
+use slip_stream::source::{RecordChange, Resume, ResumeError, Source, SourceEvent};
+use slip_stream::state::State;
 use slip_stream::written;
 use support::pg::{PG_PASSWORD, PgServer};
-use support::stream::StreamFixture;
+use support::stream::{StreamFixture, new_state};
 use support::*;
 
 /// How long a test waits for the next event.
@@ -851,6 +853,112 @@ async fn a_slot_another_consumer_moved_is_s20() {
     assert!(text.contains("moved from"), "{text}");
 }
 
+/// What the source says of going on from `saved`, with the records `state` has.
+async fn check_resume(
+    source: &mut PostgresSource,
+    state: &State,
+    saved: Position,
+    destination: Option<Position>,
+) -> Result<(), ResumeFault> {
+    let records = state.records();
+    let resume = Resume {
+        saved,
+        destination,
+        records: &records,
+    };
+    match source.check_resume(&resume).await {
+        Ok(()) => Ok(()),
+        Err(ResumeError::Source(StreamError::Resume(fault))) => Err(fault),
+        Err(error) => panic!("the slot was not judged: {error:?}"),
+    }
+}
+
+/// Another program, played here by an admin, moves the slot while slip-stream is
+/// stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_is_judged_against_the_slot() {
+    let server = blocking(PgServer::shared);
+    sql(
+        server,
+        "create table src_resume (id bigint primary key);
+         create publication src_resume for table src_resume;",
+    );
+    let slot = Slot::logical(server, "src_resume");
+    let mut source = connect(server, "src_resume").await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = new_state(&mut source, dir.path()).await;
+    let first = state.saved().position;
+    assert_eq!(first, slot.confirmed_flush_lsn());
+    assert_eq!(check_resume(&mut source, &state, first, None).await, Ok(()));
+    source.shutdown().await;
+
+    sql(server, "insert into src_resume values (1)");
+    sql(
+        server,
+        "select pg_replication_slot_advance('src_resume', pg_current_wal_lsn())",
+    );
+    sql(server, "insert into src_resume values (2)");
+    let confirmed = slot.confirmed_flush_lsn();
+    let mut source = connect(server, "src_resume").await;
+    let head = source.identity().head;
+    assert!(first < confirmed && confirmed < head);
+
+    // S29
+    let past = ResumeFault::SlotPast {
+        confirmed,
+        saved: first,
+    };
+    let judged = check_resume(&mut source, &state, first, Some(head)).await;
+    assert_eq!(judged, Err(past));
+
+    // S30, until the state has that the slot was seen there
+    let replaced = ResumeFault::SlotReplaced {
+        confirmed,
+        saved: head,
+    };
+    let judged = check_resume(&mut source, &state, head, Some(head)).await;
+    assert_eq!(judged, Err(replaced));
+    state.save(head, source.remember(head)).await.unwrap();
+    let judged = check_resume(&mut source, &state, head, Some(head)).await;
+    assert_eq!(judged, Ok(()));
+
+    // S28
+    let position = Position(head.0 + (1 << 20));
+    let behind = ResumeFault::SourceBehind {
+        head,
+        position,
+        waited: None,
+    };
+    let started = Instant::now();
+    let judged = check_resume(&mut source, &state, head, Some(position)).await;
+    let took = started.elapsed();
+    assert_eq!(judged, Err(behind));
+    assert!(took < Duration::from_secs(1), "took {took:?}");
+
+    // S27, as after a failover
+    let source_timeline = source.identity().timeline;
+    let other = RecordChange::Put {
+        key: b"t".to_vec(),
+        value: (source_timeline + 1).to_be_bytes().to_vec(),
+    };
+    state.save(head, vec![other]).await.unwrap();
+    let timeline = ResumeFault::Timeline {
+        recorded: source_timeline + 1,
+        source: source_timeline,
+    };
+    let judged = check_resume(&mut source, &state, head, Some(position)).await;
+    assert_eq!(judged, Err(timeline));
+
+    // Where it was told to be last goes with the next position.
+    source.confirm(head);
+    let told = |change: &RecordChange| match change {
+        RecordChange::Put { key, .. } => key.ends_with(&head.to_bytes()),
+        RecordChange::DeleteRange { .. } => false,
+    };
+    assert!(source.remember(position).iter().any(told));
+    source.shutdown().await;
+}
+
 /// The error that ends the stream, with nothing but progress before it.
 async fn stream_error(source: &mut PostgresSource) -> StreamError {
     loop {
@@ -1347,7 +1455,16 @@ async fn a_server_that_does_not_answer_before_the_stream_ends_the_run_at_the_lim
         &server,
         "select pid from pg_stat_activity where backend_type = 'walsender'",
     );
+    let dir = tempfile::tempdir().unwrap();
+    let state = new_state(&mut source, dir.path()).await;
+    let records = state.records();
+    let behind = Resume {
+        saved: state.saved().position,
+        destination: Some(Position(u64::MAX)),
+        records: &records,
+    };
     signal(session, "-STOP");
+    let resume = tokio::time::timeout(Duration::from_secs(10), source.check_resume(&behind)).await;
     let started = Instant::now();
     let start = tokio::time::timeout(Duration::from_secs(10), source.start(None)).await;
     let took = started.elapsed();
@@ -1356,6 +1473,13 @@ async fn a_server_that_does_not_answer_before_the_stream_ends_the_run_at_the_lim
     let at = format!("postgres@127.0.0.1:{}/slip", server.port);
     blocking(|| drop(server));
 
+    let Err(ResumeError::Source(error)) = resume.expect("`check_resume` gave up") else {
+        panic!("the slot was judged");
+    };
+    assert_eq!(
+        error.to_string(),
+        "cannot check where the source's WAL ends: no answer within 2 s"
+    );
     let error = start.expect("`start` gave up").unwrap_err();
     assert_eq!(
         error.to_string(),

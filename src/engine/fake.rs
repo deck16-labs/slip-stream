@@ -14,7 +14,9 @@ use crate::dest::Destination;
 use crate::fill::{FillReport, FillRows, FillStage, KeyValue, Opened, RowKey};
 use crate::model::{Plan, plan_over};
 use crate::position::Position;
-use crate::source::{Source, SourceEvent, StreamIdentity, TableShape};
+use crate::source::{
+    RecordChange, Resume, ResumeError, Source, SourceEvent, StreamIdentity, TableShape,
+};
 use crate::start_over::StartsOver;
 
 /// What the fake source and destination were asked to do.
@@ -154,6 +156,18 @@ impl Source for FakeSource {
 
     fn identity(&self) -> &StreamIdentity {
         &self.identity
+    }
+
+    fn begin(&mut self) -> (Position, Vec<RecordChange>) {
+        (self.identity.confirmed, Vec::new())
+    }
+
+    fn remember(&mut self, _saved: Position) -> Vec<RecordChange> {
+        Vec::new()
+    }
+
+    async fn check_resume(&mut self, _resume: &Resume<'_>) -> Result<(), ResumeError<FakeError>> {
+        Ok(())
     }
 
     fn plan(&self) -> &Arc<Plan> {

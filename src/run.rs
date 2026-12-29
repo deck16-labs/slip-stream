@@ -421,7 +421,9 @@ mod tests {
     use crate::config::TableName;
     use crate::fill::{FillReport, FillStage, KeyValue, RowKey};
     use crate::model::{Plan, plan_over};
-    use crate::source::{SourceEvent, StreamIdentity, TableShape};
+    use crate::source::{
+        RecordChange, Resume, ResumeError, SourceEvent, StreamIdentity, TableShape,
+    };
 
     impl StartsOver for io::Error {
         fn starts_over(&self) -> bool {
@@ -477,6 +479,21 @@ mod tests {
 
         fn identity(&self) -> &StreamIdentity {
             &self.identity
+        }
+
+        fn begin(&mut self) -> (Position, Vec<RecordChange>) {
+            (self.identity.confirmed, Vec::new())
+        }
+
+        fn remember(&mut self, _saved: Position) -> Vec<RecordChange> {
+            Vec::new()
+        }
+
+        async fn check_resume(
+            &mut self,
+            _resume: &Resume<'_>,
+        ) -> Result<(), ResumeError<io::Error>> {
+            Ok(())
         }
 
         fn plan(&self) -> &Arc<Plan> {
