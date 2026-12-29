@@ -94,14 +94,13 @@ table current in a second Postgres.
 - The destination contract, a Postgres destination, and a JSON-lines file
   destination that proves the contract and helps debugging.
 - Restart and crash recovery.
-- Lag measurement.
 - The test harness that compares the destination against the source.
 
 **Leaves out:** joins, on-disk table state, and adding models later.
 
 **Done when:** a table with a few million rows is copied and then stays in step
 through inserts, updates, and deletes. Killing the process at any point and
-restarting converges to the right result. Lag is measured and reported.
+restarting converges to the right result.
 
 ### 2. Joins with on-disk state
 
@@ -154,6 +153,7 @@ predictably.
 - A lost or far-behind replication slot.
 - Very large source transactions.
 - Source schema changes, which stop the affected models with a clear error.
+- Lag measurement. (Moved here from item 1 on 2026-12-29.)
 - A metrics endpoint, and a command that checks models without running them.
 - A benchmark on a reference machine.
 - Packaging as a single binary and a container image.
