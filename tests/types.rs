@@ -4,13 +4,13 @@
 
 mod support;
 
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use support::assert_no_secrets;
 use support::harness::{Harness, Side, Sides, TIMEOUT, model_files};
 use support::pg::PgServer;
-use support::stream::{Rng, Slot, StreamFixture, replay, wait_schema_unlocked};
+use support::stream::{Rng, Slot, StreamFixture, one_at_a_time, replay, wait_schema_unlocked};
 use support::workload::Marker;
 
 /// The types with literals of their values, of which the first are the extreme ones.
@@ -164,15 +164,6 @@ const TYPES: &[(&str, &[&str])] = &[
     ("numeric(80,2)", &["NaN", "-1.50"]),
     ("typ.price", &["-0.05", "99999999.99"]),
 ];
-
-/// Held while a test changes the source's catalog or makes a slot. Postgres, up to 19
-/// at least, can make a slot that does not know of a table committed while it was made
-/// beside a long transaction. Such a slot fails at the next change to that table, with
-/// `could not map filenumber`.
-fn one_at_a_time() -> MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 /// Runs `sql` on the source, and then makes a slot named `slot`.
 fn set_up(sql: &str, slot: &str) -> Slot {

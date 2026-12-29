@@ -13,7 +13,6 @@ mod support;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -30,7 +29,7 @@ use support::copy::Rows;
 use support::harness::{Side, Sides, model_files, models};
 use support::pg::PgServer;
 use support::stream::{
-    Rng, Running, Slot, StreamFixture, complete_lines, is_change_of, replay, wait_for,
+    Rng, Running, Slot, StreamFixture, filled_ids, replay, transactions, wait_for,
     wait_schema_unlocked, wait_slot_inactive,
 };
 use support::workload::{Batch, Change, MARKER_ID, Workload};
@@ -661,62 +660,6 @@ fn has_last_transaction(lines: &[Value]) -> bool {
                 .iter()
                 .any(|line| line.get("commit").is_some())
         })
-}
-
-/// The ids of the rows of `model` that the fill copied, in the file's order,
-/// by the model's key column `key`.
-fn filled_ids(path: &Path, model: &str, key: &str) -> Vec<i64> {
-    let lines = complete_lines(path);
-    let end = lines
-        .iter()
-        .rposition(|line| line.starts_with(r#"{"fill":"#))
-        .expect("the file has a fill marker");
-    lines[..end]
-        .iter()
-        .filter(|line| is_change_of(line, model))
-        .map(|line| {
-            let line: Value = serde_json::from_str(line).unwrap();
-            line["key"][key].as_i64().unwrap()
-        })
-        .collect()
-}
-
-/// The file's complete transactions, each as its change lines in file order:
-/// the model, and `upsert 5`, `delete 5`, or `truncate`. The rows the fill
-/// copied are left out. Panics if a progress marker comes inside a
-/// transaction.
-fn transactions(path: &Path) -> Vec<Vec<(String, String)>> {
-    let mut out = Vec::new();
-    let mut current = Vec::new();
-    for line in complete_lines(path) {
-        let line: Value = serde_json::from_str(&line).unwrap();
-        if line.get("commit").is_some() {
-            out.push(std::mem::take(&mut current));
-        } else if line.get("fill").is_some() {
-            // the rows before it are the fill's
-            current.clear();
-        } else if line.get("progress").is_some() {
-            assert!(
-                current.is_empty(),
-                "a progress marker inside a transaction: {line}"
-            );
-        } else {
-            let model = line["model"].as_str().unwrap().to_string();
-            // each model has one key column
-            let id = || {
-                let key = line["key"].as_object().unwrap();
-                key.values().next().unwrap().to_string()
-            };
-            current.push((
-                model,
-                match line["op"].as_str().unwrap() {
-                    "truncate" => "truncate".to_string(),
-                    op => format!("{op} {}", id()),
-                },
-            ));
-        }
-    }
-    out
 }
 
 /// Names the seed again after a failure's own message.

@@ -429,6 +429,9 @@ fn stopped_before_streaming() -> Result<(), RunError> {
 }
 
 #[cfg(test)]
+mod world;
+
+#[cfg(test)]
 mod tests {
     use std::io;
     use std::path::{Path, PathBuf};

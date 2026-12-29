@@ -10,7 +10,7 @@ use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -727,6 +727,15 @@ pub fn wait_confirmed(server: &PgServer, slot: &str, position: Position) -> Posi
     }
 }
 
+/// Held while a test changes the source's catalog or makes a slot. Postgres, up to 19
+/// at least, can make a slot that does not know of a table committed while it was made
+/// beside a long transaction. Such a slot fails at the next change to that table, with
+/// `could not map filenumber`.
+pub fn one_at_a_time() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// A pgoutput replication slot in database `slip`, dropped when this goes
 /// out of scope, even when the test fails, so the server does not keep WAL
 /// for it.
@@ -872,6 +881,62 @@ pub fn replay(path: &Path, model: &str) -> (BTreeMap<String, Vec<Option<String>>
         }
     }
     (rows, commits)
+}
+
+/// The ids of the rows of `model` that the fill copied, in the file's order,
+/// by the model's key column `key`.
+pub fn filled_ids(path: &Path, model: &str, key: &str) -> Vec<i64> {
+    let lines = complete_lines(path);
+    let end = lines
+        .iter()
+        .rposition(|line| line.starts_with(r#"{"fill":"#))
+        .expect("the file has a fill marker");
+    lines[..end]
+        .iter()
+        .filter(|line| is_change_of(line, model))
+        .map(|line| {
+            let line: Value = serde_json::from_str(line).unwrap();
+            line["key"][key].as_i64().unwrap()
+        })
+        .collect()
+}
+
+/// The file's complete transactions, each as its change lines in file order:
+/// the model, and `upsert 5`, `delete 5`, or `truncate`. The rows the fill
+/// copied are left out. Panics if a progress marker comes inside a
+/// transaction.
+pub fn transactions(path: &Path) -> Vec<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    let mut current = Vec::new();
+    for line in complete_lines(path) {
+        let line: Value = serde_json::from_str(&line).unwrap();
+        if line.get("commit").is_some() {
+            out.push(std::mem::take(&mut current));
+        } else if line.get("fill").is_some() {
+            // the rows before it are the fill's
+            current.clear();
+        } else if line.get("progress").is_some() {
+            assert!(
+                current.is_empty(),
+                "a progress marker inside a transaction: {line}"
+            );
+        } else {
+            let model = line["model"].as_str().unwrap().to_string();
+            // each model has one key column
+            let id = || {
+                let key = line["key"].as_object().unwrap();
+                key.values().next().unwrap().to_string()
+            };
+            current.push((
+                model,
+                match line["op"].as_str().unwrap() {
+                    "truncate" => "truncate".to_string(),
+                    op => format!("{op} {}", id()),
+                },
+            ));
+        }
+    }
+    out
 }
 
 /// A key object's values as text, joined by `,`.

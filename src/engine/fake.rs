@@ -504,7 +504,33 @@ pub(crate) struct FakeStores {
 struct FakeStore {
     recorder: Recorder,
     fail: Option<Fail>,
-    entries: BTreeMap<(Table, Vec<u8>), Vec<u8>>,
+    entries: Entries,
+}
+
+/// What a store in memory holds, in the order of the tables and their keys.
+pub(crate) type Entries = BTreeMap<(Table, Vec<u8>), Vec<u8>>;
+
+/// Makes the changes of a save, in order.
+pub(crate) fn apply(writes: &[Write], entries: &mut Entries) {
+    for write in writes {
+        match write {
+            Write::Put { table, key, value } => {
+                entries.insert((table, key.clone()), value.clone());
+            }
+            Write::DeleteRange { table, from, to } => {
+                entries.retain(|(of, key), _| {
+                    of != table || key < from || to.as_ref().is_some_and(|to| key >= to)
+                });
+            }
+        }
+    }
+}
+
+/// The first of `entries` in `table` at or after `from`.
+pub(crate) fn next_entry(entries: &Entries, table: Table, from: &[u8]) -> Option<Entry> {
+    let mut entries = entries.range((table, from.to_vec())..);
+    let next = entries.next().filter(|((of, _), _)| *of == table);
+    next.map(|((_, key), value)| (key.clone(), value.clone()))
 }
 
 /// A `state_dir` kept by the fakes, `/srv/slip/state`.
@@ -560,18 +586,7 @@ impl Stores for FakeStores {
 
 impl FakeStore {
     fn write(&mut self, writes: &[Write]) {
-        for write in writes {
-            match write {
-                Write::Put { table, key, value } => {
-                    self.entries.insert((table, key.clone()), value.clone());
-                }
-                Write::DeleteRange { table, from, to } => {
-                    self.entries.retain(|(of, key), _| {
-                        of != table || key < from || to.as_ref().is_some_and(|to| key >= to)
-                    });
-                }
-            }
-        }
+        apply(writes, &mut self.entries);
         let saved = put_in(writes, "meta", b"position").map(position);
         if saved.is_some() {
             // What the source remembers of it goes with it.
@@ -585,7 +600,7 @@ impl FakeStore {
 }
 
 /// What `writes` puts under `key`.
-fn put_in<'a>(writes: &'a [Write], table: Table, key: &[u8]) -> Option<&'a [u8]> {
+pub(crate) fn put_in<'a>(writes: &'a [Write], table: Table, key: &[u8]) -> Option<&'a [u8]> {
     writes.iter().find_map(|write| match write {
         Write::Put {
             table: of,
@@ -610,9 +625,7 @@ impl Store for FakeStore {
     }
 
     fn next(&self, table: Table, from: &[u8]) -> Result<Option<Entry>, StoreError> {
-        let mut entries = self.entries.range((table, from.to_vec())..);
-        let next = entries.next().filter(|((of, _), _)| *of == table);
-        Ok(next.map(|((_, key), value)| (key.clone(), value.clone())))
+        Ok(next_entry(&self.entries, table, from))
     }
 
     fn save(&mut self, writes: &[Write]) -> Result<(), StoreError> {
