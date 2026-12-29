@@ -17,8 +17,9 @@ pub struct Recovery {
     pub cut: u64,
     /// The last commit or progress marker kept, or `None` when the file keeps none.
     pub position: Option<Position>,
-    /// The last flush of the fill kept, 0 before the first. `None` when the file was not
-    /// read back to it: a position that is saved comes after the whole fill.
+    /// The number of the last flush of the fill, 0 before the first. It can be one after
+    /// the state's, whose rows are cut: its number is used all the same. `None` when the
+    /// file was not read back to it: a position that is saved comes after the whole fill.
     pub flush: Option<u64>,
 }
 
@@ -45,12 +46,7 @@ fn recover_with(
     standing: Standing,
     chunk: usize,
 ) -> io::Result<Recovery> {
-    let nothing = Recovery {
-        cut: header_end,
-        position: None,
-        flush: Some(0),
-    };
-    let mut recovery = scan_back(file, len, header_end, standing, chunk)?.unwrap_or(nothing);
+    let mut recovery = scan_back(file, len, header_end, standing, chunk)?;
     if let Standing::Filled { .. } = standing {
         scan_forward(file, len, &mut recovery)?;
     }
@@ -61,8 +57,8 @@ fn recover_with(
 /// marker that the state has too, and gives the file up to there. The state only has what
 /// the file had on disk before, with everything that comes before it:
 ///
-/// - During the fill, the marker of the state's flush. A lower number means that the
-///   file has lost that one.
+/// - During the fill, the marker of the state's flush, or for 0 the header. A lower number
+///   means that the file has lost that one.
 /// - After it, a commit or progress marker at or below the saved position, or else the
 ///   last marker of the fill.
 ///
@@ -75,15 +71,26 @@ fn scan_back(
     header_end: u64,
     standing: Standing,
     chunk: usize,
-) -> io::Result<Option<Recovery>> {
+) -> io::Result<Recovery> {
+    // The highest number of a flush after the state's.
+    let mut highest = 0;
+    // The last flush of a file that is kept up to flush `number`. A file that has lost the
+    // state's flush has only that one, whatever comes after it.
+    let last_flush = |number: u64, highest: u64| match standing {
+        Standing::Filling { flush } if number == flush => number.max(highest),
+        _ => number,
+    };
     // The file up to the line that ends at `cut`, if that is the marker.
-    let examine = |line: &[u8], cut: u64| {
+    let mut examine = |line: &[u8], cut: u64| {
         let line = parse_line(line.strip_suffix(b"\n")?)?;
         let (position, flush) = match (standing, line) {
-            (Standing::Filling { flush }, Line::Fill(number)) if number <= flush => {
-                (None, Some(number))
+            (Standing::Filling { flush }, Line::Fill(number)) if number > flush => {
+                highest = highest.max(number);
+                return None;
             }
-            (Standing::Filled { .. }, Line::Fill(number)) => (None, Some(number)),
+            (Standing::Filling { .. } | Standing::Filled { .. }, Line::Fill(number)) => {
+                (None, Some(last_flush(number, highest)))
+            }
             (Standing::Filled { saved, .. }, Line::Commit(position) | Line::Progress(position))
                 if position <= saved =>
             {
@@ -120,7 +127,7 @@ fn scan_back(
             if line_start < line_end {
                 let line = join(&data[newline + 1..unassigned], &mut later, &mut joined);
                 if let Some(found) = examine(line, line_end) {
-                    return Ok(Some(found));
+                    return Ok(found);
                 }
             }
             // The `\n` ends the line before.
@@ -133,10 +140,16 @@ fn scan_back(
         }
         read_from = start;
     }
-    if header_end < line_end {
-        return Ok(examine(join(&[], &mut later, &mut joined), line_end));
+    if header_end < line_end
+        && let Some(found) = examine(join(&[], &mut later, &mut joined), line_end)
+    {
+        return Ok(found);
     }
-    Ok(None)
+    Ok(Recovery {
+        cut: header_end,
+        position: None,
+        flush: Some(last_flush(0, highest)),
+    })
 }
 
 /// `first` followed by the pieces in `later`, which hold the file's bytes last
@@ -299,7 +312,7 @@ mod tests {
         }
     }
 
-    /// A file kept up to this flush of the fill, or only its header, which is 0.
+    /// A file kept up to `cut` in the fill, whose last flush had this number, 0 for none.
     fn filling(cut: u64, flush: u64) -> Recovery {
         Recovery {
             cut,
@@ -464,7 +477,8 @@ mod tests {
         for tail in [&b""[..], b"{\"model\":\"ord"] {
             f.raw(tail);
             for (flush, &end) in (0..).zip(&ends) {
-                assert_eq!(f.recover_fill(flush), filling(end, flush));
+                // flush 4 is the last one all the same, and its number is used
+                assert_eq!(f.recover_fill(flush), filling(end, 4));
             }
             if tail.is_empty() {
                 f.change();
@@ -472,8 +486,12 @@ mod tests {
         }
         for chunk in [1, 2, 3, 5, 8, 13, 64, 100, 1000] {
             let recovered = f.recover_with(Standing::Filling { flush: 2 }, chunk);
-            assert_eq!(recovered, filling(ends[2], 2), "{chunk}");
+            assert_eq!(recovered, filling(ends[2], 4), "{chunk}");
         }
+        // One that was cut short was never flushed.
+        f.fill_rows(5);
+        f.bytes.pop();
+        assert_eq!(f.recover_fill(2), filling(ends[2], 4));
 
         // A crash of the server can keep a marker's page and lose the page with the rows
         // before it. The state does not have that flush.
@@ -481,14 +499,21 @@ mod tests {
         f.change().fill_rows(1);
         let cut = f.len();
         f.raw(b"\0\0\0\n").fill_rows(2);
-        assert_eq!(f.recover_fill(1), filling(cut, 1));
+        assert_eq!(f.recover_fill(1), filling(cut, 2));
+
+        // A start died after it wrote the last number over the part to cut, and before it cut.
+        let mut f = file();
+        f.change().fill_rows(1);
+        let cut = f.len();
+        f.fill_rows(3).raw(b"\"row\":{\"id\":42}}\n").change();
+        assert_eq!(f.recover_fill(1), filling(cut, 3));
 
         // The file ended its fill, and the state does not know: it is ended again.
         let mut f = file();
         f.change().fill_rows(1);
         let cut = f.len();
         f.fill_done(2);
-        assert_eq!(f.recover_fill(1), filling(cut, 1));
+        assert_eq!(f.recover_fill(1), filling(cut, 2));
     }
 
     #[test]
@@ -514,6 +539,9 @@ mod tests {
         f.change().fill_rows(5);
         assert_eq!(f.recover_fill(4), filling(cut, 2));
         assert_eq!(f.recover_fill(5), filling(f.len(), 5));
+        let mut f = file();
+        f.change().fill_rows(5);
+        assert_eq!(f.recover_fill(4), filling(f.header_end, 0));
     }
 
     #[test]

@@ -702,6 +702,65 @@ mod tests {
         }
     }
 
+    /// The file is kept as a kill left it, with a flush that the state did not get, and is
+    /// put back after later runs. Were that flush's number used again, the state's could be
+    /// taken for it, and the rows that the file does not have would stay missing.
+    #[tokio::test(start_paused = true)]
+    async fn a_file_put_back_from_between_a_kill_and_the_next_start_is_t7() {
+        use crate::engine::fake::{FakeSource, ReadStep, Recorder};
+
+        // The next start gets to a flush, or it and another one die before that.
+        for dies_early in [0, 2] {
+            let folder = tempfile::tempdir().unwrap();
+            let at = |name: &str| folder.path().join(name);
+            std::fs::create_dir(at("state")).unwrap();
+            let dir = StateDir::new(&at("state"));
+            // Reads these ids, one a read, until it is stopped, which is before the fill
+            // flushes by itself.
+            let run = async |ids: &[i64]| {
+                let mut source = FakeSource::new(&Recorder::new(), 0x100);
+                let rows = ids.iter().map(|id| ReadStep::Rows(vec![*id]));
+                let wait = ReadStep::Wait(Duration::from_secs(60));
+                source.reads = vec![rows.chain([wait]).collect()];
+                let dest = JsonlFile::lock(&at("changes.jsonl")).unwrap();
+                let state = State::open(&dir).unwrap();
+                let stop = tokio::time::sleep(Duration::from_millis(100));
+                run_with(source, dest, &dir, state, Timings::default(), stop).await
+            };
+            let saved = || {
+                let state = State::open(&dir).unwrap().unwrap();
+                (state.saved().flush, state.saved().fill[0].rows_read)
+            };
+            let copy = |from: &str, to: &str| std::fs::copy(at(from), at(to)).unwrap();
+
+            run(&[1]).await.unwrap();
+            copy("state/state.redb", "state.old");
+            run(&[2]).await.unwrap();
+            // killed before the state had flush 2
+            copy("state.old", "state/state.redb");
+            assert_eq!(saved(), (1, 1));
+            copy("changes.jsonl", "changes.old");
+
+            for _ in 0..dies_early {
+                run(&[]).await.unwrap();
+                assert_eq!(saved(), (1, 1));
+            }
+            run(&[2, 3]).await.unwrap();
+            assert_eq!(saved().1, 3);
+
+            copy("changes.old", "changes.jsonl");
+            let refused = run(&[4]).await;
+            let error = refused.expect_err(&format!("{dies_early} died early"));
+            let error = error.to_string();
+            let expected = format!(
+                "{} is behind the state in {}: it has flush 2 of the first copy, and the state flush 3, for example after a restore of the destination. Rows are missing from it. Start over.",
+                at("changes.jsonl").display(),
+                at("state").display()
+            );
+            assert!(error.starts_with(&expected), "{error}");
+        }
+    }
+
     #[tokio::test]
     async fn what_a_start_logs_reads_as_specified() {
         use crate::engine::fake::{FakeSource, Recorder, state_at};

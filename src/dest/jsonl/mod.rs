@@ -189,12 +189,32 @@ impl JsonlFile {
     }
 
     /// Cuts what does not count, and makes the rest durable.
-    fn take_up(&mut self, Checked { recovery, len }: Checked) -> Result<(), FileError> {
+    fn take_up(
+        &mut self,
+        Checked { recovery, len }: Checked,
+        standing: Standing,
+    ) -> Result<(), FileError> {
         let path = &self.path;
         let file = self.out.get_mut();
-        if recovery.cut < len {
-            file.set_len(recovery.cut)
+        let mut end = recovery.cut;
+        if let (Standing::Filling { flush }, Some(last)) = (standing, recovery.flush)
+            && last > flush
+        {
+            // The rows after the state's flush are cut, but the last number must stay: this
+            // run may die before its first flush, and the next one would use it again. The
+            // cut part is no shorter, as it has a marker with that number. Writing over its
+            // start before the cut leaves one of the two whenever slip-stream dies.
+            self.line.clear();
+            write_fill_rows(last, &mut self.line);
+            file.seek(SeekFrom::Start(end))
                 .map_err(io_error(path, "write"))?;
+            file.write_all(&self.line)
+                .map_err(io_error(path, "write"))?;
+            file.sync_data().map_err(io_error(path, "flush"))?;
+            end += self.line.len() as u64;
+        }
+        if end < len {
+            file.set_len(end).map_err(io_error(path, "write"))?;
         }
         // Always, even with nothing cut: `check` read the file through the page
         // cache, and its position may be saved without another flush, so the markers up
@@ -296,7 +316,7 @@ impl Destination for JsonlFile {
             return self.create(opening);
         }
         let checked = self.checked.take().expect("open comes after check");
-        self.take_up(checked)
+        self.take_up(checked, opening.standing)
     }
 
     async fn fill_rows(&mut self, writes: &[(usize, ChangeBatch)]) -> Result<(), FileError> {
@@ -699,28 +719,40 @@ mod tests {
             "{written}"
         );
 
-        let (mut file, found) = open(Standing::Filling { flush: 1 }).await;
-        assert_eq!(found, reached(None, Some(1)));
-        assert_eq!(read(), expected);
+        // Their rows go, and the last number stays. So it does when a start dies before it
+        // has flushed anything.
+        expected += &marker(3);
+        for _ in 0..2 {
+            let (file, found) = open(Standing::Filling { flush: 1 }).await;
+            assert_eq!(found, reached(None, Some(3)));
+            assert_eq!(read(), expected);
+            drop(file);
+        }
+        let (mut file, _) = open(Standing::Filling { flush: 1 }).await;
         file.fill_rows(&[(0, rows(&[4]))]).await.unwrap();
-        file.fill_flush(2).await.unwrap();
-        file.fill_end(3, Position(0x200)).await.unwrap();
+        file.fill_flush(4).await.unwrap();
+        file.fill_end(5, Position(0x200)).await.unwrap();
         expected += &upsert("orders", 4);
-        expected += &marker(2);
-        let done = "{\"fill\":\"done\",\"flush\":3,\"end\":\"00000000000000000000000000000200\"}\n";
-        assert_eq!(read(), expected.clone() + done);
+        expected += &marker(4);
+        let done = |flush: u64| {
+            format!(
+                "{{\"fill\":\"done\",\"flush\":{flush},\"end\":\"00000000000000000000000000000200\"}}\n"
+            )
+        };
+        assert_eq!(read(), expected.clone() + &done(5));
         drop(file);
 
         // The state did not get the fill's end either: it is ended again.
-        let (mut file, found) = open(Standing::Filling { flush: 2 }).await;
-        assert_eq!(found, reached(None, Some(2)));
+        let (mut file, found) = open(Standing::Filling { flush: 4 }).await;
+        assert_eq!(found, reached(None, Some(5)));
+        expected += &marker(5);
         assert_eq!(read(), expected);
-        file.fill_end(3, Position(0x200)).await.unwrap();
-        expected += done;
+        file.fill_end(6, Position(0x200)).await.unwrap();
+        expected += &done(6);
         drop(file);
 
-        let (mut file, found) = open(filled(3, 0x5)).await;
-        assert_eq!(found, reached(None, Some(3)));
+        let (mut file, found) = open(filled(6, 0x5)).await;
+        assert_eq!(found, reached(None, Some(6)));
         file.changes(1, &rows(&[9])).await.unwrap();
         file.truncate(0).await.unwrap();
         file.commit(Position(0x150), at()).await.unwrap();
@@ -732,10 +764,10 @@ mod tests {
         drop(file);
 
         // Read back to the fill's end, until a position after it is saved.
-        let (file, found) = open(filled(3, 0x5)).await;
-        assert_eq!(found, reached(Some(0x150), Some(3)));
+        let (file, found) = open(filled(6, 0x5)).await;
+        assert_eq!(found, reached(Some(0x150), Some(6)));
         drop(file);
-        let (file, found) = open(filled(3, 0x150)).await;
+        let (file, found) = open(filled(6, 0x150)).await;
         assert_eq!(found, reached(Some(0x150), None));
         drop(file);
         assert_eq!(read(), expected);

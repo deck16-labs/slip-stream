@@ -75,7 +75,9 @@ pub struct Opening<'a> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Reached {
     pub position: Option<Position>,
-    /// Its last fill flush; `None` when it can only tell that it has them all.
+    /// The number of its last fill flush, also when it drops the rows of that one because
+    /// the state does not have it: no number is given out twice. `None` when it can only
+    /// tell that it has them all.
     pub flush: Option<u64>,
 }
 
