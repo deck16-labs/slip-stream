@@ -1,0 +1,1110 @@
+//! The state file: everything the engine needs to resume, in one file of `state_dir`.
+//! What belongs together is saved together, so that slip-stream can be killed at any
+//! point.
+
+pub mod redb;
+pub mod store;
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde_json::Value;
+
+use self::redb::RedbStores;
+use crate::model::{
+    RecordedModel, RecordedTable, columns_from_json, columns_to_json, key_from_json,
+};
+use crate::pairing::PairingId;
+use crate::position::Position;
+use crate::source::{Record, RecordChange, Records, StreamNames};
+use store::{Store, StoreError, Stores, Table, Write};
+
+/// The format this slip-stream writes, and the only one it reads.
+pub const FORMAT: u32 = 1;
+
+const META: Table = "meta";
+const MODELS: Table = "models";
+const TABLES: Table = "tables";
+const FILL: Table = "fill";
+const SOURCE: Table = "source";
+
+/// The state file of a `state_dir`.
+pub fn file_in(dir: &Path) -> PathBuf {
+    dir.join("state.redb")
+}
+
+/// A `state_dir`, and what keeps the state in it.
+#[derive(Clone)]
+pub struct StateDir {
+    dir: PathBuf,
+    stores: Arc<dyn Stores>,
+}
+
+impl StateDir {
+    pub fn new(dir: &Path) -> StateDir {
+        StateDir::kept_by(dir, Arc::new(RedbStores))
+    }
+
+    pub fn kept_by(dir: &Path, stores: Arc<dyn Stores>) -> StateDir {
+        StateDir {
+            dir: dir.to_path_buf(),
+            stores,
+        }
+    }
+
+    /// The folder.
+    pub fn path(&self) -> &Path {
+        &self.dir
+    }
+}
+
+/// What a pipeline begins with.
+#[derive(Debug, Clone)]
+pub struct NewPipeline {
+    pub pairing: PairingId,
+    pub names: StreamNames,
+    pub models: Vec<RecordedModel>,
+    pub tables: Vec<RecordedTable>,
+    pub position: Position,
+    pub records: Vec<RecordChange>,
+}
+
+/// How far the first copy of a source table is.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TableFill {
+    /// The key of the last row read, as `RowKey::to_json` writes it.
+    pub after: Option<Value>,
+    pub rows_read: u64,
+    pub done: bool,
+}
+
+/// All but the source's records.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Saved {
+    pub pairing: PairingId,
+    /// Whether the destination has its copies, as far as is known.
+    pub destination_made: bool,
+    pub names: StreamNames,
+    /// In the order of their names.
+    pub models: Vec<RecordedModel>,
+    /// In the order of their recorded names, which is not always the plan's.
+    pub tables: Vec<RecordedTable>,
+    /// One for each of `tables`.
+    pub fill: Vec<TableFill>,
+    /// Where the stream must be for the copies to be whole; `None` until the fill ended.
+    pub fill_end: Option<Position>,
+    /// The number of the last flush of the fill.
+    pub flush: u64,
+    /// Where the pipeline began.
+    pub first: Position,
+    /// The saved position: the destination has everything up to it.
+    pub position: Position,
+}
+
+/// An open state file.
+pub struct State {
+    path: PathBuf,
+    /// Shared with a save, which runs on a thread of its own.
+    store: Arc<Mutex<Box<dyn Store>>>,
+    saved: Saved,
+}
+
+impl State {
+    /// `None` when there is no file.
+    pub fn open(dir: &StateDir) -> Result<Option<State>, StateError> {
+        let path = file_in(&dir.dir);
+        let Some(store) = dir.stores.open(&path).map_err(problem(&path, "open"))? else {
+            return Ok(None);
+        };
+        let saved = Reader {
+            path: &path,
+            store: &*store,
+        }
+        .saved()?;
+        Ok(Some(State {
+            path,
+            store: Arc::new(Mutex::new(store)),
+            saved,
+        }))
+    }
+
+    /// Makes the file. When there is one by now, that is `InUse`.
+    pub async fn make(dir: &StateDir, new: NewPipeline) -> Result<State, StateError> {
+        let path = file_in(&dir.dir);
+        let (saved, writes) = begin(new);
+        let (stores, at) = (dir.stores.clone(), path.clone());
+        let store = blocking(move || stores.make(&at, &writes))
+            .await
+            .map_err(problem(&path, "write"))?;
+        Ok(State {
+            path,
+            store: Arc::new(Mutex::new(store)),
+            saved,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn saved(&self) -> &Saved {
+        &self.saved
+    }
+
+    /// The source's own records.
+    pub fn records(&self) -> impl Records + '_ {
+        SourceRecords(self)
+    }
+
+    /// Puts a new pipeline in place of one whose destination was never made.
+    pub async fn make_again(&mut self, new: NewPipeline) -> Result<(), StateError> {
+        let (saved, first) = begin(new);
+        let everything = |table| Write::DeleteRange {
+            table,
+            from: Vec::new(),
+            to: None,
+        };
+        let mut writes: Vec<Write> = [META, MODELS, TABLES, FILL, SOURCE].map(everything).into();
+        writes.extend(first);
+        self.write(writes).await?;
+        self.saved = saved;
+        Ok(())
+    }
+
+    /// The destination has made its copies.
+    pub async fn destination_made(&mut self) -> Result<(), StateError> {
+        self.write(vec![put(META, "made", [1])]).await?;
+        self.saved.destination_made = true;
+        Ok(())
+    }
+
+    /// The destination has flush `flush` of the fill, and with it every row of `table`
+    /// that `fill` counts. `table` is an index into `Saved::tables`.
+    pub async fn filled(
+        &mut self,
+        flush: u64,
+        table: usize,
+        fill: TableFill,
+    ) -> Result<(), StateError> {
+        let name = &self.saved.tables[table].table;
+        self.write(vec![
+            put(META, "flush", flush.to_be_bytes()),
+            put(FILL, name, fill_to_json(&fill)),
+        ])
+        .await?;
+        self.saved.flush = flush;
+        self.saved.fill[table] = fill;
+        Ok(())
+    }
+
+    /// The destination has flush `flush`, the fill's last.
+    pub async fn fill_ended(&mut self, flush: u64, end: Position) -> Result<(), StateError> {
+        self.write(vec![
+            put(META, "flush", flush.to_be_bytes()),
+            put(META, "fill_end", end.to_bytes()),
+        ])
+        .await?;
+        self.saved.flush = flush;
+        self.saved.fill_end = Some(end);
+        Ok(())
+    }
+
+    /// The destination has everything up to `position`. `records` is what the source
+    /// wants to remember with it.
+    pub async fn save(
+        &mut self,
+        position: Position,
+        records: Vec<RecordChange>,
+    ) -> Result<(), StateError> {
+        let mut writes = vec![put(META, "position", position.to_bytes())];
+        writes.extend(records.into_iter().map(record));
+        self.write(writes).await?;
+        self.saved.position = position;
+        Ok(())
+    }
+
+    async fn write(&self, writes: Vec<Write>) -> Result<(), StateError> {
+        let store = self.store.clone();
+        blocking(move || store.lock().unwrap().save(&writes))
+            .await
+            .map_err(problem(&self.path, "write"))
+    }
+}
+
+/// Runs `work`, which waits for the disk, on a thread where that holds nobody up.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    let done = tokio::task::spawn_blocking(work).await;
+    done.unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
+}
+
+struct SourceRecords<'a>(&'a State);
+
+impl Records for SourceRecords<'_> {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
+        let State { path, store, .. } = self.0;
+        let value = store.lock().unwrap().get(SOURCE, key);
+        value.map_err(problem(path, "read"))
+    }
+
+    fn next(&self, from: &[u8]) -> Result<Option<Record>, StateError> {
+        let State { path, store, .. } = self.0;
+        let next = store.lock().unwrap().next(SOURCE, from);
+        next.map_err(problem(path, "read"))
+    }
+}
+
+/// What the file of a new pipeline says, and what to write for it.
+fn begin(new: NewPipeline) -> (Saved, Vec<Write>) {
+    let NewPipeline {
+        pairing,
+        names,
+        mut models,
+        mut tables,
+        position,
+        records,
+    } = new;
+    // As they come out of the file.
+    models.sort_by(|a, b| a.name.cmp(&b.name));
+    tables.sort_by(|a, b| a.table.cmp(&b.table));
+    let fill = vec![TableFill::default(); tables.len()];
+
+    let mut writes = vec![
+        put(META, "version", FORMAT.to_be_bytes()),
+        put(META, "pairing", pairing.to_bytes()),
+        put(META, "made", [0]),
+        put(META, "names", names_to_json(&names)),
+        put(META, "flush", 0_u64.to_be_bytes()),
+        put(META, "first", position.to_bytes()),
+        put(META, "position", position.to_bytes()),
+    ];
+    for model in &models {
+        writes.push(put(MODELS, &model.name, model_to_json(model)));
+    }
+    for (table, fill) in tables.iter().zip(&fill) {
+        writes.push(put(TABLES, &table.table, table_to_json(table)));
+        writes.push(put(FILL, &table.table, fill_to_json(fill)));
+    }
+    writes.extend(records.into_iter().map(record));
+
+    let saved = Saved {
+        pairing,
+        destination_made: false,
+        names,
+        models,
+        tables,
+        fill,
+        fill_end: None,
+        flush: 0,
+        first: position,
+        position,
+    };
+    (saved, writes)
+}
+
+fn put(table: Table, key: &str, value: impl Into<Vec<u8>>) -> Write {
+    Write::Put {
+        table,
+        key: key.into(),
+        value: value.into(),
+    }
+}
+
+fn record(change: RecordChange) -> Write {
+    match change {
+        RecordChange::Put { key, value } => Write::Put {
+            table: SOURCE,
+            key,
+            value,
+        },
+        RecordChange::DeleteRange { from, to } => Write::DeleteRange {
+            table: SOURCE,
+            from,
+            to: Some(to),
+        },
+    }
+}
+
+/// Reads the file's entries.
+struct Reader<'a> {
+    path: &'a Path,
+    store: &'a dyn Store,
+}
+
+impl Reader<'_> {
+    fn saved(&self) -> Result<Saved, StateError> {
+        // First, because another format may have anything in the other entries.
+        let version = self.meta("version", |value| {
+            Some(u32::from_be_bytes(value.try_into().ok()?))
+        })?;
+        if version != FORMAT {
+            return Err(StateError::Format {
+                path: self.path.to_path_buf(),
+                found: version,
+            });
+        }
+        let models = self.named(MODELS, model_from_json)?;
+        let tables = self.named(TABLES, table_from_json)?;
+        let fill = tables.iter().map(|table| {
+            let fill = self.get(FILL, &table.table)?;
+            fill.and_then(|fill| fill_from_json(&fill))
+                .ok_or_else(|| self.unreadable(FILL))
+        });
+        let fill = fill.collect::<Result<_, _>>()?;
+        let fill_end = match self.get(META, "fill_end")? {
+            Some(end) => Some(position(&end).ok_or_else(|| self.unreadable("fill_end"))?),
+            None => None,
+        };
+        Ok(Saved {
+            pairing: self.meta("pairing", |value| {
+                Some(PairingId::from_bytes(value.try_into().ok()?))
+            })?,
+            destination_made: self.meta("made", |value| match value {
+                [0] => Some(false),
+                [1] => Some(true),
+                _ => None,
+            })?,
+            names: self.meta("names", names_from_json)?,
+            models,
+            tables,
+            fill,
+            fill_end,
+            flush: self.meta("flush", |value| {
+                Some(u64::from_be_bytes(value.try_into().ok()?))
+            })?,
+            first: self.meta("first", position)?,
+            position: self.meta("position", position)?,
+        })
+    }
+
+    fn get(&self, table: Table, key: &str) -> Result<Option<Vec<u8>>, StateError> {
+        let value = self.store.get(table, key.as_bytes());
+        value.map_err(problem(self.path, "read"))
+    }
+
+    /// An entry of `meta` that every file has.
+    fn meta<T>(&self, key: &str, read: impl FnOnce(&[u8]) -> Option<T>) -> Result<T, StateError> {
+        let value = self.get(META, key)?;
+        value
+            .and_then(|value| read(&value))
+            .ok_or_else(|| self.unreadable(key))
+    }
+
+    /// Every entry of a table whose keys are names, in their order.
+    fn named<T>(
+        &self,
+        table: Table,
+        read: impl Fn(String, &[u8]) -> Option<T>,
+    ) -> Result<Vec<T>, StateError> {
+        let mut entries = Vec::new();
+        let mut from = Vec::new();
+        loop {
+            let next = self.store.next(table, &from);
+            let Some((key, value)) = next.map_err(problem(self.path, "read"))? else {
+                return Ok(entries);
+            };
+            // The first key that can follow this one.
+            from = [&key[..], &[0]].concat();
+            let name = String::from_utf8(key).ok();
+            let entry = name.and_then(|name| read(name, &value));
+            entries.push(entry.ok_or_else(|| self.unreadable(table))?);
+        }
+    }
+
+    /// Names the entry, or its table. A value may be of the customer's, so it stays out.
+    fn unreadable(&self, entry: &str) -> StateError {
+        StateError::Damaged {
+            path: self.path.to_path_buf(),
+            reason: format!("its entry `{entry}` cannot be read"),
+        }
+    }
+}
+
+fn position(value: &[u8]) -> Option<Position> {
+    Some(Position::from_bytes(value.try_into().ok()?))
+}
+
+/// `[["system_id","7555"],["database","app"]]`
+fn names_to_json(names: &StreamNames) -> String {
+    let pair = |(name, value): &(String, String)| Value::from(vec![&name[..], &value[..]]);
+    Value::Array(names.0.iter().map(pair).collect()).to_string()
+}
+
+fn names_from_json(value: &[u8]) -> Option<StreamNames> {
+    serde_json::from_slice(value).ok().map(StreamNames)
+}
+
+// The objects are written by hand to keep their members in this order.
+
+/// `{"table":"public.orders","sql":"select * from orders"}`
+fn model_to_json(model: &RecordedModel) -> String {
+    format!(
+        "{{\"table\":{},\"sql\":{}}}",
+        Value::from(&model.table[..]),
+        Value::from(&model.sql[..])
+    )
+}
+
+fn model_from_json(name: String, value: &[u8]) -> Option<RecordedModel> {
+    let value: Value = serde_json::from_slice(value).ok()?;
+    Some(RecordedModel {
+        name,
+        table: value.get("table")?.as_str()?.to_string(),
+        sql: value.get("sql")?.as_str()?.to_string(),
+    })
+}
+
+/// `{"id":16389,"key":["id"],"columns":[{"name":"id","type":"bigint","id":1}]}`
+fn table_to_json(table: &RecordedTable) -> String {
+    format!(
+        "{{\"id\":{},\"key\":{},\"columns\":{}}}",
+        table.id,
+        Value::from(&table.key[..]),
+        columns_to_json(&table.columns)
+    )
+}
+
+fn table_from_json(name: String, value: &[u8]) -> Option<RecordedTable> {
+    let value: Value = serde_json::from_slice(value).ok()?;
+    Some(RecordedTable {
+        table: name,
+        id: value.get("id")?.as_i64()?,
+        key: key_from_json(value.get("key")?)?,
+        columns: columns_from_json(value.get("columns")?)?,
+    })
+}
+
+/// `{"after":{"id":3},"rows_read":5,"done":false}`; `after` is null before the first row.
+fn fill_to_json(fill: &TableFill) -> String {
+    format!(
+        "{{\"after\":{},\"rows_read\":{},\"done\":{}}}",
+        fill.after.as_ref().unwrap_or(&Value::Null),
+        fill.rows_read,
+        fill.done
+    )
+}
+
+fn fill_from_json(value: &[u8]) -> Option<TableFill> {
+    let value: Value = serde_json::from_slice(value).ok()?;
+    Some(TableFill {
+        after: Some(value.get("after")?.clone()).filter(|after| !after.is_null()),
+        rows_read: value.get("rows_read")?.as_u64()?,
+        done: value.get("done")?.as_bool()?,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StateError {
+    /// T1. `action` is `open`, `read`, or `write`.
+    Io {
+        path: PathBuf,
+        action: &'static str,
+        reason: String,
+    },
+    /// T1
+    Damaged { path: PathBuf, reason: String },
+    /// T2
+    InUse { path: PathBuf },
+    /// T3
+    Format { path: PathBuf, found: u32 },
+}
+
+/// What a store's error means, for the file at `path` and what was asked of it.
+fn problem<'a>(path: &'a Path, action: &'static str) -> impl FnOnce(StoreError) -> StateError + 'a {
+    move |error| {
+        let path = path.to_path_buf();
+        match error {
+            StoreError::InUse => StateError::InUse { path },
+            StoreError::Damaged(reason) => StateError::Damaged { path, reason },
+            StoreError::Io(error) => StateError::Io {
+                path,
+                action,
+                reason: error.to_string(),
+            },
+        }
+    }
+}
+
+impl fmt::Display for StateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StateError::Io {
+                path,
+                action,
+                reason,
+            } => write!(
+                f,
+                "cannot {action} the state file {}: {reason}",
+                path.display()
+            ),
+            StateError::Damaged { path, reason } => write!(
+                f,
+                "the state file {} is damaged: {reason}. If it is this pipeline's, delete it and start slip-stream again: it then gives the steps to start over.",
+                path.display()
+            ),
+            StateError::InUse { path } => write!(
+                f,
+                "the state file {} is in use by another slip-stream process. Each pipeline needs its own `state_dir`.",
+                path.display()
+            ),
+            StateError::Format { path, found } => write!(
+                f,
+                "the state file {} has format {found}, and this slip-stream knows only format {FORMAT}. Run the slip-stream that wrote it.",
+                path.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for StateError {}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::model::RecordedColumn;
+    use store::Entry;
+
+    fn table(name: &str, id: i64, key: &[&str]) -> RecordedTable {
+        let column = |(at, name): (usize, &&str)| RecordedColumn {
+            name: name.to_string(),
+            source_type: "bigint".to_string(),
+            id: at as i64 + 1,
+        };
+        RecordedTable {
+            table: name.to_string(),
+            id,
+            key: key.iter().map(|name| name.to_string()).collect(),
+            columns: key.iter().enumerate().map(column).collect(),
+        }
+    }
+
+    fn model(name: &str, table: &str, sql: &str) -> RecordedModel {
+        RecordedModel {
+            name: name.to_string(),
+            table: table.to_string(),
+            sql: sql.to_string(),
+        }
+    }
+
+    fn put(key: &str, value: &str) -> RecordChange {
+        RecordChange::Put {
+            key: key.into(),
+            value: value.into(),
+        }
+    }
+
+    fn delete(from: &str, to: &str) -> RecordChange {
+        RecordChange::DeleteRange {
+            from: from.into(),
+            to: to.into(),
+        }
+    }
+
+    /// Two models of two tables. The tables are in a plan's order, by schema and then by
+    /// name, and the quotes put their recorded names in another.
+    fn pipeline() -> NewPipeline {
+        NewPipeline {
+            pairing: PairingId::from_bytes([7; 16]),
+            names: StreamNames(vec![
+                ("system_id".to_string(), "7555".to_string()),
+                ("database".to_string(), "app".to_string()),
+            ]),
+            models: vec![
+                model(
+                    "lines",
+                    "public.\"order lines\"",
+                    "select * from \"order lines\"",
+                ),
+                model(
+                    "orders",
+                    "public.order",
+                    "select id\nfrom \"order\" -- \"é\"",
+                ),
+            ],
+            tables: vec![
+                table("public.order", 16389, &["id"]),
+                table("public.\"order lines\"", 16402, &["order", "line"]),
+            ],
+            position: Position(0x10),
+            records: vec![put("t", "1"), put("s", "10")],
+        }
+    }
+
+    /// Another, with less of everything.
+    fn other_pipeline() -> NewPipeline {
+        NewPipeline {
+            pairing: PairingId::from_bytes([8; 16]),
+            names: StreamNames(vec![("system_id".to_string(), "7556".to_string())]),
+            models: vec![model("users", "public.users", "select * from users")],
+            tables: vec![table("public.users", 16500, &["id"])],
+            position: Position(0x50),
+            records: vec![put("t", "2")],
+        }
+    }
+
+    /// Lets go of the file and opens it again, and finds the same in it.
+    fn reopen(state: State, dir: &StateDir) -> State {
+        let before = state.saved().clone();
+        drop(state);
+        let state = State::open(dir).unwrap().expect("there is a file");
+        assert_eq!(*state.saved(), before);
+        state
+    }
+
+    /// Every entry of the file, whose store must be closed.
+    fn contents(dir: &StateDir) -> Vec<(Table, String, Vec<u8>)> {
+        let store = RedbStores.open(&file_in(dir.path())).unwrap().unwrap();
+        let mut contents = Vec::new();
+        for table in [META, MODELS, TABLES, FILL, SOURCE] {
+            let mut from = Vec::new();
+            while let Some((key, value)) = store.next(table, &from).unwrap() {
+                from = [&key[..], &[0]].concat();
+                contents.push((table, String::from_utf8(key).unwrap(), value));
+            }
+        }
+        contents
+    }
+
+    /// Changes the file from outside. Its store must be closed.
+    fn alter(dir: &StateDir, writes: &[Write]) {
+        let mut store = RedbStores.open(&file_in(dir.path())).unwrap().unwrap();
+        store.save(writes).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_state_reads_back_what_was_saved() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = StateDir::new(folder.path());
+        assert!(State::open(&dir).unwrap().is_none());
+
+        let new = pipeline();
+        let mut expected = Saved {
+            pairing: new.pairing,
+            destination_made: false,
+            names: new.names.clone(),
+            models: new.models.clone(),
+            tables: vec![new.tables[1].clone(), new.tables[0].clone()],
+            fill: vec![TableFill::default(); 2],
+            fill_end: None,
+            flush: 0,
+            first: Position(0x10),
+            position: Position(0x10),
+        };
+        let state = State::make(&dir, new).await.unwrap();
+        assert_eq!(state.path(), folder.path().join("state.redb"));
+        assert_eq!(*state.saved(), expected);
+        let mut state = reopen(state, &dir);
+
+        state.destination_made().await.unwrap();
+        expected.destination_made = true;
+        assert_eq!(*state.saved(), expected);
+        let mut state = reopen(state, &dir);
+
+        let some = TableFill {
+            after: Some(json!({"order": 3, "line": "a \"é\""})),
+            rows_read: 5,
+            done: false,
+        };
+        state.filled(1, 0, some.clone()).await.unwrap();
+        expected.flush = 1;
+        expected.fill[0] = some;
+        assert_eq!(*state.saved(), expected);
+        let mut state = reopen(state, &dir);
+
+        let all = TableFill {
+            after: Some(json!({"id": i64::MIN})),
+            rows_read: u64::MAX,
+            done: true,
+        };
+        state.filled(2, 1, all.clone()).await.unwrap();
+        expected.flush = 2;
+        expected.fill[1] = all;
+        assert_eq!(*state.saved(), expected);
+        let mut state = reopen(state, &dir);
+
+        state.fill_ended(3, Position(0x20)).await.unwrap();
+        expected.flush = 3;
+        expected.fill_end = Some(Position(0x20));
+        assert_eq!(*state.saved(), expected);
+        let mut state = reopen(state, &dir);
+
+        let records = state.records();
+        assert_eq!(records.get(b"t").unwrap().as_deref(), Some(&b"1"[..]));
+        assert_eq!(records.get(b"u").unwrap(), None);
+        drop(records);
+        let changes = vec![put("c1", ""), put("c3", "x"), delete("s", "t")];
+        state.save(Position(0x30), changes).await.unwrap();
+        expected.position = Position(0x30);
+        assert_eq!(*state.saved(), expected);
+        let state = reopen(state, &dir);
+        let records = state.records();
+        let record = |key: &str, value: &str| Some((key.into(), value.into()));
+        assert_eq!(records.next(b"").unwrap(), record("c1", ""));
+        assert_eq!(records.next(b"c1").unwrap(), record("c1", ""));
+        assert_eq!(records.next(b"c2").unwrap(), record("c3", "x"));
+        assert_eq!(records.next(b"d").unwrap(), record("t", "1"));
+        assert_eq!(records.next(b"u").unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn entries_are_laid_out_as_specified() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = StateDir::new(folder.path());
+        let entry =
+            |table: Table, key: &str, value: &[u8]| (table, key.to_string(), value.to_vec());
+        let position = |lsn: u64| Position(lsn).to_bytes();
+
+        let mut state = State::make(&dir, pipeline()).await.unwrap();
+        drop(state);
+        let contents_of = |fill: &[u8], made: u8, flush: u64, at: u64, end: Option<u64>| {
+            let end = end.map(|end| entry(META, "fill_end", &position(end)));
+            let mut entries: Vec<_> = end.into_iter().collect();
+            entries.extend([
+                entry(META, "first", &position(0x10)),
+                entry(META, "flush", &flush.to_be_bytes()),
+                entry(META, "made", &[made]),
+                entry(META, "names", br#"[["system_id","7555"],["database","app"]]"#),
+                entry(META, "pairing", &[7; 16]),
+                entry(META, "position", &position(at)),
+                entry(META, "version", &[0, 0, 0, 1]),
+                entry(
+                    MODELS,
+                    "lines",
+                    br#"{"table":"public.\"order lines\"","sql":"select * from \"order lines\""}"#,
+                ),
+                entry(
+                    MODELS,
+                    "orders",
+                    r#"{"table":"public.order","sql":"select id\nfrom \"order\" -- \"é\""}"#
+                        .as_bytes(),
+                ),
+                entry(
+                    TABLES,
+                    "public.\"order lines\"",
+                    br#"{"id":16402,"key":["order","line"],"columns":[{"name":"order","type":"bigint","id":1},{"name":"line","type":"bigint","id":2}]}"#,
+                ),
+                entry(
+                    TABLES,
+                    "public.order",
+                    br#"{"id":16389,"key":["id"],"columns":[{"name":"id","type":"bigint","id":1}]}"#,
+                ),
+                entry(
+                    FILL,
+                    "public.\"order lines\"",
+                    br#"{"after":null,"rows_read":0,"done":false}"#,
+                ),
+                entry(FILL, "public.order", fill),
+                entry(SOURCE, "s", b"10"),
+                entry(SOURCE, "t", b"1"),
+            ]);
+            entries
+        };
+        assert_eq!(
+            contents(&dir),
+            contents_of(
+                br#"{"after":null,"rows_read":0,"done":false}"#,
+                0,
+                0,
+                0x10,
+                None
+            )
+        );
+
+        state = State::open(&dir).unwrap().unwrap();
+        state.destination_made().await.unwrap();
+        let fill = TableFill {
+            after: Some(json!({"id": 3})),
+            rows_read: 5,
+            done: false,
+        };
+        state.filled(0x1234, 1, fill).await.unwrap();
+        state.fill_ended(0x1235, Position(0x20)).await.unwrap();
+        state.save(Position(0x30), Vec::new()).await.unwrap();
+        drop(state);
+        assert_eq!(
+            contents(&dir),
+            contents_of(
+                br#"{"after":{"id":3},"rows_read":5,"done":false}"#,
+                1,
+                0x1235,
+                0x30,
+                Some(0x20)
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn making_again_leaves_nothing_of_the_first() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = StateDir::new(folder.path());
+        let mut state = State::make(&dir, pipeline()).await.unwrap();
+        // More than a start that was cut short leaves.
+        state.filled(1, 0, TableFill::default()).await.unwrap();
+        state.fill_ended(2, Position(0x20)).await.unwrap();
+        state.make_again(other_pipeline()).await.unwrap();
+        let state = reopen(state, &dir);
+
+        let fresh_folder = tempfile::tempdir().unwrap();
+        let fresh_dir = StateDir::new(fresh_folder.path());
+        let fresh = State::make(&fresh_dir, other_pipeline()).await.unwrap();
+        assert_eq!(state.saved(), fresh.saved());
+        drop((state, fresh));
+        assert_eq!(contents(&dir), contents(&fresh_dir));
+    }
+
+    /// Redb files whose reads or saves fail while they are told to.
+    #[derive(Clone, Default)]
+    struct Failing {
+        reads: Arc<AtomicBool>,
+        saves: Arc<AtomicBool>,
+    }
+
+    struct FailingStore {
+        store: Box<dyn Store>,
+        fails: Failing,
+    }
+
+    fn fail(when: &AtomicBool) -> Result<(), StoreError> {
+        match when.load(Ordering::Relaxed) {
+            true => Err(StoreError::Io(io::Error::other("the disk is full"))),
+            false => Ok(()),
+        }
+    }
+
+    impl Stores for Failing {
+        fn open(&self, path: &Path) -> Result<Option<Box<dyn Store>>, StoreError> {
+            let store = RedbStores.open(path)?;
+            Ok(store.map(|store| -> Box<dyn Store> {
+                Box::new(FailingStore {
+                    store,
+                    fails: self.clone(),
+                })
+            }))
+        }
+
+        fn make(&self, path: &Path, first: &[Write]) -> Result<Box<dyn Store>, StoreError> {
+            fail(&self.saves)?;
+            Ok(Box::new(FailingStore {
+                store: RedbStores.make(path, first)?,
+                fails: self.clone(),
+            }))
+        }
+    }
+
+    impl Store for FailingStore {
+        fn get(&self, table: Table, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+            fail(&self.fails.reads)?;
+            self.store.get(table, key)
+        }
+
+        fn next(&self, table: Table, from: &[u8]) -> Result<Option<Entry>, StoreError> {
+            fail(&self.fails.reads)?;
+            self.store.next(table, from)
+        }
+
+        fn save(&mut self, writes: &[Write]) -> Result<(), StoreError> {
+            fail(&self.fails.saves)?;
+            self.store.save(writes)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_save_is_all_or_nothing() {
+        let folder = tempfile::tempdir().unwrap();
+        let stores = Failing::default();
+        let dir = StateDir::kept_by(folder.path(), Arc::new(stores.clone()));
+        let full = Err(StateError::Io {
+            path: file_in(folder.path()),
+            action: "write",
+            reason: "the disk is full".to_string(),
+        });
+
+        stores.saves.store(true, Ordering::Relaxed);
+        let made = State::make(&dir, pipeline()).await;
+        assert_eq!(made.map(|_| ()), full);
+        assert!(State::open(&dir).unwrap().is_none());
+
+        stores.saves.store(false, Ordering::Relaxed);
+        let mut state = State::make(&dir, pipeline()).await.unwrap();
+        let before = state.saved().clone();
+        stores.saves.store(true, Ordering::Relaxed);
+        let fill = TableFill {
+            rows_read: 1,
+            ..TableFill::default()
+        };
+        assert_eq!(state.destination_made().await, full);
+        assert_eq!(state.filled(1, 0, fill).await, full);
+        assert_eq!(state.fill_ended(2, Position(0x20)).await, full);
+        assert_eq!(state.save(Position(0x30), vec![put("t", "2")]).await, full);
+        assert_eq!(state.make_again(other_pipeline()).await, full);
+        assert_eq!(*state.saved(), before);
+        let record = state.records().get(b"t").unwrap();
+        assert_eq!(record.as_deref(), Some(&b"1"[..]));
+        reopen(state, &dir);
+    }
+
+    #[tokio::test]
+    async fn every_problem_reads_as_specified() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = StateDir::new(folder.path());
+        let path = file_in(folder.path());
+        let shown = path.display();
+        let told = |dir: &StateDir| State::open(dir).err().unwrap().to_string();
+
+        // T1: a folder where the file should be, and a folder that is not there.
+        fs::create_dir(&path).unwrap();
+        let start = format!("cannot open the state file {shown}: ");
+        assert!(told(&dir).starts_with(&start), "{}", told(&dir));
+        fs::remove_dir(&path).unwrap();
+        let nowhere = StateDir::new(&folder.path().join("none"));
+        let error = State::make(&nowhere, pipeline()).await.err().unwrap();
+        let start = format!(
+            "cannot write the state file {}: ",
+            file_in(nowhere.path()).display()
+        );
+        assert!(error.to_string().starts_with(&start), "{error}");
+
+        // T2
+        let state = State::make(&dir, pipeline()).await.unwrap();
+        let in_use = format!(
+            "the state file {shown} is in use by another slip-stream process. Each pipeline needs its own `state_dir`."
+        );
+        assert_eq!(told(&dir), in_use);
+        let made = State::make(&dir, pipeline()).await;
+        assert_eq!(made.err().unwrap().to_string(), in_use);
+        drop(state);
+
+        // T1: reads that fail, while it is opened and after.
+        let stores = Failing::default();
+        let failing = StateDir::kept_by(folder.path(), Arc::new(stores.clone()));
+        let state = State::open(&failing).unwrap().unwrap();
+        stores.reads.store(true, Ordering::Relaxed);
+        let cannot_read = format!("cannot read the state file {shown}: the disk is full");
+        for error in [
+            state.records().get(b"t").unwrap_err(),
+            state.records().next(b"t").unwrap_err(),
+        ] {
+            assert_eq!(error.to_string(), cannot_read);
+        }
+        drop(state);
+        assert_eq!(told(&failing), cannot_read);
+
+        // T3, which comes before anything else is read.
+        let newer = |key: &str, value: &[u8]| Write::Put {
+            table: META,
+            key: key.into(),
+            value: value.into(),
+        };
+        alter(
+            &dir,
+            &[newer("version", &[0, 0, 0, 2]), newer("names", b"")],
+        );
+        assert_eq!(
+            told(&dir),
+            format!(
+                "the state file {shown} has format 2, and this slip-stream knows only format 1. Run the slip-stream that wrote it."
+            )
+        );
+
+        // T1: a file that is no state file.
+        fs::write(&path, "hello\n").unwrap();
+        let Err(StateError::Damaged { reason, .. }) = State::open(&dir) else {
+            panic!("a foreign file was opened");
+        };
+        assert_eq!(
+            told(&dir),
+            format!(
+                "the state file {shown} is damaged: {reason}. If it is this pipeline's, delete it and start slip-stream again: it then gives the steps to start over."
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn an_entry_that_cannot_be_read_is_told_without_its_value() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = StateDir::new(folder.path());
+        drop(State::make(&dir, pipeline()).await.unwrap());
+        let path = file_in(folder.path());
+        let whole = fs::read(&path).unwrap();
+        let order = "public.order";
+        let altered = |table: Table, key: &str, value: &str| {
+            fs::write(&path, &whole).unwrap();
+            let write = Write::Put {
+                table,
+                key: key.into(),
+                value: value.into(),
+            };
+            alter(&dir, &[write]);
+            State::open(&dir).err()
+        };
+        let damaged = |name: &str| {
+            Some(StateError::Damaged {
+                path: path.clone(),
+                reason: format!("its entry `{name}` cannot be read"),
+            })
+        };
+        for key in [
+            "version", "flush", "pairing", "first", "position", "fill_end", "made", "names",
+        ] {
+            assert_eq!(altered(META, key, "secret"), damaged(key));
+        }
+        assert_eq!(altered(META, "made", "\u{2}"), damaged("made"));
+        assert_eq!(altered(META, "names", r#"[["secret"]]"#), damaged("names"));
+        for value in ["secret", "{}", r#"{"table":"secret","sql":1}"#] {
+            assert_eq!(
+                altered(MODELS, "orders", value),
+                damaged("models"),
+                "{value}"
+            );
+        }
+        for value in [
+            "secret",
+            r#"{"id":"secret","key":[],"columns":[]}"#,
+            r#"{"id":1,"key":[1],"columns":[]}"#,
+            r#"{"id":1,"key":[],"columns":["secret"]}"#,
+        ] {
+            assert_eq!(altered(TABLES, order, value), damaged("tables"), "{value}");
+        }
+        for value in [
+            "secret",
+            r#"{"rows_read":5,"done":false}"#,
+            r#"{"after":{"id":"secret"},"rows_read":-1,"done":false}"#,
+            r#"{"after":{"id":"secret"},"rows_read":5}"#,
+        ] {
+            assert_eq!(altered(FILL, order, value), damaged("fill"), "{value}");
+        }
+
+        // Names that are no text.
+        for table in [MODELS, TABLES] {
+            fs::write(&path, &whole).unwrap();
+            let write = Write::Put {
+                table,
+                key: vec![0xFF],
+                value: b"{}".to_vec(),
+            };
+            alter(&dir, &[write]);
+            assert_eq!(State::open(&dir).err(), damaged(table));
+        }
+
+        // Entries that are not there.
+        let missing = |table: Table, key: &str, end: Option<&str>| {
+            fs::write(&path, &whole).unwrap();
+            let write = Write::DeleteRange {
+                table,
+                from: key.into(),
+                to: end.map(Into::into),
+            };
+            alter(&dir, &[write]);
+            State::open(&dir).err()
+        };
+        assert_eq!(missing(FILL, order, None), damaged("fill"));
+        assert_eq!(missing(META, "", None), damaged("version"));
+        assert_eq!(missing(META, "flush", Some("made")), damaged("flush"));
+    }
+}

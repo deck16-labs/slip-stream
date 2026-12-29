@@ -10,6 +10,10 @@ use crate::config::TableName;
 use crate::fill::{FillReport, FillStage, RowKey};
 use crate::model::Plan;
 use crate::position::Position;
+use crate::state::StateError;
+
+/// Stands for a name that was not recorded.
+const NO_VALUE: &str = "(none)";
 
 /// How long a source goes on asking for what it must know before it gives another
 /// event, unless it is told otherwise. Then its stream ends with an error.
@@ -30,6 +34,47 @@ pub struct StreamIdentity {
     /// flush position `IDENTIFY_SYSTEM` reported. A destination ahead of it holds
     /// changes the source no longer has.
     pub head: Position,
+}
+
+/// What a stream is called. For Postgres: `system_id`, `database`, and `slot`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamNames(pub Vec<(String, String)>);
+
+impl StreamNames {
+    /// The first of these names that `recorded` has another value for: the name, the
+    /// recorded value or `(none)`, and this one. Names only it has do not count.
+    pub fn difference(&self, recorded: &StreamNames) -> Option<(String, String, String)> {
+        self.0.iter().find_map(|(name, value)| {
+            let mut names = recorded.0.iter();
+            let before = names.find(|(recorded, _)| recorded == name);
+            let before = before.map_or(NO_VALUE, |(_, value)| value);
+            (before != value).then(|| (name.clone(), before.to_string(), value.clone()))
+        })
+    }
+}
+
+/// A change to the source's own records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordChange {
+    Put {
+        key: Vec<u8>,
+        value: Vec<u8>,
+    },
+    /// Every record from `from` on, up to `to` and without it.
+    DeleteRange {
+        from: Vec<u8>,
+        to: Vec<u8>,
+    },
+}
+
+/// A record's key and its value.
+pub type Record = (Vec<u8>, Vec<u8>);
+
+/// The source's own records, as the state file has them.
+pub trait Records: Sync {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StateError>;
+    /// The first record at or after `from`.
+    fn next(&self, from: &[u8]) -> Result<Option<Record>, StateError>;
 }
 
 /// The columns a table's changes will carry, in table order, as the source's
@@ -131,4 +176,47 @@ pub trait Source {
     /// Delivers the last confirmation, if it has not gone out yet, then closes. Errors
     /// are dropped: the destination already holds everything that was confirmed.
     fn shutdown(self) -> impl Future<Output = ()> + Send;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(names: &[(&str, &str)]) -> StreamNames {
+        let names = names.iter();
+        StreamNames(
+            names
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn the_first_other_name_is_told() {
+        let now = names(&[("system_id", "7555"), ("database", "app"), ("slot", "a")]);
+        let told = |recorded: &[(&str, &str)]| now.difference(&names(recorded));
+        let difference = |name: &str, recorded: &str, now: &str| {
+            Some((name.to_string(), recorded.to_string(), now.to_string()))
+        };
+        assert_eq!(now.difference(&now), None);
+        // In these names' order, whatever the recorded ones' is.
+        assert_eq!(
+            told(&[("slot", "b"), ("database", "shop"), ("system_id", "7555")]),
+            difference("database", "shop", "app")
+        );
+        assert_eq!(
+            told(&[("system_id", "7555"), ("database", "app")]),
+            difference("slot", "(none)", "a")
+        );
+        // A name that an earlier slip-stream recorded, and this one does not know.
+        assert_eq!(
+            told(&[
+                ("publication", "p"),
+                ("system_id", "7555"),
+                ("database", "app"),
+                ("slot", "a"),
+            ]),
+            None
+        );
+    }
 }
