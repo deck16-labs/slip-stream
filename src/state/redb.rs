@@ -142,6 +142,10 @@ fn told(error: impl Into<Error>) -> StoreError {
         Error::Io(error) if error.kind() == io::ErrorKind::InvalidData => {
             StoreError::Damaged(error.to_string())
         }
+        // The error's own text speaks of a buffer.
+        Error::Io(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+            StoreError::Damaged("it ends too early".to_string())
+        }
         Error::Io(error) => StoreError::Io(error),
         // redb files, but none that a slip-stream wrote.
         error @ (Error::UpgradeRequired(_)
@@ -481,7 +485,13 @@ mod tests {
     fn damage_is_told_and_never_panics() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.redb");
-        drop(RedbStores.make(&path, &first()).unwrap());
+        let mut store = RedbStores.make(&path, &first()).unwrap();
+        for _ in 0..5 {
+            store.save(&first()).unwrap();
+        }
+        // As a kill leaves it: redb has not put it in order, nor made it shorter.
+        let killed = fs::read(&path).unwrap();
+        drop(store);
         let whole = fs::read(&path).unwrap();
 
         // Whether it is told. What is not told must read whole.
@@ -502,9 +512,19 @@ mod tests {
                 Err(error) => panic!("{name}: {error:?}"),
             }
         };
-        assert!(is_told("empty", b""));
         assert!(is_told("foreign", b"hello\n"));
-        assert!(is_told("cut", &whole[..whole.len() / 2]));
+        assert!(!is_told("whole", &whole) && !is_told("killed", &killed));
+        // redb finds these in different ways: by the header, by the length, or by a read
+        // past the end, as it does at whole pages of a file that was not closed.
+        for (name, bytes) in [("whole", &whole), ("killed", &killed)] {
+            let len = bytes.len();
+            for cut in [0, 1, 14, 100, 315, 320, 8192, 65536, len / 2, len - 1] {
+                assert!(
+                    is_told(&format!("{name}-{cut}"), &bytes[..cut]),
+                    "{name} {cut}"
+                );
+            }
+        }
 
         // Each has 16 other bytes somewhere, from a generator that gives the same ones
         // in every run.
