@@ -546,11 +546,12 @@ SELECT system_identifier FROM pg_control_system();
 ```
 
 Only if the first name is this pipeline's own from before, because you moved it to
-another server, database, or slot, start over: do steps 3 to 6 above with the names
-of this pipeline. The slot it had before keeps holding WAL, so drop that one too, if it
-is still there. Do that before step 5, on the server and in the database where the
-pipeline was, under the name the slot had there. After step 5, a slot of that name can
-be the new one.
+another server, database, or slot, start over, if no other pipeline's config names
+this slot: do steps 3 to 6 above with the names of this pipeline. The slot it had
+before keeps holding WAL, so drop that one too, if it is still there and no other
+pipeline's config names it. Do that before step 5, on the server and in the database
+where the pipeline was, under the name the slot had there. After step 5, a slot of
+that name can be the new one.
 
 **It says that the state belongs to other copies,** that the state file is
 damaged, or that the slot was invalidated. Then no name tells whose the state file
