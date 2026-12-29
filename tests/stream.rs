@@ -100,8 +100,20 @@ fn last_in_file(f: &StreamFixture) -> Position {
 
 /// The position of the last commit or progress marker among `lines`.
 fn last_marker(lines: &[Value]) -> Position {
+    marker(lines).expect("a marker")
+}
+
+/// The same, or `None` before the first one.
+fn marker(lines: &[Value]) -> Option<Position> {
     let position = |line| position_in(line, "commit").or_else(|| position_in(line, "progress"));
-    lines.iter().rev().find_map(position).expect("a marker")
+    lines.iter().rev().find_map(position)
+}
+
+/// Whether the stream has passed the fill's end, so that the next run has nothing to catch
+/// up on. The last commit of a test does not say so: the fill ends where the source's WAL
+/// did at that time, and the other tests write to that too.
+fn is_caught_up(lines: &[Value]) -> bool {
+    fill_end(lines).is_some_and(|end| marker(lines) >= Some(end))
 }
 
 /// Whether `text` is a UTC time with microseconds, like
@@ -492,8 +504,15 @@ fn a_stop_and_restart_resume_without_duplicates() {
     for id in 1..=3 {
         sql(server, &format!("insert into e2e_restart values ({id})"));
     }
+    // The fill ends past this, and so past the third commit: a progress marker follows that.
+    sql(server, "select pg_logical_emit_message(true, '', 'x')");
     let running = f.spawn();
-    wait_for(&f, |lines| commits(lines) == 3, TIMEOUT);
+    let found = wait_for(
+        &f,
+        |lines| commits(lines) == 3 && is_caught_up(lines),
+        TIMEOUT,
+    );
+    assert!(found.last().unwrap().get("progress").is_some(), "{found:?}");
     let stderr = clean_exit(&running.stop());
     let last = last_in_file(&f);
     let header = header_line(&f);
@@ -613,10 +632,11 @@ fn a_quiet_tables_slot_moves_forward() {
 
     // past the fill's end: until then, progress does not wait for the quiet
     // period
-    let caught_up = |lines: &[Value]| {
-        commits(lines) == 1 && fill_end(lines).is_some_and(|end| last_marker(lines) >= end)
-    };
-    let found = wait_for(&f, caught_up, TIMEOUT);
+    let found = wait_for(
+        &f,
+        |lines| commits(lines) == 1 && is_caught_up(lines),
+        TIMEOUT,
+    );
     let last = last_marker(&found);
     for _ in 0..3 {
         sql(server, "insert into e2e_quiet_unpublished default values");
