@@ -880,6 +880,7 @@ mod tests {
             ),
             "{error:?}"
         );
+        assert!(error.starts_over());
         assert_eq!(
             error.to_string(),
             format!(
