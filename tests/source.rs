@@ -448,6 +448,42 @@ async fn a_large_value_that_did_not_change_is_named() {
     source.shutdown().await;
 }
 
+/// A row filter that is put on the publication during a run. Of a row that an update brings
+/// into it, Postgres sends an insert, which leaves out what the update did.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_that_moves_into_a_new_filter_is_an_upsert() {
+    let server = blocking(PgServer::shared);
+    if server.version_num < 150000 {
+        return; // there are no row filters
+    }
+    let t = "src_filtered";
+    sql(
+        server,
+        &format!(
+            "create table {t} (id int primary key, big text, n int);
+             alter table {t} alter column big set storage external;
+             alter table {t} replica identity full;
+             create publication {t} for table {t};
+             insert into {t} values (1, repeat('x', 5000), 1);"
+        ),
+    );
+    assert!(kept_apart(server, t) > 0);
+    let _slot = Slot::logical(server, t);
+    let mut source = connect(server, t).await;
+    // The startup checks refuse a large value without FULL.
+    sql(server, &format!("alter table {t} replica identity default"));
+    start(&mut source).await.unwrap();
+
+    let filter = format!("alter publication {t} set table {t} where (id > 100)");
+    sql(server, &filter);
+    sql(server, &format!("update {t} set id = 101"));
+    let (_, sent, _) = transaction_changes(&mut source).await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(show_rows(&sent[0].batch), ["upsert 101 null 1"]);
+    assert_eq!(sent[0].omitted, [(0, 1)]);
+    source.shutdown().await;
+}
+
 /// A source that never started closes without waiting for a stream.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_source_that_never_started_shuts_down() {

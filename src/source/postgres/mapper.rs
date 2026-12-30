@@ -277,17 +277,17 @@ impl ChangeMapper {
                     return Ok(());
                 };
                 let new = table.pick(&new, at)?;
-                // It has no row before it, so nothing says what the value is.
-                if let Some(left_out) = new.iter().position(|value| **value == Datum::Unchanged) {
-                    let TableShape { table, columns, .. } = &table.shape;
-                    let column = &columns[left_out].name;
-                    let detail =
-                        format!("an insert into {table} leaves out the value of column {column}");
-                    return Err(decode(at, detail));
-                }
                 let row = table.row(&new, false, at)?;
+                // An insert that leaves a value out was an update. With a row filter in the
+                // publication, Postgres sends an update as an insert when it brings a row
+                // into the filter. The startup checks refuse a filter, but one can be added
+                // later. The row is not new, so it is no `Insert`, whose values are all there.
+                let op = match row.omitted[..] {
+                    [] => Op::Insert,
+                    _ => Op::Upsert,
+                };
                 begin(&mut self.txn, at, out)?;
-                table.push(Op::Insert, &row, out);
+                table.push(op, &row, out);
                 Ok(())
             }
             Message::Update { rel, old, new } => {
@@ -1113,6 +1113,28 @@ mod tests {
         }
     }
 
+    /// Of a row that an update brings into a publication's row filter, Postgres sends an
+    /// insert. One that is whole is a new row.
+    #[test]
+    fn an_insert_that_leaves_a_value_out_is_an_upsert() {
+        let events = map(
+            table(),
+            vec![
+                begin(0x10),
+                relation(),
+                insert(&[Some("1"), Some("a"), Some("5")]),
+                insert(&[Some("2"), Some(UNCHANGED), Some("6")]),
+                insert(&[Some("3"), None, Some("7")]),
+                commit(0x10, 0x20),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            show(&events[1..2]),
+            [r#"changes: insert 1 "a" 5; upsert 2 null 6; insert 3 null 7 omitting [(1, 1)]"#]
+        );
+    }
+
     /// Postgres sends the old key with an update that leaves a large key value out. Only
     /// a key that differs from it is another one.
     #[test]
@@ -1163,15 +1185,20 @@ mod tests {
 
     #[test]
     fn a_key_left_out_without_the_old_one_is_r2() {
-        // no old row, and an old one that leaves it out too
-        for old in [None, Some((b'K', &[Some(UNCHANGED), None][..]))] {
+        let new = &[Some(UNCHANGED), Some("6")];
+        for change in [
+            enc::update(OID, None, new),
+            // an old one that leaves it out too
+            enc::update(OID, Some((b'K', &[Some(UNCHANGED), None])), new),
+            enc::insert(OID, new),
+        ] {
             let columns = &[("code", 25), ("n", 23)];
             let error = map(
                 table_with(columns, &["code"]),
                 vec![
                     begin(0x16B3748),
                     relation_keyed(OID, columns, &["code"]),
-                    xlog(enc::update(OID, old, &[Some(UNCHANGED), Some("6")])),
+                    xlog(change),
                 ],
             )
             .unwrap_err();
@@ -2194,11 +2221,6 @@ mod tests {
         data[at + 6] = 0xff;
         let text = decode(vec![begin(0x10), relation(), xlog(Bytes::from(data))]);
         assert!(text.starts_with(prefix), "{text}");
-
-        // an insert has no row before it that a value could be unchanged from
-        let text = decode(change(&[Some("1"), Some(UNCHANGED), Some("5")]));
-        let expected = "an insert into public.t leaves out the value of column name";
-        assert_eq!(text, format!("{prefix}{expected}"));
 
         // a row with the wrong number of values
         let text = decode(change(&[Some("1"), Some("secret")]));
