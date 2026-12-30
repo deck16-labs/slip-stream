@@ -907,7 +907,7 @@ fn a_failure_names_the_mirror_that_differs() {
         );
         let text = failure.to_string();
         let start = format!(
-            "seed {seed}: the mirror of {recorded}: 1 row differs\n  id {id}: the copy has "
+            "seed {seed}: the mirror of {recorded}: 1 row differs\n  id {id}: the mirror has "
         );
         let end = format!("\nrepeat with SLIP_STREAM_TEST_SEED={seed}");
         assert!(text.starts_with(&start) && text.ends_with(&end), "{text}");

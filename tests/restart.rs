@@ -1027,6 +1027,47 @@ fn a_changed_source_table_is_t10() {
     }
 }
 
+/// The key keeps its column, so nothing that is compared with the state has changed. A copy
+/// in Postgres could already lack a row by then: 'A' takes the place of 'a' there.
+#[test]
+fn an_identity_index_that_is_replaced_under_a_pipeline_is_s31() {
+    let server = PgServer::shared();
+    sql(
+        server,
+        "create schema rs_loose; create extension citext schema rs_loose",
+    );
+    // where the copy goes, which has the key's type too
+    server
+        .admin_db("slip_dest")
+        .batch_execute("create schema rs_loose; create extension citext schema rs_loose")
+        .unwrap();
+    for to in BOTH {
+        let table = "create table {t} (id rs_loose.citext not null, note text);
+             create unique index {t}_id on {t} (id);
+             alter table {t} replica identity using index {t}_id;
+             insert into {t} values ('a', 'one')";
+        let pipe = Pipe::over(server, to, "rs_loose_key", table);
+        let _slot = pipe.slot();
+        pipe.run();
+        let name = &pipe.name;
+        sql(
+            server,
+            &format!(
+                "create unique index {name}_k on {name} (id text_ops);
+                 alter table {name} replica identity using index {name}_k;
+                 drop index {name}_id;
+                 insert into {name} values ('A', 'two')"
+            ),
+        );
+        assert_eq!(
+            pipe.refused(),
+            format!(
+                "error: public.{name} takes its key from the index {name}_k, which tells values of id apart that Postgres calls equal: the copy would miss rows\n  ALTER TABLE public.{name} ADD PRIMARY KEY (id), REPLICA IDENTITY DEFAULT;\n  Postgres refuses this while two rows have values there that it calls equal: change these first.\n  ADD PRIMARY KEY builds an index, and locks the table meanwhile.\n  If slip-stream has copied the table already, start over after these steps (docs/postgres-destination-setup.md, \"Starting over\"): rows may be missing from the copy.\n"
+            )
+        );
+    }
+}
+
 /// The state file has the last key that was read, and that is a customer's value.
 #[test]
 fn no_output_has_a_key_value() {

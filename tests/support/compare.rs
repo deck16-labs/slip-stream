@@ -56,6 +56,8 @@ pub struct Difference {
 /// In key order.
 #[derive(Debug, Clone)]
 pub struct Differences {
+    /// What is compared with the source: a copy, unless whoever compares says otherwise.
+    pub what: &'static str,
     /// The key's column names.
     pub key: Vec<String>,
     pub rows: Vec<Difference>,
@@ -75,6 +77,7 @@ pub fn compare(copy: &Table, source: &Table, key: &[&str]) -> Differences {
         .filter(|found| found.copy.len() != 1 || found.copy != found.source)
         .collect();
     Differences {
+        what: "copy",
         key: key.iter().map(|name| name.to_string()).collect(),
         rows,
     }
@@ -122,8 +125,9 @@ impl fmt::Display for Differences {
                 .collect();
             write!(
                 f,
-                "\n  {}: the copy has {}; the source has {}",
+                "\n  {}: the {} has {}; the source has {}",
                 key.join(", "),
+                self.what,
                 show(&found.copy),
                 show(&found.source)
             )?;

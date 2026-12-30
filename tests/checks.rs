@@ -4,6 +4,7 @@
 mod support;
 
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::Once;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1574,8 +1575,11 @@ fn s18_comes_after_the_slot_checks() {
 
 /// The SQL in a message's steps: its lines that end with `;`.
 fn steps(stderr: &str) -> String {
-    let lines = stderr.lines().filter(|line| line.ends_with(';'));
-    lines.collect::<Vec<_>>().join("\n")
+    steps_of(stderr).join("\n")
+}
+
+fn steps_of(stderr: &str) -> Vec<&str> {
+    stderr.lines().filter(|line| line.ends_with(';')).collect()
 }
 
 /// Rows of a table that inherits from the one a model reads are in what the
@@ -1673,6 +1677,329 @@ fn a_deferrable_primary_key_is_s24() {
         stderr.starts_with("error: replication slot s24_index does not exist\n"),
         "{stderr}"
     );
+}
+
+/// The schema of what the tests of S31 compare with: `citext`, and a collation that takes
+/// no notice of upper and lower case.
+fn compared_loosely(server: &PgServer) {
+    static MADE: Once = Once::new();
+    MADE.call_once(|| {
+        setup(
+            server,
+            "create schema loose; create extension citext schema loose;
+             create collation loose.nd (provider = icu, locale = 'und-u-ks-level2', deterministic = false);",
+        );
+    });
+}
+
+/// S31 for `public.{t}`, whose key is `k` of index `{t}_k`, with these steps.
+fn s31(t: &str, steps: &str) -> String {
+    format!(
+        "error: public.{t} takes its key from the index {t}_k, which tells values of k apart that Postgres calls equal: the copy would miss rows\n{steps}  If slip-stream has copied the table already, start over after these steps (docs/postgres-destination-setup.md, \"Starting over\"): rows may be missing from the copy.\n"
+    )
+}
+
+/// The first copy reads the rows in the order of the column's own type, page after page,
+/// each after the last key. The copy's primary key is over that type too. Two rows with keys
+/// that are equal there would be one.
+#[test]
+fn an_identity_index_that_tells_equal_keys_apart_is_s31() {
+    let server = PgServer::shared();
+    compared_loosely(server);
+    let kinds = [
+        ("operator", "loose.citext", "text_ops"),
+        ("collation", "text collate loose.nd", "collate \"C\""),
+    ];
+    for (kind, k, how) in kinds {
+        // no primary key, one that can be the key at once, and one that Postgres does not take
+        // for a replica identity
+        for (which, id) in [
+            ("new", "id int not null"),
+            ("primary", "id int primary key"),
+            ("deferrable", "id int primary key deferrable"),
+        ] {
+            let t = format!("s31_{kind}_{which}");
+            setup(
+                server,
+                &format!(
+                    "create table {t} ({id}, k {k} not null, n int);
+                     create unique index {t}_k on {t} (k {how});
+                     alter table {t} replica identity using index {t}_k;
+                     insert into {t} values (1, 'a', 1), (2, 'A', 2);
+                     create publication {t} for table {t}"
+                ),
+            );
+            let mut f = StreamFixture::new(server, &t, &t, &t);
+            f.with_models(&[("m", &format!("select id, k, n from {t}"))]);
+            let locks =
+                "  ADD PRIMARY KEY builds an index, and locks the table meanwhile.\n".to_string();
+            let from_then_on = format!(
+                "  Check the publications of the table first: from then on, Postgres refuses every UPDATE and DELETE on it while one of them has a row filter or a column list that does not fit the primary key, or, from Postgres 18, leaves out a generated column of that key.\n  If slot {t} already exists, drop and recreate it after this change.\n"
+            );
+            let steps = match which {
+                "new" => format!(
+                    "  ALTER TABLE public.{t} ADD PRIMARY KEY (k), REPLICA IDENTITY DEFAULT;\n  Postgres refuses this while two rows have values there that it calls equal: change these first.\n{locks}"
+                ),
+                "primary" => {
+                    format!("  ALTER TABLE public.{t} REPLICA IDENTITY DEFAULT;\n{from_then_on}")
+                }
+                _ => format!(
+                    "  ALTER TABLE public.{t} DROP CONSTRAINT {t}_pkey, ADD PRIMARY KEY (id), REPLICA IDENTITY DEFAULT;\n{locks}{from_then_on}"
+                ),
+            };
+            let expected = s31(&t, &steps);
+            if which == "new" {
+                // as it says
+                let stderr = failed(&f.run_binary(TIMEOUT));
+                assert_eq!(stderr, expected);
+                let step = server.admin().batch_execute(steps_of(&stderr)[0]);
+                let error = step.unwrap_err();
+                let error = error.as_db_error().unwrap();
+                assert_eq!(
+                    error.code(),
+                    &::postgres::error::SqlState::UNIQUE_VIOLATION,
+                    "{error}"
+                );
+                takes_changes(server, &t, "the step that failed");
+                setup(server, &format!("update {t} set k = 'b' where n = 2"));
+            }
+            assert_eq!(follow_the_steps(server, &f, &t), [expected]);
+        }
+    }
+
+    // a column whose name needs quotes, the second of the key; the first compares as its type
+    let t = "s31_names";
+    setup(
+        server,
+        &format!(
+            "create table {t} (\"No\" int not null, \"Code\" loose.citext not null, n int);
+             create unique index \"By Code\" on {t} (\"No\", \"Code\" text_ops) include (n);
+             alter table {t} replica identity using index \"By Code\";
+             insert into {t} values (1, 'a', 1), (2, 'A', 2);
+             create publication {t} for table {t}"
+        ),
+    );
+    let mut f = StreamFixture::new(server, t, t, t);
+    f.with_models(&[(
+        "m",
+        &format!("select \"No\" as no, \"Code\" as code from {t}"),
+    )]);
+    let messages = follow_the_steps(server, &f, t);
+    let start = format!(
+        "error: public.{t} takes its key from the index By Code, which tells values of Code apart that Postgres calls equal: the copy would miss rows\n  ALTER TABLE public.{t} ADD PRIMARY KEY (\"No\", \"Code\"), REPLICA IDENTITY DEFAULT;\n"
+    );
+    assert!(
+        messages.len() == 1 && messages[0].starts_with(&start),
+        "{messages:#?}"
+    );
+}
+
+/// The caution in S31: the primary key becomes what Postgres looks at.
+#[test]
+fn s31_warns_about_publications_that_do_not_fit_the_primary_key() {
+    let server = PgServer::shared();
+    if server.version_num < 150000 {
+        return; // there are no column lists
+    }
+    compared_loosely(server);
+    let t = "s31_listed";
+    setup(
+        server,
+        &format!(
+            "create table {t} (id int primary key, k loose.citext not null, n int);
+             create unique index {t}_k on {t} (k text_ops);
+             alter table {t} replica identity using index {t}_k;
+             insert into {t} values (1, 'a', 1), (2, 'A', 2);
+             create publication {t} for table {t};
+             create publication {t}_other for table {t} (k, n)"
+        ),
+    );
+    takes_changes(server, t, "the setup");
+    let mut f = StreamFixture::new(server, t, t, t);
+    f.with_models(&[("m", &format!("select id, k from {t}"))]);
+    let stderr = failed(&f.run_binary(TIMEOUT));
+    assert!(
+        stderr.contains("  Check the publications of the table first: "),
+        "{stderr}"
+    );
+    let step = steps(&stderr);
+    let changes = format!("begin; {step} update {t} set n = 3; rollback");
+    let error = server.admin().batch_execute(&changes).unwrap_err();
+    let error = error.as_db_error().unwrap().message().to_string();
+    assert_eq!(error, format!("cannot update table \"{t}\""));
+}
+
+/// S12's steps depend on the key's columns, and S31's can give the table another key.
+#[test]
+fn a_table_is_not_published_before_s31_is_settled() {
+    let server = PgServer::shared();
+    compared_loosely(server);
+    let t = "s31_s12";
+    setup(
+        server,
+        &format!(
+            "create table {t} (id int primary key, k loose.citext not null, n int);
+             create unique index {t}_k on {t} (k text_ops);
+             alter table {t} replica identity using index {t}_k;
+             insert into {t} values (1, 'a', 1), (2, 'A', 2);
+             create table {t}_other (id int primary key);
+             create publication {t} for table {t}_other"
+        ),
+    );
+    let mut f = StreamFixture::new(server, t, t, t);
+    f.with_models(&[("m", &format!("select id, k from {t}"))]);
+    let messages = follow_the_steps(server, &f, t);
+    assert_eq!(messages.len(), 2, "{messages:#?}");
+    assert!(!messages[0].contains("PUBLICATION"), "{messages:#?}");
+    assert_eq!(
+        messages[1],
+        format!(
+            "error: publication {t} does not include public.{t}\n  ALTER PUBLICATION {t} ADD TABLE public.{t};\n"
+        )
+    );
+}
+
+/// Another order or another class is no other comparison, and one that calls more values
+/// equal than the type does tells none apart. The class of many types comes by way of
+/// another type.
+#[test]
+fn an_identity_index_that_compares_as_its_columns_do_is_fine() {
+    let server = PgServer::shared();
+    compared_loosely(server);
+    setup(
+        server,
+        "create type loose.colour as enum ('red', 'green');
+         create type loose.pair as (a int, b numeric);
+         create domain loose.code as loose.citext;
+         create domain loose.note as varchar(20);
+         create domain loose.word as text collate loose.nd;",
+    );
+    let mut kinds = vec![
+        ("text", ""),
+        ("text", "text_pattern_ops"),
+        ("text", "varchar_ops desc"),
+        ("text", "collate \"C\""),
+        // it calls more values equal than the column does
+        ("text", "collate loose.nd"),
+        ("text collate \"C\"", "collate \"und-x-icu\""),
+        ("text collate loose.nd", ""),
+        ("text collate loose.nd", "desc"),
+        ("varchar(20)", ""),
+        ("varchar(20)", "varchar_pattern_ops"),
+        ("char(5)", "bpchar_pattern_ops"),
+        ("name", ""),
+        ("loose.citext", ""),
+        ("loose.citext", "loose.citext_ops"),
+        ("loose.citext", "loose.citext_pattern_ops"),
+        ("loose.citext", "collate \"C\""),
+        ("loose.code", ""),
+        ("loose.code", "loose.citext_pattern_ops"),
+        ("loose.note", ""),
+        ("loose.note", "text_pattern_ops"),
+        ("loose.word", ""),
+        ("loose.colour", ""),
+        ("loose.pair", ""),
+        ("int[]", ""),
+        ("text[]", "collate \"C\""),
+        ("text[] collate loose.nd", ""),
+        ("loose.citext[]", ""),
+        ("int4range", ""),
+        ("int4multirange", ""),
+        ("numeric(10,2)", "desc"),
+        ("double precision", ""),
+        ("bigint", ""),
+        ("oid", ""),
+        ("regclass", ""),
+        ("boolean", ""),
+        ("uuid", "desc"),
+        ("bytea", ""),
+        ("jsonb", ""),
+        ("date", ""),
+        ("timestamptz", ""),
+        ("interval", ""),
+        ("inet", ""),
+        ("cidr", ""),
+        ("macaddr", ""),
+        ("bit(3)", ""),
+        ("bit varying", ""),
+        ("money", ""),
+    ];
+    // the index of a unique constraint, for which Postgres takes no other comparison
+    let constraint = kinds.len();
+    kinds.extend([
+        ("loose.citext", "unique"),
+        ("text collate loose.nd", "unique"),
+    ]);
+    let (mut tables, mut models) = (Vec::new(), Vec::new());
+    for (i, (kind, how)) in kinds.iter().enumerate() {
+        let t = format!("s31_fine_{i}");
+        let index = match i < constraint {
+            true => format!("create unique index {t}_k on {t} (k {how})"),
+            false => format!("alter table {t} add constraint {t}_k unique (k)"),
+        };
+        setup(
+            server,
+            &format!(
+                "create table {t} (k {kind} not null, n int); {index};
+                 alter table {t} replica identity using index {t}_k"
+            ),
+        );
+        models.push((format!("m{i}"), format!("select k, n from {t}")));
+        tables.push(t);
+    }
+    let t = "s31_fine";
+    setup(
+        server,
+        &format!("create publication {t} for table {}", tables.join(", ")),
+    );
+    let _slot = Slot::logical(server, t);
+    let mut f = StreamFixture::new(server, &tables[0], t, t);
+    let models: Vec<(&str, &str)> = models.iter().map(|(n, s)| (&n[..], &s[..])).collect();
+    f.with_models(&models);
+    assert_eq!(connect(&f).tables().len(), kinds.len());
+
+    // it is right about the constraints
+    for (kind, how) in [
+        ("loose.citext", "text_ops"),
+        ("text collate loose.nd", "collate \"C\""),
+    ] {
+        for constraint in ["unique", "primary key"] {
+            let error = server.admin().batch_execute(&format!(
+                "begin; create table s31_no (k {kind} not null); create unique index s31_no_k on s31_no (k {how});
+                 alter table s31_no add {constraint} using index s31_no_k; commit"
+            ));
+            let error = error.unwrap_err();
+            assert_eq!(
+                error.as_db_error().unwrap().message(),
+                "index \"s31_no_k\" column number 1 does not have default sorting behavior",
+                "{kind} {constraint}"
+            );
+        }
+    }
+}
+
+/// From 18 on, a unique constraint can be one of ranges that do not overlap. Its index is
+/// of another kind, whose operators have other numbers.
+#[test]
+fn a_constraint_without_overlaps_is_not_s31() {
+    let server = PgServer::shared();
+    if server.version_num < 180000 {
+        return;
+    }
+    let t = "s31_overlaps";
+    setup(
+        server,
+        &format!(
+            "create schema {t}_ext; create extension btree_gist schema {t}_ext;
+             create table {t} (id int not null, during int4range not null, n int,
+               constraint {t}_k unique (id, during without overlaps));
+             alter table {t} replica identity using index {t}_k;
+             create publication {t} for table {t}"
+        ),
+    );
+    let _slot = Slot::logical(server, t);
+    let source = connect(&StreamFixture::new(server, t, t, t));
+    assert_eq!(source.tables()[0].key, ["id", "during"]);
 }
 
 #[test]

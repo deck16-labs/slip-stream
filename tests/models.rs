@@ -1682,6 +1682,74 @@ fn a_key_type_the_roles_search_path_lacks_is_filled_whole() {
     pipe.stop(running);
 }
 
+/// S31, which refuses a table whose identity index tells keys apart that its type calls
+/// equal: the copy would have one of each two such rows. Its steps are followed as printed.
+#[test]
+fn a_key_that_an_index_compared_differently_is_copied_whole_after_the_steps() {
+    citext();
+    for to in BOTH {
+        // the key is the primary key from then on, and else the index's column
+        for (name, id, key) in [
+            ("mdl_apart", "", "k"),
+            ("mdl_apart_pk", "primary key", "id"),
+        ] {
+            let query = "select id, k, n from {t}";
+            let pipe = Pipe::new(
+                to,
+                name,
+                &format!(
+                    "create table {{t}} (id int {id}, k ext.citext not null, n int);
+                     create unique index {{t}}_k on {{t}} (k text_ops);
+                     alter table {{t}} replica identity using index {{t}}_k;
+                     insert into {{t}} values (1, 'a', 1), (2, 'A', 2), (3, 'b', 3)"
+                ),
+                "{t}",
+                &[("m", query)],
+            );
+            // the slot has a change from before
+            pipe.sql("update {t} set n = 30 where n = 3");
+            let error = pipe.error(pipe.f.spawn());
+            let what = format!("the index {}_k, which tells values of k apart", pipe.name);
+            assert!(error.contains(&what), "{error}");
+            if key == "k" {
+                pipe.sql("update {t} set k = 'c' where n = 2");
+            }
+            for step in error.lines().filter(|line| line.ends_with(';')) {
+                pipe.sql(step);
+            }
+            if error.contains("drop and recreate it after this change") {
+                pipe.sql(
+                    "select pg_drop_replication_slot('{t}');
+                     select pg_create_logical_replication_slot('{t}', 'pgoutput')",
+                );
+            }
+            let running = pipe.live();
+            // the key first: `rows` tells the rows of a table apart by it
+            let columns = match (to, key) {
+                (To::Postgres, "k") => "k, id, n",
+                _ => "id, k, n",
+            };
+            let equal = |rows: usize| {
+                let expected = match (to, key) {
+                    // the file's rows are by their key
+                    (To::File, "k") => {
+                        let by_key = |row: Vec<Option<String>>| (row[1].clone().unwrap(), row);
+                        let rows = pipe.source(query, columns).into_values();
+                        rows.map(by_key).collect()
+                    }
+                    _ => pipe.source(query, columns),
+                };
+                assert_eq!(expected.len(), rows, "{to:?} {name}");
+                wait_rows(|| pipe.rows("m", columns), &expected, TIMEOUT);
+            };
+            equal(3);
+            pipe.sql("insert into {t} values (4, 'd', 4); update {t} set n = -n; delete from {t} where id = 1");
+            equal(3);
+            pipe.stop(running);
+        }
+    }
+}
+
 /// Each finds its class another way, and a key of several columns mixes them:
 /// its own type's (`citext`, `uuid`), a type it is stored as (`varchar`), one
 /// for every enum or array, the type under a domain, and two columns whose

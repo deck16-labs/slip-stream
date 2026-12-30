@@ -203,7 +203,8 @@ pub fn compare_mirrors(
         let query = format!("select {} from {}", columns.join(", "), shape.table.sql());
         let key = shape.key_names();
         let key: Vec<&str> = key.iter().map(String::as_str).collect();
-        let differences = compare(&mirror, &read(source, &query), &key);
+        let mut differences = compare(&mirror, &read(source, &query), &key);
+        differences.what = "mirror";
         if !differences.is_empty() {
             return Err(Failure::MirrorDiffers {
                 table: name,

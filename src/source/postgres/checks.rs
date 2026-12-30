@@ -217,6 +217,30 @@ pub struct UnsentIdentity {
     pub full: bool,
 }
 
+/// A table whose key comes from the index that its replica identity names, which tells
+/// values apart that the column's type calls equal. The first copy reads page after page
+/// by the type's own comparison, and the key of a copy in Postgres compares by it too.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ToldApart {
+    pub table: TableName,
+    pub index: String,
+    /// The first column of the key that this is so for.
+    pub column: String,
+    /// The key's columns.
+    pub key: Vec<String>,
+    pub primary: Option<PrimaryKey>,
+    pub slot: String,
+}
+
+/// A table's primary key.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PrimaryKey {
+    pub constraint: String,
+    pub columns: Vec<String>,
+    /// Postgres then does not take it for a replica identity.
+    pub deferrable: bool,
+}
+
 /// A problem the startup checks found. Each message names what to fix and
 /// never holds a secret.
 #[derive(Debug)]
@@ -310,6 +334,8 @@ pub enum CheckError {
         constraint: String,
         columns: Vec<String>,
     },
+    /// S31
+    KeyToldApart(Box<ToldApart>),
     /// S25: a model's table stayed locked while the server was asked what the
     /// model means.
     TableLocked {
@@ -612,6 +638,7 @@ impl fmt::Display for CheckError {
                     columns.join(", ")
                 )
             }
+            CheckError::KeyToldApart(apart) => apart.fmt(f),
             CheckError::Problems { models, tables } => {
                 if let ([], [only]) = (&models[..], &tables[..]) {
                     return only.fmt(f);
@@ -649,6 +676,55 @@ impl fmt::Display for CheckError {
                 write!(f, "cannot check {purpose}: {reason}")
             }
         }
+    }
+}
+
+impl fmt::Display for ToldApart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ToldApart {
+            table,
+            index,
+            column,
+            key,
+            primary,
+            slot,
+        } = self;
+        write!(
+            f,
+            "{table} takes its key from the index {index}, which tells values of {column} apart that Postgres calls equal: the copy would miss rows\n  ALTER TABLE {} ",
+            table.sql()
+        )?;
+        // the primary key to add, where there is none that can be the identity
+        let add = match primary {
+            None => Some(key),
+            Some(primary) if primary.deferrable => {
+                write!(f, "DROP CONSTRAINT {}, ", quote_ident(&primary.constraint))?;
+                Some(&primary.columns)
+            }
+            Some(_) => None,
+        };
+        if let Some(columns) = add {
+            let columns: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
+            write!(f, "ADD PRIMARY KEY ({}), ", columns.join(", "))?;
+        }
+        f.write_str("REPLICA IDENTITY DEFAULT;")?;
+        if primary.is_none() {
+            f.write_str("\n  Postgres refuses this while two rows have values there that it calls equal: change these first.")?;
+        }
+        if add.is_some() {
+            f.write_str("\n  ADD PRIMARY KEY builds an index, and locks the table meanwhile.")?;
+        }
+        if primary
+            .as_ref()
+            .is_some_and(|primary| primary.columns != *key)
+        {
+            // the key has other columns from then on
+            write!(
+                f,
+                "\n  Check the publications of the table first: from then on, Postgres refuses every UPDATE and DELETE on it while one of them has a row filter or a column list that does not fit the primary key, or, from Postgres 18, leaves out a generated column of that key.\n  If slot {slot} already exists, drop and recreate it after this change."
+            )?;
+        }
+        f.write_str("\n  If slip-stream has copied the table already, start over after these steps (docs/postgres-destination-setup.md, \"Starting over\"): rows may be missing from the copy.")
     }
 }
 
@@ -700,6 +776,7 @@ impl CheckError {
             | CheckError::OperatorsHidden { table, .. }
             | CheckError::Inherited { table, .. }
             | CheckError::DeferrableKey { table, .. } => Some((&table.schema, &table.name)),
+            CheckError::KeyToldApart(apart) => Some((&apart.table.schema, &apart.table.name)),
             _ => None,
         }
     }
@@ -762,16 +839,17 @@ pub struct Tables {
     pub found: Vec<TableInfo>,
     /// S6, which is a problem of the models that name them.
     pub missing: Vec<MissingTable>,
-    /// S7, S8, S23, and S24.
+    /// S7, S8, S23, S24, and S31.
     pub problems: Vec<CheckError>,
 }
 
-/// Looks up `names`, which are in order and each there once: S6 to S8, S23, and
-/// S24. One query asks about all of them, so that many tables on a far server
+/// Looks up `names`, which are in order and each there once: S6 to S8, S23, S24,
+/// and S31. One query asks about all of them, so that many tables on a far server
 /// take no longer than one.
 pub async fn read_tables(
     client: &mut ReplicationClient,
     names: &[TableName],
+    slot: &str,
 ) -> Result<Tables, CheckError> {
     let mut tables = Tables {
         found: Vec::new(),
@@ -840,31 +918,54 @@ pub async fn read_tables(
     }
 
     let oids = oids(&tables.found);
-    read_columns(client, &oids, &mut tables.found).await?;
+    let told_apart = read_columns(client, &oids, &mut tables.found).await?;
     let indexes = select(client, TABLES, &indexes_sql(&oids)).await?;
     let indexes = key_indexes(&indexes, 0)?;
     read_children(client, &oids, &mut tables.found).await?;
     for (info, identity) in tables.found.iter_mut().zip(identities) {
         let mut own = indexes.iter().filter(|index| index.table == info.oid);
-        let primary = own.any(|index| index.primary);
+        let primary = own.find(|index| index.primary);
         let table = info.table.clone();
         match key_index(&identity, info.oid, &indexes) {
             Ok(index) => {
                 let known = info.columns.iter().map(|c| (c.number, &c.name));
-                info.key = index.column_names(&info.table, known)?;
+                let names = |index: &KeyIndex| index.column_names(&info.table, known.clone());
+                let key = names(index)?;
+                let apart = |(number, _): &(&i16, _)| told_apart.contains(&(info.oid, **number));
+                let first = index.columns.iter().zip(&key).find(apart);
                 if !index.immediate {
                     // Postgres names a constraint and its index alike
                     tables.problems.push(CheckError::DeferrableKey {
                         table,
                         constraint: index.name.clone(),
-                        columns: info.key.clone(),
+                        columns: key.clone(),
                     });
+                } else if let (true, Some((_, column))) = (index.identity, first) {
+                    let of_primary = |primary: &KeyIndex| {
+                        Ok(PrimaryKey {
+                            constraint: primary.name.clone(),
+                            columns: names(primary)?,
+                            deferrable: !primary.immediate,
+                        })
+                    };
+                    let apart = ToldApart {
+                        table,
+                        index: index.name.clone(),
+                        column: column.clone(),
+                        key: key.clone(),
+                        primary: primary.map(of_primary).transpose()?,
+                        slot: slot.to_string(),
+                    };
+                    let apart = CheckError::KeyToldApart(Box::new(apart));
+                    tables.problems.push(apart);
                 }
+                info.key = key;
             }
             Err(Keyless::Nothing) => tables.problems.push(CheckError::IdentityNothing { table }),
-            Err(Keyless::IndexGone) => tables
-                .problems
-                .push(CheckError::IdentityIndexGone { table, primary }),
+            Err(Keyless::IndexGone) => tables.problems.push(CheckError::IdentityIndexGone {
+                table,
+                primary: primary.is_some(),
+            }),
             Err(Keyless::NoPrimaryKey) => tables.problems.push(CheckError::NoKey { table }),
         }
         if !info.children.is_empty() {
@@ -1042,12 +1143,16 @@ fn of_table<'t>(
     Ok(tables.iter_mut().find(|table| table.oid == oid))
 }
 
-/// Fills in the columns of `tables`, whose oids are `oids`.
+/// Fills in the columns of `tables`, whose oids are `oids`. Gives the oid of the table and
+/// the number of each column that the index of a replica identity compares by another
+/// equality than the column's type and collation do, so that it can tell values apart that
+/// are equal for them (S31). Under a deterministic collation only the same text is equal,
+/// and it is under every other one too: there an index's collation does not matter.
 async fn read_columns(
     client: &mut ReplicationClient,
     oids: &str,
     tables: &mut [TableInfo],
-) -> Result<(), CheckError> {
+) -> Result<BTreeSet<(u32, i16)>, CheckError> {
     let rows = select(
         client,
         TABLES,
@@ -1063,7 +1168,16 @@ async fn read_columns(
                     x.typtype = 'e' or x.oid in ({TEXT_FORMS}) or (x.oid >= 16384 and x.typtype = 'b' \
                       and not exists (select 1 from pg_catalog.pg_cast k where k.castsource = x.oid \
                         and k.casttarget = 25 and k.castmethod <> 'i' and x.typname <> 'citext')), \
-                    base.typmod \
+                    base.typmod, \
+                    exists (select 1 from pg_catalog.pg_index i \
+                      cross join pg_catalog.generate_series(0, i.indnkeyatts - 1) k \
+                      join pg_catalog.pg_opclass c on c.oid = i.indclass[k] \
+                      join pg_catalog.pg_am m on m.oid = c.opcmethod and m.amname = 'btree' \
+                      join pg_catalog.pg_amop o on o.amopfamily = c.opcfamily and o.amopstrategy = 3 \
+                        and o.amoplefttype = c.opcintype and o.amoprighttype = c.opcintype \
+                      where i.indrelid = a.attrelid and i.indisreplident and i.indkey[k] = a.attnum \
+                        and (o.amopopr <> ordered.equal_oid \
+                          or not l.collisdeterministic and i.indcollation[k] <> a.attcollation)) \
              from pg_catalog.pg_attribute a \
              join pg_catalog.pg_type t on t.oid = a.atttypid \
              left join pg_catalog.pg_type e on e.oid = t.typelem and t.typcategory = 'A' \
@@ -1081,7 +1195,7 @@ async fn read_columns(
                on x.oid = case when b.typcategory = 'A' and b.typelem <> 0 then b.typelem else b.oid end \
              left join lateral ( \
                select gn.nspname as greater_schema, g.oprname as greater, \
-                      en.nspname as equal_schema, e.oprname as equal \
+                      en.nspname as equal_schema, e.oprname as equal, e.oid as equal_oid \
                from pg_catalog.pg_type u \
                join pg_catalog.pg_opclass c on c.opcdefault \
                join pg_catalog.pg_am m on m.oid = c.opcmethod and m.amname = 'btree' \
@@ -1108,8 +1222,12 @@ async fn read_columns(
         ),
     )
     .await?;
+    let mut told_apart = BTreeSet::new();
     for row in &rows {
         let row = Row::new(row, TABLES);
+        if row.flag(19)? {
+            told_apart.insert((row.parse(0)?, row.parse(1)?));
+        }
         let collation: u32 = row.parse(10)?;
         let operator = |schema: usize, name: usize| -> Result<Option<String>, CheckError> {
             match (row.get(schema)?, row.get(name)?) {
@@ -1169,7 +1287,7 @@ async fn read_columns(
             table.columns.push(column);
         }
     }
-    Ok(())
+    Ok(told_apart)
 }
 
 /// A table's primary key, or the index its replica identity names.
@@ -1560,14 +1678,15 @@ pub fn check_left_out(
     (problems, missing)
 }
 
-/// Whether S8 or S24 is among `problems` for this table: it has no key yet that
-/// Postgres takes for its replica identity.
+/// Whether S8, S24, or S31 is among `problems` for this table: it has no key yet that
+/// slip-stream can follow, and the steps for one can give it other columns.
 fn awaits_key(table: &TableName, problems: &[CheckError]) -> bool {
     problems.iter().any(|problem| match problem {
         CheckError::NoKey { table: its }
         | CheckError::IdentityNothing { table: its }
         | CheckError::IdentityIndexGone { table: its, .. }
         | CheckError::DeferrableKey { table: its, .. } => its == table,
+        CheckError::KeyToldApart(apart) => apart.table == *table,
         _ => false,
     })
 }
@@ -2039,6 +2158,22 @@ mod tests {
     fn every_message_reads_as_specified() {
         let orders = TableName::parse("public.orders").unwrap();
         let spaced = TableName::parse("Sales.Order Lines").unwrap();
+        // S31, with a primary key over these columns, which is deferrable or not
+        let told_apart = |primary: Option<(&[&str], bool)>| {
+            let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+            CheckError::KeyToldApart(Box::new(ToldApart {
+                table: spaced.clone(),
+                index: "By Code".into(),
+                column: "Code".into(),
+                key: names(&["id", "Code"]),
+                primary: primary.map(|(columns, deferrable)| PrimaryKey {
+                    constraint: "Lines_pkey".into(),
+                    columns: names(columns),
+                    deferrable,
+                }),
+                slot: "s".into(),
+            }))
+        };
         let cases: Vec<(CheckError, &str)> = vec![
             (
                 CheckError::CannotRead {
@@ -2333,6 +2468,23 @@ mod tests {
                     columns: vec!["id".into(), "Line No".into()],
                 },
                 "Sales.Order Lines has a deferrable primary key, which slip-stream cannot follow: within one statement two rows can have the same key, and the changes no longer say which one is left\n  ALTER TABLE \"Sales\".\"Order Lines\" DROP CONSTRAINT \"Lines_pkey\", ADD PRIMARY KEY (id, \"Line No\");\n  ADD PRIMARY KEY builds an index, and locks the table meanwhile.",
+            ),
+            (
+                told_apart(None),
+                "Sales.Order Lines takes its key from the index By Code, which tells values of Code apart that Postgres calls equal: the copy would miss rows\n  ALTER TABLE \"Sales\".\"Order Lines\" ADD PRIMARY KEY (id, \"Code\"), REPLICA IDENTITY DEFAULT;\n  Postgres refuses this while two rows have values there that it calls equal: change these first.\n  ADD PRIMARY KEY builds an index, and locks the table meanwhile.\n  If slip-stream has copied the table already, start over after these steps (docs/postgres-destination-setup.md, \"Starting over\"): rows may be missing from the copy.",
+            ),
+            (
+                told_apart(Some((&["Line No"], false))),
+                "Sales.Order Lines takes its key from the index By Code, which tells values of Code apart that Postgres calls equal: the copy would miss rows\n  ALTER TABLE \"Sales\".\"Order Lines\" REPLICA IDENTITY DEFAULT;\n  Check the publications of the table first: from then on, Postgres refuses every UPDATE and DELETE on it while one of them has a row filter or a column list that does not fit the primary key, or, from Postgres 18, leaves out a generated column of that key.\n  If slot s already exists, drop and recreate it after this change.\n  If slip-stream has copied the table already, start over after these steps (docs/postgres-destination-setup.md, \"Starting over\"): rows may be missing from the copy.",
+            ),
+            (
+                told_apart(Some((&["Line No"], true))),
+                "Sales.Order Lines takes its key from the index By Code, which tells values of Code apart that Postgres calls equal: the copy would miss rows\n  ALTER TABLE \"Sales\".\"Order Lines\" DROP CONSTRAINT \"Lines_pkey\", ADD PRIMARY KEY (\"Line No\"), REPLICA IDENTITY DEFAULT;\n  ADD PRIMARY KEY builds an index, and locks the table meanwhile.\n  Check the publications of the table first: from then on, Postgres refuses every UPDATE and DELETE on it while one of them has a row filter or a column list that does not fit the primary key, or, from Postgres 18, leaves out a generated column of that key.\n  If slot s already exists, drop and recreate it after this change.\n  If slip-stream has copied the table already, start over after these steps (docs/postgres-destination-setup.md, \"Starting over\"): rows may be missing from the copy.",
+            ),
+            // the key stays what it is
+            (
+                told_apart(Some((&["id", "Code"], false))),
+                "Sales.Order Lines takes its key from the index By Code, which tells values of Code apart that Postgres calls equal: the copy would miss rows\n  ALTER TABLE \"Sales\".\"Order Lines\" REPLICA IDENTITY DEFAULT;\n  If slip-stream has copied the table already, start over after these steps (docs/postgres-destination-setup.md, \"Starting over\"): rows may be missing from the copy.",
             ),
             (
                 CheckError::TableLocked {
