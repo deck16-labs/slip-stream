@@ -74,6 +74,14 @@ impl Batch {
         self.left_out.new_key += later.left_out.new_key;
     }
 
+    /// Adds a transaction of one statement, with what it changes in its table, as
+    /// `Workload::update` gives it.
+    fn add(&mut self, table: usize, (sql, change): (String, Option<(Change, bool)>)) {
+        let change = change.map(|(change, leaves_out)| (table, change, leaves_out));
+        self.commit(change.into_iter().collect());
+        self.sql.push(sql);
+    }
+
     /// Adds a transaction that commits these changes, each with its table and whether it
     /// leaves out a text that is stored apart.
     fn commit(&mut self, changes: Vec<(usize, Change, bool)>) {
@@ -122,6 +130,16 @@ impl Batch {
             .map(|(id, _)| id)
             .collect()
     }
+}
+
+/// What an update sets, beside the key and the stamp.
+#[derive(Debug, Clone, Default)]
+pub struct Sets {
+    /// Such as `n = 1`. None of them is the text.
+    pub columns: Vec<String>,
+    /// The text, as an SQL literal, and whether it is stored apart. `None` when the update
+    /// does not set it, and so leaves it out if the row's is stored apart.
+    pub text: Option<(String, bool)>,
 }
 
 /// The replica identity of a workload's tables: what Postgres sends of the old row.
@@ -291,32 +309,73 @@ impl Workload {
         self.started = true;
         let mut batch = Batch::default();
         for table in 0..self.tables.len() {
-            let mut run = |sql: String, change: Change, leaves_out: bool| {
-                batch.commit(vec![(table, change, leaves_out)]);
-                batch.sql.push(sql);
-            };
-            let name = self.tables[table].name.clone();
             let large = self.tables[table].rows.large.first().copied();
             let id = large.unwrap_or_else(|| {
                 let (id, stamp) = (self.unused_id(rng, table), self.next_stamp());
-                self.tables[table].rows.put(id, true);
+                let Table { name, rows, .. } = &mut self.tables[table];
+                rows.put(id, true);
                 let insert = format!(
                     "insert into {name} values ({id}, 1, repeat('L', 4000), 1, true, {stamp})"
                 );
-                run(insert, Change::Insert(id), false);
+                batch.add(table, (insert, Some((Change::Insert(id), false))));
                 id
             });
-            let (to, stamp) = (self.unused_id(rng, table), self.next_stamp());
-            let update = format!("update {name} set n = 1, stamp = {stamp} where id = {id}");
-            run(update, Change::Update(id), true);
-            let stamp = self.next_stamp();
-            let rekey = format!("update {name} set id = {to}, stamp = {stamp} where id = {id}");
-            run(rekey, Change::Rekey { from: id, to }, true);
-            let rows = &mut self.tables[table].rows;
-            rows.remove(id);
-            rows.put(to, true);
+            let sets = Sets {
+                columns: vec!["n = 1".to_string()],
+                text: None,
+            };
+            batch.add(table, self.update(table, id, None, sets));
+            let to = self.unused_id(rng, table);
+            batch.add(table, self.update(table, id, Some(to), Sets::default()));
         }
         batch
+    }
+
+    /// Four transactions that move one row of `table` out of a filter and into it, and another
+    /// one into it and out. `out` and `into` say what to set, whatever the row has: chance
+    /// alone may give a short run no row that moves. The first row is one whose text is stored
+    /// apart, if there is one: when it comes back, an update that leaves the text out has to
+    /// bring it. The table must have two rows, which it does unless there are truncates.
+    pub fn move_across(&mut self, table: usize, out: &Sets, into: &Sets) -> Batch {
+        let Ids { all, large } = &self.tables[table].rows;
+        let first = *large.first().or(all.first()).expect("a row");
+        let second = *all.iter().find(|&&id| id != first).expect("another row");
+        let mut batch = Batch::default();
+        for (id, sets) in [(first, out), (first, into), (second, into), (second, out)] {
+            batch.add(table, self.update(table, id, None, sets.clone()));
+        }
+        batch
+    }
+
+    /// The SQL that updates the row `id`, which gets the key `to` if there is one, and what
+    /// that changes: nothing, when there is no such row. Whether it leaves out a text that is
+    /// stored apart is known here alone, so every update of a run is to come from here, but
+    /// for the upsert in `statement`, which sets all columns.
+    fn update(
+        &mut self,
+        table: usize,
+        id: i64,
+        to: Option<i64>,
+        sets: Sets,
+    ) -> (String, Option<(Change, bool)>) {
+        let Sets { mut columns, text } = sets;
+        columns.extend(to.map(|to| format!("id = {to}")));
+        columns.extend(text.as_ref().map(|(text, _)| format!("s = {text}")));
+        columns.push(format!("stamp = {}", self.next_stamp()));
+        let Table { name, rows, .. } = &mut self.tables[table];
+        let sql = format!("update {name} set {} where id = {id};", columns.join(", "));
+        if !rows.all.contains(&id) {
+            return (sql, None);
+        }
+        let had = rows.large.contains(&id);
+        let leaves_out = had && text.is_none();
+        rows.remove(id);
+        rows.put(to.unwrap_or(id), text.map_or(had, |(_, large)| large));
+        let change = match to {
+            Some(to) => Change::Rekey { from: id, to },
+            None => Change::Update(id),
+        };
+        (sql, Some((change, leaves_out)))
     }
 
     /// The ids in `table` after the batches so far, without the marker.
@@ -398,45 +457,23 @@ impl Workload {
                 Some((change, false))
             }
             5..8 => {
-                let new_id = rng.one_in(10).then(|| self.unused_id(rng, table));
-                let mut sets: Vec<String> =
-                    new_id.iter().map(|new| format!("id = {new}")).collect();
+                let to = rng.one_in(10).then(|| self.unused_id(rng, table));
+                let mut sets = Sets::default();
                 if rng.one_in(2) {
-                    sets.push(format!("n = {}", int(rng)));
-                }
-                // whether the text that it sets is stored apart, if it sets one
-                let mut set = None;
-                if rng.one_in(2) {
-                    let (s, large) = self.text(rng);
-                    sets.push(format!("s = {s}"));
-                    set = Some(large);
+                    sets.columns.push(format!("n = {}", int(rng)));
                 }
                 if rng.one_in(2) {
-                    sets.push(format!("amount = {}", amount(rng)));
+                    sets.text = Some(self.text(rng));
                 }
                 if rng.one_in(2) {
-                    sets.push(format!("flag = {}", flag(rng)));
+                    sets.columns.push(format!("amount = {}", amount(rng)));
                 }
-                sets.push(format!("stamp = {}", self.next_stamp()));
-                writeln!(
-                    sql,
-                    "update {} set {} where id = {id};",
-                    self.tables[table].name,
-                    sets.join(", ")
-                )
-                .unwrap();
-                let rows = &mut self.tables[table].rows;
-                if !rows.all.contains(&id) {
-                    return None;
+                if rng.one_in(2) {
+                    sets.columns.push(format!("flag = {}", flag(rng)));
                 }
-                let had = rows.large.contains(&id);
-                rows.remove(id);
-                rows.put(new_id.unwrap_or(id), set.unwrap_or(had));
-                let change = match new_id {
-                    Some(to) => Change::Rekey { from: id, to },
-                    None => Change::Update(id),
-                };
-                Some((change, had && set.is_none()))
+                let (update, change) = self.update(table, id, to, sets);
+                writeln!(sql, "{update}").unwrap();
+                change
             }
             _ => {
                 let Table { name, rows, .. } = &mut self.tables[table];

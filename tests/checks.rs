@@ -1683,6 +1683,53 @@ fn a_deferrable_primary_key_is_s24() {
     );
 }
 
+/// A plain key in the place of one that is `WITHOUT OVERLAPS` would let the application's
+/// periods overlap from then on. If S31 refuses the new one, it comes next.
+#[test]
+fn a_deferrable_key_without_overlaps_stays_one_after_s24() {
+    let server = PgServer::shared();
+    if server.version_num < 180000 {
+        return;
+    }
+    compared_loosely(server);
+    for (t, k, identity, apart) in [
+        ("s24_periods", "text", "default", false),
+        ("s24_periods_full", "text", "full", false),
+        ("s24_periods_apart", "loose.citext", "default", true),
+    ] {
+        setup(
+            server,
+            &format!(
+                "create table {t} (k {k} not null, \"valid at\" daterange not null, n int,
+                   constraint {t}_k primary key (k, \"valid at\" without overlaps) deferrable);
+                 alter table {t} replica identity {identity};
+                 insert into {t} values ('a', '[2026-01-01,2026-02-01)', 1), ('b', '[2026-01-01,2026-02-01)', 2);
+                 create publication {t} for table {t}"
+            ),
+        );
+        let mut f = StreamFixture::new(server, t, t, t);
+        f.with_models(&[("m", &format!("select k, \"valid at\" as valid_at from {t}"))]);
+        let messages = follow_the_steps(server, &f, t);
+        assert_eq!(
+            messages[0],
+            format!(
+                "error: public.{t} has a deferrable primary key, which slip-stream cannot follow: within one statement two rows can have the same key, and the changes no longer say which one is left\n  ALTER TABLE public.{t} DROP CONSTRAINT {t}_k, ADD PRIMARY KEY (k, \"valid at\" WITHOUT OVERLAPS);\n  ADD PRIMARY KEY builds an index, and locks the table meanwhile.\n"
+            )
+        );
+        assert_eq!(messages.len(), 1 + usize::from(apart), "{messages:#?}");
+        if apart {
+            let step = "\n  CREATE UNIQUE INDEX slip_stream_key_";
+            assert!(messages[1].contains(step), "{messages:#?}");
+        }
+
+        // one period overlaps the other, and neither index calls the two equal
+        let overlap = format!("insert into {t} values ('a', '[2026-01-15,2026-03-01)', 3)");
+        let error = server.admin().batch_execute(&overlap).unwrap_err();
+        let exclusion = &::postgres::error::SqlState::EXCLUSION_VIOLATION;
+        assert_eq!(error.code(), Some(exclusion), "{t}: {error}");
+    }
+}
+
 /// The schema of what the tests of S31 compare with: `citext`, a collation that takes no
 /// notice of upper and lower case, and what a `WITHOUT OVERLAPS` constraint needs.
 fn compared_loosely(server: &PgServer) {
@@ -1695,6 +1742,20 @@ fn compared_loosely(server: &PgServer) {
              create collation loose.nd (provider = icu, locale = 'und-u-ks-level2', deterministic = false);",
         );
     });
+}
+
+/// What S31 says when its step makes a unique index that calls more values equal than the one
+/// before. An application that relies on that one would fail after the step.
+const REFUSES_LATER: &str = "  From then on, it refuses to write a row whose values there it calls equal to another row's: check first that no application does.\n";
+
+/// `write` puts in a row of `table` whose key is equal to another row's. Postgres refuses it
+/// after a step of which S31 says `REFUSES_LATER`, and takes it after another one.
+fn writes_an_equal_key(server: &PgServer, table: &str, message: &str, write: &str) {
+    let written = server.admin().batch_execute(write);
+    let refused = written.err().map(|error| error.code().cloned().unwrap());
+    let unique = ::postgres::error::SqlState::UNIQUE_VIOLATION;
+    let says = message.contains(REFUSES_LATER).then_some(unique);
+    assert_eq!(refused, says, "{table}");
 }
 
 /// What S31 says when a table's identity, and so what its publications must fit, becomes
@@ -1738,7 +1799,7 @@ fn an_identity_index_that_tells_equal_keys_apart_is_s31() {
                     "create table {t} ({id}, k {k} not null, n int);
                      create unique index {t}_k on {t} (k {how});
                      alter table {t} replica identity using index {t}_k;
-                     insert into {t} values (1, 'a', 1), (2, 'A', 2);
+                     insert into {t} values (1, 'ab', 1), (2, 'AB', 2);
                      create publication {t} for table {t}"
                 ),
             );
@@ -1752,7 +1813,7 @@ fn an_identity_index_that_tells_equal_keys_apart_is_s31() {
             );
             let steps = match which {
                 "new" => format!(
-                    "  ALTER TABLE public.{t} ADD PRIMARY KEY (k), REPLICA IDENTITY DEFAULT;\n  Postgres refuses this while two rows have values there that it calls equal: change these first.\n{locks}"
+                    "  ALTER TABLE public.{t} ADD PRIMARY KEY (k), REPLICA IDENTITY DEFAULT;\n  Postgres refuses this while two rows have values there that it calls equal: change these first.\n{REFUSES_LATER}{locks}"
                 ),
                 "primary" => {
                     format!("  ALTER TABLE public.{t} REPLICA IDENTITY DEFAULT;\n{from_then_on}")
@@ -1769,7 +1830,9 @@ fn an_identity_index_that_tells_equal_keys_apart_is_s31() {
                 refuses_equal_keys(server, &t, steps_of(&stderr)[0]);
                 setup(server, &format!("update {t} set k = 'b' where n = 2"));
             }
-            assert_eq!(follow_the_steps(server, &f, &t), [expected]);
+            assert_eq!(follow_the_steps(server, &f, &t), [&expected[..]]);
+            let write = format!("insert into {t} values (3, 'Ab', 3)");
+            writes_an_equal_key(server, &t, &expected, &write);
         }
     }
 
@@ -1814,10 +1877,12 @@ fn a_constraint_without_overlaps_that_tells_equal_keys_apart_is_s31() {
     let unique = "constraint {t}_k unique (k, r without overlaps)";
     let primary = "constraint {t}_k primary key (k, r without overlaps)";
     let by_index = "alter table {t} replica identity using index {t}_k";
-    let add = "  ALTER TABLE public.{t} ADD PRIMARY KEY (k, r), REPLICA IDENTITY DEFAULT;\n  Postgres refuses this while two rows have values there that it calls equal: change these first.\n  ADD PRIMARY KEY builds an index, and locks the table meanwhile.\n";
+    let add = format!(
+        "  ALTER TABLE public.{{t}} ADD PRIMARY KEY (k, r), REPLICA IDENTITY DEFAULT;\n  Postgres refuses this while two rows have values there that it calls equal: change these first.\n{REFUSES_LATER}  ADD PRIMARY KEY builds an index, and locks the table meanwhile.\n"
+    );
     let index = |columns: &str| {
         format!(
-            "  CREATE UNIQUE INDEX slip_stream_key_{{oid}} ON public.{{t}} ({columns});\n  ALTER TABLE public.{{t}} REPLICA IDENTITY USING INDEX slip_stream_key_{{oid}};\n  Postgres refuses the index while two rows have values there that it calls equal: change these first.\n  CREATE UNIQUE INDEX holds up every write to the table until it is done.\n"
+            "  CREATE UNIQUE INDEX slip_stream_key_{{oid}} ON public.{{t}} ({columns});\n  ALTER TABLE public.{{t}} REPLICA IDENTITY USING INDEX slip_stream_key_{{oid}};\n  Postgres refuses the index while two rows have values there that it calls equal: change these first.\n{REFUSES_LATER}  CREATE UNIQUE INDEX holds up every write to the table until it is done.\n"
         )
     };
     let default = format!(
@@ -1833,13 +1898,7 @@ fn a_constraint_without_overlaps_that_tells_equal_keys_apart_is_s31() {
     // each with its constraints, what follows them, the steps, and whether they need the
     // equal keys changed
     let cases = [
-        (
-            "unique",
-            unique.to_string(),
-            by_index,
-            add.to_string(),
-            true,
-        ),
+        ("unique", unique.to_string(), by_index, add, true),
         (
             "beside",
             format!("primary key (id), {unique}"),
@@ -1880,7 +1939,7 @@ fn a_constraint_without_overlaps_that_tells_equal_keys_apart_is_s31() {
             &fill_in(&format!(
                 "create table {{t}} (id int not null, k loose.citext not null, r daterange not null, n int, {constraints});
                  {identity};
-                 insert into {{t}} values (1, 'a', '[2026-01-01,2026-02-01)', 1), (2, 'A', '[2026-01-01,2026-02-01)', 2);
+                 insert into {{t}} values (1, 'ab', '[2026-01-01,2026-02-01)', 1), (2, 'AB', '[2026-01-01,2026-02-01)', 2);
                  create publication {{t}} for table {{t}}"
             )),
         );
@@ -1899,7 +1958,9 @@ fn a_constraint_without_overlaps_that_tells_equal_keys_apart_is_s31() {
             refuses_equal_keys(server, &t, steps_of(&stderr)[0]);
             setup(server, &format!("update {t} set k = 'b' where n = 2"));
         }
-        assert_eq!(follow_the_steps(server, &f, &t), [expected]);
+        assert_eq!(follow_the_steps(server, &f, &t), [&expected[..]]);
+        let write = format!("insert into {t} values (3, 'Ab', '[2026-01-01,2026-02-01)', 3)");
+        writes_an_equal_key(server, &t, &expected, &write);
         // the constraint is the application's, and stays
         assert_eq!(constraints, 1);
         let row = server.admin().query_one(&query, &[]).unwrap();

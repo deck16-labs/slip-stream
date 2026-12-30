@@ -24,7 +24,7 @@ use support::harness::{
 use support::pg::PgServer;
 use support::stream::{Rng, Slot, StreamFixture, open_state, run_sql};
 use support::workload::{
-    Batch, COLUMNS, Change, Identity, Kind, LARGE, LeftOut, MARKER_ID, Workload,
+    Batch, COLUMNS, Change, Identity, Kind, LARGE, LeftOut, MARKER_ID, Sets, Workload,
 };
 
 fn table(columns: &[&str], rows: &[&[Option<&str>]]) -> Table {
@@ -395,20 +395,33 @@ fn left_out(server: &PgServer, table: &str) -> LeftOut {
     }
 }
 
-/// One update that moves a row of `table` out of `filter`, and one that moves a row into
-/// it: by then there is one. Each is what to set.
-fn move_across(table: &str, filter: Filter, [out, into]: [&str; 2]) -> [String; 2] {
-    let passes = filter(table);
-    let update = |set: &str, which: String| {
-        format!(
-            "update {table} set {set} where id = \
-             (select min(id) from {table} where id > 0 and {which})"
-        )
-    };
-    [
-        update(out, passes.clone()),
-        update(into, format!("not ({passes})")),
-    ]
+/// The batch of a checkpoint of such a run, the last of which has what chance alone may not
+/// give: updates that leave out a large value, which come first, so that the value is from an
+/// earlier checkpoint, and in a short run rows that move across the models' filters.
+fn whole_batch(
+    workload: &mut Workload,
+    rng: &mut Rng,
+    (checkpoint, checkpoints): (usize, usize),
+    transactions: usize,
+    truncates: bool,
+) -> Batch {
+    if checkpoint < checkpoints {
+        return workload.batch(rng, transactions, truncates);
+    }
+    let mut batch = workload.leave_out(rng);
+    batch.append(workload.batch(rng, transactions, truncates));
+    if checkpoints * transactions < 600 {
+        let sets = |columns: &str, text: Option<&str>| Sets {
+            columns: vec![columns.to_string()],
+            text: text.map(|text| (text.to_string(), false)),
+        };
+        // out of `kept_filter`, of the first table, and into it, and the same for `dbt_filter`
+        let (out, into) = (sets("flag = false", None), sets("flag = true, n = 1", None));
+        batch.append(workload.move_across(0, &out, &into));
+        let (out, into) = (sets("n = null", None), sets("n = 1", Some("null")));
+        batch.append(workload.move_across(1, &out, &into));
+    }
+    batch
 }
 
 /// A kill, or none, for each of `checkpoints` checkpoints: a quarter of each
@@ -466,12 +479,9 @@ fn a_whole_copy_passes(
         harness_with(name, identity, &mut rng, seed, checkpoints);
     let server = PgServer::shared();
     let name_b = format!("{name}_b");
-    // the tables whose rows a filter must see move, and what moves one out and in
-    let filtered: [(&str, Filter, [&str; 2]); 2] = [
-        (name, kept_filter, ["flag = false", "flag = true, n = 1"]),
-        (&name_b, dbt_filter, ["n = null", "n = 1, s = null"]),
-    ];
-    for (table, filter, _) in filtered {
+    // the tables whose rows a filter must see move
+    let filtered: [(&str, Filter); 2] = [(name, kept_filter), (&name_b, dbt_filter)];
+    for (table, filter) in filtered {
         count_moves(server, table, filter);
         count_left_out(server, table);
     }
@@ -482,13 +492,8 @@ fn a_whole_copy_passes(
     let (mut changes, mut rows, mut mirrored) = (0, 0, 0);
     let mut leaves_out = LeftOut::default();
     for (checkpoint, &kill) in (1..).zip(&kills) {
-        // Chance alone may give a run no update that leaves out a large value. These come
-        // before the rest, so that the value is from an earlier checkpoint.
-        let mut batch = match checkpoint == checkpoints {
-            true => workload.leave_out(&mut rng),
-            false => Batch::default(),
-        };
-        batch.append(workload.batch(&mut rng, transactions, truncates));
+        let place = (checkpoint, checkpoints);
+        let batch = whole_batch(&mut workload, &mut rng, place, transactions, truncates);
         leaves_out.same_key += batch.left_out.same_key;
         leaves_out.new_key += batch.left_out.new_key;
         let changed: usize = batch.changes.iter().map(Vec::len).sum();
@@ -498,12 +503,6 @@ fn a_whole_copy_passes(
             "seed {seed}: a batch changed nothing"
         );
         changes += changed;
-        // chance alone may give a short run no row that moves
-        if checkpoints * transactions < 600 && checkpoint == checkpoints {
-            for (table, filter, sets) in filtered {
-                batch.sql.extend(move_across(table, filter, sets));
-            }
-        }
         rows += harness
             .checkpoint_with(&batch.sql, kill)
             .unwrap_or_else(|failed| panic!("{failed}"));
@@ -531,7 +530,7 @@ fn a_whole_copy_passes(
         );
     }
     let mut moved = String::new();
-    for (table, ..) in filtered {
+    for (table, _) in filtered {
         let (entered, left) = moves(server, table);
         assert!(
             entered > 0 && left > 0,

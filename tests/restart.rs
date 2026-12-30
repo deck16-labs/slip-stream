@@ -1064,7 +1064,7 @@ fn an_identity_index_that_is_replaced_under_a_pipeline_is_s31() {
         assert_eq!(
             error,
             format!(
-                "error: public.{name} takes its key from the index {name}_k, which tells values of id apart that Postgres calls equal: the copy could miss rows\n  ALTER TABLE public.{name} ADD PRIMARY KEY (id), REPLICA IDENTITY DEFAULT;\n  Postgres refuses this while two rows have values there that it calls equal: change these first.\n  ADD PRIMARY KEY builds an index, and locks the table meanwhile.\n  If slip-stream has copied the table already, start over after these steps (docs/postgres-destination-setup.md, \"Starting over\"): rows may be missing from the copy.\n"
+                "error: public.{name} takes its key from the index {name}_k, which tells values of id apart that Postgres calls equal: the copy could miss rows\n  ALTER TABLE public.{name} ADD PRIMARY KEY (id), REPLICA IDENTITY DEFAULT;\n  Postgres refuses this while two rows have values there that it calls equal: change these first.\n  From then on, it refuses to write a row whose values there it calls equal to another row's: check first that no application does.\n  ADD PRIMARY KEY builds an index, and locks the table meanwhile.\n  If slip-stream has copied the table already, start over after these steps (docs/postgres-destination-setup.md, \"Starting over\"): rows may be missing from the copy.\n"
             )
         );
         sql(

@@ -346,6 +346,8 @@ pub enum CheckError {
         table: TableName,
         constraint: String,
         columns: Vec<String>,
+        /// Whether it is `WITHOUT OVERLAPS`, which the key in its place must be too.
+        overlaps: bool,
     },
     /// S31
     KeyToldApart(Box<ToldApart>),
@@ -641,14 +643,16 @@ impl fmt::Display for CheckError {
                 table,
                 constraint,
                 columns,
+                overlaps,
             } => {
                 let columns: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
                 write!(
                     f,
-                    "{table} has a deferrable primary key, which slip-stream cannot follow: within one statement two rows can have the same key, and the changes no longer say which one is left\n  ALTER TABLE {} DROP CONSTRAINT {}, ADD PRIMARY KEY ({});{BUILDS_INDEX}",
+                    "{table} has a deferrable primary key, which slip-stream cannot follow: within one statement two rows can have the same key, and the changes no longer say which one is left\n  ALTER TABLE {} DROP CONSTRAINT {}, ADD PRIMARY KEY ({}{});{BUILDS_INDEX}",
                     table.sql(),
                     quote_ident(constraint),
-                    columns.join(", ")
+                    columns.join(", "),
+                    if *overlaps { " WITHOUT OVERLAPS" } else { "" }
                 )
             }
             CheckError::KeyToldApart(apart) => apart.fmt(f),
@@ -707,7 +711,7 @@ impl fmt::Display for ToldApart {
             let columns: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
             columns.join(", ")
         };
-        let equal = "while two rows have values there that it calls equal: change these first.";
+        let equal = "while two rows have values there that it calls equal: change these first.\n  From then on, it refuses to write a row whose values there it calls equal to another row's: check first that no application does.";
         write!(
             f,
             "{table} takes its key from the index {index}, which tells values of {column} apart that Postgres calls equal: the copy could miss rows"
@@ -971,6 +975,7 @@ pub async fn read_tables(
                         table,
                         constraint: index.name.clone(),
                         columns: key.clone(),
+                        overlaps: index.overlaps,
                     });
                 } else if let Some(place) = otherwise.place(index) {
                     let step = match primary {
@@ -1678,8 +1683,9 @@ pub async fn check_publication(
             && version_num >= PUBLISHES_GENERATED
             && stored.next().is_some()
         {
-            // S8's steps decide whether a generated column will be in the identity,
-            // also of a table that is `FULL` now. The start after them reports this.
+            // The steps of S8 or S31 decide whether a generated column will be in the
+            // identity, also of a table that is `FULL` now. The start after them reports
+            // this.
             continue;
         }
         // Once the steps have taken a list away, only the setting sends the
@@ -1823,8 +1829,8 @@ fn published_sql(name: &str, oids: &str, version_num: u32) -> String {
     )
 }
 
-/// The tables as models see them. Those without a key are left out: S8 says
-/// what to do, and a model over one cannot be checked before that is done.
+/// The tables as models see them. Those without a key are left out: S8 or S31
+/// says what to do, and a model over one cannot be checked before that is done.
 pub fn catalog(
     tables: &[TableInfo],
     missing: Vec<MissingTable>,
@@ -2560,12 +2566,22 @@ mod tests {
                     table: spaced.clone(),
                     constraint: "Lines_pkey".into(),
                     columns: vec!["id".into(), "Line No".into()],
+                    overlaps: false,
                 },
                 "Sales.Order Lines has a deferrable primary key, which slip-stream cannot follow: within one statement two rows can have the same key, and the changes no longer say which one is left\n  ALTER TABLE \"Sales\".\"Order Lines\" DROP CONSTRAINT \"Lines_pkey\", ADD PRIMARY KEY (id, \"Line No\");\n  ADD PRIMARY KEY builds an index, and locks the table meanwhile.",
             ),
             (
+                CheckError::DeferrableKey {
+                    table: orders.clone(),
+                    constraint: "orders_pkey".into(),
+                    columns: vec!["id".into(), "valid at".into()],
+                    overlaps: true,
+                },
+                "public.orders has a deferrable primary key, which slip-stream cannot follow: within one statement two rows can have the same key, and the changes no longer say which one is left\n  ALTER TABLE public.orders DROP CONSTRAINT orders_pkey, ADD PRIMARY KEY (id, \"valid at\" WITHOUT OVERLAPS);\n  ADD PRIMARY KEY builds an index, and locks the table meanwhile.",
+            ),
+            (
                 told_apart(NewKey::Added),
-                "Sales.Order Lines takes its key from the index By Code, which tells values of Code apart that Postgres calls equal: the copy could miss rows\n  ALTER TABLE \"Sales\".\"Order Lines\" ADD PRIMARY KEY (id, \"Code\"), REPLICA IDENTITY DEFAULT;\n  Postgres refuses this while two rows have values there that it calls equal: change these first.\n  ADD PRIMARY KEY builds an index, and locks the table meanwhile.\n  If slip-stream has copied the table already, start over after these steps (docs/postgres-destination-setup.md, \"Starting over\"): rows may be missing from the copy.",
+                "Sales.Order Lines takes its key from the index By Code, which tells values of Code apart that Postgres calls equal: the copy could miss rows\n  ALTER TABLE \"Sales\".\"Order Lines\" ADD PRIMARY KEY (id, \"Code\"), REPLICA IDENTITY DEFAULT;\n  Postgres refuses this while two rows have values there that it calls equal: change these first.\n  From then on, it refuses to write a row whose values there it calls equal to another row's: check first that no application does.\n  ADD PRIMARY KEY builds an index, and locks the table meanwhile.\n  If slip-stream has copied the table already, start over after these steps (docs/postgres-destination-setup.md, \"Starting over\"): rows may be missing from the copy.",
             ),
             (
                 told_apart(NewKey::Primary {
@@ -2589,11 +2605,11 @@ mod tests {
             ),
             (
                 told_apart(index(false)),
-                "Sales.Order Lines takes its key from the index By Code, which tells values of Code apart that Postgres calls equal: the copy could miss rows\n  CREATE UNIQUE INDEX slip_stream_key_16385 ON \"Sales\".\"Order Lines\" (id, \"Code\");\n  ALTER TABLE \"Sales\".\"Order Lines\" REPLICA IDENTITY USING INDEX slip_stream_key_16385;\n  Postgres refuses the index while two rows have values there that it calls equal: change these first.\n  CREATE UNIQUE INDEX holds up every write to the table until it is done.\n  If slip-stream has copied the table already, start over after these steps (docs/postgres-destination-setup.md, \"Starting over\"): rows may be missing from the copy.",
+                "Sales.Order Lines takes its key from the index By Code, which tells values of Code apart that Postgres calls equal: the copy could miss rows\n  CREATE UNIQUE INDEX slip_stream_key_16385 ON \"Sales\".\"Order Lines\" (id, \"Code\");\n  ALTER TABLE \"Sales\".\"Order Lines\" REPLICA IDENTITY USING INDEX slip_stream_key_16385;\n  Postgres refuses the index while two rows have values there that it calls equal: change these first.\n  From then on, it refuses to write a row whose values there it calls equal to another row's: check first that no application does.\n  CREATE UNIQUE INDEX holds up every write to the table until it is done.\n  If slip-stream has copied the table already, start over after these steps (docs/postgres-destination-setup.md, \"Starting over\"): rows may be missing from the copy.",
             ),
             (
                 told_apart(index(true)),
-                "Sales.Order Lines takes its key from the index By Code, which tells values of Code apart that Postgres calls equal: the copy could miss rows\n  CREATE UNIQUE INDEX slip_stream_key_16385 ON \"Sales\".\"Order Lines\" (id, \"Code\");\n  ALTER TABLE \"Sales\".\"Order Lines\" REPLICA IDENTITY USING INDEX slip_stream_key_16385;\n  Postgres refuses the index while two rows have values there that it calls equal: change these first.\n  CREATE UNIQUE INDEX holds up every write to the table until it is done.\n  Check the publications of the table first: from then on, Postgres refuses every UPDATE and DELETE on it while one of them has a row filter or a column list that does not fit that index, or, from Postgres 18, leaves out a generated column of it.\n  Other programs may read a slot without a publication, as wal2json does: they then no longer get the full old rows.\n  If slip-stream has copied the table already, start over after these steps (docs/postgres-destination-setup.md, \"Starting over\"): rows may be missing from the copy.",
+                "Sales.Order Lines takes its key from the index By Code, which tells values of Code apart that Postgres calls equal: the copy could miss rows\n  CREATE UNIQUE INDEX slip_stream_key_16385 ON \"Sales\".\"Order Lines\" (id, \"Code\");\n  ALTER TABLE \"Sales\".\"Order Lines\" REPLICA IDENTITY USING INDEX slip_stream_key_16385;\n  Postgres refuses the index while two rows have values there that it calls equal: change these first.\n  From then on, it refuses to write a row whose values there it calls equal to another row's: check first that no application does.\n  CREATE UNIQUE INDEX holds up every write to the table until it is done.\n  Check the publications of the table first: from then on, Postgres refuses every UPDATE and DELETE on it while one of them has a row filter or a column list that does not fit that index, or, from Postgres 18, leaves out a generated column of it.\n  Other programs may read a slot without a publication, as wal2json does: they then no longer get the full old rows.\n  If slip-stream has copied the table already, start over after these steps (docs/postgres-destination-setup.md, \"Starting over\"): rows may be missing from the copy.",
             ),
             (
                 CheckError::TableLocked {
