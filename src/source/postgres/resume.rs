@@ -111,9 +111,9 @@ pub fn begin(now: &SlotNow, at: SystemTime) -> Vec<RecordChange> {
     ]
 }
 
-/// What to remember when `saved` is saved, which the slot is told next. `seen` is where
-/// the slot was last seen and told to be. At a run's first save these can be two: the
-/// slot was behind the saved position, and the start told it that one.
+/// What to remember when `saved` is saved, which the slot is told once that is done. `seen`
+/// is where the slot was last seen and told to be. At a run's first save these can be two:
+/// the slot was behind the saved position, and the start told it that one.
 ///
 /// They count as of today, however long ago the slot got there: after a pipeline was
 /// stopped for longer than positions are kept, they are still the slot's own.

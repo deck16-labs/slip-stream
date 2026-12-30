@@ -206,6 +206,14 @@ pub(crate) enum Step {
     Wait(Duration),
     /// Nothing arrives until this call was made.
     After(Call),
+    /// Transactions from this position on, each ready at once, until a position was saved
+    /// or `give_up` has come. Then one more, and the end of the stream.
+    ReadyUntilSaved {
+        from: u64,
+        give_up: Instant,
+    },
+    /// The stream ends for good.
+    End,
 }
 
 pub(crate) enum ReadStep {
@@ -230,8 +238,9 @@ pub(crate) struct FakeSource {
     pub(crate) until: Option<Instant>,
     /// The call that the script waits for, kept in the same way.
     awaited: Option<Call>,
-    /// Whether it gives nothing while a save runs. The calls then come in the same order
-    /// each time, as if a save took no time at all.
+    /// Whether it gives nothing while a save runs, which is the default. The calls then
+    /// come in the same order each time, as if a save took no time at all. But such a test
+    /// never sees a save overlap the stream: one that is about that must turn it off.
     pub(crate) waits_for_saves: bool,
     /// Whether a save runs, as far as it was told.
     saving: bool,
@@ -380,6 +389,20 @@ impl Source for FakeSource {
                 Some(Step::Event(event)) => return Ok(Some(event)),
                 Some(Step::Wait(wait)) => self.until = Some(Instant::now() + wait),
                 Some(Step::After(call)) => self.awaited = Some(call),
+                Some(Step::ReadyUntilSaved { from, give_up }) => {
+                    let mut calls = self.recorder.made().into_iter();
+                    let saved = calls.any(|call| matches!(call, Call::Save(_)));
+                    let end = from + 0x10;
+                    let then = match saved || Instant::now() >= give_up {
+                        true => Step::End,
+                        false => Step::ReadyUntilSaved { from: end, give_up },
+                    };
+                    self.script.push_front(then);
+                    for step in txn(from, 1, end).into_iter().rev() {
+                        self.script.push_front(step);
+                    }
+                }
+                Some(Step::End) => return Ok(None),
                 None => std::future::pending().await,
             }
         }

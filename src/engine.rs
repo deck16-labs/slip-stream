@@ -85,8 +85,10 @@ struct Saves {
     processed: Position,
     /// The last position the destination reported durable.
     durable: Position,
-    /// When the last save began.
-    began_at: Option<Instant>,
+    /// When the next save is due: from the stream's start on, then `every` after the last
+    /// one began. It stays while the loop goes round. One that moved on with the clock would
+    /// never come while the source always has its next event ready.
+    due_at: Instant,
     every: Duration,
 }
 
@@ -103,9 +105,7 @@ impl Saves {
         if state.is_saving() {
             return None;
         }
-        self.position(state)?;
-        let last = self.began_at;
-        Some(last.map_or_else(Instant::now, |last| last + self.every))
+        self.position(state).map(|_| self.due_at)
     }
 
     async fn flush<S, D: Destination>(
@@ -123,7 +123,7 @@ impl Saves {
     fn begin<S: Source>(&mut self, source: &mut S, state: &mut State) {
         if let Some(position) = self.position(state) {
             state.begin_save(position, source.remember(position));
-            self.began_at = Some(Instant::now());
+            self.due_at = Instant::now() + self.every;
         }
     }
 
@@ -223,7 +223,7 @@ async fn run_stream<S: Source, D: Destination>(
     let mut saves = Saves {
         processed: saved,
         durable: held,
-        began_at: None,
+        due_at: Instant::now(),
         every: timings.confirm_every,
     };
     let mut last_marker = held;
@@ -1043,6 +1043,42 @@ mod tests {
         let (result, calls) = run(script, 0x10, 50, Some(Fail::Save)).await;
         assert_eq!(failed(&result), why);
         assert_eq!(calls.last(), Some(&(50, Flush(Some(0x110)))));
+    }
+
+    /// The source always has its next event ready, so every timer of the loop loses to it
+    /// until its time has come. That must not move on meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replay_without_a_pause_is_saved_on_the_way() {
+        let recorder = Recorder::new();
+        let mut source = FakeSource::new(&recorder, 0x100);
+        source.waits_for_saves = false;
+        let give_up = Instant::now() + LIMIT;
+        source.script = [Step::ReadyUntilSaved {
+            from: 0x100,
+            give_up,
+        }]
+        .into();
+        let mut state = state_at(&source, 0x100, None).await;
+        // It has everything that will come.
+        let held = at(1 << 60);
+        let mut dest = FakeDest::new(&recorder, Some(held));
+        let stop = std::future::pending();
+        let timings = Timings::default();
+        let streamed = stream(
+            &mut source,
+            &mut dest,
+            &mut state,
+            held,
+            None,
+            timings,
+            stop,
+        );
+        assert_eq!(position(streamed.await), 1 << 60);
+        let mut saves = recorder.made();
+        saves.retain(|call| matches!(call, Save(_)));
+        // The end saves the last position in any case.
+        assert_eq!(saves.last(), Some(&Save(number_of(state.saved().position))));
+        assert!(saves.len() > 1, "only at the end: {saves:?}");
     }
 
     /// What a stream with a held store came to.
