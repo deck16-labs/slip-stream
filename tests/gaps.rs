@@ -9,7 +9,7 @@ mod support;
 
 use std::fmt;
 use std::fs;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -62,7 +62,7 @@ enum Gap {
     TableEnd,
     FillEnd,
     /// It is at a position that the state is not at: with the flush that gives the copies
-    /// their names, and with the one after that.
+    /// their names, and with a later one, when the state has the fill's end.
     GoLive,
     Flush,
     /// The state is at a position that the slot was not told, but only earlier ones.
@@ -76,6 +76,9 @@ enum Call {
     FillFlush,
     FillEnd,
     /// Only a flush at or past the fill's end counts.
+    GoLive,
+    /// Only a flush that begins when the state is at or past the fill's end counts. Saves
+    /// run beside the stream, so there can be others between `GoLive` and this one.
     Flush,
     Confirm,
 }
@@ -89,9 +92,9 @@ impl Gap {
             // One after each read, and this one.
             Gap::TableEnd => (Call::FillFlush, READS + 1),
             Gap::FillEnd => (Call::FillEnd, 1),
-            Gap::GoLive => (Call::Flush, 1),
-            Gap::Flush => (Call::Flush, 2),
-            // One comes with each flush, so about every 100 ms, and slip-stream sends the
+            Gap::GoLive => (Call::GoLive, 1),
+            Gap::Flush => (Call::Flush, 1),
+            // One comes with most flushes, so about every 100 ms, and slip-stream sends the
             // last one to the slot once a second.
             Gap::Confirm => (Call::Confirm, 20),
         }
@@ -135,23 +138,29 @@ struct Dying<T> {
     left: u64,
     /// Where the fill ended, once it has.
     fill_end: Option<Position>,
+    /// The last position that the source was told, which the state then has.
+    told: Told,
 }
 
+/// Shared by the two sides of a run.
+type Told = Arc<Mutex<Option<Position>>>;
+
 impl<T> Dying<T> {
-    fn at(gap: Gap, side: T) -> Dying<T> {
+    fn at(gap: Gap, side: T, told: &Told) -> Dying<T> {
         let (call, left) = gap.call();
         Dying {
             side,
             call,
             left,
             fill_end: None,
+            told: told.clone(),
         }
     }
 
-    /// Whether the run dies at this `call`.
+    /// Whether the run dies at this `call`, or is dead already.
     fn dies_at(&mut self, call: Call) -> bool {
         if self.call == call {
-            self.left -= 1;
+            self.left = self.left.saturating_sub(1);
         }
         self.left == 0
     }
@@ -222,8 +231,12 @@ impl<D: Destination + Send> Destination for Dying<D> {
     }
 
     async fn flush(&mut self) -> Result<Option<Position>, Self::Error> {
+        let told = *self.told.lock().unwrap();
         let position = self.side.flush().await.map_err(Broken::Real)?;
         if self.fill_end.is_some() && position >= self.fill_end {
+            self.after(Call::GoLive)?;
+        }
+        if self.fill_end.is_some() && told >= self.fill_end {
             self.after(Call::Flush)?;
         }
         Ok(position)
@@ -318,6 +331,7 @@ impl<S: Source + Send> Source for Dying<S> {
     }
 
     fn confirm(&mut self, position: Position) {
+        *self.told.lock().unwrap() = Some(position);
         if !self.dies_at(Call::Confirm) {
             self.side.confirm(position);
         }
@@ -332,8 +346,9 @@ impl<S: Source + Send> Source for Dying<S> {
 async fn run_until(gap: Gap, pipeline: Pipeline) -> String {
     let SourceKind::Postgres(config) = &pipeline.source.kind;
     let source = PostgresSource::connect(config, &pipeline.models).await;
-    let source = Dying::at(gap, source.unwrap());
-    // Every read is a flush of its own, and every flush is saved.
+    let told = Told::default();
+    let source = Dying::at(gap, source.unwrap(), &told);
+    // Every read is a flush of its own, and a save is due with every flush.
     let timings = Timings {
         fill_flush_every: Duration::ZERO,
         confirm_every: Duration::ZERO,
@@ -344,13 +359,13 @@ async fn run_until(gap: Gap, pipeline: Pipeline) -> String {
     let stop = std::future::pending();
     let ended = match &pipeline.destination.kind {
         DestinationKind::Jsonl { path } => {
-            let dest = Dying::at(gap, JsonlFile::lock(path).unwrap());
+            let dest = Dying::at(gap, JsonlFile::lock(path).unwrap(), &told);
             run_with(source, dest, &dir, state, timings, stop).await
         }
         DestinationKind::Postgres(config) => {
             let copies: Vec<String> = pipeline.models.iter().map(|m| m.name.clone()).collect();
             let dest = PostgresDest::connect(config, &copies).await.unwrap();
-            let dest = Dying::at(gap, dest);
+            let dest = Dying::at(gap, dest, &told);
             run_with(source, dest, &dir, state, timings, stop).await
         }
     };

@@ -145,7 +145,8 @@ pub trait Source {
     fn show(&self, position: Position) -> String;
     /// For a new pipeline: where its stream begins, and what to remember with it.
     fn begin(&mut self) -> (Position, Vec<RecordChange>);
-    /// What to save together with `saved`, which it is told next.
+    /// What to save together with `saved`. The source is told that position once it is
+    /// saved, and can be asked for more events until then.
     fn remember(&mut self, saved: Position) -> Vec<RecordChange>;
     /// Whether its stream can go on from there. Only before `start`. It may wait for a
     /// source that is only behind, up to its answer limit, and as long again for the

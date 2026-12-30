@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use serde_json::Value;
+use tokio::task::{JoinError, JoinHandle, spawn_blocking};
 
 use self::redb::RedbStores;
 pub use self::redb::install_panic_hook;
@@ -109,14 +110,23 @@ pub struct Saved {
 
 /// An open state file.
 ///
-/// A save that has begun must be awaited to its end, never dropped, as `select!` drops
-/// the branches that lose. The thread that makes it would go on, and keep the file
-/// locked for whoever opens it next.
+/// It makes one save at a time, on a thread that keeps the file locked until the save is
+/// done. So whoever lets go of a state while `is_saving` asks for `save_done` first, or the
+/// next one to open the file finds it in use. The other calls that save wait for that
+/// themselves, and must be awaited to their end, never dropped, as `select!` drops the
+/// branches that lose. None of them may be called while `is_saving`.
 pub struct State {
     path: PathBuf,
     /// Shared with a save, which runs on a thread of its own.
     store: Arc<dyn Store>,
     saved: Saved,
+    /// The save that `begin_save` began, until `save_done` has given its result.
+    running: Option<Running>,
+}
+
+struct Running {
+    position: Position,
+    done: JoinHandle<Result<(), StoreError>>,
 }
 
 impl State {
@@ -131,7 +141,7 @@ impl State {
             store: &*store,
         }
         .saved()?;
-        Ok(Some(State { path, store, saved }))
+        Ok(Some(State::of(path, store, saved)))
     }
 
     /// Makes the file. When there is one by now, that is `InUse`.
@@ -142,7 +152,16 @@ impl State {
         let store = blocking(move || stores.make(&at, &writes))
             .await
             .map_err(problem(&path, "write"))?;
-        Ok(State { path, store, saved })
+        Ok(State::of(path, store, saved))
+    }
+
+    fn of(path: PathBuf, store: Arc<dyn Store>, saved: Saved) -> State {
+        State {
+            path,
+            store,
+            saved,
+            running: None,
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -212,17 +231,48 @@ impl State {
     }
 
     /// The destination has everything up to `position`. `records` is what the source
-    /// wants to remember with it.
+    /// wants to remember with it. Begins to save both on a thread of its own. Only when no
+    /// save runs.
+    pub fn begin_save(&mut self, position: Position, records: Vec<RecordChange>) {
+        self.assert_idle();
+        let mut writes = vec![put(META, "position", position.to_bytes())];
+        writes.extend(records.into_iter().map(record));
+        let store = self.store.clone();
+        self.running = Some(Running {
+            position,
+            done: spawn_blocking(move || store.save(&writes)),
+        });
+    }
+
+    /// Whether a save runs, or is done and `save_done` has not said so yet.
+    pub fn is_saving(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// Waits for the save that runs, and gives its position, which is the saved one from
+    /// then on. `None` when none runs. Whoever drops this may ask again.
+    pub async fn save_done(&mut self) -> Result<Option<Position>, StateError> {
+        let Some(running) = &mut self.running else {
+            return Ok(None);
+        };
+        // The only wait. Until it is over, everything stays where the next call finds it.
+        let done = (&mut running.done).await;
+        let position = running.position;
+        self.running = None;
+        done.unwrap_or_else(panic_on)
+            .map_err(problem(&self.path, "write"))?;
+        self.saved.position = position;
+        Ok(Some(position))
+    }
+
+    /// `begin_save` and `save_done`, for whoever waits for the save.
     pub async fn save(
         &mut self,
         position: Position,
         records: Vec<RecordChange>,
     ) -> Result<(), StateError> {
-        let mut writes = vec![put(META, "position", position.to_bytes())];
-        writes.extend(records.into_iter().map(record));
-        self.write(writes).await?;
-        self.saved.position = position;
-        Ok(())
+        self.begin_save(position, records);
+        self.save_done().await.map(|_| ())
     }
 
     /// The error for a table's last key that is not one of the table.
@@ -230,7 +280,12 @@ impl State {
         unreadable(&self.path, FILL)
     }
 
+    fn assert_idle(&self) {
+        assert!(!self.is_saving(), "a save of the state runs already");
+    }
+
     async fn write(&self, writes: Vec<Write>) -> Result<(), StateError> {
+        self.assert_idle();
         let store = self.store.clone();
         blocking(move || store.save(&writes))
             .await
@@ -240,8 +295,12 @@ impl State {
 
 /// Runs `work`, which waits for the disk, on a thread where that holds nobody up.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
-    let done = tokio::task::spawn_blocking(work).await;
-    done.unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
+    spawn_blocking(work).await.unwrap_or_else(panic_on)
+}
+
+/// Goes on with a panic of another thread on this one.
+fn panic_on<T>(error: JoinError) -> T {
+    std::panic::resume_unwind(error.into_panic())
 }
 
 struct SourceRecords<'a>(&'a State);
@@ -588,12 +647,16 @@ mod tests {
     use std::fs;
     use std::io;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
     use serde_json::json;
+    use tokio::time::timeout;
 
     use super::*;
+    use crate::engine::fake::{Call, FakeSource, Recorder, held_state_at};
     use crate::model::RecordedColumn;
     use crate::position::at;
+    use crate::source::Source;
     use store::Entry;
 
     fn table(name: &str, id: i64, key: &[&str]) -> RecordedTable {
@@ -905,11 +968,12 @@ mod tests {
         assert_eq!(contents(&dir), contents(&fresh_dir));
     }
 
-    /// Redb files whose reads or saves fail while they are told to.
+    /// Redb files whose reads or saves fail, or whose saves panic, while they are told to.
     #[derive(Clone, Default)]
     struct Failing {
         reads: Arc<AtomicBool>,
         saves: Arc<AtomicBool>,
+        panics: Arc<AtomicBool>,
     }
 
     struct FailingStore {
@@ -956,6 +1020,7 @@ mod tests {
         }
 
         fn save(&self, writes: &[Write]) -> Result<(), StoreError> {
+            assert!(!self.fails.panics.load(Ordering::Relaxed), "a store's bug");
             fail(&self.fails.saves)?;
             self.store.save(writes)
         }
@@ -994,6 +1059,65 @@ mod tests {
         let record = state.records().get(b"t").unwrap();
         assert_eq!(record.as_deref(), Some(&b"1"[..]));
         reopen(state, &dir);
+    }
+
+    /// As `select!` drops a branch that loses.
+    #[tokio::test]
+    async fn a_save_and_its_result_outlast_who_waits_for_them() {
+        let recorder = Recorder::new();
+        let mut source = FakeSource::new(&recorder, 0x10);
+        let (mut state, gate) = held_state_at(&source, 0x10).await;
+        assert_eq!(state.save_done().await, Ok(None));
+        recorder.reached(at(0x20));
+
+        state.begin_save(at(0x20), source.remember(at(0x20)));
+        for _ in 0..3 {
+            let wait = timeout(Duration::from_millis(5), state.save_done());
+            assert!(wait.await.is_err(), "the save is held");
+        }
+        gate.open();
+        recorder.comes(Call::Save(0x20)).await;
+        // The file has it, and the state says so once it has been asked.
+        assert!(state.is_saving());
+        assert_eq!(state.saved().position, at(0x10));
+        assert_eq!(state.save_done().await, Ok(Some(at(0x20))));
+        assert!(!state.is_saving());
+        assert_eq!(state.saved().position, at(0x20));
+        assert_eq!(state.save_done().await, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn a_panic_in_a_save_reaches_who_waits_for_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let stores = Failing::default();
+        let dir = StateDir::kept_by(folder.path(), Arc::new(stores.clone()));
+        let mut state = State::make(&dir, pipeline()).await.unwrap();
+        stores.panics.store(true, Ordering::Relaxed);
+        state.begin_save(at(0x30), Vec::new());
+        let waits = tokio::spawn(async move { state.save_done().await });
+        let panic = waits.await.unwrap_err().into_panic();
+        assert_eq!(panic.downcast_ref(), Some(&"a store's bug"));
+    }
+
+    #[tokio::test]
+    async fn nothing_else_is_saved_while_a_save_runs() {
+        for call in 0..5 {
+            let mut source = FakeSource::new(&Recorder::new(), 0x10);
+            let (mut state, _gate) = held_state_at(&source, 0x10).await;
+            state.begin_save(at(0x20), source.remember(at(0x20)));
+            let second = tokio::spawn(async move {
+                match call {
+                    0 => state.save(at(0x20), Vec::new()).await,
+                    1 => state.destination_made().await,
+                    2 => state.filled(1, 0, TableFill::default()).await,
+                    3 => state.fill_ended(1, at(0x20)).await,
+                    _ => state.make_again(pipeline()).await,
+                }
+            });
+            let panic = second.await.unwrap_err().into_panic();
+            let why = "a save of the state runs already";
+            assert_eq!(panic.downcast_ref(), Some(&why), "{call}");
+        }
     }
 
     #[tokio::test]

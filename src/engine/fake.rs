@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::io;
 use std::path::Path;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -79,11 +80,16 @@ pub(crate) enum Call {
     Flush(Option<u64>),
     /// A stop inside a transaction.
     Discard,
+    /// A save of this position began, and waits at the test's gate.
+    BeginSave(u64),
     /// This position was saved.
     Save(u64),
     /// The source was told this position is durable.
     Confirm(u64),
 }
+
+/// How long a test in real time waits for something before it fails.
+pub(crate) const LIMIT: Duration = Duration::from_secs(20);
 
 /// Every call, with the milliseconds since the test began, in order.
 #[derive(Clone)]
@@ -127,6 +133,15 @@ impl Recorder {
     /// The calls without their times.
     pub(crate) fn made(&self) -> Vec<Call> {
         self.calls().into_iter().map(|(_, call)| call).collect()
+    }
+
+    /// Waits until `call` was made, in real time.
+    pub(crate) async fn comes(&self, call: Call) {
+        let limit = Instant::now() + LIMIT;
+        while !self.made().contains(&call) {
+            assert!(Instant::now() < limit, "no {call:?}: {:?}", self.made());
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 
     /// Forgets the calls so far, which only set a test up.
@@ -189,6 +204,8 @@ pub(crate) enum Step {
     Event(SourceEvent),
     /// Nothing arrives for this long.
     Wait(Duration),
+    /// Nothing arrives until this call was made.
+    After(Call),
 }
 
 pub(crate) enum ReadStep {
@@ -211,6 +228,13 @@ pub(crate) struct FakeSource {
     pub(crate) script: VecDeque<Step>,
     /// Kept across cancelled `next` calls, so a wait is never restarted.
     pub(crate) until: Option<Instant>,
+    /// The call that the script waits for, kept in the same way.
+    awaited: Option<Call>,
+    /// Whether it gives nothing while a save runs. The calls then come in the same order
+    /// each time, as if a save took no time at all.
+    pub(crate) waits_for_saves: bool,
+    /// Whether a save runs, as far as it was told.
+    saving: bool,
     /// How long `begin_fill` takes.
     pub(crate) begin_takes: Duration,
     /// Each table's reads. Once they are empty, a read finds no rows.
@@ -234,6 +258,9 @@ impl FakeSource {
             plan: plan(&["orders"], &[("orders", "select id from orders")]),
             script: VecDeque::new(),
             until: None,
+            awaited: None,
+            waits_for_saves: true,
+            saving: false,
             begin_takes: Duration::ZERO,
             reads: Vec::new(),
             checks: VecDeque::new(),
@@ -266,6 +293,7 @@ impl Source for FakeSource {
     }
 
     fn remember(&mut self, saved: Position) -> Vec<RecordChange> {
+        self.saving = true;
         remembered(saved)
     }
 
@@ -335,7 +363,15 @@ impl Source for FakeSource {
     }
 
     async fn next(&mut self) -> Result<Option<SourceEvent>, FakeError> {
+        if self.saving && self.waits_for_saves {
+            // `confirm` comes between this call and the next one.
+            return std::future::pending().await;
+        }
         loop {
+            if let Some(call) = self.awaited {
+                self.recorder.comes(call).await;
+                self.awaited = None;
+            }
             if let Some(until) = self.until {
                 tokio::time::sleep_until(until).await;
                 self.until = None;
@@ -343,12 +379,14 @@ impl Source for FakeSource {
             match self.script.pop_front() {
                 Some(Step::Event(event)) => return Ok(Some(event)),
                 Some(Step::Wait(wait)) => self.until = Some(Instant::now() + wait),
+                Some(Step::After(call)) => self.awaited = Some(call),
                 None => std::future::pending().await,
             }
         }
     }
 
     fn confirm(&mut self, position: Position) {
+        self.saving = false;
         self.recorder.record(Call::Confirm(number_of(position)));
         self.recorder.moved(|at| at.source = Some(position));
     }
@@ -504,16 +542,46 @@ impl Destination for FakeDest {
     }
 }
 
+/// Why a save fails.
+const DISK_FULL: &str = "disk full";
+
 /// Keeps the state in memory, for one `State` at a time.
 pub(crate) struct FakeStores {
     recorder: Recorder,
     fail: Option<Fail>,
+    held: Option<Held>,
 }
 
 struct FakeStore {
     recorder: Recorder,
     fail: Option<Fail>,
+    held: Option<Held>,
     entries: Mutex<Entries>,
+}
+
+/// What each save of a position waits for, and what then comes of it.
+type Held = Arc<Mutex<Receiver<Result<(), &'static str>>>>;
+
+/// Holds back each save of a position until the test lets it go. Once this is dropped, as
+/// by a test that fails, every save fails.
+pub(crate) struct Gate(Sender<Result<(), &'static str>>);
+
+impl Gate {
+    /// Lets one save go, the running one or the next.
+    pub(crate) fn open(&self) {
+        self.0.send(Ok(())).unwrap();
+    }
+
+    /// The same, but the save fails.
+    pub(crate) fn fail(&self) {
+        self.0.send(Err(DISK_FULL)).unwrap();
+    }
+}
+
+fn wait_at(held: &Held) -> Result<(), StoreError> {
+    let let_go = held.lock().unwrap().recv_timeout(LIMIT);
+    let let_go = let_go.unwrap_or(Err("the test did not let the save go"));
+    let_go.map_err(|why| StoreError::Io(io::Error::other(why)))
 }
 
 /// What a store in memory holds, in the order of the tables and their keys.
@@ -556,9 +624,14 @@ pub(crate) fn page_of(entries: &Entries, table: Table, from: &[u8], limit: usize
 
 /// A `state_dir` kept by the fakes, `/srv/slip/state`.
 pub(crate) fn state_dir(recorder: &Recorder, fail: Option<Fail>) -> StateDir {
+    kept_by_fakes(recorder, fail, None)
+}
+
+fn kept_by_fakes(recorder: &Recorder, fail: Option<Fail>, held: Option<Held>) -> StateDir {
     let stores = FakeStores {
         recorder: recorder.clone(),
         fail,
+        held,
     };
     StateDir::kept_by(Path::new("/srv/slip/state"), Arc::new(stores))
 }
@@ -566,14 +639,31 @@ pub(crate) fn state_dir(recorder: &Recorder, fail: Option<Fail>) -> StateDir {
 /// The state of a pipeline of `source` that is saved at `saved`, and whose destination
 /// is made. The calls that make it are not recorded.
 pub(crate) async fn state_at(source: &FakeSource, saved: u64, fail: Option<Fail>) -> State {
-    let mut state = unmade_state_at(source, saved, fail).await;
+    made(unmade_state_at(source, saved, fail).await, source).await
+}
+
+/// `state_at`, with a gate that holds back each save of a position.
+pub(crate) async fn held_state_at(source: &FakeSource, saved: u64) -> (State, Gate) {
+    let (gate, held) = channel();
+    let held = Arc::new(Mutex::new(held));
+    let dir = kept_by_fakes(&source.recorder, None, Some(held));
+    let state = made(new_state(source, saved, &dir).await, source).await;
+    (state, Gate(gate))
+}
+
+/// Notes that the destination is made, without a record of the call.
+async fn made(mut state: State, source: &FakeSource) -> State {
     state.destination_made().await.unwrap();
     source.recorder.clear();
     state
 }
 
-/// The same before its destination is made.
+/// `state_at` before its destination is made.
 pub(crate) async fn unmade_state_at(source: &FakeSource, saved: u64, fail: Option<Fail>) -> State {
+    new_state(source, saved, &state_dir(&source.recorder, fail)).await
+}
+
+async fn new_state(source: &FakeSource, saved: u64, dir: &StateDir) -> State {
     let new = NewPipeline {
         pairing: PairingId::from_bytes([7; 16]),
         names: source.names.clone(),
@@ -582,8 +672,7 @@ pub(crate) async fn unmade_state_at(source: &FakeSource, saved: u64, fail: Optio
         position: at(saved),
         records: remembered(at(saved)),
     };
-    let dir = state_dir(&source.recorder, fail);
-    let state = State::make(&dir, new).await.unwrap();
+    let state = State::make(dir, new).await.unwrap();
     source.recorder.clear();
     state
 }
@@ -597,6 +686,7 @@ impl Stores for FakeStores {
         let store = FakeStore {
             recorder: self.recorder.clone(),
             fail: self.fail,
+            held: self.held.clone(),
             entries: Mutex::default(),
         };
         self.recorder.record(Call::Make);
@@ -666,9 +756,16 @@ impl Store for FakeStore {
                 Call::Made
             }
             _ if self.fail == Some(Fail::Save) => {
-                return Err(StoreError::Io(io::Error::other("disk full")));
+                return Err(StoreError::Io(io::Error::other(DISK_FULL)));
             }
-            (Some(position), None, None) => Call::Save(number_of(position)),
+            (Some(position), None, None) => {
+                let position = number_of(position);
+                if let Some(held) = &self.held {
+                    self.recorder.record(Call::BeginSave(position));
+                    wait_at(held)?;
+                }
+                Call::Save(position)
+            }
             (None, Some(flush), None) => Call::SaveFill(flush),
             (None, Some(flush), Some(end)) => Call::SaveFillEnd(flush, number_of(end)),
             other => panic!("no state saves these together: {other:?}"),
@@ -769,6 +866,10 @@ pub(crate) fn progress(position: u64) -> Step {
     Step::Event(SourceEvent::Progress {
         position: at(position),
     })
+}
+
+pub(crate) fn after(call: Call) -> Step {
+    Step::After(call)
 }
 
 pub(crate) fn wait(ms: u64) -> Step {

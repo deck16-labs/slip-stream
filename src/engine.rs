@@ -4,7 +4,7 @@
 //! source is told. So what the source was told is never past the saved position, and that
 //! never past the destination's, whenever slip-stream dies. While the fill has no position
 //! yet, the numbers of its flushes keep the same order between the destination and the
-//! state.
+//! state. A save can take a while, so the stream goes on meanwhile.
 
 // An error ends the run, once, so its size costs nothing.
 #![expect(clippy::result_large_err)]
@@ -40,8 +40,8 @@ pub struct Timings {
     /// How long after the last marker a position the source reported between
     /// transactions is written as a progress marker.
     pub quiet: Duration,
-    /// The least time between two saves of the position, each of which is then
-    /// confirmed to the source.
+    /// The least time from the beginning of one save of the position to that of the
+    /// next. Each position is confirmed to the source once it is saved.
     pub confirm_every: Duration,
     /// During the fill, the least time between two flushes.
     pub fill_flush_every: Duration,
@@ -85,7 +85,8 @@ struct Saves {
     processed: Position,
     /// The last position the destination reported durable.
     durable: Position,
-    last_save_at: Option<Instant>,
+    /// When the last save began.
+    began_at: Option<Instant>,
     every: Duration,
 }
 
@@ -97,10 +98,13 @@ impl Saves {
         (position > state.saved().position).then_some(position)
     }
 
-    /// When to save, if there is something to save.
+    /// When to begin a save, if there is something to save and no other save runs.
     fn at(&self, state: &State) -> Option<Instant> {
+        if state.is_saving() {
+            return None;
+        }
         self.position(state)?;
-        let last = self.last_save_at;
+        let last = self.began_at;
         Some(last.map_or_else(Instant::now, |last| last + self.every))
     }
 
@@ -114,28 +118,16 @@ impl Saves {
         Ok(())
     }
 
-    /// Saves what may be saved, with what the source remembers of it, and then confirms
-    /// it to the source. The only place that does either. Must be awaited to its end, as
-    /// `State` says.
-    async fn save<S: Source, D>(
-        &mut self,
-        source: &mut S,
-        state: &mut State,
-    ) -> Result<(), EngineError<S::Error, D>> {
-        let Some(position) = self.position(state) else {
-            return Ok(());
-        };
-        let records = source.remember(position);
-        state
-            .save(position, records)
-            .await
-            .map_err(EngineError::State)?;
-        source.confirm(position);
-        self.last_save_at = Some(Instant::now());
-        Ok(())
+    /// Begins to save what may be saved, with what the source remembers of it. Only
+    /// between transactions, with everything flushed and no save running.
+    fn begin<S: Source>(&mut self, source: &mut S, state: &mut State) {
+        if let Some(position) = self.position(state) {
+            state.begin_save(position, source.remember(position));
+            self.began_at = Some(Instant::now());
+        }
     }
 
-    /// A flush that is due, and the save if that is due too.
+    /// A flush that is due, and the beginning of a save if that is due too.
     async fn flush_due<S: Source, D: Destination>(
         &mut self,
         source: &mut S,
@@ -144,10 +136,21 @@ impl Saves {
     ) -> Result<(), EngineError<S::Error, D::Error>> {
         self.flush(dest).await?;
         if self.at(state).is_some_and(|at| at <= Instant::now()) {
-            self.save(source, state).await?;
+            self.begin(source, state);
         }
         Ok(())
     }
+}
+
+/// Tells the source what `State::save_done` gave. Nothing else does.
+fn confirm<S: Source, D>(
+    source: &mut S,
+    saved: Result<Option<Position>, StateError>,
+) -> Result<(), EngineError<S::Error, D>> {
+    if let Some(position) = saved.map_err(EngineError::State)? {
+        source.confirm(position);
+    }
+    Ok(())
 }
 
 /// What the engine does with a source transaction.
@@ -170,16 +173,19 @@ enum Txn {
 /// a restart the saved position thus moves up to the destination's step by step: it
 /// never jumps over what the engine has not gone through.
 ///
-/// Flushes happen only between source transactions. What the engine has gone through and
-/// the destination has reported durable is saved, and then confirmed to the source, at
-/// most once per `confirm_every`. A stop or the source's end inside a transaction
-/// discards it and saves nothing. A clean stop returns the last position the destination
-/// reported durable, or `held`.
+/// Flushes happen only between source transactions, and so does the beginning of a save,
+/// at most once per `confirm_every`. It saves what the engine has gone through and the
+/// destination has reported durable. The stream goes on meanwhile, and the position is
+/// confirmed to the source once it is saved. A stop or the source's end inside a
+/// transaction discards it and begins no save. A clean stop returns the last position the
+/// destination reported durable, or `held`.
 ///
 /// A row that a model cannot compute stops the stream at its transaction's
 /// commit, before anything of that transaction is committed. Like any error, it
 /// leaves what was already sent unfinished, for the destination to undo. A save that
-/// fails stops it too, and then nothing is confirmed.
+/// fails stops it too. After an error nothing more is confirmed.
+///
+/// However it ends, no save runs when this returns. So it must be awaited to its end.
 ///
 /// `fill_end` is where the fill ended, unless the destination is already past it.
 /// Until that position is durable the destination is catching up: the source is
@@ -194,13 +200,30 @@ pub async fn stream<S: Source, D: Destination>(
     timings: Timings,
     stop: impl Future<Output = ()>,
 ) -> Result<Position, EngineError<S::Error, D::Error>> {
+    let ended = run_stream(source, dest, state, held, fill_end, timings, stop).await;
+    // After an error a save may run still. That error is the one to tell, whatever comes
+    // of the save.
+    let _ = state.save_done().await;
+    ended
+}
+
+/// The stream itself. After an error a save may run still.
+async fn run_stream<S: Source, D: Destination>(
+    source: &mut S,
+    dest: &mut D,
+    state: &mut State,
+    held: Position,
+    fill_end: Option<Position>,
+    timings: Timings,
+    stop: impl Future<Output = ()>,
+) -> Result<Position, EngineError<S::Error, D::Error>> {
     tokio::pin!(stop);
     let mut models = Models::new(source.plan().clone());
     let saved = state.saved().position;
     let mut saves = Saves {
         processed: saved,
         durable: held,
-        last_save_at: None,
+        began_at: None,
         every: timings.confirm_every,
     };
     let mut last_marker = held;
@@ -226,17 +249,17 @@ pub async fn stream<S: Source, D: Destination>(
         let quiet_at = last_marker_at + timings.quiet;
         // Never inside a transaction: recovery could cut the file there.
         let progress_due = txn.is_none() && pending_progress.is_some();
-        // A flush that is to come saves too. While transactions are replayed there is
-        // none, and only this moves the saved position.
+        // A flush that is to come begins a save too. While transactions are replayed there
+        // is none, and only this moves the saved position.
         let save_at = if txn.is_some() || flush_at.is_some() {
             None
         } else {
             saves.at(state)
         };
-        // A save is awaited in the body of a branch: `select!` would drop it as one.
         tokio::select! {
             biased;
             () = &mut stop => return finish(source, dest, state, saves, txn).await,
+            saved = state.save_done(), if state.is_saving() => confirm(source, saved)?,
             () = sleep_until(flush_at.unwrap_or(quiet_at)), if flush_at.is_some() && txn.is_none() => {
                 saves.flush_due(source, dest, state).await?;
                 first_unflushed = None;
@@ -252,7 +275,7 @@ pub async fn stream<S: Source, D: Destination>(
                 }
             }
             () = sleep_until(save_at.unwrap_or(quiet_at)), if save_at.is_some() => {
-                saves.save(source, state).await?;
+                saves.begin(source, state);
             }
             () = sleep_until(report_at), if catching_up_to.is_some() => {
                 if let Some(end) = catching_up_to {
@@ -370,8 +393,9 @@ fn log_warnings(report: &FillReport) {
     }
 }
 
-/// The end of the stream. Between transactions: flush, save, and confirm. Inside one:
-/// discard it, and save nothing; what committed since the last flush is replayed.
+/// The end of the stream. The save that runs is waited for and confirmed. Then, between
+/// transactions: flush, save the rest, and confirm that. Inside one: discard it, and save
+/// nothing more; what committed since the last flush is replayed.
 async fn finish<S: Source, D: Destination>(
     source: &mut S,
     dest: &mut D,
@@ -379,11 +403,13 @@ async fn finish<S: Source, D: Destination>(
     mut saves: Saves,
     txn: Option<Txn>,
 ) -> Result<Position, EngineError<S::Error, D::Error>> {
+    confirm(source, state.save_done().await)?;
     if txn.is_some() {
         dest.discard().await.map_err(EngineError::Destination)?;
     } else {
         saves.flush(dest).await?;
-        saves.save(source, state).await?;
+        saves.begin(source, state);
+        confirm(source, state.save_done().await)?;
     }
     Ok(saves.durable)
 }
@@ -878,6 +904,29 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_save_that_is_due_waits_for_the_open_transaction_and_its_flush() {
+        let mut script: Vec<Step> = txn(0x100, 1, 0x200).into();
+        // Due at 1000 ms, when the next one is open.
+        script.extend(txn(0x200, 2, 0x300));
+        script.extend([wait(500), begin(0x300), row(3), wait(1000), commit(0x400)]);
+        let (result, calls) = replay(script, 0x100, 0x300, 3000, None).await;
+        assert_eq!(position(result), 0x400);
+        assert_eq!(
+            calls,
+            [
+                (0, Save(0x200)),
+                (0, Confirm(0x200)),
+                (500, Changes(0, 3)),
+                (1500, Commit(0x400)),
+                (1600, Flush(Some(0x400))),
+                (1600, Save(0x400)),
+                (1600, Confirm(0x400)),
+                (3000, Flush(Some(0x400))),
+            ]
+        );
+    }
+
     /// The destination ended at a position between two transactions, which the source
     /// reported and may not report again.
     #[tokio::test(start_paused = true)]
@@ -994,6 +1043,236 @@ mod tests {
         let (result, calls) = run(script, 0x10, 50, Some(Fail::Save)).await;
         assert_eq!(failed(&result), why);
         assert_eq!(calls.last(), Some(&(50, Flush(Some(0x110)))));
+    }
+
+    /// What a stream with a held store came to.
+    struct Held {
+        result: Result<Position, EngineError<FakeError, FakeError>>,
+        recorder: Recorder,
+        state: State,
+    }
+
+    /// Streams `script`, with the state at 0x100 and the destination at `held`, while each
+    /// save waits for `test` to let it go. The stop comes with the call `stop`. For real
+    /// time: a paused clock stands still while a save runs.
+    async fn hold_saves(
+        script: Vec<Step>,
+        held: u64,
+        timings: Timings,
+        fail: Option<Fail>,
+        stop: Call,
+        test: impl AsyncFnOnce(&Recorder, &Gate),
+    ) -> Held {
+        let recorder = Recorder::new();
+        let mut source = FakeSource::new(&recorder, 0x100);
+        source.plan = plan(&["orders"], &[("m", "select id, 10 / id as x from orders")]);
+        source.waits_for_saves = false;
+        source.script = script.into();
+        let (mut state, gate) = held_state_at(&source, 0x100).await;
+        let held = at(held);
+        let mut dest = FakeDest::new(&recorder, Some(held));
+        dest.fail = fail;
+        let streamed = stream(
+            &mut source,
+            &mut dest,
+            &mut state,
+            held,
+            None,
+            timings,
+            recorder.comes(stop),
+        );
+        let both = async { tokio::join!(streamed, test(&recorder, &gate)) };
+        let both = tokio::time::timeout(2 * LIMIT, both).await;
+        let (result, ()) = both.expect("the stream does not end");
+        Held {
+            result,
+            recorder,
+            state,
+        }
+    }
+
+    /// Long enough for a stream that does not wait for its save to go on and be found out.
+    const A_WHILE: Duration = Duration::from_millis(50);
+
+    /// Nothing is flushed before the stop.
+    const NO_FLUSH: Timings = Timings {
+        flush_delay: Duration::from_secs(3600),
+        ..BRISK
+    };
+
+    /// Each flush finds a save due.
+    const BRISK: Timings = Timings {
+        flush_delay: Duration::from_millis(1),
+        quiet: Duration::from_secs(3600),
+        confirm_every: Duration::from_millis(1),
+        fill_flush_every: Duration::from_secs(3600),
+        report_every: Duration::from_secs(3600),
+        answer_limit: ANSWER_LIMIT,
+    };
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_save_does_not_hold_up_the_stream() {
+        let mut script: Vec<Step> = txn(0x100, 1, 0x110).into();
+        script.push(after(BeginSave(0x110)));
+        let mut expected = vec![
+            Changes(0, 1),
+            Commit(0x110),
+            Flush(Some(0x110)),
+            BeginSave(0x110),
+        ];
+        for id in 2..=11 {
+            let end = 0x100 + 0x10 * id;
+            script.extend(txn(end - 0x10, id as i64, end));
+            script.push(after(Flush(Some(end))));
+            expected.extend([Changes(0, id as i64), Commit(end), Flush(Some(end))]);
+        }
+        let stop = Confirm(0x1B0);
+        let held = hold_saves(script, 0x100, BRISK, None, stop, async |recorder, gate| {
+            recorder.comes(Flush(Some(0x1B0))).await;
+            // Nor does it begin another one.
+            tokio::time::sleep(A_WHILE).await;
+            assert_eq!(recorder.made(), expected);
+            gate.open();
+            recorder.comes(BeginSave(0x1B0)).await;
+            tokio::time::sleep(A_WHILE).await;
+            expected.extend([Save(0x110), Confirm(0x110), BeginSave(0x1B0)]);
+            assert_eq!(recorder.made(), expected);
+            gate.open();
+        });
+        let held = held.await;
+        assert_eq!(position(held.result), 0x1B0);
+        let end = [Save(0x1B0), Confirm(0x1B0), Flush(Some(0x1B0))];
+        expected.extend(end);
+        assert_eq!(held.recorder.made(), expected);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_waits_for_the_running_save_and_then_saves_the_rest() {
+        // The first is only replayed, so it is saved without a flush.
+        let mut script: Vec<Step> = txn(0x100, 1, 0x200).into();
+        script.push(after(BeginSave(0x200)));
+        script.extend(txn(0x200, 2, 0x300));
+        let stop = Commit(0x300);
+        let held = hold_saves(
+            script,
+            0x200,
+            NO_FLUSH,
+            None,
+            stop,
+            async |recorder, gate| {
+                recorder.comes(stop).await;
+                tokio::time::sleep(A_WHILE).await;
+                gate.open();
+                recorder.comes(BeginSave(0x300)).await;
+                tokio::time::sleep(A_WHILE).await;
+                gate.open();
+            },
+        );
+        let held = held.await;
+        assert_eq!(position(held.result), 0x300);
+        assert!(!held.state.is_saving());
+        assert_eq!(
+            held.recorder.made(),
+            [
+                BeginSave(0x200),
+                Changes(0, 2),
+                Commit(0x300),
+                Save(0x200),
+                Confirm(0x200),
+                Flush(Some(0x300)),
+                BeginSave(0x300),
+                Save(0x300),
+                Confirm(0x300),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_inside_a_transaction_confirms_only_the_running_save() {
+        let mut script: Vec<Step> = txn(0x100, 1, 0x200).into();
+        script.push(after(BeginSave(0x200)));
+        // This one could be saved too.
+        script.extend(txn(0x200, 2, 0x300));
+        script.extend([begin(0x300), row(3)]);
+        let stop = Changes(0, 3);
+        let held = hold_saves(script, 0x300, BRISK, None, stop, async |recorder, gate| {
+            recorder.comes(stop).await;
+            tokio::time::sleep(A_WHILE).await;
+            gate.open();
+        });
+        let held = held.await;
+        assert_eq!(position(held.result), 0x300);
+        assert!(!held.state.is_saving());
+        assert_eq!(
+            held.recorder.made(),
+            [
+                BeginSave(0x200),
+                Changes(0, 3),
+                Save(0x200),
+                Confirm(0x200),
+                Discard,
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_save_that_took_longer_than_the_time_between_two_is_followed_at_once() {
+        let mut script: Vec<Step> = txn(0x100, 1, 0x200).into();
+        script.extend(txn(0x200, 2, 0x300));
+        let stop = Confirm(0x300);
+        let timings = Timings::default();
+        let held = hold_saves(script, 0x300, timings, None, stop, async |_, gate| {
+            // The first save runs by now, and nothing else moves the clock.
+            tokio::time::advance(Duration::from_millis(1500)).await;
+            gate.open();
+            gate.open();
+        });
+        let mut calls = held.await.recorder.calls();
+        calls.retain(|(_, call)| matches!(call, Save(_) | Confirm(_)));
+        assert_eq!(
+            calls,
+            [
+                (1500, Save(0x200)),
+                (1500, Confirm(0x200)),
+                (1500, Save(0x300)),
+                (1500, Confirm(0x300)),
+            ]
+        );
+    }
+
+    /// Whatever ends the stream, and whatever comes of the save.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_error_waits_for_the_running_save() {
+        for (id, fail) in [(2, Some(Fail::Commit)), (0, None)] {
+            for save_fails in [false, true] {
+                let mut script: Vec<Step> = txn(0x100, 1, 0x200).into();
+                script.push(after(BeginSave(0x200)));
+                script.extend([begin(0x200), row(3), row(id), commit(0x300)]);
+                let never = Confirm(0x200);
+                let test = async |recorder: &Recorder, gate: &Gate| {
+                    recorder.comes(Changes(0, 3)).await;
+                    tokio::time::sleep(A_WHILE).await;
+                    match save_fails {
+                        true => gate.fail(),
+                        false => gate.open(),
+                    }
+                };
+                let held = hold_saves(script, 0x200, NO_FLUSH, fail, never, test).await;
+                // The stream's own error, also when the save has one.
+                match held.result {
+                    Err(EngineError::Destination(FAILURE)) => assert!(fail.is_some()),
+                    Err(EngineError::Model(_)) => assert!(fail.is_none()),
+                    other => panic!("{other:?}"),
+                }
+                assert!(!held.state.is_saving());
+                let saved = if save_fails { 0x100 } else { 0x200 };
+                assert_eq!(held.state.saved().position, at(saved));
+                let mut expected = vec![BeginSave(0x200), Changes(0, 3)];
+                expected.extend((id != 0).then_some(Changes(0, 2)));
+                expected.extend((!save_fails).then_some(Save(0x200)));
+                assert_eq!(held.recorder.made(), expected);
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
