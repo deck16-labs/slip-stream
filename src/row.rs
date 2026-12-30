@@ -25,10 +25,16 @@ impl RowForm {
         }
     }
 
-    /// One value for each column. Panics when a value does not fit its column.
+    /// One value for each column. Panics when a value does not fit its column. The list has
+    /// no room to spare, because many rows wait in memory and are counted by their length.
+    /// To make it as long as the row from the start is also the quickest.
     pub fn write(&self, values: &[ValueRef<'_>]) -> Vec<u8> {
         assert_eq!(values.len(), self.types.len(), "one value per column");
-        let mut row = vec![0; self.types.len().div_ceil(8)];
+        let nulls = self.types.len().div_ceil(8);
+        let lengths = self.types.iter().zip(values);
+        let length: usize = lengths.map(|(of, value)| length(of, value)).sum();
+        let mut row = Vec::with_capacity(nulls + length);
+        row.resize(nulls, 0);
         for (column, (data_type, value)) in self.types.iter().zip(values).enumerate() {
             match value {
                 ValueRef::Null => row[column / 8] |= 1 << (column % 8),
@@ -58,6 +64,18 @@ impl RowForm {
             )
             .collect::<Option<Vec<_>>>()?;
         rest.is_empty().then_some(values)
+    }
+}
+
+/// How many bytes `write_value` appends for a value, and none for NULL.
+fn length(data_type: &DataType, value: &ValueRef<'_>) -> usize {
+    match (value, data_type) {
+        (ValueRef::Null, _) => 0,
+        (ValueRef::Text(text), _) => size_of::<u32>() + text.len(),
+        (ValueRef::Bytes(bytes), _) => size_of::<u32>() + bytes.len(),
+        (_, DataType::Boolean) => 1,
+        (_, DataType::FixedSizeBinary(16)) => 16,
+        (_, other) => other.primitive_width().unwrap_or(0),
     }
 }
 
@@ -172,6 +190,8 @@ mod tests {
     fn assert_comes_back(columns: &[ColumnSpec], values: &[ValueRef<'_>]) {
         let form = RowForm::new(columns);
         let row = form.write(values);
+        // Millions of them wait for a save, counted by their length.
+        assert_eq!(row.capacity(), row.len(), "{columns:?}");
         let read = form.read(&row).expect("what was written is a row");
         // not `assert_eq!`: a text of 5 MB would fill the screen
         assert!(exact(&read) == exact(values), "{columns:?}");

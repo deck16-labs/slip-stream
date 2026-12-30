@@ -1,10 +1,12 @@
 //! The engine: brings the source's tables into the mirrors, writes the copies from them, and
-//! then streams the source's changes through the models. A position goes from one side to the
-//! next in this order: the destination makes it durable, the state file saves it, and only
-//! then the source is told. So what the source was told is never past the saved position, and
-//! that never past the destination's, whenever slip-stream dies. Until the copies are written
-//! the destination has no position, and the numbers of its flushes keep the same order between
-//! it and the state. A save can take a while, so the stream goes on meanwhile.
+//! then streams the source's changes through the models and into the mirrors. The mirrors are
+//! saved with their position: from step 3 of the first copy on they are the tables there. A
+//! position goes from one side to the next in this order: the destination makes it durable, the
+//! state file saves it, and only then the source is told. So what the source was told is never
+//! past the saved position, and that never past the destination's, whenever slip-stream dies.
+//! Until the copies are written the destination has no position, and the numbers of its flushes
+//! keep the same order between it and the state. A save can take a while, so the stream goes on
+//! meanwhile.
 
 // An error ends the run, once, so its size costs nothing.
 #![expect(clippy::result_large_err)]
@@ -27,9 +29,11 @@ use crate::dest::Destination;
 use crate::fill::{FillReport, FillStage};
 use crate::position::Position;
 use crate::source::{ANSWER_LIMIT, Source, SourceEvent};
+use crate::state::mirrors::Mirrors;
 use crate::state::{State, StateError};
 
 use models::Models;
+use rows::{Filling, Placed, mirrored, table_of};
 
 pub use first_copy::first_copy;
 pub use models::{ModelError, RowAt};
@@ -63,6 +67,14 @@ pub struct Timings {
     /// another of these comes due. Also how long the destination may take to say that
     /// it is still there.
     pub answer_limit: Duration,
+}
+
+impl Timings {
+    /// Whether as much of `mirrors` waits to be saved as may. Then nothing more is read until a
+    /// save is done, but only between two transactions: one is saved only as a whole.
+    fn is_full(&self, mirrors: &Mirrors) -> bool {
+        mirrors.waiting() >= self.most_waiting
+    }
 }
 
 impl Default for Timings {
@@ -134,12 +146,21 @@ struct Reached {
     processed: Position,
     /// The last position the destination reported durable.
     durable: Position,
+    /// The end of the last transaction that the mirrors have, or `None` while they have a part
+    /// of one.
+    in_mirrors: Option<Position>,
 }
 
 impl Reached {
-    /// The position that may be saved.
+    /// The position that may be saved. Only between transactions, and once everything is
+    /// flushed that was written: a save takes along every change that the mirrors have.
     fn by_both(&self) -> Position {
-        self.processed.min(self.durable)
+        let position = self.processed.min(self.durable);
+        assert!(
+            self.in_mirrors.is_some_and(|end| end <= position),
+            "the mirrors have changes past the position to be saved"
+        );
+        position
     }
 
     async fn flush<S, D: Destination>(
@@ -215,18 +236,25 @@ enum Txn {
 /// a restart the saved position thus moves up to the destination's step by step: it
 /// never jumps over what the engine has not gone through.
 ///
+/// Each batch gets the values that the source left out, goes through the models, and is
+/// written. Only then it goes into its mirror, because the models may ask for the rows before
+/// it. A lookup that is not answered from memory holds everything else up, so there is none
+/// for a batch that does not need it.
+///
 /// Flushes happen only between source transactions, and so does the beginning of a save,
 /// at most once per `confirm_every`. It saves what the engine has gone through and the
-/// destination has reported durable. The stream goes on meanwhile, and the position is
-/// confirmed to the source once it is saved. A stop or the source's end inside a
-/// transaction discards it and begins no save. A clean stop returns the last position the
-/// destination reported durable, or `held`.
+/// destination has reported durable, and that is all that the mirrors have by then. The
+/// stream goes on meanwhile, and the position is confirmed to the source once it is saved.
+/// But while `most_waiting` or more waits to be saved, no new transaction is read, and a save
+/// begins at once if none runs. A stop or the source's end inside a transaction discards it
+/// and begins no save. A clean stop returns the last position the destination reported
+/// durable, or `held`.
 ///
 /// A row that a model cannot compute stops the stream at its transaction's
 /// commit, before anything of that transaction is committed. Like any error, it
-/// leaves what was already sent unfinished, for the destination to undo. A save that
-/// fails stops it too, and so does a change that leaves a value out, before a model has it.
-/// After an error nothing more is confirmed.
+/// leaves what was already sent unfinished, for the destination to undo. A save or a lookup
+/// that fails stops it too, and so does a change that leaves out a value which the mirror does
+/// not have, before a model gets it. After an error nothing more is saved or confirmed.
 ///
 /// However it ends, no save runs when this returns. So it must be awaited to its end.
 ///
@@ -262,11 +290,13 @@ async fn run_stream<S: Source, D: Destination>(
 ) -> Result<Position, EngineError<S::Error, D::Error>> {
     tokio::pin!(stop);
     let mut models = Models::new(source.plan().clone());
+    let tables = mirrored(source.plan(), state.saved());
     let saved = state.saved().position;
     let mut saves = Saves::new(timings.confirm_every);
     let mut reached = Reached {
         processed: saved,
         durable: held,
+        in_mirrors: Some(saved),
     };
     let mut last_marker = held;
     // The open transaction, if there is one.
@@ -287,6 +317,14 @@ async fn run_stream<S: Source, D: Destination>(
         reached.flush(dest).await?;
     }
     loop {
+        // Then the source has to wait until the save is done.
+        let is_full = txn.is_none() && timings.is_full(state.mirrors());
+        if is_full && !state.is_saving() {
+            if first_unflushed.take().is_some() {
+                reached.flush(dest).await?;
+            }
+            saves.begin(source, state, reached.by_both());
+        }
         // The fill end, until it is durable.
         let catching_up_to = fill_end.filter(|end| reached.durable < *end);
         let flush_at = first_unflushed.map(|at| at + timings.flush_delay);
@@ -333,7 +371,7 @@ async fn run_stream<S: Source, D: Destination>(
                     report_at = Instant::now() + timings.report_every;
                 }
             }
-            event = source.next() => {
+            event = source.next(), if !is_full => {
                 let Some(event) = event.map_err(EngineError::Source)? else {
                     return finish(source, dest, state, reached, txn).await;
                 };
@@ -351,18 +389,28 @@ async fn run_stream<S: Source, D: Destination>(
                         } else {
                             Txn::Written
                         });
+                        if txn != Some(Txn::Skipped) {
+                            reached.in_mirrors = None;
+                        }
                     }
                     SourceEvent::Changes(changes) => {
                         if txn != Some(Txn::Skipped) {
-                            let batch = rows::complete(changes, || source.show(began_at))
-                                .map_err(EngineError::Row)?;
-                            for (model, writes) in models.changes(&batch) {
+                            let table = table_of(&tables, &changes.batch.table);
+                            let mirrors = state.mirrors();
+                            let placed = Placed::of(table, changes, Filling::Current, mirrors);
+                            let placed = placed.await;
+                            let placed = placed
+                                .map_err(|error| error.error(table, || source.show(began_at)))?;
+                            let writes = models.changes(&placed, mirrors).await;
+                            for (model, writes) in writes.map_err(EngineError::State)? {
                                 if txn == Some(Txn::Written) {
                                     dest.changes(model, &writes)
                                         .await
                                         .map_err(EngineError::Destination)?;
                                 }
                             }
+                            // Only now: the models asked for the rows before.
+                            placed.apply(state.mirrors_mut());
                         }
                     }
                     SourceEvent::Truncate { table } => {
@@ -372,11 +420,14 @@ async fn run_stream<S: Source, D: Destination>(
                                     dest.truncate(model).await.map_err(EngineError::Destination)?;
                                 }
                             }
+                            let place = table_of(&tables, &table).place;
+                            state.mirrors_mut().truncate(place);
                         }
                     }
                     SourceEvent::Commit { end, committed_at } => {
                         if txn != Some(Txn::Skipped) {
                             models.commit(|| source.show(end)).map_err(EngineError::Model)?;
+                            reached.in_mirrors = Some(end);
                         }
                         if txn == Some(Txn::Written) {
                             dest.commit(end, committed_at)
@@ -442,7 +493,8 @@ fn log_warnings(report: &FillReport) {
 
 /// The end of the stream. The save that runs is waited for and confirmed. Then, between
 /// transactions: flush, save the rest, and confirm that. Inside one: discard it, and save
-/// nothing more; what committed since the last flush is replayed.
+/// nothing more, because the mirrors have a part of it; what committed since the last flush is
+/// replayed.
 async fn finish<S: Source, D: Destination>(
     source: &mut S,
     dest: &mut D,
@@ -462,13 +514,19 @@ async fn finish<S: Source, D: Destination>(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+
     use super::fake::*;
     use super::*;
     use crate::change::{ChangeBatchBuilder, ColumnSpec, Op, SourceChanges, ValueKind, ValueRef};
     use crate::config::TableName;
-    use crate::model::plan_over;
+    use crate::model::{Plan, plan_over};
     use crate::position::at;
     use crate::source::TableShape;
+    use crate::state::mirrors::Mirrors;
 
     type Outcome = (
         Result<Position, EngineError<FakeError, FakeError>>,
@@ -802,25 +860,6 @@ mod tests {
     /// transaction that the state has already is not looked at.
     #[tokio::test(start_paused = true)]
     async fn a_value_left_out_ends_the_run_before_a_model_has_the_batch() {
-        let column = |name: &str| ColumnSpec {
-            name: name.to_string(),
-            kind: ValueKind::Int64,
-            size: None,
-            source_type: None,
-        };
-        let shape = TableShape {
-            table: TableName::parse("public.orders").unwrap(),
-            columns: vec![column("id"), column("n")],
-            key: vec![0],
-        };
-        let mut batch = ChangeBatchBuilder::new(&shape.columns, &shape.key);
-        batch.push(Op::Upsert, &[ValueRef::Int(1), ValueRef::Int(10)]);
-        batch.push(Op::Upsert, &[ValueRef::Int(2), ValueRef::Null]);
-        let changes = SourceChanges {
-            batch: batch.finish(&shape.table),
-            omitted: vec![(1, 1)],
-        };
-        let plan = plan_over(vec![shape], &[("orders", "select id, n from orders")]);
         // The transaction is new, or only the state does not have it, or both have it.
         for (saved, held, refused) in [
             (0x100, 0x100, true),
@@ -829,8 +868,8 @@ mod tests {
         ] {
             let recorder = Recorder::new();
             let mut source = FakeSource::new(&recorder, saved);
-            source.plan = plan.clone();
-            let changes = Step::Event(SourceEvent::Changes(changes.clone()));
+            source.plan = numbers();
+            let changes = changed(&[(Op::Upsert, 1, 10), (Op::Upsert, 2, LEFT_OUT)]);
             source.script = [begin(0x1F0), changes, commit(0x200)].into();
             let (result, calls) = play(source, held, None, 1000, None).await;
             if refused {
@@ -856,21 +895,17 @@ mod tests {
             begin(0x100),
             inserted(1),
             inserted(7),
-            // An update to a row the second filter drops: that model deletes it.
-            row(2),
             truncate(),
             commit(0x110),
         ];
         let (result, calls) = run_models(&models, script).await;
         assert_eq!(position(result), 0x110);
         assert_eq!(
-            calls[..8],
+            calls[..6],
             [
                 (0, Changes(0, 1)),
                 (0, Changes(0, 7)),
                 (0, Changes(1, 7)),
-                (0, Changes(0, 2)),
-                (0, Changes(1, 2)),
                 (0, Truncate(0)),
                 (0, Truncate(1)),
                 (0, Commit(0x110)),
@@ -882,6 +917,346 @@ mod tests {
         let (result, calls) = run_models(&models[1..], script).await;
         assert_eq!(position(result), 0x110);
         assert_eq!(calls[0], (0, Commit(0x110)));
+    }
+
+    /// `public.orders (id bigint, n bigint)`, with a copy of it all and one of the rows whose
+    /// `n` is large.
+    fn numbers() -> Arc<Plan> {
+        let column = |name: &str| ColumnSpec {
+            name: name.to_string(),
+            kind: ValueKind::Int64,
+            size: None,
+            source_type: None,
+        };
+        let shape = TableShape {
+            table: TableName::parse("public.orders").unwrap(),
+            columns: vec![column("id"), column("n")],
+            key: vec![0],
+        };
+        let models = [
+            ("all", "select id, n from orders"),
+            ("large", "select id, n from orders where n > 25"),
+        ];
+        plan_over(vec![shape], &models)
+    }
+
+    /// An `n` that did not change, which the source left out.
+    const LEFT_OUT: i64 = i64::MIN;
+
+    /// Changes of that table in one batch, each an operation, an id, and an `n`.
+    fn changed(rows: &[(Op, i64, i64)]) -> Step {
+        let TableShape {
+            table,
+            columns,
+            key,
+        } = &numbers().tables[0];
+        let mut batch = ChangeBatchBuilder::new(columns, key);
+        let mut omitted = Vec::new();
+        for (row, &(op, id, n)) in rows.iter().enumerate() {
+            let n = match (op, n) {
+                (Op::Delete, _) => ValueRef::Null,
+                (_, LEFT_OUT) => {
+                    omitted.push((row, 1));
+                    ValueRef::Null
+                }
+                _ => ValueRef::Int(n),
+            };
+            batch.push(op, &[ValueRef::Int(id), n]);
+        }
+        let batch = batch.finish(table);
+        Step::Event(SourceEvent::Changes(SourceChanges { batch, omitted }))
+    }
+
+    /// What a transaction does to that table: its batches, `None` for a truncate.
+    type Does = &'static [Option<&'static [(Op, i64, i64)]>];
+
+    /// A transaction's `commit`, what it does, and its end.
+    type Made = (u64, Does, u64);
+
+    fn steps((commit_at, does, end): Made) -> Vec<Step> {
+        let does = does.iter().map(|rows| rows.map_or_else(truncate, changed));
+        let mut steps = vec![begin(commit_at)];
+        steps.extend(does);
+        steps.push(commit(end));
+        steps
+    }
+
+    /// The table after those of the transactions that ended by `position`.
+    fn table_at(made: &[Made], position: u64) -> BTreeMap<i64, i64> {
+        let mut table = BTreeMap::new();
+        for (_, does, _) in made.iter().filter(|(_, _, end)| *end <= position) {
+            // The row that a delete took, if the next change moves it.
+            let mut moved = None;
+            for rows in *does {
+                let Some(rows) = rows else {
+                    table.clear();
+                    continue;
+                };
+                for &(op, id, n) in *rows {
+                    let n = match (op, n) {
+                        (Op::Delete, _) => {
+                            moved = table.remove(&id);
+                            continue;
+                        }
+                        (Op::Insert, LEFT_OUT) => moved.unwrap(),
+                        (_, LEFT_OUT) => table[&id],
+                        (_, n) => n,
+                    };
+                    table.insert(id, n);
+                }
+            }
+        }
+        table
+    }
+
+    /// The state of a pipeline of `source` at `saved`, whose mirror is the table there.
+    async fn state_of(source: &FakeSource, made: &[Made], saved: u64) -> State {
+        let state = state_at(source, saved, None).await;
+        with_table(state, source, made).await
+    }
+
+    async fn with_table(mut state: State, source: &FakeSource, made: &[Made]) -> State {
+        let rows = table_at(made, number_of(state.saved().position));
+        let rows: Vec<_> = rows.iter().map(|(id, n)| (Op::Insert, *id, *n)).collect();
+        let Step::Event(SourceEvent::Changes(rows)) = changed(&rows) else {
+            unreachable!("they are changes");
+        };
+        let table = &mirrored(&source.plan, state.saved())[0];
+        read_rows(&mut state, table, rows.batch).await;
+        source.recorder.clear();
+        state
+    }
+
+    /// Every position that was saved since there were `before` files, in order. A run can be
+    /// killed after any of these saves, so in each file the mirror has to be the table there.
+    async fn saved_since(before: usize, source: &FakeSource, made: &[Made]) -> Vec<u64> {
+        let mut positions = Vec::new();
+        for file in source.recorder.files().split_off(before) {
+            let state = state_from(&Recorder::new(), file, None);
+            let rows = mirror_of(&state, &mirrored(&source.plan, state.saved())[0]).await;
+            let value = |column, row| match rows.value(column, row) {
+                ValueRef::Int(n) => n,
+                other => panic!("no number: {other:?}"),
+            };
+            let found = (0..rows.num_rows()).map(|row| (value(0, row), value(1, row)));
+            let found: BTreeMap<i64, i64> = found.collect();
+            let position = number_of(state.saved().position);
+            assert_eq!(found, table_at(made, position), "at {position:#x}");
+            positions.push(position);
+        }
+        positions
+    }
+
+    /// Streams `source`, with its state and the destination's position, until `stop_ms` has
+    /// passed. Gives how far the destination is then.
+    async fn stream_until(
+        source: &mut FakeSource,
+        state: &mut State,
+        held: u64,
+        stop_ms: u64,
+    ) -> u64 {
+        let mut dest = FakeDest::new(&source.recorder, Some(at(held)));
+        let stop = tokio::time::sleep(Duration::from_millis(stop_ms));
+        source.is_started();
+        let timings = Timings::default();
+        position(stream(source, &mut dest, state, at(held), None, timings, stop).await)
+    }
+
+    use Op::{Delete, Insert, Upsert};
+
+    /// Every kind of change, and what the state has when these tests begin, at 0x100.
+    const MADE: [Made; 8] = [
+        (
+            0x10,
+            &[Some(&[(Insert, 1, 10), (Insert, 2, 30), (Insert, 3, 40)])],
+            0x100,
+        ),
+        (0x100, &[Some(&[(Upsert, 1, 31), (Delete, 2, 0)])], 0x110),
+        (0x110, &[Some(&[(Upsert, 1, LEFT_OUT)])], 0x120),
+        // in more than one batch
+        (
+            0x120,
+            &[
+                Some(&[(Insert, 4, 50), (Upsert, 1, 5)]),
+                Some(&[(Delete, 3, 0), (Insert, 5, LEFT_OUT)]),
+            ],
+            0x130,
+        ),
+        (0x130, &[Some(&[(Upsert, 5, 41)])], 0x140),
+        (
+            0x140,
+            &[Some(&[(Upsert, 4, 6)]), Some(&[(Delete, 1, 0)])],
+            0x150,
+        ),
+        (
+            0x150,
+            &[Some(&[(Insert, 9, 9)]), None, Some(&[(Insert, 6, 60)])],
+            0x160,
+        ),
+        (
+            0x160,
+            &[Some(&[(Upsert, 6, LEFT_OUT), (Insert, 7, 7)])],
+            0x170,
+        ),
+    ];
+
+    #[tokio::test(start_paused = true)]
+    async fn rows_are_saved_with_the_position_that_has_them() {
+        let mut source = FakeSource::new(&Recorder::new(), 0x100);
+        source.plan = numbers();
+        let mut state = state_of(&source, &MADE, 0x100).await;
+        let before = source.recorder.files().len();
+        let [_, first, second, third, fourth, fifth, sixth, seventh] = MADE.map(steps);
+        let mut inside = fifth;
+        inside.insert(2, wait(1000));
+        let script = [
+            // saved at 100
+            first,
+            vec![wait(300)],
+            second,
+            // The next save is due at 1100, when the second is flushed and the third is not.
+            vec![wait(750)],
+            third,
+            vec![wait(250)],
+            fourth,
+            // This one is flushed at 1400. The save is due at 2150, when the fifth is open and
+            // the mirror has a part of it.
+            vec![wait(800)],
+            inside,
+            vec![wait(3000), progress(0x150), wait(500)],
+            sixth,
+            seventh,
+        ];
+        source.script = script.into_iter().flatten().collect();
+        let reached = stream_until(&mut source, &mut state, 0x100, 20_000).await;
+        assert_eq!(reached, 0x170);
+        let saved = saved_since(before, &source, &MADE).await;
+        assert_eq!(saved, [0x110, 0x130, 0x150, 0x170]);
+    }
+
+    /// The rows of a save are fixed when it begins, whatever the stream brings meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_comes_while_a_save_runs_is_saved_with_the_next() {
+        let mut source = FakeSource::new(&Recorder::new(), 0x100);
+        source.plan = numbers();
+        let [_, first, rest @ ..] = MADE.map(steps);
+        let mut script = first;
+        script.push(after(BeginSave(0x110)));
+        let last = rest.len() - 1;
+        for (index, steps) in rest.into_iter().enumerate() {
+            if index == last {
+                script.push(after(BeginSave(0x160)));
+            }
+            script.extend(steps);
+        }
+        script.push(after(Flush(Some(0x170))));
+        source.script = script.into();
+        let stop = Confirm(0x170);
+        let mut before = 0;
+        let test = async |recorder: &Recorder, gate: &Gate| {
+            before = recorder.files().len();
+            recorder.comes(Flush(Some(0x160))).await;
+            gate.open();
+            recorder.comes(Flush(Some(0x170))).await;
+            gate.open();
+            gate.open();
+        };
+        let held = hold_saves_of(&mut source, &MADE, stop, test).await;
+        assert_eq!(position(held.result), 0x170);
+        let saved = saved_since(before, &source, &MADE).await;
+        assert_eq!(saved, [0x110, 0x160, 0x170]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replayed_transaction_updates_the_mirrors() {
+        let mut source = FakeSource::new(&Recorder::new(), 0x110);
+        source.plan = numbers();
+        let mut state = state_of(&source, &MADE, 0x120).await;
+        let before = source.recorder.files().len();
+        // The state has the first two, and the destination three more.
+        source.script = MADE[1..].iter().flat_map(|made| steps(*made)).collect();
+        let reached = stream_until(&mut source, &mut state, 0x150, 5000).await;
+        assert_eq!(reached, 0x170);
+        // The first save comes as soon as there is something, and the others in their time.
+        let saved = saved_since(before, &source, &MADE).await;
+        assert_eq!(saved, [0x130, 0x170]);
+        let written = source.recorder.made().into_iter();
+        let written = written.filter(|call| matches!(call, Changes(..) | Truncate(_) | Commit(_)));
+        assert_eq!(
+            written.collect::<Vec<_>>(),
+            [
+                Changes(0, 9),
+                Truncate(0),
+                Truncate(1),
+                Changes(0, 6),
+                Changes(1, 6),
+                Commit(0x160),
+                Changes(0, 6),
+                Changes(1, 6),
+                Commit(0x170),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replayed_truncate_empties_the_mirror() {
+        let mut source = FakeSource::new(&Recorder::new(), 0x150);
+        source.plan = numbers();
+        let mut state = state_of(&source, &MADE, 0x150).await;
+        let before = source.recorder.files().len();
+        source.script = steps(MADE[6]).into();
+        let reached = stream_until(&mut source, &mut state, 0x160, 5000).await;
+        assert_eq!(reached, 0x160);
+        let saved = saved_since(before, &source, &MADE).await;
+        assert_eq!(saved, [0x160]);
+        let calls = [Save(0x160), Confirm(0x160), Flush(Some(0x160))];
+        assert_eq!(source.recorder.made(), calls);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_skipped_transaction_does_not_touch_the_mirrors() {
+        let mut source = FakeSource::new(&Recorder::new(), 0x100);
+        source.plan = numbers();
+        let mut state = state_of(&source, &MADE, 0x170).await;
+        source.recorder.lookups();
+        // Some of them leave a value out of a row that is gone by now.
+        source.script = MADE[1..].iter().flat_map(|made| steps(*made)).collect();
+        let reached = stream_until(&mut source, &mut state, 0x170, 5000).await;
+        assert_eq!(reached, 0x170);
+        assert_eq!(source.recorder.lookups(), [[0; 0]; 0]);
+        assert_eq!(source.recorder.made(), [Flush(Some(0x170))]);
+        // Its rows can be read only while no change waits, a truncate neither.
+        let table = &mirrored(&source.plan, state.saved())[0];
+        let rows = mirror_of(&state, table).await.num_rows();
+        assert_eq!(rows, table_at(&MADE, 0x170).len());
+    }
+
+    /// Whether it is written or replayed, and whether or not the one before it could be saved.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_inside_a_transaction_saves_nothing_of_it() {
+        for held in [0x110, 0x160] {
+            for stop_ms in [500, 2000] {
+                let mut source = FakeSource::new(&Recorder::new(), 0x100);
+                source.plan = numbers();
+                let mut state = state_of(&source, &MADE, 0x100).await;
+                let before = source.recorder.files().len();
+                let [_, first, second, mut third, ..] = MADE.map(steps);
+                // The commit does not come.
+                third.pop();
+                source.script = [first, vec![wait(150)], second, third]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                let reached = stream_until(&mut source, &mut state, held, stop_ms).await;
+                // A destination that has less than that has not flushed the second.
+                assert_eq!(reached, held);
+                assert!(!state.is_saving());
+                assert!(state.mirrors().waiting() > 0, "what it did is in memory");
+                let saved = saved_since(before, &source, &MADE).await;
+                assert_eq!(saved, [0x110], "{held:#x}, {stop_ms}");
+                assert_eq!(source.recorder.made().last(), Some(&Discard));
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1202,22 +1577,61 @@ mod tests {
         stop: Call,
         test: impl AsyncFnOnce(&Recorder, &Gate),
     ) -> Held {
-        let recorder = Recorder::new();
-        let mut source = FakeSource::new(&recorder, 0x100);
+        let mut source = FakeSource::new(&Recorder::new(), 0x100);
         source.plan = plan(&["orders"], &[("m", "select id, 10 / id as x from orders")]);
-        source.waits_for_saves = false;
         source.script = script.into();
-        let (mut state, gate) = held_state_at(&source, 0x100).await;
+        let (state, gate) = held_state_at(&source, 0x100).await;
+        hold_saves_in(
+            &mut source,
+            state,
+            gate,
+            held,
+            None,
+            timings,
+            fail,
+            stop,
+            test,
+        )
+        .await
+    }
+
+    /// The same for the script of `source`, whose table is that of `numbers` as `made` has it.
+    /// Each flush finds a save due.
+    async fn hold_saves_of(
+        source: &mut FakeSource,
+        made: &[Made],
+        stop: Call,
+        test: impl AsyncFnOnce(&Recorder, &Gate),
+    ) -> Held {
+        let (state, gate) = held_state_at(source, 0x100).await;
+        let state = with_table(state, source, made).await;
+        hold_saves_in(source, state, gate, 0x100, None, BRISK, None, stop, test).await
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    async fn hold_saves_in(
+        source: &mut FakeSource,
+        mut state: State,
+        gate: Gate,
+        held: u64,
+        fill_end: Option<u64>,
+        timings: Timings,
+        fail: Option<Fail>,
+        stop: Call,
+        test: impl AsyncFnOnce(&Recorder, &Gate),
+    ) -> Held {
+        source.waits_for_saves = false;
+        let recorder = source.recorder.clone();
         let held = at(held);
         let mut dest = FakeDest::new(&recorder, Some(held));
         dest.fail = fail;
         source.is_started();
         let streamed = stream(
-            &mut source,
+            source,
             &mut dest,
             &mut state,
             held,
-            None,
+            fill_end.map(at),
             timings,
             recorder.comes(stop),
         );
@@ -1354,6 +1768,198 @@ mod tests {
                 Discard,
             ]
         );
+    }
+
+    /// What waits for a save: a row of `orders` with only an id takes this much.
+    fn waiting(rows: usize) -> usize {
+        let (key, row) = (Bytes::from(vec![0; 4 + 8]), Bytes::from(vec![0; 1 + 8]));
+        rows * Mirrors::size_of(&key, Some(&row))
+    }
+
+    /// Nothing is due for an hour, neither a flush nor, after the first one, a save.
+    const NOTHING_DUE: Timings = Timings {
+        confirm_every: Duration::from_secs(3600),
+        ..NO_FLUSH
+    };
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_stream_waits_while_too_much_is_unsaved() {
+        let mut script = Vec::new();
+        for id in 1..=7 {
+            let end = 0x100 + 0x10 * id;
+            script.extend(txn(end - 0x10, id as i64, end));
+            script.push(Step::Note(id));
+        }
+        let timings = Timings {
+            most_waiting: waiting(3),
+            ..NOTHING_DUE
+        };
+        let one = |id: u64| [Changes(0, id as i64), Commit(0x100 + 0x10 * id), Note(id)];
+        // The third is one too many, and what is waited for begins at once.
+        let mut expected = [one(1), one(2), one(3)].concat();
+        expected.pop();
+        expected.extend([Flush(Some(0x130)), BeginSave(0x130)]);
+        let test = async |recorder: &Recorder, gate: &Gate| {
+            recorder.comes(BeginSave(0x130)).await;
+            tokio::time::sleep(A_WHILE).await;
+            assert_eq!(recorder.made(), expected);
+            // Then there is room for three more, and no longer.
+            gate.open();
+            recorder.comes(BeginSave(0x160)).await;
+            tokio::time::sleep(A_WHILE).await;
+            expected.extend([Save(0x130), Confirm(0x130), Note(3)]);
+            expected.extend([one(4), one(5), one(6)].concat());
+            expected.pop();
+            expected.extend([Flush(Some(0x160)), BeginSave(0x160)]);
+            assert_eq!(recorder.made(), expected);
+            gate.open();
+            // and the last one at the stop
+            gate.open();
+        };
+        let held = hold_saves(script, 0x100, timings, None, Note(7), test).await;
+        assert_eq!(position(held.result), 0x170);
+        assert_eq!(held.state.saved().position, at(0x170));
+        expected.extend([Save(0x160), Confirm(0x160), Note(6)]);
+        expected.extend(one(7));
+        expected.extend([
+            Flush(Some(0x170)),
+            BeginSave(0x170),
+            Save(0x170),
+            Confirm(0x170),
+        ]);
+        assert_eq!(held.recorder.made(), expected);
+    }
+
+    /// The rows of the save that runs count too. When it is done, what came since may still be
+    /// too much, and no other flush is needed for what is only replayed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transaction_past_the_limit_is_read_to_its_end() {
+        let mut script: Vec<Step> = txn(0x100, 1, 0x110).into();
+        script.push(after(BeginSave(0x110)));
+        script.push(begin(0x110));
+        script.extend((2..=9).map(row));
+        script.extend([Step::Note(1), commit(0x200), Step::Note(2)]);
+        script.extend(txn(0x200, 10, 0x300));
+        script.push(Step::Note(3));
+        let timings = Timings {
+            most_waiting: waiting(3),
+            ..NOTHING_DUE
+        };
+        let test = async |recorder: &Recorder, gate: &Gate| {
+            recorder.comes(Note(1)).await;
+            tokio::time::sleep(A_WHILE).await;
+            assert_eq!(recorder.made(), [BeginSave(0x110), Note(1)]);
+            gate.open();
+            recorder.comes(BeginSave(0x200)).await;
+            tokio::time::sleep(A_WHILE).await;
+            assert_eq!(
+                recorder.made()[2..],
+                [Save(0x110), Confirm(0x110), BeginSave(0x200)]
+            );
+            gate.open();
+            gate.open();
+        };
+        let held = hold_saves(script, 0x400, timings, None, Note(3), test).await;
+        assert_eq!(position(held.result), 0x400);
+        assert_eq!(held.state.saved().position, at(0x300));
+    }
+
+    /// Only the source has to wait.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_progress_line_and_a_stop_come_while_the_stream_waits() {
+        let mut source = FakeSource::new(&Recorder::new(), 0x100);
+        let mut script: Vec<Step> = txn(0x100, 1, 0x110).into();
+        script.push(Step::Note(1));
+        source.script = script.into();
+        let (state, gate) = held_state_at(&source, 0x100).await;
+        let timings = Timings {
+            most_waiting: waiting(1),
+            report_every: Duration::from_millis(20),
+            ..NOTHING_DUE
+        };
+        let stop = Check(CATCHING_UP);
+        let test = async |recorder: &Recorder, gate: &Gate| {
+            recorder.comes(stop).await;
+            tokio::time::sleep(A_WHILE).await;
+            gate.open();
+        };
+        let fill_end = Some(0x900);
+        let held = hold_saves_in(
+            &mut source,
+            state,
+            gate,
+            0x100,
+            fill_end,
+            timings,
+            None,
+            stop,
+            test,
+        );
+        let held = held.await;
+        assert_eq!(position(held.result), 0x110);
+        let expected = [
+            Changes(0, 1),
+            Commit(0x110),
+            Flush(Some(0x110)),
+            BeginSave(0x110),
+            Check(CATCHING_UP),
+            Save(0x110),
+            Confirm(0x110),
+            Flush(Some(0x110)),
+        ];
+        assert_eq!(held.recorder.made(), expected);
+    }
+
+    /// Nobody waits for the file then either: the rows are in memory.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lookup_sees_the_rows_of_the_save_that_runs() {
+        const MADE: [Made; 4] = [
+            (0x100, &[Some(&[(Insert, 1, 30), (Insert, 2, 30)])], 0x110),
+            (
+                0x110,
+                &[Some(&[(Upsert, 1, LEFT_OUT), (Delete, 2, 0)])],
+                0x120,
+            ),
+            (0x120, &[Some(&[(Upsert, 1, 5)])], 0x130),
+            // `large` does not have it any more.
+            (0x130, &[Some(&[(Delete, 1, 0)])], 0x140),
+        ];
+        let mut source = FakeSource::new(&Recorder::new(), 0x100);
+        source.plan = numbers();
+        let [first, rest @ ..] = MADE.map(steps);
+        source.script = first.into();
+        source.script.push_back(after(BeginSave(0x110)));
+        source.script.extend(rest.into_iter().flatten());
+        let mut before = 0;
+        let test = async |recorder: &Recorder, gate: &Gate| {
+            before = recorder.files().len();
+            recorder.comes(Commit(0x140)).await;
+            gate.open();
+            gate.open();
+        };
+        let stop = Commit(0x140);
+        let held = hold_saves_of(&mut source, &MADE, stop, test).await;
+        assert_eq!(position(held.result), 0x140);
+        let mut made = held.recorder.made();
+        made.retain(|call| matches!(call, Changes(..) | Commit(_)));
+        assert_eq!(
+            made,
+            [
+                Changes(0, 1),
+                Changes(1, 1),
+                Commit(0x110),
+                Changes(0, 1),
+                Changes(1, 1),
+                Commit(0x120),
+                Changes(0, 1),
+                Changes(1, 1),
+                Commit(0x130),
+                Changes(0, 1),
+                Commit(0x140),
+            ]
+        );
+        assert_eq!(held.recorder.lookups(), [[0; 0]; 0]);
+        assert_eq!(saved_since(before, &source, &MADE).await, [0x110, 0x140]);
     }
 
     #[tokio::test(start_paused = true)]

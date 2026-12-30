@@ -884,7 +884,8 @@ fn is_change(line: &str) -> bool {
 
 /// Replays `model`'s copied rows and complete transactions in the change file
 /// onto an empty table.
-/// Returns the rows by key, and the commit markers' positions in file order.
+/// Returns the rows by key, and the commit markers' positions in file order. Panics if a
+/// line deletes a row that is not there.
 /// A row's values are in table order, each as `::text` gives it, `None` for
 /// NULL; a key is its columns' values joined by `,`.
 pub fn replay(path: &Path, model: &str) -> (BTreeMap<String, Vec<Option<String>>>, Vec<Position>) {
@@ -919,7 +920,8 @@ pub fn replay(path: &Path, model: &str) -> (BTreeMap<String, Vec<Option<String>>
                 rows.insert(key_text(field("key")), values(field("row")));
             }
             Some("delete") => {
-                rows.remove(&key_text(field("key")));
+                let deleted = rows.remove(&key_text(field("key")));
+                assert!(deleted.is_some(), "there is no such row: {line}");
             }
             Some("truncate") => rows.clear(),
             _ => panic!(

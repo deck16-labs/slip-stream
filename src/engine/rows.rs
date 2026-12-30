@@ -6,6 +6,7 @@ use std::fmt;
 
 use bytes::Bytes;
 
+use super::EngineError;
 use crate::change::{ChangeBatch, ChangeBatchBuilder, Op, SourceChanges, ValueKind, ValueRef};
 use crate::config::TableName;
 use crate::fill::RowKey;
@@ -68,25 +69,6 @@ impl StartsOver for RowUnknown {
     }
 }
 
-/// The batch of `changes`, once it has every value. The models get their rows from here
-/// alone, because an omitted value looks like a NULL in the batch. The mirrors are not kept
-/// once the copies are written, so there is no row to take one from, and any is refused. `at`
-/// is asked only for the error.
-pub(super) fn complete(
-    changes: SourceChanges,
-    at: impl FnOnce() -> String,
-) -> Result<ChangeBatch, RowUnknown> {
-    let SourceChanges { batch, omitted } = changes;
-    if omitted.is_empty() {
-        return Ok(batch);
-    }
-    Err(RowUnknown {
-        table: batch.table,
-        why: Mismatch::NotInTheState,
-        at: at(),
-    })
-}
-
 /// One of the plan's tables in the state.
 pub(super) struct Mirrored {
     /// Its index in `Saved::tables`.
@@ -94,21 +76,33 @@ pub(super) struct Mirrored {
     /// How its rows are written in the mirror.
     pub form: RowForm,
     pub shape: TableShape,
+    /// Whether a model with a `WHERE` reads it. That one asks for the row before each delete.
+    pub is_filtered: bool,
 }
 
 /// The plan's tables in its order. The state has them in the order of their recorded names,
 /// in which `public."a b"` comes before `public.a`.
 pub(super) fn mirrored(plan: &Plan, saved: &Saved) -> Vec<Mirrored> {
-    let table = |shape: &TableShape| {
+    let table = |(index, shape): (usize, &TableShape)| {
         let name = shape.table.recorded();
         let place = saved.tables.iter().position(|table| table.table == name);
+        let mut models = plan.models_of(index).into_iter();
         Mirrored {
             place: place.expect("the state's tables were compared with the plan's"),
             form: RowForm::new(&shape.columns),
             shape: shape.clone(),
+            is_filtered: models.any(|model| !plan.models[model].conditions.is_empty()),
         }
     };
-    plan.tables.iter().map(table).collect()
+    plan.tables.iter().enumerate().map(table).collect()
+}
+
+/// The one of `tables` that a source's event names.
+pub(super) fn table_of<'a>(tables: &'a [Mirrored], name: &TableName) -> &'a Mirrored {
+    let mut tables = tables.iter();
+    tables
+        .find(|table| table.shape.table == *name)
+        .expect("a source sends changes to the plan's tables only")
 }
 
 impl Mirrored {
@@ -163,11 +157,7 @@ impl Mirrored {
             for &column in &mark.columns {
                 values[column] = found.value(column, row);
             }
-            let mut whole = self.form.write(&values);
-            // There can be many large ones, and a list that grew by itself can have twice the
-            // room. They are counted by their length.
-            whole.shrink_to_fit();
-            completed.push((name, whole.into()));
+            completed.push((name, self.form.write(&values).into()));
         }
         Ok(completed)
     }
@@ -184,10 +174,13 @@ impl Mirrored {
 }
 
 /// A source's batch with every value that is known, and what it does to the mirror.
-pub(super) struct Placed {
-    pub batch: ChangeBatch,
+pub(super) struct Placed<'a> {
+    table: &'a Mirrored,
+    batch: ChangeBatch,
     /// Each row's name in the mirror, and the row: `None` for a delete. In the batch's order.
     rows: Vec<(Bytes, Option<Version>)>,
+    /// The rows that were looked up for it, by their names, as they were before the batch.
+    found: HashMap<Bytes, Option<Bytes>>,
 }
 
 /// A row as one change made it.
@@ -215,10 +208,6 @@ impl Version {
 /// Where `Placed::of` takes omitted values from.
 pub(super) enum Filling<'a> {
     /// The mirrors are current: from the row before, and else R2.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "for the stream, once it keeps the mirrors")
-    )]
     Current,
     /// Step 2: what cannot be known is marked. `by` is the transaction of the changes.
     CatchingUp { round: u32, by: &'a TransactionId },
@@ -258,17 +247,32 @@ pub(super) enum NotPlaced {
     State(StateError),
 }
 
-impl Placed {
+impl NotPlaced {
+    /// What ends the run for it. `at` says where the transaction of the batch is, and is asked
+    /// only for an R2.
+    pub fn error<S, D>(self, table: &Mirrored, at: impl FnOnce() -> String) -> EngineError<S, D> {
+        match self {
+            NotPlaced::Unknown => EngineError::Row(RowUnknown {
+                table: table.shape.table.clone(),
+                why: Mismatch::NotInTheState,
+                at: at(),
+            }),
+            NotPlaced::State(error) => EngineError::State(error),
+        }
+    }
+}
+
+impl<'a> Placed<'a> {
     /// `changes` with the omitted values that `filling` finds. They are those of the row just
     /// before, which an earlier change of the batch may have made, or else is in the mirror.
     /// For a row whose key changed, that is the one under its old key. Must be awaited to its
     /// end, as `Mirrors::rows`.
     pub async fn of(
-        table: &Mirrored,
+        table: &'a Mirrored,
         changes: SourceChanges,
         filling: Filling<'_>,
         mirrors: &Mirrors,
-    ) -> Result<Placed, NotPlaced> {
+    ) -> Result<Placed<'a>, NotPlaced> {
         let SourceChanges { batch, omitted } = changes;
         if omitted.is_empty() {
             return Ok(Placed::whole(table, batch, mirrors));
@@ -288,19 +292,24 @@ impl Placed {
             let leaves = batch.op(row) == Op::Delete && moved(row + 1);
             leaves && filling.lends(&names[row], mirrors)
         };
-        // The rows that no earlier change of the batch made or deleted.
+        // A model with a `WHERE` asks for these next, so they come with the same lookup.
+        let is_current = matches!(filling, Filling::Current);
+        let deleted = |row| is_current && table.is_filtered && batch.op(row) == Op::Delete;
+        let needs = |row| stayed(row) || lends(row) || deleted(row);
+        // An earlier change of the batch may have made or deleted the row.
         let mut seen = HashSet::new();
         let asked = names.iter().enumerate();
-        let asked = asked.filter(|(row, name)| seen.insert(*name) && (stayed(*row) || lends(*row)));
+        let asked = asked.filter(|(row, name)| seen.insert(*name) && needs(*row));
         let asked: Vec<Bytes> = asked.map(|(_, name)| name.clone()).collect();
         let found = mirrors.rows(&asked).await.map_err(NotPlaced::State)?;
+        let found: HashMap<Bytes, Option<Bytes>> = asked.into_iter().zip(found).collect();
         // The newest version of each row, as the changes of the batch come.
-        let version = |(name, row): (Bytes, Option<Bytes>)| {
-            let mark = mirrors.marks().get(&name).cloned();
-            (name, row.map(|row| Version { row, mark }))
+        let version = |(name, row): (&Bytes, &Option<Bytes>)| {
+            let mark = mirrors.marks().get(name).cloned();
+            let row = row.clone();
+            (name.clone(), row.map(|row| Version { row, mark }))
         };
-        let mut newest: HashMap<Bytes, Option<Version>> =
-            asked.into_iter().zip(found).map(version).collect();
+        let mut newest: HashMap<Bytes, Option<Version>> = found.iter().map(version).collect();
 
         let mut whole = ChangeBatchBuilder::new(&table.shape.columns, &table.shape.key);
         let mut rows = Vec::with_capacity(names.len());
@@ -342,13 +351,15 @@ impl Placed {
             rows.push((name.clone(), written));
         }
         Ok(Placed {
+            table,
             batch: whole.finish(&table.shape.table),
             rows,
+            found,
         })
     }
 
     /// The same for a batch that has every value already.
-    pub fn whole(table: &Mirrored, batch: ChangeBatch, mirrors: &Mirrors) -> Placed {
+    pub fn whole(table: &'a Mirrored, batch: ChangeBatch, mirrors: &Mirrors) -> Placed<'a> {
         let row = |row| {
             let written = || Version {
                 row: table.form.write(&table.values(&batch, row)).into(),
@@ -358,9 +369,67 @@ impl Placed {
             (table.name(&batch, row, mirrors), written)
         };
         Placed {
+            table,
             rows: (0..batch.num_rows()).map(row).collect(),
             batch,
+            found: HashMap::new(),
         }
+    }
+
+    /// The batch, which has every value. Panics when one is marked missing: a model would take
+    /// the NULL in its place for the value.
+    pub fn batch(&self) -> &ChangeBatch {
+        let mut versions = self.rows.iter().filter_map(|(_, version)| version.as_ref());
+        assert!(
+            versions.all(|version| version.mark.is_none()),
+            "a row of the batch has a missing value"
+        );
+        &self.batch
+    }
+
+    /// The rows that those at `rows` replaced or deleted, as inserts, and the row of the
+    /// batch that each belongs to. One without a row before it is left out. Only before the
+    /// batch is applied. Must be awaited to its end, as `Mirrors::rows`.
+    pub async fn before(
+        &self,
+        rows: &BTreeSet<usize>,
+        mirrors: &Mirrors,
+    ) -> Result<(ChangeBatch, Vec<usize>), StateError> {
+        // Each of `rows` with its name, and the last change of the batch before it that was
+        // about the same row.
+        let mut last = HashMap::new();
+        let mut wanted = Vec::with_capacity(rows.len());
+        for (row, (name, _)) in self.rows.iter().enumerate() {
+            let earlier = last.insert(name, row);
+            if rows.contains(&row) {
+                wanted.push((row, name, earlier));
+            }
+        }
+        let is_unknown = |name: &Bytes, earlier: Option<usize>| {
+            earlier.is_none() && !self.found.contains_key(name)
+        };
+        let asked = wanted.iter();
+        let asked = asked.filter(|(_, name, earlier)| is_unknown(name, *earlier));
+        let asked: Vec<Bytes> = asked.map(|(_, name, _)| (*name).clone()).collect();
+        let found = mirrors.rows(&asked).await?;
+        let found: HashMap<Bytes, Option<Bytes>> = asked.into_iter().zip(found).collect();
+        let (mut before, mut of) = (Vec::new(), Vec::new());
+        for (row, name, earlier) in wanted {
+            let version = match earlier {
+                Some(earlier) => self.rows[earlier].1.as_ref().map(|version| &version.row),
+                None => self
+                    .found
+                    .get(name)
+                    .or(found.get(name))
+                    .and_then(Option::as_ref),
+            };
+            if let Some(version) = version {
+                before.push((name.clone(), version.clone()));
+                of.push(row);
+            }
+        }
+        let before = self.table.rows(&before);
+        Ok((before.ok_or_else(|| mirrors.unreadable())?, of))
     }
 
     pub fn apply(self, mirrors: &mut Mirrors) {
@@ -383,51 +452,15 @@ impl Placed {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::super::fake::{FakeSource, Recorder, plan, state_at};
+    use super::super::fake::{
+        FakeError, FakeSource, Gate, Recorder, held_state_at, mirror_of, plan, save_all, state_at,
+    };
     use super::*;
     use crate::change::ColumnSpec;
     use crate::fill::KeyValue;
     use crate::model::plan_over;
     use crate::position::at;
     use crate::state::State;
-
-    /// Two rows of `public.orders (id, n)`, the second with this `n`.
-    fn changes(n: ValueRef, omitted: Vec<(usize, usize)>) -> SourceChanges {
-        let column = |name: &str| ColumnSpec {
-            name: name.to_string(),
-            kind: ValueKind::Int64,
-            size: None,
-            source_type: None,
-        };
-        let mut batch = ChangeBatchBuilder::new(&[column("id"), column("n")], &[0]);
-        batch.push(Op::Insert, &[ValueRef::Int(1), ValueRef::Int(10)]);
-        batch.push(Op::Upsert, &[ValueRef::Int(2), n]);
-        SourceChanges {
-            batch: batch.finish(&TableName::parse("public.orders").unwrap()),
-            omitted,
-        }
-    }
-
-    #[test]
-    fn only_a_batch_with_every_value_is_let_through() {
-        // a real NULL is a value
-        for n in [ValueRef::Int(20), ValueRef::Null] {
-            let at = || panic!("only the error asks where it is");
-            let batch = complete(changes(n.clone(), Vec::new()), at).unwrap();
-            assert_eq!(batch.num_rows(), 2);
-            assert_eq!(batch.value(1, 1), n);
-        }
-        let left_out = changes(ValueRef::Null, vec![(1, 1)]);
-        let error = complete(left_out, || "0/16B3748".to_string()).unwrap_err();
-        assert_eq!(
-            error,
-            RowUnknown {
-                table: TableName::parse("public.orders").unwrap(),
-                why: Mismatch::NotInTheState,
-                at: "0/16B3748".to_string(),
-            }
-        );
-    }
 
     #[test]
     fn r2_for_an_unknown_row_reads_as_specified() {
@@ -453,6 +486,13 @@ mod tests {
     /// The state of a pipeline of `public.notes (note text, id bigint, n bigint)`, whose key
     /// is `id`, and that table.
     async fn notes() -> (State, Mirrored) {
+        let source = source_of_notes();
+        let state = state_at(&source, 0x10, None).await;
+        let table = mirrored(&source.plan, state.saved()).pop().unwrap();
+        (state, table)
+    }
+
+    fn source_of_notes() -> FakeSource {
         let column = |name: &str, kind| ColumnSpec {
             name: name.to_string(),
             kind,
@@ -470,9 +510,7 @@ mod tests {
         };
         let mut source = FakeSource::new(&Recorder::new(), 0x10);
         source.plan = plan_over(vec![shape], &[("notes", "select * from notes")]);
-        let state = state_at(&source, 0x10, None).await;
-        let table = mirrored(&source.plan, state.saved()).pop().unwrap();
-        (state, table)
+        source
     }
 
     /// What a value of a change is.
@@ -536,14 +574,8 @@ mod tests {
 
     /// Every row in the mirror, once everything is saved.
     async fn mirror(state: &mut State, table: &Mirrored) -> Vec<String> {
-        let position = at(super::super::fake::number_of(state.saved().position) + 1);
-        // Only the fake source remembers something.
-        let remembered = crate::source::RecordChange::Put {
-            key: b"saved".to_vec(),
-            value: position.to_bytes().to_vec(),
-        };
-        state.save(position, vec![remembered]).await.unwrap();
-        show(&super::super::fake::mirror_of(state, table).await)
+        save_all(state).await;
+        show(&mirror_of(state, table).await)
     }
 
     use Op::{Delete, Insert, Upsert};
@@ -572,7 +604,7 @@ mod tests {
         let sent = show(&changes.batch);
         let placed = Placed::of(&table, changes, Filling::Current, state.mirrors());
         let placed = placed.await.unwrap();
-        assert_eq!(show(&placed.batch), sent);
+        assert_eq!(show(placed.batch()), sent);
         // Until it is applied, nothing has changed.
         assert_eq!(state.mirrors().waiting(), 0);
         placed.apply(state.mirrors_mut());
@@ -613,7 +645,7 @@ mod tests {
         let placed = Placed::of(&table, changes, Filling::Current, state.mirrors());
         let placed = placed.await.unwrap();
         assert_eq!(
-            show(&placed.batch),
+            show(placed.batch()),
             [
                 "upsert Int(1) Text(\"one\") Int(11)",
                 "upsert Int(2) Null Int(21)",
@@ -634,7 +666,7 @@ mod tests {
         let later = Placed::of(&table, later, Filling::Current, state.mirrors());
         let later = later.await.unwrap();
         assert_eq!(
-            show(&later.batch),
+            show(later.batch()),
             ["upsert Int(3) Text(\"three\") Int(33)"]
         );
         later.apply(state.mirrors_mut());
@@ -648,9 +680,162 @@ mod tests {
         );
     }
 
+    /// The four places where a row can be, with rows that nobody else has: the ids 1 to 5 are
+    /// in the file, 2 to 5 in the save that runs, 3 to 5 in what came since, and 4 and 5 will
+    /// be in the batch.
+    async fn everywhere() -> (State, Mirrored, Gate) {
+        let source = source_of_notes();
+        let (mut state, gate) = held_state_at(&source, 0x10).await;
+        let table = mirrored(&source.plan, state.saved()).pop().unwrap();
+        let rows = |note, ids: std::ops::RangeInclusive<i64>| -> Vec<Row> {
+            ids.map(|id| (Insert, id, Is(note), id)).collect()
+        };
+        put(&mut state, &table, &rows("in the file", 1..=5));
+        gate.open();
+        save_all(&mut state).await;
+        put(&mut state, &table, &rows("in the save", 2..=5));
+        state.begin_save(at(0x100), Vec::new());
+        put(&mut state, &table, &rows("since", 3..=5));
+        (state, table, gate)
+    }
+
+    /// Lets the save of `everywhere` end, and it fails: nobody looks at the file any more.
+    async fn end(mut state: State, gate: Gate) {
+        gate.fail();
+        state.save_done().await.unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn values_come_from_the_row_just_before() {
+        let (state, table, gate) = everywhere().await;
+        let rows = [
+            (Upsert, 4, Is("in the batch"), 4),
+            (Upsert, 5, Is("not this one"), 5),
+            (Upsert, 5, Is("in the batch"), 5),
+            (Upsert, 1, LeftOut, 10),
+            (Upsert, 2, LeftOut, 20),
+            (Upsert, 3, LeftOut, 30),
+            (Upsert, 4, LeftOut, 40),
+            // under its old key
+            (Delete, 5, Null, 0),
+            (Insert, 6, LeftOut, 50),
+        ];
+        let changes = changes_of(&table, &rows);
+        let placed = Placed::of(&table, changes, Filling::Current, state.mirrors());
+        let placed = placed.await.unwrap();
+        assert_eq!(
+            show(placed.batch())[3..],
+            [
+                "upsert Int(1) Text(\"in the file\") Int(10)",
+                "upsert Int(2) Text(\"in the save\") Int(20)",
+                "upsert Int(3) Text(\"since\") Int(30)",
+                "upsert Int(4) Text(\"in the batch\") Int(40)",
+                "delete Int(5)",
+                "insert Int(6) Text(\"in the batch\") Int(50)",
+            ]
+        );
+        end(state, gate).await;
+    }
+
+    /// The rows before those at `rows`, and to which row of the batch each belongs.
+    async fn before(
+        placed: &Placed<'_>,
+        rows: impl IntoIterator<Item = usize>,
+        state: &State,
+    ) -> Vec<(usize, String)> {
+        let rows = rows.into_iter().collect();
+        let (before, of) = placed.before(&rows, state.mirrors()).await.unwrap();
+        assert_eq!(before.num_rows(), of.len());
+        of.into_iter().zip(show(&before)).collect()
+    }
+
+    #[tokio::test]
+    async fn the_row_before_is_the_one_just_before() {
+        let (state, table, gate) = everywhere().await;
+        let rows = [
+            (Upsert, 1, Null, 10),
+            (Upsert, 2, Null, 20),
+            (Delete, 3, Null, 0),
+            // moved, and then changed under its new key
+            (Delete, 4, Null, 0),
+            (Insert, 6, Is("in the batch"), 60),
+            (Upsert, 6, Null, 61),
+            // where there is none, never was, or none is left
+            (Upsert, 9, Null, 90),
+            (Delete, 8, Null, 0),
+            (Delete, 3, Null, 0),
+        ];
+        let placed = Placed::whole(&table, changes_of(&table, &rows).batch, state.mirrors());
+        let expected = [
+            (0, "insert Int(1) Text(\"in the file\") Int(1)"),
+            (1, "insert Int(2) Text(\"in the save\") Int(2)"),
+            (2, "insert Int(3) Text(\"since\") Int(3)"),
+            (3, "insert Int(4) Text(\"since\") Int(4)"),
+            (5, "insert Int(6) Text(\"in the batch\") Int(60)"),
+        ];
+        let expected = expected.map(|(row, text)| (row, text.to_string()));
+        assert_eq!(before(&placed, 0..rows.len(), &state).await, expected);
+        // Only what is asked for comes back.
+        assert_eq!(
+            before(&placed, [1, 5, 8], &state).await,
+            [expected[1].clone(), expected[4].clone()]
+        );
+        assert_eq!(before(&placed, [], &state).await, []);
+        end(state, gate).await;
+    }
+
+    #[tokio::test]
+    async fn a_chain_of_moved_rows_keeps_each_rows_value() {
+        let (mut state, table) = notes().await;
+        let rows = [
+            (Insert, 1, Is("one"), 10),
+            (Insert, 2, Is("two"), 20),
+            (Insert, 3, Is("three"), 30),
+        ];
+        put(&mut state, &table, &rows);
+        let rows = [
+            (Delete, 3, Null, 0),
+            (Insert, 4, LeftOut, 31),
+            (Delete, 2, Null, 0),
+            (Insert, 3, LeftOut, 21),
+            (Delete, 1, Null, 0),
+            (Insert, 2, LeftOut, 11),
+        ];
+        let changes = changes_of(&table, &rows);
+        let placed = Placed::of(&table, changes, Filling::Current, state.mirrors());
+        let placed = placed.await.unwrap();
+        // Each delete has the row that was moved, not the one that comes to its key.
+        let moved = [
+            (0, "insert Int(3) Text(\"three\") Int(30)".to_string()),
+            (2, "insert Int(2) Text(\"two\") Int(20)".to_string()),
+            (4, "insert Int(1) Text(\"one\") Int(10)".to_string()),
+        ];
+        assert_eq!(before(&placed, [0, 2, 4], &state).await, moved);
+        placed.apply(state.mirrors_mut());
+        assert_eq!(
+            mirror(&mut state, &table).await,
+            [
+                "insert Int(2) Text(\"one\") Int(11)",
+                "insert Int(3) Text(\"two\") Int(21)",
+                "insert Int(4) Text(\"three\") Int(31)",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_row_before_that_is_none_of_the_tables_is_damage() {
+        let (mut state, table) = notes().await;
+        let name = state.mirrors().key(0, &RowKey(vec![KeyValue::Int(5)]));
+        state.mirrors_mut().put(name, "s3cret".into());
+        let changes = changes_of(&table, &[(Delete, 5, Null, 0)]);
+        let placed = Placed::whole(&table, changes.batch, state.mirrors());
+        let before = placed.before(&BTreeSet::from([0]), state.mirrors()).await;
+        assert_eq!(before.unwrap_err(), state.mirrors().unreadable());
+    }
+
     /// Nothing of the batch is applied then.
     #[tokio::test]
-    async fn an_omitted_value_that_nobody_knows_has_no_place() {
+    async fn a_value_left_out_of_an_unknown_row_is_r2() {
         let (mut state, table) = notes().await;
         put(&mut state, &table, &[(Insert, 1, Is("one"), 10)]);
         for rows in [
@@ -661,7 +846,19 @@ mod tests {
         ] {
             let changes = changes_of(&table, rows);
             let placed = Placed::of(&table, changes, Filling::Current, state.mirrors()).await;
-            assert!(matches!(placed, Err(NotPlaced::Unknown)));
+            let Err(error) = placed else {
+                panic!("a value was made up: {rows:?}");
+            };
+            let error = error.error(&table, || "0/16B3748".to_string());
+            let EngineError::<FakeError, FakeError>::Row(error) = error else {
+                panic!("{error:?}");
+            };
+            let expected = RowUnknown {
+                table: TableName::parse("public.notes").unwrap(),
+                why: Mismatch::NotInTheState,
+                at: "0/16B3748".to_string(),
+            };
+            assert_eq!(error, expected);
         }
 
         // A row in the mirror that is none of the table's.
@@ -669,10 +866,26 @@ mod tests {
         state.mirrors_mut().put(name, "s3cret".into());
         let changes = changes_of(&table, &[(Upsert, 5, LeftOut, 50)]);
         let placed = Placed::of(&table, changes, Filling::Current, state.mirrors()).await;
-        let Err(NotPlaced::State(error)) = placed else {
+        let Err(error) = placed else {
             panic!("a row that cannot be read was taken");
         };
+        let at = || panic!("only an R2 says where it is");
+        let EngineError::<FakeError, FakeError>::State(error) = error.error(&table, at) else {
+            panic!("the file is damaged");
+        };
         assert_eq!(error, state.mirrors().unreadable());
+    }
+
+    /// Step 2 marks what it does not know, and the batch has a NULL in its place.
+    #[tokio::test]
+    #[should_panic(expected = "a row of the batch has a missing value")]
+    async fn no_model_gets_a_batch_with_a_missing_value() {
+        let (state, table) = notes().await;
+        let changes = changes_of(&table, &[(Upsert, 1, LeftOut, 10)]);
+        let by = &transaction("t1");
+        let filling = Filling::CatchingUp { round: 1, by };
+        let placed = Placed::of(&table, changes, filling, state.mirrors()).await;
+        placed.unwrap().batch();
     }
 
     fn transaction(name: &str) -> TransactionId {

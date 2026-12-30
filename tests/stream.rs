@@ -21,8 +21,8 @@ use slip_stream::state::FirstCopy;
 use support::copy::source_rows;
 use support::pg::PgServer;
 use support::stream::{
-    HeldReads, Slot, StreamFixture, Writer, confirmed_flush_lsn, open_state, position_in, replay,
-    wait_confirmed, wait_for, wait_slot_inactive,
+    HeldReads, Running, Slot, StreamFixture, Writer, confirmed_flush_lsn, open_state, position_in,
+    replay, wait_confirmed, wait_for, wait_slot_inactive,
 };
 use support::*;
 
@@ -826,28 +826,92 @@ fn a_new_column_is_ignored_while_running() {
     );
 }
 
-#[test]
-fn a_large_value_left_out_once_full_is_gone_is_r2() {
-    let server = PgServer::shared();
-    let (_slot, f) = table(
+/// A table `{name} (id, n, big)` whose `big` is stored apart, in a run that is past the first
+/// copy and past the checks at the start, which would refuse the table without `FULL`. It
+/// has the default replica identity by now, so an update that does not change `big` leaves it
+/// out, and no old row comes with it.
+fn large_values_left_out(server: &PgServer, name: &str) -> (Slot, StreamFixture, Running) {
+    let (slot, f) = table(
         server,
-        "e2e_r2",
-        "create table e2e_r2 (id bigint primary key, n int, big text);
-         alter table e2e_r2 alter column big set storage external;
-         alter table e2e_r2 replica identity full;",
+        name,
+        &format!(
+            "create table {name} (id bigint primary key, n int, big text);
+             alter table {name} alter column big set storage external;
+             alter table {name} replica identity full;"
+        ),
     );
     let running = f.spawn();
-    // past the startup checks, which would refuse the table without FULL, and
-    // past the fill, which would copy the row as the update leaves it
     wait_for(&f, is_filled, TIMEOUT);
-
-    sql(server, "alter table e2e_r2 replica identity default");
     sql(
         server,
-        "insert into e2e_r2 values (1, 1, repeat('x', 5000))",
+        &format!("alter table {name} replica identity default"),
     );
-    // leaves the large value out, and without FULL there is no old row
-    sql(server, "update e2e_r2 set n = 2 where id = 1");
+    (slot, f, running)
+}
+
+#[test]
+fn a_large_value_left_out_comes_from_the_state() {
+    let server = PgServer::shared();
+    let (_slot, f, running) = large_values_left_out(server, "e2e_left_out");
+    for change in [
+        "insert into e2e_left_out values (1, 1, repeat('x', 5000))",
+        "update e2e_left_out set n = 2 where id = 1",
+        "update e2e_left_out set id = 3 where id = 1",
+    ] {
+        sql(server, change);
+    }
+    wait_for(&f, |lines| commits(lines) == 3, TIMEOUT);
+    // Once the last of them is confirmed it is saved, and only the state file has the row. A
+    // later position may be confirmed already.
+    let text = fs::read_to_string(f.changes_path()).unwrap();
+    let mut markers = text.lines().rev().filter_map(|line| {
+        let line: Value = serde_json::from_str(line).ok()?;
+        position_in(&line, "commit")
+    });
+    let last = markers.next().unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while confirmed_flush_lsn(server, "e2e_left_out") < last {
+        assert!(Instant::now() < deadline, "the row was not saved");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    sql(server, "update e2e_left_out set n = 4 where id = 3");
+    wait_for(&f, |lines| commits(lines) == 4, TIMEOUT);
+    clean_exit(&running.stop());
+    let upsert = |id: i64, n: i64| {
+        let big = "x".repeat(5000);
+        format!(
+            r#"{{"model":"e2e_left_out","op":"upsert","key":{{"id":{id}}},"row":{{"id":{id},"n":{n},"big":"{big}"}}}}"#
+        )
+    };
+    let delete = r#"{"model":"e2e_left_out","op":"delete","key":{"id":1}}"#;
+    let commit = || "commit".to_string();
+    let expected = [
+        upsert(1, 1),
+        commit(),
+        upsert(1, 2),
+        commit(),
+        delete.to_string(),
+        upsert(3, 2),
+        commit(),
+        upsert(3, 4),
+        commit(),
+    ];
+    // not `assert_eq!`: it would fill the screen
+    assert!(lines(&f) == expected, "the change file has other lines");
+}
+
+#[test]
+fn a_large_value_left_out_of_a_row_that_was_never_sent_is_r2() {
+    let server = PgServer::shared();
+    let (_slot, f, running) = large_values_left_out(server, "e2e_r2");
+    for change in [
+        "alter publication e2e_r2 set (publish = 'update, delete, truncate')",
+        "insert into e2e_r2 values (1, 1, repeat('x', 5000))",
+        "alter publication e2e_r2 set (publish = 'insert, update, delete, truncate')",
+        "update e2e_r2 set n = 2 where id = 1",
+    ] {
+        sql(server, change);
+    }
     let stderr = failed(&running.wait(TIMEOUT));
 
     assert!(

@@ -481,10 +481,10 @@ fn ids_after(changes: &[Vec<(usize, Change)>], table: usize) -> BTreeSet<i64> {
 }
 
 /// Whether `lines`, each `upsert 5`, `delete 5`, or `truncate`, are what a
-/// model writes for a transaction that makes `changes` to its table. A model
+/// model may write for a transaction that makes `changes` to its table. A model
 /// without a filter has one line, or two for a new key, for each change. One
-/// with a filter writes nothing for an inserted row it drops, and deletes an
-/// updated one, whether or not it held it.
+/// with a filter writes nothing for a row it drops and did not hold, and deletes
+/// one that it held. `replay` tells whether it held it.
 fn fits(lines: &[String], changes: &[Change], filtered: bool) -> bool {
     // how many of the lines the changes so far may have written
     let mut ends = BTreeSet::from([0]);
@@ -498,14 +498,18 @@ fn fits(lines: &[String], changes: &[Change], filtered: bool) -> bool {
             }
             Change::Truncate => vec![vec!["truncate".to_string()]],
         };
-        let dropped = match *change {
-            _ if !filtered => None,
-            Change::Insert(_) => Some(Vec::new()),
-            Change::Update(id) => Some(vec![format!("delete {id}")]),
-            Change::Rekey { from, .. } => Some(vec![format!("delete {from}")]),
-            Change::Delete(_) | Change::Truncate => None,
+        let or_else = match *change {
+            _ if !filtered => vec![],
+            Change::Insert(_) | Change::Delete(_) => vec![vec![]],
+            Change::Update(id) => vec![vec![format!("delete {id}")], vec![]],
+            Change::Rekey { from, to } => vec![
+                vec![format!("delete {from}")],
+                vec![format!("upsert {to}")],
+                vec![],
+            ],
+            Change::Truncate => vec![],
         };
-        let steps: Vec<Vec<String>> = steps.into_iter().chain(dropped).collect();
+        let steps: Vec<Vec<String>> = steps.into_iter().chain(or_else).collect();
         ends = ends
             .iter()
             .flat_map(|&at| {

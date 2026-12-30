@@ -1,7 +1,7 @@
 //! Computing a model's rows: DataFusion's expressions over Arrow batches, and
 //! what Postgres's planner and executor decide about which parts are computed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -380,6 +380,23 @@ struct OutputColumn {
     key: Option<usize>,
 }
 
+/// What a model's `WHERE` says of the rows of a batch.
+pub struct Filtered {
+    /// Those that pass.
+    passing: Rows,
+    /// Those that it could not be computed for.
+    failures: BTreeMap<usize, Failure>,
+    asks: Vec<usize>,
+}
+
+impl Filtered {
+    /// The rows of the batch whose delete depends on the row before them, in order: the
+    /// deletes, and the updates that do not pass. None for a model without a `WHERE`.
+    pub fn asks(&self) -> &[usize] {
+        &self.asks
+    }
+}
+
 /// What a model makes of a batch.
 #[derive(Debug, Clone)]
 pub struct Applied {
@@ -427,10 +444,53 @@ impl Evaluator {
         }
     }
 
-    /// What the model writes for a batch of `table`'s rows, in the batch's order.
-    pub fn apply(&self, batch: &ChangeBatch) -> Applied {
+    /// Runs the model's `WHERE` over a batch of its table's rows.
+    pub fn filter(&self, batch: &ChangeBatch) -> Filtered {
         let mut failures = BTreeMap::new();
-        let passing = self.filter(batch, &mut failures);
+        let passing = self.passing(batch, &mut failures);
+        let depends = |row: &usize| match batch.op(*row) {
+            Op::Insert => false,
+            Op::Upsert => passing.at.binary_search(row).is_err() && !failures.contains_key(row),
+            Op::Delete => true,
+        };
+        let asks = match self.conditions.is_empty() {
+            true => Vec::new(),
+            false => (0..batch.num_rows()).filter(depends).collect(),
+        };
+        Filtered {
+            passing,
+            failures,
+            asks,
+        }
+    }
+
+    /// Whether each of `rows`, which are inserts, may be in the copy: it passes the `WHERE`,
+    /// or that cannot be computed for it.
+    pub fn may_have(&self, rows: &ChangeBatch) -> Vec<bool> {
+        let Filtered {
+            passing, failures, ..
+        } = self.filter(rows);
+        let mut may_have = vec![false; rows.num_rows()];
+        for &row in passing.at.iter().chain(failures.keys()) {
+            may_have[row] = true;
+        }
+        may_have
+    }
+
+    /// What the model writes for a batch of its table's rows, in the batch's order, once they
+    /// are `filtered`. Without deletes for the rows of the batch in `absent`: the copy does not
+    /// have what they replace or delete.
+    pub fn write(
+        &self,
+        batch: &ChangeBatch,
+        filtered: Filtered,
+        absent: &BTreeSet<usize>,
+    ) -> Applied {
+        let Filtered {
+            passing,
+            mut failures,
+            ..
+        } = filtered;
         let values = self.compute(&passing, &mut failures);
 
         let mut places = vec![None; batch.num_rows()];
@@ -445,8 +505,9 @@ impl Evaluator {
             let op = match (batch.op(index), place) {
                 _ if failures.contains_key(&index) => continue,
                 (Op::Insert | Op::Upsert, Some(_)) => Op::Upsert,
-                (Op::Upsert, None) | (Op::Delete, _) => Op::Delete,
                 (Op::Insert, None) => continue,
+                (Op::Upsert, None) | (Op::Delete, _) if absent.contains(&index) => continue,
+                (Op::Upsert, None) | (Op::Delete, _) => Op::Delete,
             };
             ops.push(op as u8);
             rows.push(row);
@@ -474,7 +535,7 @@ impl Evaluator {
 
     /// The rows that are not deletes and pass every condition. Those that fail
     /// one, and that no other drops, go to `failures`.
-    fn filter(&self, batch: &ChangeBatch, failures: &mut BTreeMap<usize, Failure>) -> Rows {
+    fn passing(&self, batch: &ChangeBatch, failures: &mut BTreeMap<usize, Failure>) -> Rows {
         let columns = batch.batch.project(&self.reads);
         let mut rows = Rows {
             at: (0..batch.num_rows()).collect(),
@@ -851,18 +912,34 @@ mod tests {
     /// What `model` makes of rows of `t`, each an operation and its `id`, `n`,
     /// `b`, and `flag`.
     fn applied(model: &CheckedModel, rows: &[Row]) -> Applied {
+        let rows = batch(rows);
+        applied_to(&Evaluator::new(model, &shape()), &rows, &[])
+    }
+
+    /// What it makes of `batch`, whose rows in `absent` replace or delete none of the copy.
+    fn applied_to(evaluator: &Evaluator, batch: &ChangeBatch, absent: &[usize]) -> Applied {
+        let filtered = evaluator.filter(batch);
+        evaluator.write(batch, filtered, &absent.iter().copied().collect())
+    }
+
+    /// The table `t`.
+    fn shape() -> TableShape {
         let columns = catalog().tables.remove(0).columns.into_iter();
-        let shape = TableShape {
+        TableShape {
             table: table_name("t"),
             columns: columns.map(|column| column.spec).collect(),
             key: vec![0],
-        };
+        }
+    }
+
+    fn batch(rows: &[Row]) -> ChangeBatch {
+        let shape = shape();
         let mut builder = ChangeBatchBuilder::new(&shape.columns, &shape.key);
         for (op, id, n, b, flag) in rows {
             let (n, b, flag) = (n.clone(), b.clone(), flag.clone());
             builder.push(*op, &[Int(*id), n, b, flag, Text("it's")]);
         }
-        Evaluator::new(model, &shape).apply(&builder.finish(&shape.table))
+        builder.finish(&shape.table)
     }
 
     /// The same for `sql`. The writes come back as `upsert 1 10` or `delete 4`,
@@ -936,6 +1013,70 @@ mod tests {
         assert_eq!(writes, ["delete 3", "delete 4", "delete 5"]);
         let (writes, _) = apply("select id from t where n > 5", &rows[..2]);
         assert_eq!(writes, Vec::<String>::new());
+    }
+
+    /// Every kind of change, once for each answer of the `WHERE` below.
+    fn every_change() -> Vec<Row> {
+        let mut rows = Vec::new();
+        for op in [Op::Insert, Op::Upsert] {
+            // passes, does not, and cannot be computed
+            for n in [2, 20, 0] {
+                rows.push((op, rows.len() as i64, Int(n), Null, Null));
+            }
+        }
+        rows.push((Op::Delete, 6, Null, Null, Null));
+        rows
+    }
+
+    const TENTHS: &str = "select id from t where 10 / n > 1";
+
+    #[test]
+    fn deletes_and_updates_that_do_not_pass_ask_for_the_row_before() {
+        let asks = |sql: &str| {
+            let evaluator = Evaluator::new(&model(sql), &shape());
+            evaluator.filter(&batch(&every_change())).asks().to_vec()
+        };
+        assert_eq!(asks(TENTHS), [4, 6]);
+        assert_eq!(asks("select id from t where false"), [3, 4, 5, 6]);
+        // Without a `WHERE`, or with one that keeps every row, the copy has them all.
+        assert_eq!(asks("select id, 10 / n as x from t"), [0; 0]);
+        assert_eq!(asks("select id from t where true"), [0; 0]);
+    }
+
+    #[test]
+    fn a_copy_may_have_what_passes_and_what_cannot_be_computed() {
+        let rows = [2, 20, 0, 3].map(|n| (Op::Insert, 1, Int(n), Null, Null));
+        let may_have = |sql: &str, rows: &[Row]| {
+            let evaluator = Evaluator::new(&model(sql), &shape());
+            evaluator.may_have(&batch(rows))
+        };
+        assert_eq!(may_have(TENTHS, &rows), [true, false, true, true]);
+        assert_eq!(may_have(TENTHS, &[]), [true; 0]);
+        // Whether an output can be computed does not count: an earlier version may be there.
+        let sql = "select id, 10 / n as x from t where n < 20";
+        assert_eq!(may_have(sql, &rows), [true, false, true, true]);
+    }
+
+    #[test]
+    fn a_row_that_the_copy_does_not_have_is_not_deleted() {
+        let evaluator = Evaluator::new(&model(TENTHS), &shape());
+        let rows = batch(&every_change());
+        let writes = |absent: &[usize]| {
+            let applied = applied_to(&evaluator, &rows, absent);
+            let failed: Vec<usize> = applied.failures.iter().map(|(row, _)| *row).collect();
+            // These write nothing, whatever was there.
+            assert_eq!(failed, [2, 5]);
+            show(&applied.writes)
+        };
+        assert_eq!(
+            writes(&[]),
+            ["upsert 0", "upsert 3", "delete 4", "delete 6"]
+        );
+        assert_eq!(writes(&[4]), ["upsert 0", "upsert 3", "delete 6"]);
+        assert_eq!(writes(&[6]), ["upsert 0", "upsert 3", "delete 4"]);
+        assert_eq!(writes(&[4, 6]), ["upsert 0", "upsert 3"]);
+        // An upsert is no delete.
+        assert_eq!(writes(&[0, 3, 4, 6]), ["upsert 0", "upsert 3"]);
     }
 
     #[test]
@@ -1536,7 +1677,7 @@ mod tests {
             let model = Model::parse("m", Path::new("m.sql"), &sql).unwrap();
             let (models, problems) = check_models(&[model], &catalog);
             assert_eq!(problems, [], "{written}");
-            let writes = Evaluator::new(&models[0], &shape).apply(&rows).writes;
+            let writes = applied_to(&Evaluator::new(&models[0], &shape), &rows, &[]).writes;
             assert_eq!(
                 writes.batch.schema().field(2).data_type(),
                 data_type,

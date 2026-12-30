@@ -86,15 +86,13 @@ pub(super) async fn read<S: Source, D: Destination>(
                 break;
             };
             let placed = Placed::whole(table, batch, state.mirrors());
-            let rows = placed.batch.num_rows() as u64;
+            let rows = placed.batch().num_rows() as u64;
             placed.apply(state.mirrors_mut());
             rows_read += rows;
             progress.rows += rows;
             progress.after = Some(last.to_bytes().into());
             after = Some(last);
-            if saved_at.elapsed() >= timings.fill_flush_every
-                || state.mirrors().waiting() >= timings.most_waiting
-            {
+            if saved_at.elapsed() >= timings.fill_flush_every || timings.is_full(state.mirrors()) {
                 let saved = state.rows_read(table.place, progress.clone()).await;
                 saved.map_err(EngineError::State)?;
                 saved_at = Instant::now();

@@ -102,7 +102,7 @@ pub enum FirstCopy {
     /// The mirrors are right once they reach `end`, but for the rows that are marked then.
     /// `round` is 1 until rows are read again, and one more each time.
     CatchUp { end: Position, round: u32 },
-    /// The mirrors are the tables as of `Saved::position`.
+    /// From here on the mirrors are the tables as of `Saved::position`.
     Write,
     /// The copies were written at `at`. They go live at the first flush at or past `end`.
     Written { at: Position, end: Position },

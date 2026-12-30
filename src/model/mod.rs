@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use crate::config::TableName;
 
 pub use check::check_models;
-pub use eval::{Applied, Evaluator, Failure, FailureKind, Place};
+pub use eval::{Applied, Evaluator, Failure, FailureKind, Filtered, Place};
 pub use expr::{Arith, Compare, Expr, Function};
 pub use parse::Parsed;
 pub use plan::{

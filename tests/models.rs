@@ -234,11 +234,16 @@ fn rows_move_into_and_out_of_a_filter() {
         "insert into {t} values (2, 3)",
         "update {t} set id = 3 where id = 2",
         "delete from {t} where id = 3",
+        // rows that never pass, and one that does only under its new key
+        "insert into {t} values (4, -4)",
+        "delete from {t} where id = 4",
+        "insert into {t} values (5, -5)",
+        "update {t} set id = 6, n = 6 where id = 5",
     ] {
         pipe.sql(change);
     }
     let commits = |lines: &[Value]| lines.iter().filter(|l| l.get("commit").is_some()).count();
-    wait_for(&pipe.f, |lines| commits(lines) == 7, TIMEOUT);
+    wait_for(&pipe.f, |lines| commits(lines) == 11, TIMEOUT);
     pipe.stop(running);
 
     let upsert = |id: i64, doubled: i64| {
@@ -253,10 +258,15 @@ fn rows_move_into_and_out_of_a_filter() {
             vec![],
             vec![upsert(1, 10)],
             vec![delete(1)],
-            vec![delete(1)],
+            // it has left already
+            vec![],
             vec![upsert(2, 6)],
             vec![delete(2), upsert(3, 6)],
             vec![delete(3)],
+            vec![],
+            vec![],
+            vec![],
+            vec![upsert(6, 12)],
         ]
     );
 }

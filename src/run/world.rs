@@ -151,10 +151,11 @@ const TRANSACTIONS: [Transaction; 6] = [
         head: 0x380,
         commits: Commits::BeforeWriting,
         pause: Duration::from_millis(300),
-        changes: &[Update(B, 3, 3), Insert(A, 10, 100)],
+        // `b_large` had the first, and never has the last.
+        changes: &[Update(B, 3, 3), Insert(A, 10, 100), Insert(B, 10, 10)],
         copies: [
             &[(4, 40), (8, 80), (9, 90), (10, 100)],
-            &[(1, 100), (3, 3), (5, 5), (6, 60), (9, 90)],
+            &[(1, 100), (3, 3), (5, 5), (6, 60), (9, 90), (10, 10)],
             &[(1, 200), (6, 120), (9, 180)],
         ],
     },
@@ -164,11 +165,18 @@ const TRANSACTIONS: [Transaction; 6] = [
         head: 0x480,
         commits: Commits::InStream,
         pause: Duration::ZERO,
-        changes: &[Delete(A, 8), Update(B, 6, 61)],
+        changes: &[
+            Delete(A, 8),
+            Update(B, 6, 61),
+            // `b_large` has nothing to do for these two
+            Update(B, 10, 11),
+            Delete(B, 10),
+            Delete(B, 9),
+        ],
         copies: [
             &[(4, 40), (9, 90), (10, 100)],
-            &[(1, 100), (3, 3), (5, 5), (6, 61), (9, 90)],
-            &[(1, 200), (6, 122), (9, 180)],
+            &[(1, 100), (3, 3), (5, 5), (6, 61)],
+            &[(1, 200), (6, 122)],
         ],
     },
     Transaction {
@@ -470,7 +478,7 @@ impl Lasting {
     }
 
     /// While the tables are read, each mirror has the rows that the state says were read. Once
-    /// the mirrors are current, they are the tables as of where that was.
+    /// the mirrors are current, they are the tables as of the saved position.
     fn assert_mirrors(&self) {
         let Some(state) = &self.state else {
             return;
@@ -485,7 +493,7 @@ impl Lasting {
             mirrors[number as usize].insert(id, n);
         }
         let meta = |key: &'static str| &state[&("meta", key.into())][..];
-        let position = match meta("step") {
+        match meta("step") {
             [1] => {
                 for (mirror, table) in mirrors.iter().zip(TABLES) {
                     let read = &state[&("read", format!("public.{table}").into())];
@@ -495,10 +503,9 @@ impl Lasting {
                 return;
             }
             [2] => return,
-            [3] => meta("position"),
-            _ => meta("written_at"),
-        };
-        let position = Position::from_bytes(position.try_into().unwrap());
+            _ => {}
+        }
+        let position = Position::from_bytes(meta("position").try_into().unwrap());
         let before = TRANSACTIONS.iter().take_while(|t| at(t.end) <= position);
         let before = before.count();
         for (table, mirror) in mirrors.iter().enumerate() {
@@ -1073,7 +1080,8 @@ impl WorldDest {
         Ok(())
     }
 
-    /// An upsert replaces a row that is there, and a delete of one that is not does nothing.
+    /// An upsert replaces a row that is there. A delete of one that is not would do nothing,
+    /// but no model writes one here: each can be computed for every row.
     fn write_rows(&mut self, copy: usize, batch: &ChangeBatch) -> Result<(), Fault> {
         let write = self.write()?;
         write.in_txn = true;
@@ -1082,9 +1090,12 @@ impl WorldDest {
         for row in 0..batch.num_rows() {
             let id = number_in(batch.value(0, row));
             match batch.op(row) {
-                Op::Upsert | Op::Insert => rows.insert(id, number_in(batch.value(1, row))),
-                Op::Delete => rows.remove(&id),
-            };
+                Op::Upsert | Op::Insert => _ = rows.insert(id, number_in(batch.value(1, row))),
+                Op::Delete => {
+                    let deleted = rows.remove(&id);
+                    assert!(deleted.is_some(), "copy {copy} has no row {id} to delete");
+                }
+            }
         }
         Ok(())
     }

@@ -17,9 +17,8 @@ use bytes::Bytes;
 use tokio::time::{Instant, sleep_until};
 
 use super::first_copy::ask_both;
-use super::rows::{Filling, Mirrored, Mismatch, NotPlaced, Placed, RowUnknown};
+use super::rows::{Filling, Mirrored, Mismatch, Placed, RowUnknown, table_of};
 use super::{EngineError, Saves, Timings, catch_up_line, confirm, log_warnings, save_rest};
-use crate::config::TableName;
 use crate::dest::Destination;
 use crate::fill::FillStage;
 use crate::position::Position;
@@ -119,7 +118,7 @@ async fn replay<S: Source, D: Destination>(
         }
         // Then nothing more is read until the save is done. Inside a transaction that would
         // never end: it is saved only as a whole.
-        let is_full = txn.is_none() && state.mirrors().waiting() >= timings.most_waiting;
+        let is_full = txn.is_none() && timings.is_full(state.mirrors());
         if is_full && !state.is_saving() {
             saves.begin(source, state, processed);
         }
@@ -152,14 +151,9 @@ async fn replay<S: Source, D: Destination>(
                             let table = table_of(tables, &changes.batch.table);
                             let filling = Filling::CatchingUp { round, by };
                             let placed = Placed::of(table, changes, filling, state.mirrors());
-                            let placed = placed.await.map_err(|error| match error {
-                                NotPlaced::State(error) => EngineError::State(error),
-                                NotPlaced::Unknown => EngineError::Row(RowUnknown {
-                                    table: table.shape.table.clone(),
-                                    why: Mismatch::NotInTheState,
-                                    at: source.show(*commit),
-                                }),
-                            })?;
+                            let placed = placed.await;
+                            let placed = placed
+                                .map_err(|error| error.error(table, || source.show(*commit)))?;
                             placed.apply(state.mirrors_mut());
                         }
                     }
@@ -296,13 +290,6 @@ async fn read_again<S: Source, D: Destination>(
     Ok(Some(asked))
 }
 
-fn table_of<'a>(tables: &'a [Mirrored], name: &TableName) -> &'a Mirrored {
-    let mut tables = tables.iter();
-    tables
-        .find(|table| table.shape.table == *name)
-        .expect("a source sends changes to the plan's tables only")
-}
-
 fn read_again_line(rows: usize) -> String {
     let rows = match rows {
         1 => "1 row".to_string(),
@@ -321,6 +308,7 @@ mod tests {
     use crate::change::{
         ChangeBatch, ChangeBatchBuilder, ColumnSpec, Op, SourceChanges, ValueKind, ValueRef,
     };
+    use crate::config::TableName;
     use crate::model::plan_over;
     use crate::position::at;
     use crate::source::TableShape;

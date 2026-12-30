@@ -4,7 +4,7 @@
 mod support;
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use postgres::Client;
@@ -369,7 +369,9 @@ impl Edge {
     /// What slip-stream computes for each row that passes: the text of the last
     /// column.
     fn compute(&self, model: &CheckedModel) -> Outcomes {
-        let applied = Evaluator::new(model, &self.shape).apply(&self.batch);
+        let evaluator = Evaluator::new(model, &self.shape);
+        let filtered = evaluator.filter(&self.batch);
+        let applied = evaluator.write(&self.batch, filtered, &BTreeSet::new());
         let writes = &applied.writes;
         let last = writes.columns().len() - 1;
         let mut outcomes: Outcomes = (0..writes.num_rows())

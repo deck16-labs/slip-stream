@@ -29,6 +29,7 @@ use crate::source::{
     TransactionId,
 };
 use crate::start_over::StartsOver;
+use crate::state::mirrors::Mirrors;
 use crate::state::store::{Entry, Store, StoreError, Stores, Table, Write};
 use crate::state::{FirstCopy, NewPipeline, Opened, Progress, State, StateDir};
 
@@ -123,6 +124,8 @@ pub(crate) struct Recorder {
     calls: Arc<Mutex<Vec<(u64, Call)>>>,
     positions: Arc<Mutex<Positions>>,
     files: Arc<Mutex<Vec<Entries>>>,
+    /// What each lookup of a mirror asked the file for.
+    lookups: Arc<Mutex<Vec<Vec<Bytes>>>>,
 }
 
 /// Where each of the three stands, once it has said so.
@@ -145,6 +148,7 @@ impl Recorder {
             calls: Arc::default(),
             positions: Arc::default(),
             files: Arc::default(),
+            lookups: Arc::default(),
         }
     }
 
@@ -180,6 +184,18 @@ impl Recorder {
     /// after a kill.
     pub(crate) fn files(&self) -> Vec<Entries> {
         self.files.lock().unwrap().clone()
+    }
+
+    /// The ids of the rows that each lookup asked the file for, since the last call. Such a
+    /// lookup goes to another thread and back.
+    pub(crate) fn lookups(&self) -> Vec<Vec<i64>> {
+        let lookups = std::mem::take(&mut *self.lookups.lock().unwrap());
+        let id = |name: &Bytes| {
+            let key = RowKey::from_bytes(Mirrors::row_key(name), &[ValueKind::Int64]);
+            id_of(&key.expect("the fake keys are one id"))
+        };
+        let ids = lookups.iter().map(|names| names.iter().map(id).collect());
+        ids.collect()
     }
 
     /// The destination has this flush of the first copy.
@@ -925,6 +941,12 @@ pub(super) async fn read_rows(state: &mut State, table: &Mirrored, rows: ChangeB
     state.rows_read(table.place, progress).await.unwrap();
 }
 
+/// Saves everything that waits, at the next position.
+pub(crate) async fn save_all(state: &mut State) {
+    let position = at(number_of(state.saved().position) + 1);
+    state.save(position, remembered(position)).await.unwrap();
+}
+
 /// Every row in the mirror of `table`, once everything is saved.
 pub(super) async fn mirror_of(state: &State, table: &Mirrored) -> ChangeBatch {
     let page = state.mirrors().page(table.place, None, usize::MAX).await;
@@ -1050,6 +1072,9 @@ fn number(bytes: &[u8]) -> u64 {
 
 impl Store for FakeStore {
     fn get(&self, table: Table, keys: &[Bytes]) -> Result<Vec<Option<Bytes>>, StoreError> {
+        if table == "mirrors" {
+            self.recorder.lookups.lock().unwrap().push(keys.to_vec());
+        }
         Ok(values_of(&self.entries.lock().unwrap(), table, keys))
     }
 
