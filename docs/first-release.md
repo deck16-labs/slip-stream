@@ -191,19 +191,24 @@ own parser. See `docs/specs/2026-12-09-slice-1-2-live-changes-design.md`.
 | 2.6 | Models sharing mirrors | Several models over the same tables share one mirror per table and one index per join key. One source change updates every affected model. | Several overlapping models all pass the harness, and the state holds one mirror per table. |
 | 2.7 | Scale check | A run with tables of several million rows, a configurable memory budget, and fixes for whatever the run exposes in snapshot loading and index building. | Joined models over tables of several million rows fill and then run within the memory budget. Fill rate and cost per change are recorded. |
 
-Known limits from slice 2.1, table mirrors:
+Known limits from slice 2.1, table mirrors. The first copy has four steps: read, catch up,
+write, go live.
 
 - The first copy takes longer, because the destination is written after the source is
   read.
 - A change file does not have the single transactions made while the mirrors were filled.
 - While a source transaction that moved a row with a large value waits for a synchronous
   standby that does not answer, the first copy cannot get past step 2.
+- While the same rows with large values get a new key in every round of step 2, that step
+  does not end. On a primary a round is over in a moment. On a standby it takes at least as
+  long as the replay is behind.
 - `state_dir` needs room for the columns that the models read of every row: about twice
-  their size, more while the file grows, and up to five times for rows of a few bytes.
+  their size, up to three times while the file grows, and four to five times for rows of
+  some 20 bytes.
 - The mirrors' changes of one source transaction are in memory until it ends. A
   transaction of millions of rows can take gigabytes (slice 4.4).
 - One read of the source takes up to 1024 rows, or 100 when rows are read again, without
-  a limit by size: 100 rows of 10 MB are 1 GB in memory (slice 4.3).
+  a limit by size: 100 rows of 10 MB are 1 GB in memory, and 1024 are 10 GB (slice 4.3).
 - A lookup waits for the disk when the row is not in memory. On a slow disk, a busy table
   whose updates omit values can lag. `REPLICA IDENTITY FULL` avoids those lookups.
 - A damaged state file is not always noticed at the start. Some damage is never noticed,
@@ -212,9 +217,9 @@ Known limits from slice 2.1, table mirrors:
   files).
 - A model that cannot compute an old version of a row still stops all models when that
   version is replayed in step 4.
-- A delete can still name a row the copy never had, when the model's `WHERE` cannot be
-  computed for the row as it was before. That takes a version that an earlier change in
-  the same transaction made.
+- A delete can still name a row the copy never had, when the model cannot compute the row
+  as it was before, in its `WHERE` or in a column. That takes a version that an earlier
+  change in the same transaction made.
 - A row filter that is added to the publication while slip-stream runs can put an old value
   into the copy, until slice 4.7.
 - Each time the first copy catches up from a standby, it waits until that has replayed what
@@ -228,6 +233,8 @@ Known limits from slice 2.1, table mirrors:
   start over.
 - An index that takes the place of the key's, and tells values apart that the column's type
   calls equal, is noticed only at the next start (S31). Until then, the copy can miss rows.
+- S31 also refuses a table whose key's index has one of a few operator classes that would do
+  no harm.
 - State files made by earlier slices, and with them their copies, must start over.
 
 ## 3. Backfill and model changes

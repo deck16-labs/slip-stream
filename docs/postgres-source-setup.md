@@ -20,7 +20,8 @@ them are current. So begin with the models you know you need, and give models
 that change often a pipeline of their own ("Several pipelines on one source"
 below).
 
-You need Postgres 14 or later.
+You need Postgres 14 or later. Of version 14, take 14.3 or later: older ones can leave
+a large value of the key out of an update, and slip-stream then stops.
 
 The steps use two tables of a database `app` as their example:
 
@@ -193,8 +194,9 @@ with no key at all is not supported yet.
 Make such an index without an operator class or a collation of its own. One that
 has them can tell values apart that Postgres otherwise calls equal, such as an
 index with `text_ops` on a `citext` column. The copy could then miss rows, so
-slip-stream refuses the table. From Postgres 18, it also refuses a key that is
-`WITHOUT OVERLAPS` and has a `citext` column. The message gives the steps.
+slip-stream refuses the table. It also refuses a few operator classes that would do
+no harm, and from Postgres 18 a key that is `WITHOUT OVERLAPS` and has a `citext`
+column. The message gives the steps.
 
 ### A deferrable primary key
 
@@ -240,9 +242,32 @@ slow disk. Before you set it, know that
 - the table needs a primary key, because slip-stream takes the key from it,
 - Postgres writes more WAL for updates and deletes, and
 - some publications make Postgres reject every `UPDATE` and `DELETE` on such a
-  table, including the application's own: one with a column list for it (Postgres
-  15 and later), and one that leaves out one of its generated columns (18 and
-  later, see step 5). Check every publication that has the table.
+  table, including the application's own.
+
+slip-stream looks only at its own publication, so check them all first. On Postgres 15
+and later, a publication does this when it has a column list for the table, even one
+that names every column. This finds them, and no rows is fine:
+
+```sql
+SELECT p.pubname, r.prrelid::regclass AS table_name
+FROM pg_publication_rel r JOIN pg_publication p ON p.oid = r.prpubid
+WHERE r.prattrs IS NOT NULL AND (p.pubupdate OR p.pubdelete)
+  AND r.prrelid IN ('public.customers'::regclass, 'public.orders'::regclass);
+```
+
+On Postgres 18 and later, so does a publication that leaves out one of the table's
+generated columns (see step 5), even one of all tables or of a schema. This finds
+those columns, and no rows is fine again:
+
+```sql
+SELECT t.pubname, t.tablename, a.attname
+FROM pg_publication_tables t
+JOIN pg_publication p ON p.pubname = t.pubname
+JOIN pg_attribute a ON a.attrelid = format('%I.%I', t.schemaname, t.tablename)::regclass
+WHERE t.schemaname = 'public' AND t.tablename IN ('customers', 'orders')
+  AND (p.pubupdate OR p.pubdelete)
+  AND a.attgenerated <> '' AND a.attname <> ALL (t.attnames);
+```
 
 ### Going back from `FULL` to the default
 
@@ -277,8 +302,8 @@ ALTER TABLE public.orders REPLICA IDENTITY DEFAULT;
 ```
 
 Each statement locks its table for a moment. It waits for the transactions that
-use the table, and later ones wait for it. slip-stream can run meanwhile, and does
-not have to start over.
+use the table, and later ones wait for it. Once its copies are live, slip-stream can
+run meanwhile, and does not have to start over.
 
 ## 5. Create the publication
 
@@ -451,9 +476,9 @@ it can hold. It warns when less than a quarter of the room is left, and again
 below a tenth, with the SQL to raise the cap to a size it suggests. Raising it
 takes a reload, and slip-stream keeps going.
 
-On a quiet source, step 2 can wait for WAL that the server has not written out yet:
-up to a second, or up to some 20 seconds while a transaction is open that has written
-something.
+On a quiet source, steps 2 and 4 can each wait for WAL that the server has not written
+out yet: up to some 20 seconds while a transaction is open that has written something.
+Without one, step 2 can wait for up to a second.
 
 ### `idle_replication_slot_timeout`
 
@@ -551,8 +576,8 @@ slip-stream logs how far it is meanwhile. It takes longer
 
 - with `recovery_min_apply_delay`: the first copy waits for that delay before it
   writes the copies, and again before they go live. Each time it has to read rows
-  again whose key changed, it waits once more. If these rows get another key within
-  every such wait, the first copy does not end.
+  again whose key changed, it waits once more. That can go on without end ("Rare
+  cases" below).
 - while replay is paused, until you resume it with `SELECT pg_wal_replay_resume();`
   on the standby.
 - after a crash of the standby: before the next run writes the copies, it waits until
@@ -814,7 +839,14 @@ kind = "jsonl"
 path = "./changes.jsonl"
 ```
 
-Put the two models of the example into `models`, next to this file. Then:
+Put the two models of the example into `models`, next to this file.
+
+The folder that `state_dir` names gets a copy of each table that the models read: every
+row, with the key and the columns that they read. Before you start, see that its disk
+has room for three times the size of that, or five times when the rows are as short as
+those of `orders` here ("The state folder" below).
+
+Then:
 
 ```
 export APP_PG_PASSWORD='...'
@@ -882,10 +914,10 @@ What to know about this file:
   the container's own files go when it does.
 - **It needs room on the disk.** Plan for three times the size of the rows, counted
   in the key and the columns that the models read. The file is about twice as large
-  as they are, and larger while it grows. Rows of only a few bytes take more, up to
-  about five times their size. The file does not shrink when rows are deleted, but
-  uses the room again. When the disk is full, slip-stream stops with an error. Make
-  room and start it again, and it resumes.
+  as they are, and larger while it grows. Rows of some 20 bytes, such as those of
+  `orders` in the example, take four to five times their size. The file does not
+  shrink when rows are deleted, but uses the room again. When the disk is full,
+  slip-stream stops with an error. Make room and start it again, and it resumes.
 - **It belongs on a disk of one machine,** not on a network share such as NFS.
   slip-stream locks the file, so that no second process uses it, and relies on
   what it has flushed being on disk. Not every share keeps to both.
@@ -903,6 +935,10 @@ What to know about this file:
   ```
   error: the state file /srv/slip/state/state.redb is damaged: redb found it corrupted. If it is this pipeline's, delete it and start slip-stream again: it then gives the steps to start over.
   ```
+
+  Do not delete it yet. "When the message has no steps" in
+  `docs/postgres-destination-setup.md` says how to make sure whose it is, and how to
+  move it aside.
 
   Some damage goes unnoticed, and can put a wrong value into a copy. So start over
   after a disk has failed, also without this message.
@@ -1000,10 +1036,10 @@ of the copied rows. At each `commit` line after it, they are what it gave once t
 transaction had committed. The first copy is over when a `commit` or `progress` line has
 reached the `end` of the `"fill":"done"` line.
 
-- A `delete` names a row that the file has, with one exception. When the model's
-  `WHERE` cannot be computed for the row as it was before, slip-stream cannot tell
-  whether the file has it, and writes the `delete`. That takes a row that was wrong for
-  a moment within one source transaction. Ignore a `delete` with nothing to take out.
+- A `delete` names a row that the file has, with one exception. When the model cannot
+  compute the row as it was before, in its `WHERE` or in a column, the file may not have
+  it, and slip-stream writes the `delete` all the same. That takes a row that was wrong
+  for a moment within one source transaction. Ignore a `delete` with nothing to take out.
 - After the copied rows, a source transaction's changes, of all models, come
   before its one `commit` line. Do not use changes that have no `commit` line
   after them yet. If slip-stream ended in the middle, its next start cuts them
@@ -1083,6 +1119,15 @@ type at any time. A model with `*` reads every column.
   take gigabytes. It also reads up to 1024 rows at once, whatever their size.
 
 ### Rare cases
+
+- **Rows with large values that get a new key again and again** can keep the first copy
+  in its step 2 for good, on a standby whose replay is behind. The log then says
+  `reading 20 rows again whose key changed meanwhile` over and over, with the number of
+  your rows. Pause what changes these keys until the log says:
+
+  ```
+  info: the mirrors are current at 0/5EA023C8; writing the copies
+  ```
 
 - **A synchronous standby of the source that does not answer** can hold up step 2 of the
   first copy: a transaction that gave a row with a large value another key waits for

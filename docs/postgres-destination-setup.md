@@ -223,12 +223,8 @@ info: the copy search.orders is live
 ```
 
 These are the four steps of the first copy ("While the first copy runs" in the source
-guide). slip-stream reads the source's tables, one after another, into its state
-folder. The log calls what is there the mirrors. It catches up on the changes made in
-the meantime, and reads a few rows again, because their key changed and Postgres left
-a large value out. Then it writes the copies from the mirrors, and catches up once
-more. So the copies go live only after all tables have been read and all copies
-written.
+guide). The mirrors are what slip-stream has of the source's tables in its state
+folder.
 
 The rows it counts are those of the source's tables, also while it writes. A copy can
 have fewer, because the model's `WHERE` leaves rows out.
@@ -328,7 +324,7 @@ the source guide).
 
 The copies go with the state file that slip-stream keeps in `state_dir`: it
 cannot go on with one and without the other. "The state folder" in the source
-guide says where to keep it.
+guide says where to keep it, and how much room it needs.
 
 ## When a restart is refused
 
@@ -642,7 +638,8 @@ Start over with the models as they are:
    step 2 of "Starting over" above.
 3. Do steps 3 to 6 of "Starting over", or of "With a change file".
 4. If you set `REPLICA IDENTITY FULL` on a table only for slip-stream, you can take it
-   back now. "Going back from `FULL` to the default" in the source guide says how.
+   back once the copies are live. "Going back from `FULL` to the default" in the source
+   guide says how.
 
 #### From before there was a state file
 
