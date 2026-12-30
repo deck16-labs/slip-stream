@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use tokio_postgres::error::SqlState;
-use tokio_postgres::types::{ToSql, Type};
+use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, Statement};
 
 use apply::reduce;
@@ -86,8 +86,8 @@ struct Checked {
     new_labels: Vec<String>,
 }
 
-/// What opening learned and the writes keep: the copies, their statements, and
-/// how far they are.
+/// What opening learned and the writes keep: the copies, their prepared
+/// statements, and how far they are.
 struct Write {
     /// In the order `Opening` had them, as are the statements.
     copies: Vec<CopyTable>,
@@ -111,8 +111,7 @@ struct Write {
 #[derive(Clone)]
 struct Statements {
     upsert: Statement,
-    /// Sent as text, for `delete_sql` wants a new plan each time.
-    delete: String,
+    delete: Statement,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -517,12 +516,6 @@ fn text_params(columns: &[Vec<Option<String>>]) -> Vec<&(dyn ToSql + Sync)> {
     columns.iter().map(|c| c as &(dyn ToSql + Sync)).collect()
 }
 
-/// The same, for a statement that is not prepared.
-fn typed_params(columns: &[Vec<Option<String>>]) -> Vec<(&(dyn ToSql + Sync), Type)> {
-    let params = text_params(columns).into_iter();
-    params.map(|param| (param, Type::TEXT_ARRAY)).collect()
-}
-
 impl PostgresDest {
     fn failed(&self, during: &'static str, error: &tokio_postgres::Error) -> DestError {
         DestError::Failed {
@@ -795,11 +788,10 @@ impl PostgresDest {
         let mut statements = Vec::with_capacity(copies.len());
         for CopyTable { name, columns, key } in copies {
             let table = table_name(name, live);
-            let upsert = prepare(upsert_sql(&self.schema, &table, columns, key)).await?;
-            let delete = delete_sql(&self.schema, &table, columns, key);
-            // only so that one the server does not take is refused here
-            prepare(delete.clone()).await?;
-            statements.push(Statements { upsert, delete });
+            statements.push(Statements {
+                upsert: prepare(upsert_sql(&self.schema, &table, columns, key)).await?,
+                delete: prepare(delete_sql(&self.schema, &table, columns, key)).await?,
+            });
         }
         Ok(statements)
     }
@@ -929,7 +921,7 @@ impl PostgresDest {
         let Statements { upsert, delete } = write.statements[copy].clone();
         if reduced.deletes.first().is_some_and(|c| !c.is_empty()) {
             self.client
-                .execute_typed(&delete, &typed_params(&reduced.deletes))
+                .execute(&delete, &text_params(&reduced.deletes))
                 .await
                 .map_err(|error| self.refused(during, &error))?;
         }
