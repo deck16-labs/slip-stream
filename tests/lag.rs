@@ -154,7 +154,9 @@ fn the_lag_from_commit_to_commit() {
     let full = env::var_os("SLIP_STREAM_LAG_FULL").is_some_and(|value| value == "1");
     let server = PgServer::start(&[], &[("track_commit_timestamp", "on")]);
     let mut source = server.admin();
-    // with its own storage, `note` would count as a large value, however short it is
+    // `note` is stored plain only so that a slip-stream from before the mirrors can be
+    // measured too: with the type's own storage it took the column for one with large values,
+    // and refused the table
     source
         .batch_execute(&format!(
             "create table plain (id bigint primary key, n int, note varchar(20));
