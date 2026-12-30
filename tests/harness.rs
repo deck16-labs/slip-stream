@@ -1,8 +1,9 @@
 //! The comparison harness: runs of the real binary under a random workload over
 //! two tables, with each model's copy compared with its SQL on the source at
 //! checkpoints, some of them with slip-stream killed and started again on the
-//! way; and tests of the harness itself, that it tells a wrong copy from a right
-//! one, and from a late one.
+//! way, and at some of them, and at the end, each mirror with its table; and tests of
+//! the harness itself, that it tells a wrong copy or mirror from a right one, and a wrong
+//! copy from a late one.
 //! Prints its seeds; `SLIP_STREAM_TEST_SEED` repeats a run.
 
 mod support;
@@ -11,12 +12,18 @@ use std::collections::BTreeSet;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+use slip_stream::change::ValueRef;
+use slip_stream::fill::{KeyValue, RowKey};
+use slip_stream::row::RowForm;
 use support::compare::{self, Difference, Table, compare};
 use support::copy::{copy_rows, source_rows};
-use support::harness::{Failure, Harness, Kill, Sides, TIMEOUT, model_files, models};
+use support::harness::{
+    Failure, Harness, Kill, Sides, TIMEOUT, mirrored_tables, model_files, models,
+};
 use support::pg::PgServer;
-use support::stream::{Rng, Slot, StreamFixture, one_at_a_time};
-use support::workload::{Batch, COLUMNS, Change, Kind, MARKER_ID, Workload};
+use support::stream::{Rng, Slot, StreamFixture, open_state, run_sql};
+use support::workload::{Batch, COLUMNS, Change, Identity, Kind, MARKER_ID, Workload};
 
 fn table(columns: &[&str], rows: &[&[Option<&str>]]) -> Table {
     Table {
@@ -160,7 +167,7 @@ const IDS: i64 = 3000;
 fn a_seed_repeats_the_workload() {
     let run = || {
         let mut rng = Rng::new(7);
-        let mut workload = Workload::half_full(&mut rng, &["t", "t_b"], IDS);
+        let mut workload = Workload::half_full(&mut rng, &["t", "t_b"], Identity::Default, IDS);
         let setup = workload.setup_sql();
         let batch = workload.batch(&mut rng, 200, true);
         (setup, batch.sql, batch.changes, rng.next_u64())
@@ -208,11 +215,8 @@ fn the_workloads_account_matches_the_table() {
     let server = PgServer::shared();
     let mut admin = server.admin();
     const TABLES: [&str; 2] = ["account", "account_b"];
-    let mut workload = Workload::half_full(&mut rng, &TABLES, IDS);
-    {
-        let _alone = one_at_a_time();
-        admin.batch_execute(&workload.setup_sql()).unwrap();
-    }
+    let mut workload = Workload::half_full(&mut rng, &TABLES, Identity::Default, IDS);
+    run_sql(&mut admin, &workload.setup_sql()).unwrap();
     let before = TABLES.map(|table| source_rows(server, table, COLUMNS));
     for rows in &before {
         assert!(
@@ -260,7 +264,7 @@ fn the_workloads_account_matches_the_table() {
     );
 
     for sql in &workload.batch(&mut rng, 200, true).sql {
-        admin.batch_execute(sql).unwrap();
+        run_sql(&mut admin, sql).unwrap();
     }
     for (table, name) in TABLES.iter().enumerate() {
         let after = source_rows(server, name, "id");
@@ -273,19 +277,27 @@ fn the_workloads_account_matches_the_table() {
 /// over their models. Bind them in this order: the harness must be dropped, and
 /// slip-stream with it, before the slot.
 fn harness(name: &str, rng: &mut Rng, seed: u64, checkpoints: usize) -> (Workload, Slot, Harness) {
+    harness_with(name, Identity::Default, rng, seed, checkpoints)
+}
+
+/// The same, with this replica identity of the tables.
+fn harness_with(
+    name: &str,
+    identity: Identity,
+    rng: &mut Rng,
+    seed: u64,
+    checkpoints: usize,
+) -> (Workload, Slot, Harness) {
     let server = PgServer::shared();
-    let workload = Workload::half_full(rng, &[name, &format!("{name}_b")], IDS);
-    let slot = {
-        let _alone = one_at_a_time();
-        server.admin().batch_execute(&workload.setup_sql()).unwrap();
-        Slot::logical(server, name)
-    };
+    let workload = Workload::half_full(rng, &[name, &format!("{name}_b")], identity, IDS);
+    run_sql(&mut server.admin(), &workload.setup_sql()).unwrap();
+    let slot = Slot::logical(server, name);
     let mut fixture = StreamFixture::postgres(server, name, name, name, name);
     let models = models(name);
     fixture.with_models(&model_files(&models));
     let sides = Sides::new(server, name, models);
-    let mut harness = Harness::new(fixture, sides, workload.marker(), seed, checkpoints);
-    harness.slot = Some((server, name.to_string()));
+    let marker = workload.marker();
+    let harness = Harness::new(fixture, sides, marker, (server, name), seed, checkpoints);
     (workload, slot, harness)
 }
 
@@ -307,10 +319,9 @@ fn dbt_filter(row: &str) -> String {
 /// removes are not seen.
 fn count_moves(server: &PgServer, table: &str, filter: Filter) {
     let (old, new) = (filter("old"), filter("new"));
-    let _alone = one_at_a_time();
-    server
-        .admin()
-        .batch_execute(&format!(
+    run_sql(
+        &mut server.admin(),
+        &format!(
             "create table {table}_moves (op text not null, entered bool not null);
              create function {table}_moves() returns trigger language plpgsql as $$
              declare
@@ -326,8 +337,9 @@ fn count_moves(server: &PgServer, table: &str, filter: Filter) {
              end $$;
              create trigger moves after insert or update or delete on {table}
                for each row execute function {table}_moves();"
-        ))
-        .unwrap();
+        ),
+    )
+    .unwrap();
 }
 
 /// How many rows of `table` updates moved into its filter, and out of it: an
@@ -347,19 +359,19 @@ fn moves(server: &PgServer, table: &str) -> (i64, i64) {
     (row.get(0), row.get(1))
 }
 
-/// One update that moves a row of `table` into `{table}_kept`, and one that
-/// moves a row out of it.
-fn move_across_the_filter(table: &str) -> [String; 2] {
-    let kept = kept_filter(table);
+/// One update that moves a row of `table` out of `filter`, and one that moves a row into
+/// it: by then there is one. Each is what to set.
+fn move_across(table: &str, filter: Filter, [out, into]: [&str; 2]) -> [String; 2] {
+    let passes = filter(table);
+    let update = |set: &str, which: String| {
+        format!(
+            "update {table} set {set} where id = \
+             (select min(id) from {table} where id > 0 and {which})"
+        )
+    };
     [
-        format!(
-            "update {table} set flag = true, n = 1 where id = \
-             (select min(id) from {table} where id > 0 and not {kept})"
-        ),
-        format!(
-            "update {table} set flag = false where id = \
-             (select min(id) from {table} where id > 0 and {kept})"
-        ),
+        update(out, passes.clone()),
+        update(into, format!("not ({passes})")),
     ]
 }
 
@@ -404,6 +416,7 @@ fn count_kills(kills: &[Option<Kill>]) -> String {
 
 fn a_whole_copy_passes(
     name: &str,
+    identity: Identity,
     checkpoints: usize,
     transactions: usize,
     truncates: bool,
@@ -411,23 +424,23 @@ fn a_whole_copy_passes(
 ) {
     let started = Instant::now();
     let (mut rng, seed) = Rng::from_env();
-    let (mut workload, _slot, mut harness) = harness(name, &mut rng, seed, checkpoints);
+    let (mut workload, _slot, mut harness) =
+        harness_with(name, identity, &mut rng, seed, checkpoints);
     let server = PgServer::shared();
     let name_b = format!("{name}_b");
-    // the tables whose rows a filter must see move; a run of single
-    // transactions is too short for the other table's to be certain
-    let mut filtered: Vec<(&str, Filter)> = vec![(name, kept_filter)];
-    if transactions > 1 {
-        filtered.push((&name_b, dbt_filter));
-    }
-    for &(table, filter) in &filtered {
+    // the tables whose rows a filter must see move, and what moves one out and in
+    let filtered: [(&str, Filter, [&str; 2]); 2] = [
+        (name, kept_filter, ["flag = false", "flag = true, n = 1"]),
+        (&name_b, dbt_filter, ["n = null", "n = 1, s = null"]),
+    ];
+    for (table, filter, _) in filtered {
         count_moves(server, table, filter);
     }
     let kills = match kills {
         true => drawn_kills(&mut rng, checkpoints),
         false => vec![None; checkpoints],
     };
-    let (mut changes, mut rows) = (0, 0);
+    let (mut changes, mut rows, mut mirrored) = (0, 0, 0);
     for (checkpoint, &kill) in (1..).zip(&kills) {
         let mut batch = workload.batch(&mut rng, transactions, truncates);
         let changed: usize = batch.changes.iter().map(Vec::len).sum();
@@ -437,13 +450,21 @@ fn a_whole_copy_passes(
             "seed {seed}: a batch changed nothing"
         );
         changes += changed;
-        // chance alone may give so short a run no row that moves
-        if transactions == 1 && checkpoint == checkpoints {
-            batch.sql.extend(move_across_the_filter(name));
+        // chance alone may give a short run no row that moves
+        if checkpoints * transactions < 600 && checkpoint == checkpoints {
+            for (table, filter, sets) in filtered {
+                batch.sql.extend(move_across(table, filter, sets));
+            }
         }
         rows += harness
             .checkpoint_with(&batch.sql, kill)
             .unwrap_or_else(|failed| panic!("{failed}"));
+        // the end compares them too
+        if checkpoint % 4 == 0 && checkpoint < checkpoints {
+            let compared = harness.compare_mirrors();
+            mirrored += compared
+                .unwrap_or_else(|failure| panic!("after checkpoint {checkpoint}: {failure}"));
+        }
     }
     assert!(changes > 0, "seed {seed}: the whole run changed nothing");
     for (table, table_name) in [name.to_string(), format!("{name}_b")].iter().enumerate() {
@@ -462,7 +483,7 @@ fn a_whole_copy_passes(
         );
     }
     let mut moved = String::new();
-    for (table, _) in filtered {
+    for (table, ..) in filtered {
         let (entered, left) = moves(server, table);
         assert!(
             entered > 0 && left > 0,
@@ -470,9 +491,9 @@ fn a_whole_copy_passes(
         );
         moved += &format!("{entered} rows of {table} into its filter and {left} out, ");
     }
-    harness.stop();
+    mirrored += harness.stop();
     eprintln!(
-        "seed {seed}: {checkpoints} checkpoints, {} transactions, {changes} changes, {moved}{rows} rows compared, {}, in {:.2?}",
+        "seed {seed}: {checkpoints} checkpoints, {} transactions, {changes} changes, {moved}{rows} rows compared and {mirrored} of the mirrors, {}, in {:.2?}",
         checkpoints * transactions,
         count_kills(&kills),
         started.elapsed()
@@ -481,17 +502,28 @@ fn a_whole_copy_passes(
 
 #[test]
 fn a_whole_table_copy_passes() {
-    a_whole_copy_passes("whole", 20, 30, false, true);
+    a_whole_copy_passes("whole", Identity::Default, 20, 30, false, true);
 }
 
 #[test]
 fn a_whole_table_copy_passes_with_truncates() {
-    a_whole_copy_passes("whole_truncates", 20, 30, true, true);
+    a_whole_copy_passes("whole_truncates", Identity::Default, 20, 30, true, true);
 }
 
 #[test]
 fn a_whole_table_copy_passes_after_every_transaction() {
-    a_whole_copy_passes("whole_each", 40, 1, false, false);
+    a_whole_copy_passes("whole_each", Identity::Default, 40, 1, false, false);
+}
+
+/// No old row is looked up for a large value here: each change brings its own.
+#[test]
+fn a_whole_table_copy_passes_with_full() {
+    a_whole_copy_passes("whole_full", Identity::Full, 5, 30, false, true);
+}
+
+#[test]
+fn a_whole_table_copy_passes_with_an_index() {
+    a_whole_copy_passes("whole_index", Identity::Index, 5, 30, false, true);
 }
 
 #[test]
@@ -752,4 +784,143 @@ fn a_dropped_delete_of_a_row_leaving_a_filter_is_caught() {
         "seed {seed}"
     );
     harness.stop();
+}
+
+/// Every way in which a mirror can be wrong, one after the other in one row of the second
+/// table's.
+#[test]
+fn a_failure_names_the_mirror_that_differs() {
+    let name = "mirror_differs";
+    let table = format!("{name}_b");
+    let (mut rng, seed) = Rng::from_env();
+    let server = PgServer::shared();
+    let (mut workload, _slot, mut harness) = harness(name, &mut rng, seed, 1);
+    let batch = workload.batch(&mut rng, 5, false);
+    harness
+        .checkpoint(&batch.sql)
+        .unwrap_or_else(|failed| panic!("{failed}"));
+    harness.end_run();
+    let compared = harness.compare_saved();
+    let rows = compared.unwrap_or_else(|failure| panic!("{failure}"));
+    let marker = 1;
+    assert_eq!(
+        rows,
+        workload.ids(0).len() + workload.ids(1).len() + marker,
+        "seed {seed}"
+    );
+
+    // the models read all columns but `stamp`
+    let source = source_rows(server, &table, "id, n, s, amount, flag");
+    let is_full = |row: &&Vec<Option<String>>| {
+        row.iter()
+            .all(|value| value.as_ref().is_some_and(|value| !value.is_empty()))
+    };
+    let known = source.values().find(is_full).expect("a row of values");
+    let there: i64 = known[0].as_ref().unwrap().parse().unwrap();
+    let mut ids = 1..=IDS;
+    let absent = ids.find(|id| !workload.ids(1).contains(id)).unwrap();
+
+    let shapes = mirrored_tables(&harness.fixture);
+    let recorded = format!("public.{table}");
+    let shape = shapes.iter().find(|s| s.table.recorded() == recorded);
+    let form = RowForm::new(&shape.unwrap().columns);
+    let state = harness.fixture.path("state");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    // Writes `row` for the row `id` of the mirror, or deletes it, and gives what was there.
+    let put = |id: i64, row: Option<Bytes>| {
+        let mut state = open_state(&state).unwrap();
+        let mut tables = state.saved().tables.iter();
+        let place = tables.position(|table| table.table == recorded).unwrap();
+        let key = state.mirrors().key(place, &RowKey(vec![KeyValue::Int(id)]));
+        let before = runtime.block_on(state.mirrors().rows(std::slice::from_ref(&key)));
+        match row {
+            Some(row) => state.mirrors_mut().put(key, row),
+            None => state.mirrors_mut().delete(key),
+        }
+        let position = state.saved().position;
+        runtime.block_on(state.save(position, Vec::new())).unwrap();
+        before.unwrap().remove(0)
+    };
+    let right = put(there, None).expect("the mirror has the row");
+    let with = |column: usize, value: ValueRef<'_>| {
+        let mut values = form.read(&right).unwrap();
+        values[column] = value;
+        Some(Bytes::from(form.write(&values)))
+    };
+    let shown = |column: usize, value: Option<&str>| {
+        let mut row = known.clone();
+        row[column] = value.map(str::to_string);
+        vec![row]
+    };
+    // the row whose id it is, what the mirror gets for it, and what a failure then shows
+    let faults = [
+        ("a missing row", there, None, vec![]),
+        (
+            "a row too many",
+            absent,
+            with(0, ValueRef::Int(absent)),
+            shown(0, Some(&absent.to_string())),
+        ),
+        (
+            "a wrong value",
+            there,
+            with(2, ValueRef::Text("wrong")),
+            shown(2, Some("wrong")),
+        ),
+        (
+            "a NULL for a value",
+            there,
+            with(2, ValueRef::Null),
+            shown(2, None),
+        ),
+        (
+            "an empty text for a value",
+            there,
+            with(2, ValueRef::Text("")),
+            shown(2, Some("")),
+        ),
+    ];
+    for (fault, id, row, copy) in faults {
+        put(there, Some(right.clone()));
+        put(id, row);
+        let failure = harness.compare_saved().unwrap_err();
+        put(id, None);
+        let Failure::MirrorDiffers {
+            table, differences, ..
+        } = &failure
+        else {
+            panic!("{fault}: {failure}")
+        };
+        assert_eq!(table, &recorded, "{fault}: {failure}");
+        let source: Vec<Vec<Option<String>>> = match id == there {
+            true => vec![known.clone()],
+            false => vec![],
+        };
+        assert_eq!(
+            differences.rows,
+            [Difference {
+                key: vec![Some(id.to_string())],
+                copy,
+                source,
+            }],
+            "{fault}: {failure}"
+        );
+        let text = failure.to_string();
+        let start = format!(
+            "seed {seed}: the mirror of {recorded}: 1 row differs\n  id {id}: the copy has "
+        );
+        let end = format!("\nrepeat with SLIP_STREAM_TEST_SEED={seed}");
+        assert!(text.starts_with(&start) && text.ends_with(&end), "{text}");
+    }
+    // under another key, a row that is right by itself: no change would find it
+    let misplaced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        put(absent, Some(right.clone()));
+        harness.compare_saved()
+    }));
+    assert!(misplaced.is_err(), "{misplaced:?}");
+    put(absent, None);
+
+    put(there, Some(right.clone()));
+    let compared = harness.compare_saved();
+    assert_eq!(compared.unwrap_or_else(|failure| panic!("{failure}")), rows);
 }

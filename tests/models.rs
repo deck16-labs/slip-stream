@@ -14,8 +14,8 @@ use serde_json::Value;
 use support::copy::{Rows, copy_rows, hidden, progress, source_rows, wait_live, wait_rows};
 use support::pg::PgServer;
 use support::stream::{
-    HeldReads, Rng, Running, Slot, StreamFixture, complete_lines, replay, wait_for,
-    wait_schema_unlocked, wait_slot_inactive,
+    HeldReads, Rng, Running, Slot, StreamFixture, complete_lines, one_at_a_time, replay, run_sql,
+    wait_for, wait_schema_unlocked, wait_slot_inactive,
 };
 use support::*;
 
@@ -27,9 +27,8 @@ fn citext() {
         let server = PgServer::shared();
         for database in ["slip", "slip_dest"] {
             let mut client = server.admin_db(database);
-            client
-                .batch_execute("create schema ext; create extension citext schema ext")
-                .unwrap();
+            let make = "create schema ext; create extension citext schema ext";
+            run_sql(&mut client, make).unwrap();
         }
     });
 }
@@ -38,7 +37,7 @@ fn citext() {
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 fn sql(server: &PgServer, text: &str) {
-    server.admin().batch_execute(text).unwrap();
+    run_sql(&mut server.admin(), text).unwrap();
 }
 
 /// Where a pipeline writes.
@@ -302,8 +301,6 @@ fn several_models_over_two_tables_reach_postgres() {
         "mdl_several",
         "create table {t} (id bigint primary key, n int, flag boolean, note text);
          create table {t}_b (id bigint primary key, n int, flag boolean, note text);
-         alter table {t} replica identity full;
-         alter table {t}_b replica identity full;
          insert into {t} select g, g % 5 - 2, g % 3 = 0, 'a' || g from generate_series(1, 1500) g;
          insert into {t}_b select g, nullif(g % 9, 0), g % 2 = 0, nullif('x', repeat('x', g % 3))
            from generate_series(1, 20) g",
@@ -1345,17 +1342,18 @@ fn what_is_replaced_while_it_is_read_stops_the_run_before_the_copies_are_written
                 to,
                 name,
                 "create table {t} (id bigint primary key, a int);
-                 alter table {t} replica identity full;
                  insert into {t} select g, g from generate_series(1, 5000) g;
                  create table {t}_new (id bigint primary key, a int);
                  insert into {t}_new select g, -g from generate_series(1, 5000) g",
                 "{t}, {t}_new",
                 &[("m", "select id, a from {t}")],
             );
+            let alone = one_at_a_time();
             let mut held = HeldReads::of(pipe.server, &format!("public.{}", pipe.name));
             let running = pipe.f.spawn();
             held.wait_for_the_fill(TIMEOUT);
             held.release_to(&change.replace("{t}", &pipe.name));
+            drop(alone);
             assert_eq!(pipe.error(running), error(&pipe), "{to:?} {name}");
             match to {
                 To::File => {
@@ -1574,7 +1572,6 @@ fn computed_columns_get_the_types_postgres_reports() {
             "mdl_types",
             "create table {t} (id bigint primary key, n int, flag boolean, code varchar(10),
                s smallint, note text);
-             alter table {t} replica identity full;
              insert into {t} values (1, 5, true, 'a', 2, 'x'), (2, null, false, 'b', null, null)",
             "{t}",
             &[("m", query)],
@@ -1654,7 +1651,6 @@ fn a_key_of_a_type_outside_public_is_filled_whole() {
         "mdl_key_type",
         // by byte every `B` comes before every `a`, and by the type after it
         "create table {t} (id ext.citext primary key, n int);
-         alter table {t} replica identity full;
          insert into {t} select case when g % 2 = 0 then 'a' else 'B' end || lpad(g::text, 5, '0'), g
            from generate_series(1, 3000) g",
         "{t}",
@@ -1676,7 +1672,6 @@ fn a_key_type_the_roles_search_path_lacks_is_filled_whole() {
         To::Postgres,
         "mdl_hidden_key",
         "create table {t} (id ext.citext primary key, n int);
-         alter table {t} replica identity full;
          insert into {t} select case when g % 2 = 0 then 'a' else 'B' end || lpad(g::text, 5, '0'), g
            from generate_series(1, 3000) g",
         "{t}",
@@ -1738,7 +1733,6 @@ fn keys_of_every_kind_of_type_are_filled_whole() {
     for (name, columns, key, values) in TABLES {
         setup += &format!(
             "create table {{t}}_{name} ({columns}, n int, primary key ({key}));
-             alter table {{t}}_{name} replica identity full;
              insert into {{t}}_{name} select {values}, g from generate_series(1, 2500) g;"
         );
         published.push(format!("{{t}}_{name}"));
@@ -1776,8 +1770,6 @@ fn a_role_that_may_not_use_a_key_operators_schema_is_s26() {
         // two key columns over the schema are one report, of the key's first
         "create table {t} (a ext.citext, b ext.citext, n int, primary key (b, a));
          create table {t}_b (id ext.citext primary key, n int);
-         alter table {t} replica identity full;
-         alter table {t}_b replica identity full;
          insert into {t} select 'a' || g, case when g % 2 = 0 then 'b' else 'C' end || g, g
            from generate_series(1, 3000) g;
          insert into {t}_b select case when g % 2 = 0 then 'a' else 'B' end || g, g

@@ -81,11 +81,23 @@ impl Batch {
     }
 }
 
+/// The replica identity of a workload's tables: what Postgres sends of the old row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Identity {
+    /// The primary key.
+    Default,
+    /// Every column, so that no large value is ever left out.
+    Full,
+    /// The columns of a unique index. The tables then have no primary key.
+    Index,
+}
+
 /// Makes the batches, and follows what they leave in the tables.
 pub struct Workload {
     /// The tables the transactions change, each with the same columns. The
     /// first has the marker.
     tables: Vec<Table>,
+    identity: Identity,
     /// How many ids the statements pick from.
     picks: i64,
     /// How far apart those ids are.
@@ -110,22 +122,28 @@ struct Table {
 impl Workload {
     /// Changes the ids 1 to `ids` of each of `tables`, each of which starts
     /// with a row one time in two.
-    pub fn half_full(rng: &mut Rng, tables: &[&str], ids: i64) -> Workload {
+    pub fn half_full(rng: &mut Rng, tables: &[&str], identity: Identity, ids: i64) -> Workload {
         let first = tables
             .iter()
             .map(|_| (1..=ids).filter(|_| rng.one_in(2)).collect())
             .collect();
-        Workload::new(tables, first, ids, 1)
+        Workload::new(tables, identity, first, ids, 1)
     }
 
     /// Starts each of `tables` with the rows 1 to `rows`, and changes `ids` of
     /// them, spread evenly.
-    pub fn full(tables: &[&str], rows: i64, ids: i64) -> Workload {
+    pub fn full(tables: &[&str], identity: Identity, rows: i64, ids: i64) -> Workload {
         let first = tables.iter().map(|_| (1..=rows).collect()).collect();
-        Workload::new(tables, first, ids, rows / ids)
+        Workload::new(tables, identity, first, ids, rows / ids)
     }
 
-    fn new(tables: &[&str], first: Vec<BTreeSet<i64>>, picks: i64, step: i64) -> Workload {
+    fn new(
+        tables: &[&str],
+        identity: Identity,
+        first: Vec<BTreeSet<i64>>,
+        picks: i64,
+        step: i64,
+    ) -> Workload {
         let table = |(name, ids): (&&str, BTreeSet<i64>)| Table {
             name: name.to_string(),
             fresh: ids.last().copied().unwrap_or(0).max(picks * step),
@@ -133,6 +151,7 @@ impl Workload {
         };
         Workload {
             tables: tables.iter().zip(first).map(table).collect(),
+            identity,
             picks,
             step,
             stamp: 0,
@@ -148,10 +167,24 @@ impl Workload {
         let mut sql = String::new();
         for Table { name, ids, .. } in &self.tables {
             let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
+            let (key, identity) = match self.identity {
+                Identity::Default => ("primary key", String::new()),
+                Identity::Full => (
+                    "primary key",
+                    format!("alter table {name} replica identity full;"),
+                ),
+                Identity::Index => (
+                    "not null",
+                    format!(
+                        "create unique index {name}_id on {name} (id);
+                         alter table {name} replica identity using index {name}_id;"
+                    ),
+                ),
+            };
             write!(
                 sql,
-                "create table {name} (id bigint primary key, n int, s text, amount numeric, flag bool, stamp bigint not null);
-                 alter table {name} replica identity full;
+                "create table {name} (id bigint {key}, n int, s text, amount numeric, flag bool, stamp bigint not null);
+                 {identity}
                  alter table {name} alter column s set storage external;
                  insert into {name} select g, g, 'seed ' || g, g / 100.0, g % 2 = 0, 0
                    from unnest('{{{}}}'::bigint[]) g;",

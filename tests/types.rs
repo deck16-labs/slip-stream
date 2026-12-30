@@ -10,7 +10,7 @@ use std::time::Duration;
 use support::assert_no_secrets;
 use support::harness::{Harness, Side, Sides, TIMEOUT, model_files};
 use support::pg::PgServer;
-use support::stream::{Rng, Slot, StreamFixture, one_at_a_time, replay, wait_schema_unlocked};
+use support::stream::{Rng, Slot, StreamFixture, replay, run_sql, wait_schema_unlocked};
 use support::workload::Marker;
 
 /// The types with literals of their values, of which the first are the extreme ones.
@@ -168,8 +168,7 @@ const TYPES: &[(&str, &[&str])] = &[
 /// Runs `sql` on the source, and then makes a slot named `slot`.
 fn set_up(sql: &str, slot: &str) -> Slot {
     let server = server();
-    let _alone = one_at_a_time();
-    server.admin().batch_execute(sql).unwrap();
+    run_sql(&mut server.admin(), sql).unwrap();
     Slot::logical(server, slot)
 }
 
@@ -250,7 +249,6 @@ fn create_sql(table: &str) -> String {
         .collect();
     format!(
         "create table {table} (id int primary key, {});
-         alter table {table} replica identity full;
          create publication {table} for table {table};",
         columns.join(", ")
     )
@@ -295,10 +293,7 @@ fn every_type_arrives_with_its_values() {
     let server = server();
     let t = "typ_all";
     let mut source = server.admin();
-    {
-        let _alone = one_at_a_time();
-        source.batch_execute(&create_sql(t)).unwrap();
-    }
+    run_sql(&mut source, &create_sql(t)).unwrap();
     let most = TYPES.iter().map(|(_, values)| values.len()).max().unwrap();
     let insert = |id: usize, values: Vec<String>| {
         format!("insert into {t} values ({id}, {})", values.join(", "))
@@ -310,10 +305,7 @@ fn every_type_arrives_with_its_values() {
             .unwrap();
     }
     source.batch_execute(&insert(50, values(|_| None))).unwrap();
-    let _slot = {
-        let _alone = one_at_a_time();
-        Slot::logical(server, t)
-    };
+    let _slot = Slot::logical(server, t);
     let mut fixture = StreamFixture::postgres(server, t, t, t, t);
     let models = || {
         vec![
@@ -333,7 +325,7 @@ fn every_type_arrives_with_its_values() {
     };
     fixture.with_models(&model_files(&models()));
     let sides = Sides::new(server, t, models());
-    let mut harness = Harness::new(fixture, sides, marker(t), 0, 2);
+    let mut harness = Harness::new(fixture, sides, marker(t), (server, t), 0, 2);
     harness
         .checkpoint(&[])
         .unwrap_or_else(|why| panic!("{why}"));
@@ -438,7 +430,7 @@ fn random_changes_of_every_type_stay_in_step() {
     fixture.with_models(&model_files(&models()));
     let sides = Sides::new(server, t, models());
     const CHECKPOINTS: usize = 6;
-    let mut harness = Harness::new(fixture, sides, marker(t), seed, CHECKPOINTS);
+    let mut harness = Harness::new(fixture, sides, marker(t), (server, t), seed, CHECKPOINTS);
     for _ in 0..CHECKPOINTS {
         let mut batch = Vec::new();
         for _ in 0..60 {
@@ -491,7 +483,6 @@ fn random_values_are_written_as_postgres_writes_them() {
                timestamptz '1970-01-01 00:00:00+00' + (random() - 0.5) * interval '100 years',
                md5(random()::text)::uuid, decode(left(md5(random()::text), 2 * (random() * 16)::int), 'hex')
              from generate_series(1, {ROWS}) i;
-             alter table {t} replica identity full;
              create publication {t} for table {t};"
         ),
         t,
@@ -536,7 +527,6 @@ fn a_value_that_arrow_cannot_hold_is_refused() {
         let _slot = set_up(
             &format!(
                 "create table {t} (id int primary key, secret {declared}, n int);
-                 alter table {t} replica identity full;
                  insert into {t} values (1, '{value}', 1);
                  create publication {t} for table {t};"
             ),
@@ -568,10 +558,7 @@ fn a_value_that_arrow_cannot_hold_is_refused() {
             .batch_execute(&format!("update {t} set secret = null"))
             .unwrap();
         let slot = format!("{t}_2");
-        let _slot = {
-            let _alone = one_at_a_time();
-            Slot::logical(server, &slot)
-        };
+        let _slot = Slot::logical(server, &slot);
         let fixture = StreamFixture::new(server, t, t, &slot);
         let running = fixture.spawn();
         running.wait_stderr(|text| text.contains("info: wrote "), TIMEOUT);
@@ -606,7 +593,6 @@ impl Moods {
             &format!(
                 "create type {t}_mood as enum ('happy', 'sad');
                  create table {t} (id int primary key, mood {t}_mood, moods {t}_mood[]);
-                 alter table {t} replica identity full;
                  insert into {t} values (1, 'sad', '{{happy}}'), (2, null, null);
                  create publication {t} for table {t};"
             ),
@@ -629,8 +615,7 @@ impl Moods {
     }
 
     fn source(&self, sql: &str) {
-        let _alone = one_at_a_time();
-        server().admin().batch_execute(sql).unwrap();
+        run_sql(&mut server().admin(), sql).unwrap();
     }
 
     fn labels(&self) -> Vec<String> {
@@ -747,7 +732,6 @@ fn a_composite_type_that_changes_while_running_is_refused() {
         &format!(
             "create type {t}_pair as (a date, b text);
              create table {t} (id int primary key, pair {t}_pair);
-             alter table {t} replica identity full;
              insert into {t} values (1, ('2026-01-01', 'x'));
              create publication {t} for table {t};"
         ),
@@ -762,13 +746,8 @@ fn a_composite_type_that_changes_while_running_is_refused() {
     };
     sides.catch_up(&marker, &mut running, TIMEOUT).unwrap();
     let mut source = server.admin();
-    let alone = one_at_a_time();
-    source
-        .batch_execute(&format!(
-            "alter type {t}_pair drop attribute a, add attribute c int"
-        ))
-        .unwrap();
-    drop(alone);
+    let alter = format!("alter type {t}_pair drop attribute a, add attribute c int");
+    run_sql(&mut source, &alter).unwrap();
     source
         .batch_execute(&format!("insert into {t} values (2, ('s3cret', 3))"))
         .unwrap();
@@ -789,7 +768,6 @@ fn a_missing_extension_is_refused_and_text_is_the_way_around() {
     let _slot = set_up(
         &format!(
             "create table {t} (id int primary key, path ext.ltree);
-             alter table {t} replica identity full;
              insert into {t} values (1, 'a.b');
              create publication {t} for table {t};"
         ),
@@ -812,7 +790,14 @@ fn a_missing_extension_is_refused_and_text_is_the_way_around() {
         ensure: format!("insert into {t} values (-1) on conflict (id) do nothing"),
         touch: format!("update {t} set id = id where id = -1"),
     };
-    let mut harness = Harness::new(fixture, Sides::new(server, t, models()), marker, 0, 1);
+    let mut harness = Harness::new(
+        fixture,
+        Sides::new(server, t, models()),
+        marker,
+        (server, t),
+        0,
+        1,
+    );
     harness
         .checkpoint(&[format!("insert into {t} values (2, 'c')")])
         .unwrap_or_else(|why| panic!("{why}"));
@@ -843,7 +828,7 @@ fn names_that_meet_and_rows_that_break_a_constraint_are_fine() {
         touch: format!("update {t} set id = id where id = -1"),
     };
     let sides = Sides::new(server, t, vec![side(t, format!("select * from {t}"))]);
-    let mut harness = Harness::new(fixture, sides, marker, 0, 1);
+    let mut harness = Harness::new(fixture, sides, marker, (server, t), 0, 1);
     harness
         .checkpoint(&[format!("insert into {t} values (2, null, 'b', 7)")])
         .unwrap_or_else(|why| panic!("{why}"));
@@ -873,7 +858,6 @@ fn letters_change_as_the_source_changes_them() {
         &format!(
             "create collation if not exists typ_c_utf8 (provider = libc, locale = 'C.UTF-8');
              create table {t} (id int primary key, s text collate typ_c_utf8, i text collate \"en-x-icu\");
-             alter table {t} replica identity full;
              insert into {t} values (1, 'ÉÀ ß ǅ Σ ΑΣ İ ı', 'É'), (2, 'straße ŉ ﬁ ა ᲀ Ⅷ', 'x');
              create publication {t} for table {t};"
         ),
@@ -905,7 +889,14 @@ fn letters_change_as_the_source_changes_them() {
         ensure: format!("insert into {t} values (-1) on conflict (id) do nothing"),
         touch: format!("update {t} set id = id where id = -1"),
     };
-    let mut harness = Harness::new(fixture, Sides::new(server, t, models()), marker, 0, 1);
+    let mut harness = Harness::new(
+        fixture,
+        Sides::new(server, t, models()),
+        marker,
+        (server, t),
+        0,
+        1,
+    );
     harness
         .checkpoint(&[format!("insert into {t} values (3, 'ÆØÅ ĳ Ǆ', 'ÆA')")])
         .unwrap_or_else(|why| panic!("{why}"));
@@ -921,7 +912,6 @@ fn characters_are_refused_in_another_encoding() {
         .admin()
         .batch_execute(&format!(
             "create table {t} (id int primary key, s text);
-             alter table {t} replica identity full;
              create publication {t} for table {t};"
         ))
         .unwrap();

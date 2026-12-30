@@ -695,7 +695,6 @@ mod tests {
                     type_mod: -1,
                     declared: declared(*type_oid).to_string(),
                     builtin: true,
-                    large: false,
                     base_type_oid: *type_oid,
                     base_type_mod: -1,
                     composite: false,
@@ -709,7 +708,6 @@ mod tests {
                 })
                 .collect(),
             key: key.iter().map(|name| name.to_string()).collect(),
-            identity_index: None,
             full: true,
             children: Vec::new(),
             estimated_rows: None,

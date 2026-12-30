@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use support::copy::{copy_rows, hidden, progress, source_rows, wait_live, wait_rows};
 use support::pg::{PG_PASSWORD, PgServer, free_port};
-use support::stream::{HeldReads, Slot, StreamFixture, dest_url, wait_slot_inactive};
+use support::stream::{HeldReads, Slot, StreamFixture, dest_url, run_sql, wait_slot_inactive};
 use support::*;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -22,6 +22,11 @@ fn failed(out: &Output) -> String {
     stderr
 }
 
+/// Runs `sql` as the superuser in the source's database.
+fn setup(server: &PgServer, sql: &str) {
+    run_sql(&mut server.admin(), sql).unwrap();
+}
+
 /// Runs `sql` as the superuser in database `slip_dest`.
 fn setup_dest(server: &PgServer, sql: &str) {
     server.admin_db("slip_dest").batch_execute(sql).unwrap();
@@ -29,12 +34,10 @@ fn setup_dest(server: &PgServer, sql: &str) {
 
 /// A role that can log in with the test password.
 fn create_role(server: &PgServer, name: &str) {
-    server
-        .admin()
-        .batch_execute(&format!(
-            "create role {name} login password '{PG_PASSWORD}'"
-        ))
-        .unwrap();
+    setup(
+        server,
+        &format!("create role {name} login password '{PG_PASSWORD}'"),
+    );
 }
 
 /// What the destination `user@database` is called in messages.
@@ -51,14 +54,13 @@ fn dest_only(server: &PgServer, name: &str, schema: &str) -> StreamFixture {
 /// A fixture whose source passes its checks: table `public.{name}`,
 /// publication and slot `{name}`.
 fn with_source(server: &PgServer, name: &str, schema: &str) -> (StreamFixture, Slot) {
-    server
-        .admin()
-        .batch_execute(&format!(
+    setup(
+        server,
+        &format!(
             "create table public.{name} (id bigint primary key, note text);
-             alter table public.{name} replica identity full;
              create publication {name} for table public.{name};"
-        ))
-        .unwrap();
+        ),
+    );
     let slot = Slot::logical(server, name);
     let f = StreamFixture::postgres(server, &format!("public.{name}"), name, name, schema);
     (f, slot)
@@ -119,11 +121,12 @@ fn a_wrong_password_is_d2() {
 #[test]
 fn a_read_only_database_is_d4() {
     let server = PgServer::shared();
-    let admin = &mut server.admin();
-    admin.batch_execute("create database d4").unwrap();
-    admin
-        .batch_execute("alter database d4 set default_transaction_read_only = on")
-        .unwrap();
+    // its own statement: CREATE DATABASE cannot share a batch
+    setup(server, "create database d4");
+    setup(
+        server,
+        "alter database d4 set default_transaction_read_only = on",
+    );
     let f = dest_only(server, "d4", "d4").with_dest_url(&dest_url(server, "postgres", "d4"));
     let stderr = failed(&f.run_binary(TIMEOUT));
     assert_eq!(
@@ -309,12 +312,10 @@ fn the_source_database_as_destination_is_d9() {
 #[test]
 fn a_latin1_destination_is_d10() {
     let server = PgServer::shared();
-    server
-        .admin()
-        .batch_execute(
-            "create database d10 encoding 'LATIN1' lc_collate 'C' lc_ctype 'C' template template0",
-        )
-        .unwrap();
+    setup(
+        server,
+        "create database d10 encoding 'LATIN1' lc_collate 'C' lc_ctype 'C' template template0",
+    );
     let source_encoding = show(server, "slip", "server_encoding");
     let (f, _slot) = with_source(server, "d10", "d10");
     let f = f.with_dest_url(&dest_url(server, "postgres", "d10"));
@@ -338,10 +339,10 @@ fn simple(server: &PgServer, name: &str) -> (StreamFixture, Slot) {
 
 /// Inserts one row, runs until the copy holds it, and stops cleanly.
 fn copy_made(f: &StreamFixture, server: &PgServer, table: &str) {
-    server
-        .admin()
-        .batch_execute(&format!("insert into public.{table} values (1, 'one')"))
-        .unwrap();
+    setup(
+        server,
+        &format!("insert into public.{table} values (1, 'one')"),
+    );
     let run = f.spawn();
     wait_copy(server, table, table);
     let out = run.stop();
@@ -534,20 +535,15 @@ fn a_copy_from_slice_1_3_is_d19() {
 fn a_new_column_is_ignored_while_running() {
     let server = PgServer::shared();
     let (f, _slot) = simple(server, "new_column");
-    server
-        .admin()
-        .batch_execute("insert into public.new_column values (1, 'one')")
-        .unwrap();
+    setup(server, "insert into public.new_column values (1, 'one')");
     let run = f.spawn();
     wait_copy(server, "new_column", "new_column");
-    server
-        .admin()
-        .batch_execute(
-            "alter table public.new_column add column extra int;
+    setup(
+        server,
+        "alter table public.new_column add column extra int;
              insert into public.new_column values (2, 'two', 5);
              update public.new_column set note = 'uno' where id = 1;",
-        )
-        .unwrap();
+    );
     // the copy gets the later changes, and the run goes on
     wait_copy(server, "new_column", "new_column");
     let out = run.stop();
@@ -582,24 +578,19 @@ fn a_new_column_is_ignored_while_running() {
 fn a_column_retyped_while_running_is_r6_and_none_of_its_transaction_lands() {
     let server = PgServer::shared();
     let (f, _slot) = simple(server, "r6_type");
-    server
-        .admin()
-        .batch_execute("insert into public.r6_type values (1, 'one')")
-        .unwrap();
+    setup(server, "insert into public.r6_type values (1, 'one')");
     let run = f.spawn();
     wait_copy(server, "r6_type", "r6_type");
     let held = progress(server, "r6_type");
     // the copy would hold note as text either way; the rows before the retype
     // are more than a batch, so some of them reach the destination first
-    server
-        .admin()
-        .batch_execute(
-            "update public.r6_type set note = 'uno' where id = 1;
+    setup(
+        server,
+        "update public.r6_type set note = 'uno' where id = 1;
              insert into public.r6_type select n, 'many' from generate_series(10, 1500) n;
              alter table public.r6_type alter column note type varchar(10);
              insert into public.r6_type values (2, 'two')",
-        )
-        .unwrap();
+    );
     let out = run.wait(TIMEOUT);
     let stderr = error_of(&failed(&out));
     assert_eq!(

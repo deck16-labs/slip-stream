@@ -7,7 +7,7 @@ mod support;
 use std::fs;
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
-use std::process::Output;
+use std::process::{Command, Output};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -21,8 +21,8 @@ use slip_stream::state::FirstCopy;
 use support::copy::source_rows;
 use support::pg::PgServer;
 use support::stream::{
-    HeldReads, Running, Slot, StreamFixture, Writer, confirmed_flush_lsn, open_state, position_in,
-    replay, wait_confirmed, wait_for, wait_slot_inactive,
+    HeldReads, Slot, StreamFixture, Writer, confirmed_flush_lsn, open_state, position_in, replay,
+    run_sql, wait_confirmed, wait_for, wait_slot_inactive,
 };
 use support::*;
 
@@ -30,7 +30,7 @@ use support::*;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 fn sql(server: &PgServer, text: &str) {
-    server.admin().batch_execute(text).unwrap();
+    run_sql(&mut server.admin(), text).unwrap();
 }
 
 /// Runs `setup`, which creates table `name`, then publication `name` for
@@ -207,7 +207,6 @@ fn each_kind_of_change_reaches_the_file() {
     let (_slot, f) = table(
         server,
         "e2e_kinds",
-        // no column for large values, so the default replica identity will do
         "create table e2e_kinds (id bigint primary key, n int)",
     );
     let slot_start = confirmed_flush_lsn(server, "e2e_kinds");
@@ -320,8 +319,7 @@ fn typed_and_text_values_are_written_as_specified() {
         server,
         "e2e_types",
         "create table e2e_types (id bigint primary key, s smallint, i int, b boolean,
-             n numeric, ts timestamptz, j jsonb, by bytea, t text);
-         alter table e2e_types replica identity full;",
+             n numeric, ts timestamptz, j jsonb, by bytea, t text)",
     );
     let text = "line1\nline2 \"q\" \\ é 😀";
     server
@@ -365,38 +363,87 @@ fn typed_and_text_values_are_written_as_specified() {
     assert_eq!(first["row"]["t"], text);
 }
 
-#[test]
-fn unchanged_large_values_are_filled_from_the_old_row() {
-    let server = PgServer::shared();
-    let (_slot, f) = table(
+/// A table `{name} (id, n, big)` whose `big` is stored apart. An update that does not change
+/// it leaves it out, and no old row comes with it.
+fn large_values(server: &PgServer, name: &str) -> (Slot, StreamFixture) {
+    table(
         server,
-        "e2e_toast",
-        "create table e2e_toast (id bigint primary key, n int, big text);
-         alter table e2e_toast replica identity full;
-         alter table e2e_toast alter column big set storage external;",
-    );
+        name,
+        &format!(
+            "create table {name} (id bigint primary key, n int, big text);
+             alter table {name} alter column big set storage external;"
+        ),
+    )
+}
+
+#[test]
+fn an_unchanged_large_value_is_filled_from_the_mirror() {
+    let server = PgServer::shared();
+    let (_slot, f) = large_values(server, "e2e_toast");
+    let big = "repeat('x', 5000)";
     sql(
         server,
-        "insert into e2e_toast values (1, 1, repeat('x', 5000))",
+        &format!("insert into e2e_toast values (1, 1, {big}), (2, 1, {big})"),
     );
-    // each leaves the large value out of the new row: one that the mirror gets, and one that
-    // the stream brings to the file
+    // each leaves the large value out: one that only the mirror gets, and those that the
+    // stream brings to the file
     sql(server, "update e2e_toast set n = 2 where id = 1");
     let running = f.spawn();
     wait_for(&f, is_filled, TIMEOUT);
-    sql(server, "update e2e_toast set n = 3 where id = 1");
-    wait_for(&f, |lines| commits(lines) == 1, TIMEOUT);
+    for change in [
+        "update e2e_toast set n = 3 where id = 1",
+        "update e2e_toast set id = 10 where id = 1",
+        &format!("insert into e2e_toast values (3, 1, {big})"),
+        "update e2e_toast set n = 2 where id = 3",
+    ] {
+        sql(server, change);
+    }
+    wait_for(&f, |lines| commits(lines) == 4, TIMEOUT);
     clean_exit(&running.stop());
 
-    let big = "x".repeat(5000);
-    let row = |n| {
-        json!({"model": "e2e_toast", "op": "upsert", "key": {"id": 1},
-               "row": {"id": 1, "n": n, "big": big}})
+    // now only the state file has the values
+    wait_slot_inactive(server, "e2e_toast");
+    for change in [
+        "update e2e_toast set n = 4 where id = 10",
+        "update e2e_toast set id = 30 where id = 3",
+        "update e2e_toast set n = 5 where id = 2",
+    ] {
+        sql(server, change);
+    }
+    let running = f.spawn();
+    wait_for(&f, |lines| commits(lines) == 7, TIMEOUT);
+    clean_exit(&running.stop());
+
+    let upsert = |id: i64, n: i64| {
+        let big = "x".repeat(5000);
+        format!(
+            r#"{{"model":"e2e_toast","op":"upsert","key":{{"id":{id}}},"row":{{"id":{id},"n":{n},"big":"{big}"}}}}"#
+        )
     };
-    let lines = lines(&f);
-    let found = |line: usize| serde_json::from_str::<Value>(&lines[line]).unwrap();
-    assert_eq!((found(0), found(1)), (row(2), row(3)));
-    assert_eq!(lines[2..], ["commit"]);
+    let delete = |id: i64| format!(r#"{{"model":"e2e_toast","op":"delete","key":{{"id":{id}}}}}"#);
+    let commit = || "commit".to_string();
+    let expected = [
+        upsert(1, 2),
+        upsert(2, 1),
+        upsert(1, 3),
+        commit(),
+        delete(1),
+        upsert(10, 3),
+        commit(),
+        upsert(3, 1),
+        commit(),
+        upsert(3, 2),
+        commit(),
+        upsert(10, 4),
+        commit(),
+        delete(3),
+        upsert(30, 2),
+        commit(),
+        upsert(2, 5),
+        commit(),
+    ];
+    // not `assert_eq!`: it would fill the screen
+    assert!(lines(&f) == expected, "the change file has other lines");
 }
 
 #[test]
@@ -477,8 +524,7 @@ fn a_large_transaction_streams_in_batches() {
     let (_slot, f) = table(
         server,
         "e2e_large",
-        "create table e2e_large (id bigint primary key, note text);
-         alter table e2e_large replica identity full;",
+        "create table e2e_large (id bigint primary key, note text)",
     );
     // one that the mirror gets, and one that the stream brings to the file
     let insert = |first: i64| {
@@ -814,7 +860,6 @@ fn a_new_column_is_ignored_while_running() {
         ]
     );
 
-    sql(server, "alter table e2e_newcol replica identity full");
     wait_slot_inactive(server, "e2e_newcol");
     let stderr = failed(&f.run_binary(TIMEOUT));
     assert!(
@@ -826,84 +871,14 @@ fn a_new_column_is_ignored_while_running() {
     );
 }
 
-/// A table `{name} (id, n, big)` whose `big` is stored apart, in a run that is past the first
-/// copy and past the checks at the start, which would refuse the table without `FULL`. It
-/// has the default replica identity by now, so an update that does not change `big` leaves it
-/// out, and no old row comes with it.
-fn large_values_left_out(server: &PgServer, name: &str) -> (Slot, StreamFixture, Running) {
-    let (slot, f) = table(
-        server,
-        name,
-        &format!(
-            "create table {name} (id bigint primary key, n int, big text);
-             alter table {name} alter column big set storage external;
-             alter table {name} replica identity full;"
-        ),
-    );
+/// The publication leaves out inserts for a while, as when its owner changes what it
+/// publishes. The steps are followed as they are printed.
+#[test]
+fn a_change_to_a_row_the_state_never_had_is_r2() {
+    let server = PgServer::shared();
+    let (_slot, f) = large_values(server, "e2e_r2");
     let running = f.spawn();
     wait_for(&f, is_filled, TIMEOUT);
-    sql(
-        server,
-        &format!("alter table {name} replica identity default"),
-    );
-    (slot, f, running)
-}
-
-#[test]
-fn a_large_value_left_out_comes_from_the_state() {
-    let server = PgServer::shared();
-    let (_slot, f, running) = large_values_left_out(server, "e2e_left_out");
-    for change in [
-        "insert into e2e_left_out values (1, 1, repeat('x', 5000))",
-        "update e2e_left_out set n = 2 where id = 1",
-        "update e2e_left_out set id = 3 where id = 1",
-    ] {
-        sql(server, change);
-    }
-    wait_for(&f, |lines| commits(lines) == 3, TIMEOUT);
-    // Once the last of them is confirmed it is saved, and only the state file has the row. A
-    // later position may be confirmed already.
-    let text = fs::read_to_string(f.changes_path()).unwrap();
-    let mut markers = text.lines().rev().filter_map(|line| {
-        let line: Value = serde_json::from_str(line).ok()?;
-        position_in(&line, "commit")
-    });
-    let last = markers.next().unwrap();
-    let deadline = Instant::now() + TIMEOUT;
-    while confirmed_flush_lsn(server, "e2e_left_out") < last {
-        assert!(Instant::now() < deadline, "the row was not saved");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    sql(server, "update e2e_left_out set n = 4 where id = 3");
-    wait_for(&f, |lines| commits(lines) == 4, TIMEOUT);
-    clean_exit(&running.stop());
-    let upsert = |id: i64, n: i64| {
-        let big = "x".repeat(5000);
-        format!(
-            r#"{{"model":"e2e_left_out","op":"upsert","key":{{"id":{id}}},"row":{{"id":{id},"n":{n},"big":"{big}"}}}}"#
-        )
-    };
-    let delete = r#"{"model":"e2e_left_out","op":"delete","key":{"id":1}}"#;
-    let commit = || "commit".to_string();
-    let expected = [
-        upsert(1, 1),
-        commit(),
-        upsert(1, 2),
-        commit(),
-        delete.to_string(),
-        upsert(3, 2),
-        commit(),
-        upsert(3, 4),
-        commit(),
-    ];
-    // not `assert_eq!`: it would fill the screen
-    assert!(lines(&f) == expected, "the change file has other lines");
-}
-
-#[test]
-fn a_large_value_left_out_of_a_row_that_was_never_sent_is_r2() {
-    let server = PgServer::shared();
-    let (_slot, f, running) = large_values_left_out(server, "e2e_r2");
     for change in [
         "alter publication e2e_r2 set (publish = 'update, delete, truncate')",
         "insert into e2e_r2 values (1, 1, repeat('x', 5000))",
@@ -928,6 +903,45 @@ fn a_large_value_left_out_of_a_row_that_was_never_sent_is_r2() {
     // nothing of the failed change reached the file
     let text = fs::read_to_string(f.changes_path()).unwrap();
     assert!(!text.contains(r#""n":2"#), "{text}");
+
+    // a restart finds the same, and what it prints gets past it
+    wait_slot_inactive(server, "e2e_r2");
+    let again = failed(&f.run_binary(TIMEOUT));
+    let error = |stderr: &str| stderr[stderr.find("error: ").unwrap()..].to_string();
+    assert_eq!(error(&again), error(&stderr));
+    wait_slot_inactive(server, "e2e_r2");
+    follow_the_steps(server, &again);
+    let running = f.spawn();
+    wait_for(&f, is_filled, TIMEOUT);
+    sql(server, "update e2e_r2 set n = 3 where id = 1");
+    wait_for(&f, |lines| commits(lines) == 1, TIMEOUT);
+    clean_exit(&running.stop());
+    let (rows, _) = replay(&f.changes_path(), "e2e_r2");
+    let big = Some("x".repeat(5000));
+    let row = vec![Some("1".to_string()), Some("3".to_string()), big];
+    assert!(
+        rows.into_iter().eq([("1".to_string(), row)]),
+        "the file has other rows"
+    );
+}
+
+/// Runs the commands that `stderr` ends with, as a person who starts over would: those of
+/// the shell, and those on the source.
+fn follow_the_steps(server: &PgServer, stderr: &str) {
+    let steps = stderr.split_once("\n  To start over, ").expect("steps").1;
+    let (mut commands, mut statements) = (0, 0);
+    for step in steps.lines().filter_map(|line| line.strip_prefix("    ")) {
+        if step.ends_with(';') {
+            sql(server, step);
+            statements += 1;
+        } else {
+            let status = Command::new("sh").args(["-c", step]).status().unwrap();
+            assert!(status.success(), "{step}: {status}");
+            commands += 1;
+        }
+    }
+    // the state file, the change file; the old slot, and a new one
+    assert_eq!((commands, statements), (2, 2), "{steps}");
 }
 
 /// The replica identity moves off the key while running. Old rows then carry
@@ -1170,7 +1184,6 @@ fn a_table_written_to_during_the_start_is_copied_without_gaps_or_repeats() {
             name,
             &format!(
                 "create table {name} (id bigint primary key, note text);
-                 alter table {name} replica identity full;
                  insert into {name} select g, 'row ' || g from generate_series(1, {ROWS}) g;"
             ),
         );

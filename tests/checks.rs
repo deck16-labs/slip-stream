@@ -13,7 +13,9 @@ use slip_stream::source::Source;
 use slip_stream::source::postgres::PostgresSource;
 use slip_stream::source::postgres::lsn;
 use support::pg::{PG_PASSWORD, PgServer, free_port};
-use support::stream::{StreamFixture, replay, wait_for, wait_slot_inactive};
+use support::stream::{
+    StreamFixture, one_at_a_time, replay, run_sql, wait_for, wait_slot_inactive,
+};
 use support::*;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -28,7 +30,7 @@ fn failed(out: &Output) -> String {
 
 /// Runs `sql` as the superuser in database `slip`.
 fn setup(server: &PgServer, sql: &str) {
-    server.admin().batch_execute(sql).unwrap();
+    run_sql(&mut server.admin(), sql).unwrap();
 }
 
 /// Table `t`, which passes the table checks, and publication `p` for it.
@@ -37,7 +39,6 @@ fn table_and_publication(server: &PgServer, t: &str, p: &str) {
         server,
         &format!(
             "create table {t} (id bigint primary key, note text);
-             alter table {t} replica identity full;
              create publication {p} for table {t};"
         ),
     );
@@ -54,7 +55,7 @@ impl Slot {
     /// Runs `create`, such as `pg_create_physical_replication_slot('s')`,
     /// over `admin`, which then drops the slot.
     fn new(mut admin: ::postgres::Client, name: &str, create: &str) -> Slot {
-        admin.batch_execute(&format!("select {create}")).unwrap();
+        run_sql(&mut admin, &format!("select {create}")).unwrap();
         Slot {
             admin,
             name: name.to_string(),
@@ -153,12 +154,10 @@ fn wrong_password_is_s2() {
 #[test]
 fn role_without_replication_is_s3() {
     let server = PgServer::shared();
-    server
-        .admin()
-        .batch_execute(&format!(
-            "create role norepl login password '{PG_PASSWORD}'"
-        ))
-        .unwrap();
+    setup(
+        server,
+        &format!("create role norepl login password '{PG_PASSWORD}'"),
+    );
     let mut f = StreamFixture::new(server, "s3", "s3", "s3");
     f.replace("user = \"postgres\"", "user = \"norepl\"");
     let stderr = failed(&f.run_binary(TIMEOUT));
@@ -286,76 +285,53 @@ fn a_dropped_identity_index_is_s8() {
     );
 }
 
+/// The large values a change leaves out are in the state, so no identity has to bring them.
 #[test]
-fn large_values_without_full_is_s9() {
+fn large_values_need_no_full() {
     let server = PgServer::shared();
-    setup(
-        server,
-        "create table s9_large (id bigint primary key, n int, note text)",
-    );
-    let f = StreamFixture::new(server, "s9_large", "s9_large", "s9_large");
-    let stderr = failed(&f.run_binary(TIMEOUT));
-    assert!(stderr.contains("(note)"), "{stderr}");
-    assert!(
-        stderr.contains("ALTER TABLE public.s9_large REPLICA IDENTITY FULL;"),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("ADD PRIMARY KEY"), "{stderr}");
-}
-
-#[test]
-fn large_values_nobody_reads_are_fine() {
-    let server = PgServer::shared();
-    setup(
-        server,
-        "create table s9_read (id bigint primary key, n int, note text, body text)",
-    );
-    let mut f = StreamFixture::new(server, "s9_read", "s9_read", "s9_read");
-    // a column that is only filtered by is read too
-    f.with_models(&[("m", "select id, n from s9_read where body is null")]);
-    assert_eq!(
-        failed(&f.run_binary(TIMEOUT)),
-        "error: public.s9_read has columns that can hold large values (body); until slip-stream keeps its own copy of tables, such a table needs REPLICA IDENTITY FULL\n  ALTER TABLE public.s9_read REPLICA IDENTITY FULL;\n  If slot s9_read already exists, drop and recreate it after this change.\n"
-    );
-
-    // past S9, to S10
-    f.with_models(&[
-        ("m", "select id, n from s9_read"),
+    let mut cases = vec![
+        ("large_default", "id bigint primary key, note text", ""),
         (
-            "through_a_star",
-            "with s as (select * from s9_read) select id from s",
+            "large_index",
+            "id bigint not null, note text",
+            "create unique index {t}_id on {t} (id); alter table {t} replica identity using index {t}_id;",
         ),
-    ]);
-    let stderr = failed(&f.run_binary(TIMEOUT));
-    assert!(
-        stderr.starts_with("error: publication s9_read does not exist\n"),
-        "{stderr}"
-    );
-}
-
-#[test]
-fn large_values_on_an_index_identity_asks_for_a_primary_key() {
-    let server = PgServer::shared();
-    setup(
-        server,
-        "create table s9_index (id bigint not null, note text);
-         create unique index s9_index_id on s9_index (id);
-         alter table s9_index replica identity using index s9_index_id;",
-    );
-    let f = StreamFixture::new(server, "s9_index", "s9_index", "s9_index");
-    let stderr = failed(&f.run_binary(TIMEOUT));
-    assert!(
-        stderr.contains(
-            "ALTER TABLE public.s9_index ADD PRIMARY KEY USING INDEX s9_index_id;\n  ALTER TABLE public.s9_index REPLICA IDENTITY FULL;"
-        ),
-        "{stderr}"
-    );
+    ];
+    if server.version_num >= 180000 {
+        cases.push((
+            "large_virtual",
+            "id bigint primary key, note text, v bigint generated always as (id * 2) virtual",
+            "",
+        ));
+    }
+    for (t, columns, identity) in cases {
+        setup(
+            server,
+            &format!(
+                "create table {t} ({columns}); {} create publication {t} for table {t};",
+                identity.replace("{t}", t)
+            ),
+        );
+        let _slot = Slot::logical(server, t);
+        let mut f = StreamFixture::new(server, t, t, t);
+        // a column that is only filtered by is read too
+        f.with_models(&[
+            ("whole", &format!("select id, note from {t}")),
+            ("ids", &format!("select id from {t} where note is null")),
+        ]);
+        let source = connect(&f);
+        assert!(!source.tables()[0].full, "{t}");
+        let read = source.plan().tables[0].columns.iter();
+        let read: Vec<&str> = read.map(|column| column.name.as_str()).collect();
+        assert_eq!(read, ["id", "note"], "{t}");
+    }
 }
 
 /// Runs the statements of a message on one connection, as a person does who pastes
-/// them into a session: some come in a transaction. After each, `check` gets it.
-/// Returns how many there were.
+/// them into a session: some come in a transaction. After each, `check` gets it, which must
+/// not change the catalog itself. Returns how many there were.
 fn run_the_steps(server: &PgServer, message: &str, mut check: impl FnMut(&str)) -> usize {
+    let _alone = one_at_a_time();
     let mut session = server.admin();
     let statements = message.lines().map(str::trim);
     let statements: Vec<&str> = statements.filter(|line| line.ends_with(';')).collect();
@@ -398,7 +374,7 @@ fn takes_changes(server: &PgServer, table: &str, what: &str) {
     changed.unwrap_or_else(|error| panic!("after `{what}`: {:?}", error.as_db_error()));
 }
 
-/// Why S9 and S13 print a transaction.
+/// Why S13 prints a transaction.
 const ONE_TRANSACTION: &str = "  Run BEGIN to COMMIT as one transaction: a change made between DROP and ADD would otherwise never be sent.\n";
 
 /// What a message says when its steps make this publication, or these, send generated
@@ -423,251 +399,6 @@ fn s13(table: &str, what: &str, why: &str) -> String {
     format!(
         "publication {table} has {what} for public.{table}; slip-stream needs the whole table, without a row filter or a column list\n{first}  BEGIN;\n  ALTER PUBLICATION {table} DROP TABLE public.{table};\n  ALTER PUBLICATION {table} ADD TABLE public.{table};\n  COMMIT;\n{why}{ONE_TRANSACTION}{others}  If slip-stream has copied the table already, start over after these steps (docs/postgres-destination-setup.md, \"Starting over\"): changes made while the publication had {what} may be missing from the copy.\n"
     )
-}
-
-/// S9 for `public.{table}`, which reads `note`, with these steps.
-fn s9(table: &str, steps: &str) -> String {
-    format!(
-        "error: public.{table} has columns that can hold large values (note); until slip-stream keeps its own copy of tables, such a table needs REPLICA IDENTITY FULL\n{steps}  If slot {table} already exists, drop and recreate it after this change.\n"
-    )
-}
-
-/// From 18 on, Postgres refuses updates and deletes on a published table that is
-/// `REPLICA IDENTITY FULL` when a publication leaves out one of its generated
-/// columns, also one that no model reads.
-#[test]
-fn s9s_steps_publish_generated_columns_before_full() {
-    let server = PgServer::shared();
-    let refuses = server.version_num >= 180000;
-    let table = |t: &str, more: &str| {
-        setup(
-            server,
-            &format!(
-                "create table {t} (id bigint primary key, n int, note text, g int generated always as (n * 2) stored);
-                 insert into {t} values (1, 1, 'a'), (2, 2, 'b'); {}",
-                more.replace("{t}", t)
-            ),
-        );
-        let mut f = StreamFixture::new(server, t, t, t);
-        f.with_models(&[("m", &format!("select id, note from {t}"))]);
-        f
-    };
-    let full = |t: &str| format!("  ALTER TABLE public.{t} REPLICA IDENTITY FULL;\n");
-    let publish =
-        |p: &str| format!("  ALTER PUBLICATION {p} SET (publish_generated_columns = stored);\n");
-    let why = "  Keep this order: once the table is FULL, Postgres refuses every UPDATE and DELETE on it while a publication that has it leaves out a generated column (g).\n";
-
-    let f = table("s9_stored", "create publication {t} for table {t}");
-    let steps = match refuses {
-        true => publish("s9_stored") + &full("s9_stored") + why + &others_get_them("s9_stored"),
-        false => full("s9_stored"),
-    };
-    let messages = follow_the_steps(server, &f, "s9_stored");
-    assert_eq!(messages, [s9("s9_stored", &steps)]);
-
-    // one that is published already needs nothing first
-    if refuses {
-        let f = table(
-            "s9_sent",
-            "create publication {t} for table {t} with (publish_generated_columns = stored)",
-        );
-        let messages = follow_the_steps(server, &f, "s9_sent");
-        assert_eq!(messages, [s9("s9_sent", &full("s9_sent"))]);
-    }
-
-    // without a publication, the one that S10 makes must do it
-    let f = table("s9_unpublished", "");
-    let messages = follow_the_steps(server, &f, "s9_unpublished");
-    let (setting, why_there) = match refuses {
-        true => (
-            " WITH (publish_generated_columns = stored)",
-            "  Without that setting, Postgres would refuse every UPDATE and DELETE on these tables, which are REPLICA IDENTITY FULL and have generated columns: public.s9_unpublished.\n",
-        ),
-        false => ("", ""),
-    };
-    assert_eq!(
-        messages,
-        [
-            s9("s9_unpublished", &full("s9_unpublished")),
-            format!(
-                "error: publication s9_unpublished does not exist\n  CREATE PUBLICATION s9_unpublished FOR TABLE public.s9_unpublished{setting};\n{why_there}  If slot s9_unpublished already exists, drop and recreate it after creating the publication.\n"
-            )
-        ]
-    );
-
-    // another program's publications count as much; not one of inserts only
-    let f = table(
-        "s9_shared",
-        "create publication {t} for table {t}; create publication \"{t} B\" for table {t};
-         create publication {t}_c for table {t} with (publish = 'insert')",
-    );
-    let steps = match refuses {
-        true => {
-            publish("s9_shared")
-                + &publish("\"s9_shared B\"")
-                + &full("s9_shared")
-                + why
-                + &others_get_them("s9_shared, s9_shared B")
-        }
-        false => full("s9_shared"),
-    };
-    let messages = follow_the_steps(server, &f, "s9_shared");
-    assert_eq!(messages, [s9("s9_shared", &steps)]);
-}
-
-/// S9 for `public.{table}`, which reads `note` and cannot be `FULL`.
-fn s9_never(table: &str, why: &str, way_on: &str) -> String {
-    format!(
-        "error: public.{table} has columns that can hold large values (note); until slip-stream keeps its own copy of tables, such a table needs REPLICA IDENTITY FULL. This one cannot have that: {why}, so Postgres would then refuse every UPDATE and DELETE on it.\n  {way_on}\n"
-    )
-}
-
-/// No step can help here, so S9 names none.
-#[test]
-fn s9_does_not_ask_for_full_where_that_would_stop_the_tables_changes() {
-    let server = PgServer::shared();
-    let refused = |t: &str, setup_sql: &str, expected: String| {
-        setup(server, &setup_sql.replace("{t}", t));
-        setup(
-            server,
-            &format!("insert into {t} (id, n, note) values (1, 1, 'a'), (2, 2, 'b')"),
-        );
-        let mut f = StreamFixture::new(server, t, t, t);
-        f.with_models(&[("m", &format!("select id, note from {t}"))]);
-        assert_eq!(failed(&f.run_binary(TIMEOUT)), expected);
-        // it is right
-        let full = format!("alter table {t} replica identity full");
-        let update = format!("begin; {full}; update {t} set n = 3; rollback");
-        let error = server.admin().batch_execute(&update).unwrap_err();
-        let error = error.as_db_error().unwrap().message().to_string();
-        assert_eq!(error, format!("cannot update table \"{t}\""));
-        // and its way on works
-        f.with_models(&[("m", &format!("select id, n from {t}"))]);
-        let _slot = Slot::logical(server, t);
-        connect(&f);
-        takes_changes(server, t, "the way on");
-    };
-    if server.version_num >= 180000 {
-        refused(
-            "s9_virtual",
-            "create table {t} (id bigint primary key, n int, note text, g int generated always as (n * 2) virtual);
-             create publication {t} for table {t} with (publish_generated_columns = stored)",
-            s9_never(
-                "s9_virtual",
-                "no publication can publish its virtual generated column g",
-                "Leave note out of the models that read this table.",
-            ),
-        );
-    }
-    // a list does it, also one that names every column
-    if server.version_num >= 150000 {
-        for (t, list) in [("s9_list", "id, n"), ("s9_whole_list", "id, n, note")] {
-            refused(
-                t,
-                &format!(
-                    "create table {{t}} (id bigint primary key, n int, note text);
-                     create publication {{t}} for table {{t}};
-                     create publication {{t}}_other for table {{t}} ({list})"
-                ),
-                s9_never(
-                    t,
-                    &format!("publication {t}_other has a column list for it"),
-                    &format!(
-                        "Leave note out of the models that read this table, or have publication {t}_other publish it without a column list."
-                    ),
-                ),
-            );
-        }
-    }
-
-    // a key cannot be left out
-    if server.version_num >= 180000 {
-        let t = "s9_virtual_key";
-        setup(
-            server,
-            &format!(
-                "create table {t} (code text primary key, n int, note text, g int generated always as (n * 2) virtual)"
-            ),
-        );
-        let mut f = StreamFixture::new(server, t, t, t);
-        f.with_models(&[("m", &format!("select code, n from {t}"))]);
-        let expected = s9_never(
-            t,
-            "no publication can publish its virtual generated column g",
-            "slip-stream cannot follow this table yet, because its key has code.",
-        );
-        assert_eq!(
-            failed(&f.run_binary(TIMEOUT)),
-            expected.replace("(note)", "(code)")
-        );
-    }
-}
-
-/// The other way on that S9 names: the other publication gives up its column list.
-#[test]
-fn s9s_way_on_through_another_publication_keeps_the_tables_changes_going() {
-    let server = PgServer::shared();
-    if server.version_num < 150000 {
-        return;
-    }
-    let plain = "id bigint primary key, n int, note text";
-    let in_key = "id bigint, n int, note text, g bigint generated always as (id * 2) stored, primary key (id, g)";
-    let mut cases = vec![("s9_unlist", plain, "id, n, note", "id, note", "")];
-    if server.version_num >= 180000 {
-        // the list alone publishes the key's generated column
-        let sent = "with (publish_generated_columns = stored)";
-        cases.push((
-            "s9_unlist_key",
-            in_key,
-            "id, n, note, g",
-            "id, g, note",
-            sent,
-        ));
-    }
-    for (t, columns, list, read, sent) in cases {
-        let other = format!("{t}_other");
-        setup(
-            server,
-            &format!(
-                "create table {t} ({columns});
-                 insert into {t} (id, n, note) values (1, 1, 'a'), (2, 2, 'b');
-                 create publication {t} for table {t} {sent};
-                 create publication {other} for table {t} ({list})"
-            ),
-        );
-        let mut f = StreamFixture::new(server, t, t, t);
-        f.with_models(&[("m", &format!("select {read} from {t}"))]);
-        let whole = format!(
-            "BEGIN;\nALTER PUBLICATION {other} DROP TABLE {t};\nALTER PUBLICATION {other} ADD TABLE {t};\nCOMMIT;"
-        );
-        let (way_on, steps) = match sent {
-            "" => (
-                format!("have publication {other} publish it without a column list"),
-                whole,
-            ),
-            _ => (
-                format!(
-                    "set publish_generated_columns = stored on publication {other}, then have it publish the table without a column list"
-                ),
-                format!(
-                    "ALTER PUBLICATION {other} SET (publish_generated_columns = stored);\n{whole}"
-                ),
-            ),
-        };
-        let mut expected = s9_never(
-            t,
-            &format!("publication {other} has a column list for it"),
-            &format!("Leave note out of the models that read this table, or {way_on}."),
-        );
-        if !sent.is_empty() {
-            expected += &others_get_them(&other);
-        }
-        assert_eq!(failed(&f.run_binary(TIMEOUT)), expected);
-        run_the_steps(server, &steps, |statement| {
-            takes_changes(server, t, statement);
-        });
-        follow_the_steps(server, &f, t);
-    }
 }
 
 /// A table can be `REPLICA IDENTITY FULL` long before anything publishes it. From
@@ -721,16 +452,20 @@ fn the_steps_that_publish_a_full_table_keep_its_changes_going() {
     let f = table(t, "stored", "id, note", &sent);
     assert_eq!(follow_the_steps(server, &f, t), [s12(t, &add(t))]);
 
-    // a virtual one, on a table that needs no `FULL`
+    // no publication can send a virtual one, so the table gets the default identity, also
+    // when a model reads large values
     let t = "s12_virtual";
-    let f = table(t, "virtual", "id, n", other);
-    let steps = identity(t)
-        + &add(t)
-        + "  Keep this order: the table is REPLICA IDENTITY FULL, and no publication can publish its virtual generated column g, so Postgres would refuse every UPDATE and DELETE on it.\n  Other programs may read a slot without a publication, as wal2json does: they then no longer get the full old rows.\n";
-    assert_eq!(follow_the_steps(server, &f, t), [s12(t, &steps)]);
+    let f = table(t, "virtual", "id, note", other);
+    let of_virtual = |t: &str| {
+        let steps = identity(t)
+            + &add(t)
+            + "  Keep this order: the table is REPLICA IDENTITY FULL, and no publication can publish its virtual generated column g, so Postgres would refuse every UPDATE and DELETE on it.\n  Other programs may read a slot without a publication, as wal2json does: they then no longer get the full old rows.\n";
+        s12(t, &steps)
+    };
+    assert_eq!(follow_the_steps(server, &f, t), [of_virtual(t)]);
 
     let t = "s10_virtual";
-    let f = table(t, "virtual", "id, n", "");
+    let f = table(t, "virtual", "id, note", "");
     assert_eq!(
         follow_the_steps(server, &f, t),
         [format!(
@@ -739,27 +474,20 @@ fn the_steps_that_publish_a_full_table_keep_its_changes_going() {
         )]
     );
 
-    // and on one that does: no step helps
-    for (t, more) in [("s12_never", other), ("s10_never", "")] {
-        let mut f = table(t, "virtual", "id, note", more);
-        assert_eq!(
-            failed(&f.run_binary(TIMEOUT)),
-            format!(
-                "error: public.{t} has columns that can hold large values (note); until slip-stream keeps its own copy of tables, such a table needs REPLICA IDENTITY FULL. It has that now, and must not be published with it: no publication can publish its virtual generated column g, so Postgres would then refuse every UPDATE and DELETE on it.\n  Leave note out of the models that read this table.\n"
-            )
-        );
-        f.with_models(&[("m", &format!("select id, n from {t}"))]);
-        assert_eq!(follow_the_steps(server, &f, t).len(), 1);
-    }
-
-    // what a refused model reads is not known, so its own problem comes first
-    let t = "s12_unknown";
+    // whatever its models read, so the steps come beside a refused model's own problem
+    let t = "s12_refused";
     let mut f = table(t, "virtual", "id, nothing", other);
     let stderr = failed(&f.run_binary(TIMEOUT));
     assert!(stderr.contains("`nothing`"), "{stderr}");
-    assert!(!stderr.contains("PUBLICATION"), "{stderr}");
+    assert!(
+        stderr.ends_with(&beside_a_model(&of_virtual(t))),
+        "{stderr}"
+    );
+    run_the_steps(server, &stderr, |statement| {
+        takes_changes(server, t, statement);
+    });
     f.with_models(&[("m", &format!("select id from {t}"))]);
-    assert_eq!(follow_the_steps(server, &f, t).len(), 1);
+    assert_eq!(follow_the_steps(server, &f, t), Vec::<String>::new());
 }
 
 /// From 18 on, Postgres also refuses updates and deletes on a table whose key has a
@@ -804,11 +532,9 @@ fn the_steps_that_publish_a_table_send_its_keys_generated_columns() {
             }
             false => add(t),
         };
-        let s12 = format!("publication {t} does not include public.{t}\n{steps}");
-        let s12 = format!(
-            "\n1 table has problems\n  {}\n",
-            s12.trim_end().replace('\n', "\n  ")
-        );
+        let s12 = beside_a_model(&format!(
+            "error: publication {t} does not include public.{t}\n{steps}"
+        ));
         if refuses {
             let messages = follow_the_steps(server, &f, t);
             assert_eq!(messages.len(), 1, "{messages:#?}");
@@ -849,23 +575,28 @@ fn the_steps_that_publish_a_table_send_its_keys_generated_columns() {
         [s10(t, &identity(t), &why)]
     );
 
-    // with a publication, the model's own problem comes first, and its step is the
-    // setting
+    // with a publication, the model's own problem comes too: it does not send `g` yet
     let t = "s12_key_virtual";
     let f = table(t, hidden, other);
-    let stderr = failed(&f.run_binary(TIMEOUT));
-    let setting = format!("ALTER PUBLICATION {t} SET (publish_generated_columns = stored)");
-    assert!(stderr.ends_with(&format!("{setting}\n")), "{stderr}");
-    setup(server, &setting);
     let messages = follow_the_steps(server, &f, t);
-    assert_eq!(
-        messages,
-        [format!(
-            "error: publication {t} does not include public.{t}\n{}{}  Keep this order: the table is REPLICA IDENTITY FULL, and no publication can publish its virtual generated column v, so Postgres would refuse every UPDATE and DELETE on it.\n  Other programs may read a slot without a publication, as wal2json does: they then no longer get the full old rows.\n",
-            identity(t),
-            add(t)
-        )]
-    );
+    assert_eq!(messages.len(), 1, "{messages:#?}");
+    let s12 = beside_a_model(&format!(
+        "error: publication {t} does not include public.{t}\n{}{}{}  Keep this order: the table is REPLICA IDENTITY FULL, and no publication can publish its virtual generated column v, so Postgres would refuse every UPDATE and DELETE on it.\n  Other programs may read a slot without a publication, as wal2json does: they then no longer get the full old rows.\n  Keep this order: Postgres refuses every UPDATE and DELETE on the table while a publication that has it leaves out a generated column of its key (g).\n{}",
+        identity(t),
+        set(t),
+        add(t),
+        others_get_them(t)
+    ));
+    assert!(messages[0].ends_with(&s12), "{messages:#?}");
+}
+
+/// How the only problem of a table, `error`, ends the message when a model has one too.
+fn beside_a_model(error: &str) -> String {
+    let problem = error.strip_prefix("error: ").unwrap().trim_end();
+    format!(
+        "\n1 table has problems\n  {}\n",
+        problem.replace('\n', "\n  ")
+    )
 }
 
 /// S8's message with one of its two ways to a key filled in, and without the other.
@@ -898,7 +629,7 @@ fn a_table_is_not_published_before_it_has_a_key() {
         f.with_models(&[("m", &format!("select id, n from {t}"))]);
         let stderr = failed(&f.run_binary(TIMEOUT));
         for statement in steps(&stderr).lines() {
-            let _ = server.admin().batch_execute(statement);
+            let _ = run_sql(&mut server.admin(), statement);
             takes_changes(server, t, statement);
         }
         assert_eq!(
@@ -1047,179 +778,12 @@ fn the_steps_for_a_key_come_before_those_that_publish_its_generated_columns() {
     assert_eq!(messages.len(), 1, "{messages:#?}");
 }
 
-/// The pipeline's own publication can have a column list for a table. S13 says
-/// what to do, but whoever starts with S9's steps must be safe as well.
-#[test]
-fn s9s_steps_publish_the_whole_table_before_full() {
-    let server = PgServer::shared();
-    if server.version_num < 150000 {
-        return;
-    }
-    let mut cases = vec![
-        ("s9_own_list", "int", "id, n"),
-        ("s9_own_list_all", "int", "id, n"),
-        ("s9_own_list_whole", "int", "id, n, note, g"),
-    ];
-    if server.version_num >= 180000 {
-        let generated = "int generated always as (n * 2) stored";
-        cases.push(("s9_own_list_generated", generated, "id, n"));
-        cases.push(("s9_own_list_with_it", generated, "id, n, note, g"));
-    }
-    for (t, g, list) in cases {
-        setup(
-            server,
-            &format!(
-                "create table {t} (id bigint primary key, n int, note text, g {g});
-                 insert into {t} (id, n, note) values (1, 1, 'a'), (2, 2, 'b');
-                 create publication {t} for table {t} ({list})"
-            ),
-        );
-        let mut f = StreamFixture::new(server, t, t, t);
-        f.with_models(&[("m", &format!("select id, note from {t}"))]);
-        if t == "s9_own_list_all" {
-            // from the top, S13's first
-            assert_eq!(follow_the_steps(server, &f, t).len(), 1);
-            continue;
-        }
-        let stderr = failed(&f.run_binary(TIMEOUT));
-        let whole = format!(
-            "  BEGIN;\n  ALTER PUBLICATION {t} DROP TABLE public.{t};\n  ALTER PUBLICATION {t} ADD TABLE public.{t};\n  COMMIT;\n"
-        );
-        let (publish, why, others) = match g {
-            "int" => (String::new(), "gives it a column list", String::new()),
-            _ => (
-                format!("  ALTER PUBLICATION {t} SET (publish_generated_columns = stored);\n"),
-                "gives it a column list or leaves out a generated column (g)",
-                others_get_them(t),
-            ),
-        };
-        let s9 = s9(
-            t,
-            &format!(
-                "{publish}{whole}  ALTER TABLE public.{t} REPLICA IDENTITY FULL;\n  Keep this order: once the table is FULL, Postgres refuses every UPDATE and DELETE on it while a publication that has it {why}.\n{ONE_TRANSACTION}{others}"
-            ),
-        );
-        let s9 = s9
-            .strip_prefix("error: ")
-            .unwrap()
-            .replace("\n  ", "\n    ");
-        assert_eq!(
-            stderr,
-            format!(
-                "error: 1 table has problems\n  {}\n  {s9}",
-                s13(t, "a column list", "").trim_end().replace('\n', "\n  ")
-            )
-        );
-        run_the_steps(server, &s9, |statement| takes_changes(server, t, statement));
-        let _slot = Slot::logical(server, t);
-        connect(&f);
-    }
-}
-
-/// Postgres makes only some indexes a primary key. For the others S9 asks for a
-/// new one over the same columns.
-#[test]
-fn s9s_step_for_a_primary_key_works_for_every_identity_index() {
-    let server = PgServer::shared();
-    let index = "create unique index {t}_r on {t} (ref)";
-    let mut cases = vec![
-        (index.to_string(), true),
-        (format!("{index} include (n)"), true),
-        // a foreign key uses an index without owning it
-        (
-            format!("{index}; alter table {{t}} add parent text references {{t}} (ref)"),
-            true,
-        ),
-        (
-            "alter table {t} add constraint {t}_r unique (ref)".to_string(),
-            false,
-        ),
-        (index.replace("(ref)", "(ref desc)"), false),
-        (index.replace("(ref)", "(ref collate \"C\")"), false),
-        (index.replace("(ref)", "(ref text_pattern_ops)"), false),
-    ];
-    if server.version_num >= 150000 {
-        cases.push((format!("{index} nulls not distinct"), false));
-    }
-    for (i, (index, adopted)) in cases.into_iter().enumerate() {
-        let t = format!("s9_key_{i}");
-        setup(
-            server,
-            &format!(
-                "create table {t} (ref text not null, n int, note text);
-                 insert into {t} values ('x', 1, 'a'), ('y', 2, 'b'); {};
-                 alter table {t} replica identity using index {t}_r;
-                 create publication {t} for table {t}",
-                index.replace("{t}", &t)
-            ),
-        );
-        let mut f = StreamFixture::new(server, &t, &t, &t);
-        f.with_models(&[("m", &format!("select ref, note from {t}"))]);
-        let key = match adopted {
-            true => format!("USING INDEX {t}_r"),
-            false => "(ref)".to_string(),
-        };
-        let builds = match adopted {
-            true => "",
-            false => "  ADD PRIMARY KEY builds an index, and locks the table meanwhile.\n",
-        };
-        let steps = format!(
-            "  ALTER TABLE public.{t} ADD PRIMARY KEY {key};\n  ALTER TABLE public.{t} REPLICA IDENTITY FULL;\n{builds}"
-        );
-        let expected = s9(&t, &steps).replace("(note)", "(ref, note)");
-        assert_eq!(follow_the_steps(server, &f, &t), [expected], "{index}");
-    }
-
-    // several columns, in the key's order, whose names need quotes
-    let t = "s9_key_names";
-    setup(
-        server,
-        &format!(
-            "create table {t} (\"No\" int not null, \"Order\" int not null, n int, note text,
-               constraint {t}_r unique (\"Order\", \"No\"));
-             insert into {t} values (1, 1, 1, 'a'), (2, 2, 2, 'b');
-             alter table {t} replica identity using index {t}_r;
-             create publication {t} for table {t}"
-        ),
-    );
-    let mut f = StreamFixture::new(server, t, t, t);
-    f.with_models(&[(
-        "m",
-        &format!("select \"Order\" as o, \"No\" as no, note from {t}"),
-    )]);
-    let steps = format!(
-        "  ALTER TABLE public.{t} ADD PRIMARY KEY (\"Order\", \"No\");\n  ALTER TABLE public.{t} REPLICA IDENTITY FULL;\n  ADD PRIMARY KEY builds an index, and locks the table meanwhile.\n"
-    );
-    assert_eq!(follow_the_steps(server, &f, t), [s9(t, &steps)]);
-}
-
-#[test]
-fn a_table_without_large_values_needs_no_full() {
-    let server = PgServer::shared();
-    setup(
-        server,
-        "create table s9_small (id bigint primary key, n int);
-         create publication s9_small for table s9_small;",
-    );
-    let _slot = Slot::logical(server, "s9_small");
-    let f = StreamFixture::new(server, "s9_small", "s9_small", "s9_small");
-    let running = f.spawn();
-    // the header is written once the checks have passed
-    wait_for(&f, |_| true, TIMEOUT);
-    let out = running.stop();
-    assert_no_secrets(&out);
-    let stderr = String::from_utf8(out.stderr).unwrap();
-    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
-    assert!(!stderr.contains("error:"), "{stderr}");
-}
-
 #[test]
 fn missing_publication_is_s10() {
     let server = PgServer::shared();
     setup(
         server,
         "create table s10 (id bigint primary key, note text);
-         alter table s10 replica identity full;
          create table \"S10 b\" (id bigint primary key);",
     );
     let mut f = StreamFixture::new(server, "s10", "s10_pub", "s10_slot");
@@ -1240,7 +804,6 @@ fn publication_without_truncate_is_s11() {
     setup(
         server,
         "create table s11 (id bigint primary key, note text);
-         alter table s11 replica identity full;
          create publication s11 for table s11 with (publish = 'insert, update, delete');",
     );
     let f = StreamFixture::new(server, "s11", "s11", "s11");
@@ -1339,8 +902,7 @@ fn publication_without_the_table_is_s12() {
     table_and_publication(server, "s12_other", "s12");
     setup(
         server,
-        "create table s12 (id bigint primary key, note text);
-         alter table s12 replica identity full;",
+        "create table s12 (id bigint primary key, note text)",
     );
     let f = StreamFixture::new(server, "s12", "s12", "s12");
     let stderr = failed(&f.run_binary(TIMEOUT));
@@ -1361,9 +923,7 @@ fn a_publication_of_all_tables_includes_only_logged_tables() {
         .admin_db("s12_all")
         .batch_execute(
             "create table logged (id bigint primary key, note text);
-             alter table logged replica identity full;
              create unlogged table unlogged (id bigint primary key, note text);
-             alter table unlogged replica identity full;
              create publication s12_all for all tables;",
         )
         .unwrap();
@@ -1395,7 +955,6 @@ fn filtered_publication_is_s13() {
     setup(
         server,
         "create table s13 (id bigint primary key, note text);
-         alter table s13 replica identity full;
          create publication s13 for table s13 where (id > 0);",
     );
     let f = StreamFixture::new(server, "s13", "s13", "s13");
@@ -1727,8 +1286,7 @@ fn checks_run_in_order_server_table_publication_slot() {
     let server = PgServer::shared();
     setup(
         server,
-        "create table s_order (id bigint primary key, note text);
-         alter table s_order replica identity full;",
+        "create table s_order (id bigint primary key, note text)",
     );
     let f = StreamFixture::new(server, "s_order", "s_order", "s_order");
     let stderr = failed(&f.run_binary(TIMEOUT));
@@ -1893,7 +1451,6 @@ fn include_columns_are_not_part_of_the_key() {
     setup(
         server,
         "create table s_cover_pk (id bigint, note text, primary key (id) include (note));
-         alter table s_cover_pk replica identity full;
          create publication s_cover_pk for table s_cover_pk;
          create table s_cover_ri (a int not null, b int);
          create unique index s_cover_ri_a on s_cover_ri (a) include (b);
@@ -1923,7 +1480,6 @@ fn a_role_that_cannot_read_the_table_is_s18() {
         server,
         "create schema s18;
          create table s18.t (id bigint primary key, note text);
-         alter table s18.t replica identity full;
          create publication s18 for table s18.t;",
     );
     let _slot = Slot::logical(server, "s18");
@@ -1977,16 +1533,13 @@ fn the_owner_of_a_table_with_row_security_is_not_s19_unless_forced() {
     let server = PgServer::shared();
     replication_role(server, "s19_owner");
     setup(server, "grant create on schema public to s19_owner");
-    server
-        .admin()
-        .batch_execute(
-            "create table s19_owned (id bigint primary key, note text);
-             alter table s19_owned replica identity full;
-             alter table s19_owned owner to s19_owner;
-             alter table s19_owned enable row level security;
-             create publication s19_owned for table s19_owned;",
-        )
-        .unwrap();
+    setup(
+        server,
+        "create table s19_owned (id bigint primary key, note text);
+         alter table s19_owned owner to s19_owner;
+         alter table s19_owned enable row level security;
+         create publication s19_owned for table s19_owned;",
+    );
     let _slot = Slot::logical(server, "s19_owned");
     let mut f = StreamFixture::new(server, "s19_owned", "s19_owned", "s19_owned");
     f.replace("user = \"postgres\"", "user = \"s19_owner\"");
@@ -2129,7 +1682,6 @@ fn problems_of_every_model_and_table_are_reported_together() {
         server,
         "create schema many;
          create table many.customers (id bigint primary key, email varchar(20), n int);
-         alter table many.customers replica identity full;
          create table many.lines (id bigint primary key, n int, note text);
          create table many.events (id bigint, n int);
          create publication many for table many.customers, many.events;",
@@ -2160,9 +1712,6 @@ fn problems_of_every_model_and_table_are_reported_together() {
     or: ALTER TABLE many.events REPLICA IDENTITY USING INDEX <unique index>;
   publication many does not include many.lines
     ALTER PUBLICATION many ADD TABLE many.lines;
-  many.lines has columns that can hold large values (note); until slip-stream keeps its own copy of tables, such a table needs REPLICA IDENTITY FULL
-    ALTER TABLE many.lines REPLICA IDENTITY FULL;
-    If slot many already exists, drop and recreate it after this change.
 "
         )
     );
@@ -2232,7 +1781,6 @@ fn columns_can_do_what_their_declared_types_allow() {
          create table s_uses (id bigint primary key, t text, v varchar(5), c char(3), n name,
            di s_uses_int2, dt s_uses_text, p s_uses_pair, dp s_uses_pair_d,
            nd text collate s_uses_nd, tc text collate \"C\", ia int[]);
-         alter table s_uses replica identity full;
          create publication s_uses for table s_uses;",
     );
     let _slot = Slot::logical(server, "s_uses");
@@ -2257,12 +1805,6 @@ fn columns_can_do_what_their_declared_types_allow() {
     assert_ne!(column("di").type_oid, 23);
     let pair = column("p").type_oid;
     assert_eq!((base("p"), base("dp")), ((pair, true), (pair, true)));
-    let large: Vec<&str> = columns
-        .iter()
-        .filter(|column| column.large)
-        .map(|column| column.name.as_str())
-        .collect();
-    assert_eq!(large, ["t", "v", "c", "dt", "p", "dp", "nd", "tc", "ia"]);
     drop(source);
     wait_slot_inactive(server, "s_uses");
 

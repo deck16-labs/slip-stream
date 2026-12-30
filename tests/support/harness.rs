@@ -2,23 +2,27 @@
 //! source at checkpoints: it commits a batch, waits until the copy's recorded
 //! position is past it, and compares once. It is given the SQL, the models, and
 //! the marker, and knows nothing else of the tables. A checkpoint can kill
-//! slip-stream on the way, and start it again.
+//! slip-stream on the way, and start it again. Between two of them it can compare the
+//! mirrors in the state file with the source's tables.
 
 use std::fmt;
 use std::process::ExitStatus;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use slip_stream::change::{ColumnSpec, ValueKind};
 use slip_stream::config::names::quote_ident;
 use slip_stream::position::Position;
-use slip_stream::source::postgres::lsn;
+use slip_stream::source::postgres::{PostgresSource, lsn};
+use slip_stream::source::{Source, TableShape};
 
-use super::assert_no_secrets;
 use super::compare::{Differences, compare, read};
 use super::copy::{Progress, read_progress};
+use super::mirror::read_mirror;
 use super::pg::PgServer;
-use super::stream::{Running, StreamFixture, wait_schema_unlocked, wait_slot_inactive};
+use super::stream::{Running, StreamFixture, run_sql, wait_schema_unlocked, wait_slot_inactive};
 use super::workload::Marker;
+use super::{SourceKind, assert_no_secrets};
 
 /// The most a checkpoint waits for the copy.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
@@ -171,7 +175,61 @@ impl Sides {
     }
 }
 
-/// Why a copy did not pass.
+/// The tables that the models of `f` read, each with the columns and the key of its mirror.
+/// Asks the source, whose slot nothing may use meanwhile.
+pub fn mirrored_tables(f: &StreamFixture) -> Vec<TableShape> {
+    let pipeline = f.load().unwrap();
+    let SourceKind::Postgres(config) = &pipeline.source.kind;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let source = runtime.block_on(PostgresSource::connect(config, &pipeline.models));
+    source.unwrap().plan().tables.clone()
+}
+
+/// Compares the mirrors in the state file of `f`, which no run has open, with `tables`, by
+/// their keys and in every column, and stops at the first that differs. Gives the number of
+/// rows of them all. They are only equal while nothing has changed a table since the position
+/// that was saved. `seed` is for messages.
+pub fn compare_mirrors(
+    f: &StreamFixture,
+    tables: &[TableShape],
+    source: &mut postgres::Client,
+    seed: u64,
+) -> Result<usize, Failure> {
+    let mut rows = 0;
+    for shape in tables {
+        let name = shape.table.recorded();
+        let mirror = read_mirror(&f.state_path(), &name, &shape.columns, &shape.key);
+        let columns: Vec<String> = shape.columns.iter().map(as_sent).collect();
+        let query = format!("select {} from {}", columns.join(", "), shape.table.sql());
+        let key = shape.key_names();
+        let key: Vec<&str> = key.iter().map(String::as_str).collect();
+        let differences = compare(&mirror, &read(source, &query), &key);
+        if !differences.is_empty() {
+            return Err(Failure::MirrorDiffers {
+                table: name,
+                differences: Box::new(differences),
+                seed,
+            });
+        }
+        rows += mirror.rows.len();
+    }
+    Ok(rows)
+}
+
+/// A column in the text form that a mirror gives for it. That is what the source sends, which
+/// `::text` is not for every type: it cuts the spaces that end a `char(5)`, for one.
+fn as_sent(column: &ColumnSpec) -> String {
+    let name = quote_ident(&column.name);
+    match column.kind {
+        ValueKind::Boolean => name,
+        // `is not null` says no to a composite value that has a NULL in it
+        _ => format!(
+            "case when {name} is distinct from null then format('%s', {name}) end as {name}"
+        ),
+    }
+}
+
+/// Why a copy or a mirror did not pass.
 #[derive(Debug)]
 pub enum Failure {
     /// The copy was not live and past `past` in time.
@@ -187,6 +245,13 @@ pub enum Failure {
         model: String,
         /// Boxed to keep the error small.
         differences: Box<Differences>,
+    },
+    MirrorDiffers {
+        /// As the state names it.
+        table: String,
+        /// What it calls the copy is the mirror.
+        differences: Box<Differences>,
+        seed: u64,
     },
 }
 
@@ -220,6 +285,14 @@ impl fmt::Display for Failure {
             Failure::Differs { model, differences } => {
                 write!(f, "model {model}: {differences}")
             }
+            Failure::MirrorDiffers {
+                table,
+                differences,
+                seed,
+            } => write!(
+                f,
+                "seed {seed}: the mirror of {table}: {differences}\nrepeat with SLIP_STREAM_TEST_SEED={seed}"
+            ),
         }
     }
 }
@@ -255,11 +328,12 @@ pub struct Harness {
     pub running: Option<Running>,
     /// `TIMEOUT`, unless a test changes it.
     pub timeout: Duration,
-    /// The source's server and the name of its slot, which a kill waits for.
-    /// A checkpoint with a kill needs them.
-    pub slot: Option<(&'static PgServer, String)>,
-    fixture: StreamFixture,
+    /// The source's server and the name of its slot, which tells when a run is over.
+    slot: (&'static PgServer, String),
+    pub fixture: StreamFixture,
     sides: Sides,
+    /// Those that the mirrors are of, once they were compared.
+    tables: Option<Vec<TableShape>>,
     marker: Marker,
     seed: u64,
     checkpoints: usize,
@@ -275,15 +349,17 @@ impl Harness {
         fixture: StreamFixture,
         sides: Sides,
         marker: Marker,
+        (server, slot): (&'static PgServer, &str),
         seed: u64,
         checkpoints: usize,
     ) -> Harness {
         Harness {
             running: None,
             timeout: TIMEOUT,
-            slot: None,
+            slot: (server, slot.to_string()),
             fixture,
             sides,
+            tables: None,
             marker,
             seed,
             checkpoints,
@@ -376,17 +452,41 @@ impl Harness {
             return Err(Failure::Exited(status));
         }
         assert_no_secrets(&self.running.take().unwrap().kill());
-        let (server, slot) = self.slot.as_ref().expect("the slot a kill waits for");
+        self.wait_free();
+        Ok(())
+    }
+
+    /// Waits until nothing has the slot and the destination's schema.
+    fn wait_free(&self) {
+        let (server, slot) = &self.slot;
         wait_slot_inactive(server, slot);
         wait_schema_unlocked(server, &self.sides.schema);
-        Ok(())
+    }
+
+    /// Compares each mirror with its table, and gives the rows of them all. Call it between
+    /// two checkpoints: the copy has everything then, and nothing else is written. The file
+    /// can be read only while slip-stream does not run. So this stops it, which saves all that
+    /// the copy has, and starts it again once every mirror is right.
+    pub fn compare_mirrors(&mut self) -> Result<usize, Failure> {
+        self.end_run();
+        let rows = self.compare_saved()?;
+        self.start();
+        Ok(rows)
+    }
+
+    /// Compares the mirrors that the last run left. Only while none is going on.
+    pub fn compare_saved(&mut self) -> Result<usize, Failure> {
+        self.wait_free();
+        let fixture = &self.fixture;
+        let tables = self.tables.get_or_insert_with(|| mirrored_tables(fixture));
+        compare_mirrors(fixture, tables, &mut self.sides.source, self.seed)
     }
 
     /// A transaction that fails is a mistake in the test.
     fn commit(&mut self, sql: &[String]) {
         for sql in sql {
             self.transactions += 1;
-            if let Err(error) = self.sides.source.batch_execute(sql) {
+            if let Err(error) = run_sql(&mut self.sides.source, sql) {
                 panic!(
                     "seed {}: transaction {} failed: {error}",
                     self.seed, self.transactions
@@ -395,11 +495,20 @@ impl Harness {
         }
     }
 
+    /// Stops slip-stream after the last checkpoint, as `end_run` does, and compares the
+    /// mirrors once more. They are right also when the test has made a copy wrong. Gives
+    /// their rows.
+    pub fn stop(mut self) -> usize {
+        self.end_run();
+        let compared = self.compare_saved();
+        compared.unwrap_or_else(|failure| panic!("{failure}"))
+    }
+
     /// Stops slip-stream. Panics unless it exits with 0, no `error:`, and no
     /// secret.
-    pub fn stop(self) {
-        let running = self.running.expect("a checkpoint starts slip-stream");
-        let out = running.stop();
+    pub fn end_run(&mut self) {
+        let running = self.running.take();
+        let out = running.expect("a checkpoint starts slip-stream").stop();
         assert_no_secrets(&out);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(

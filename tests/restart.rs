@@ -24,8 +24,8 @@ use support::copy::{Rows, copy_rows, hidden, read_progress, source_rows, wait_ro
 use support::pg::PgServer;
 use support::stream::{
     HeldReads, Running, Slot, StreamFixture, complete_lines, confirmed_flush_lsn, dest_url,
-    open_state, position_in, replay, wait_confirmed, wait_schema_unlocked, wait_slot_inactive,
-    written_at,
+    open_state, position_in, replay, run_sql, wait_confirmed, wait_schema_unlocked,
+    wait_slot_inactive, written_at,
 };
 use support::*;
 
@@ -54,7 +54,7 @@ struct Pipe<'a> {
 
 /// Runs `text` in the source database.
 fn sql(server: &PgServer, text: &str) {
-    server.admin().batch_execute(text).unwrap();
+    run_sql(&mut server.admin(), text).unwrap();
 }
 
 impl<'a> Pipe<'a> {
@@ -74,10 +74,7 @@ impl<'a> Pipe<'a> {
         sql(server, &table.replace("{t}", &name));
         sql(
             server,
-            &format!(
-                "alter table {name} replica identity full;
-                 create publication {name} for table {name};"
-            ),
+            &format!("create publication {name} for table {name}"),
         );
         let f = match to {
             To::File => StreamFixture::new(server, &name, &name, &name),
@@ -1006,7 +1003,6 @@ fn a_changed_source_table_is_t10() {
                 "rs_t10_again",
                 "drop table {t};
                  create table {t} (id bigint primary key, note text, other text);
-                 alter table {t} replica identity full;
                  alter publication {t} add table {t};",
                 "it was dropped and created again",
             ),

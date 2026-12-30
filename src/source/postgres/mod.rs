@@ -20,9 +20,9 @@ use std::time::{Duration, Instant, SystemTime};
 use pgwire_replication::{IdentifySystem, Lsn, PgWireError, ReplicationClient};
 
 use checks::{
-    CheckError, Row, SERVER, TableInfo, Tables, catalog, check_large_values, check_left_out,
-    check_publication, check_readable, check_slot, check_version, read_tables, read_tables_again,
-    recollated, server_instance,
+    CheckError, Row, SERVER, TableInfo, Tables, catalog, check_left_out, check_publication,
+    check_readable, check_slot, check_version, read_tables, read_tables_again, recollated,
+    server_instance,
 };
 use collations::read_collations;
 use connect::{ConnectError, Endpoint, classify_connect, replication_config, sqlstate};
@@ -543,7 +543,7 @@ fn new_mapper(plan: &Plan, tables: &[TableInfo], slot: &str) -> ChangeMapper {
 }
 
 /// The tables the models read, the publication, and the models themselves
-/// (S6 to S13, S23, and S24): the plan, and its tables in its order. Everything
+/// (S6 to S8, S10 to S13, S23, and S24): the plan, and its tables in its order. Everything
 /// found wrong is reported together. Only S10 and S11, which are about the
 /// publication and no table, stand alone, once nothing else is wrong: S10's
 /// step can only be run when every table is there.
@@ -598,7 +598,6 @@ async fn check_plan(
     }
     let (left_out, no_publication) = check_left_out(
         &found,
-        &plan.tables,
         publication,
         &published,
         &problems,
@@ -606,16 +605,6 @@ async fn check_plan(
         version_num,
     );
     problems.extend(left_out);
-    let large = check_large_values(
-        client,
-        &tables,
-        &plan.tables,
-        publication,
-        &published,
-        slot,
-        version_num,
-    );
-    problems.append(&mut large.await?);
     CheckError::from_problems(refused, problems)?;
     match no_publication.or(published.fault) {
         Some(fault) => Err(fault),
@@ -976,7 +965,6 @@ mod tests {
                 oid: 1,
                 columns: Vec::new(),
                 key: Vec::new(),
-                identity_index: None,
                 full: false,
                 children: Vec::new(),
                 estimated_rows: *estimated_rows,

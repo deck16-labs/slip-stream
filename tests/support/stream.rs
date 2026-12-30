@@ -544,6 +544,8 @@ impl<'a> HeldReads<'a> {
 
     /// Lets the read that waits go on, once `wait_for_the_fill` has seen it, and
     /// runs `sql` before the one after it. `sql` must start by altering the table.
+    /// On a shared server, hold `one_at_a_time` from before the table is held: a slot
+    /// made meanwhile waits for that, and `sql` would run while it is made.
     pub fn release_to(self, sql: &str) {
         let server = self.server;
         self.release_before(|| server.admin().batch_execute(sql).unwrap());
@@ -616,7 +618,7 @@ impl Writer {
         let mut admin = server.admin();
         let thread = thread::spawn(move || {
             let mut rng = Rng::new(14);
-            let mut run = |sql: String| admin.batch_execute(&sql).unwrap();
+            let mut run = |sql: String| run_sql(&mut admin, &sql).unwrap();
             let mut new_id = 10_000;
             // some changes after `finish`, however soon it comes
             let mut last = 0;
@@ -731,10 +733,31 @@ pub fn wait_confirmed(server: &PgServer, slot: &str, position: Position) -> Posi
 /// Held while a test changes the source's catalog or makes a slot. Postgres, up to 19
 /// at least, can make a slot that does not know of a table committed while it was made
 /// beside other transactions, short ones too. Such a slot fails at the next change to that
-/// table, with `could not map filenumber`.
+/// table, with `could not map filenumber`. `run_sql` and `Slot::logical` take it themselves,
+/// so whoever holds it must not call them.
 pub fn one_at_a_time() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Runs `text` in `client`'s session, and holds `one_at_a_time` meanwhile if that changes the
+/// catalog or makes a slot. A test must not do either while it has a transaction open that
+/// writes or locks a table against reads: a slot that another test makes waits for that one,
+/// and this waits for the slot.
+pub fn run_sql(client: &mut postgres::Client, text: &str) -> Result<(), postgres::Error> {
+    // A value that has one of these words costs a needless wait, and nothing else.
+    const WORDS: [&str; 6] = [
+        "create ",
+        "alter ",
+        "drop ",
+        "truncate ",
+        "reindex ",
+        "_replication_slot(",
+    ];
+    let lower = text.to_lowercase();
+    let alone = WORDS.iter().any(|word| lower.contains(word));
+    let _alone = alone.then(one_at_a_time);
+    client.batch_execute(text)
 }
 
 /// A pgoutput replication slot in database `slip`, dropped when this goes
@@ -747,6 +770,7 @@ pub struct Slot {
 
 impl Slot {
     pub fn logical(server: &PgServer, name: &str) -> Slot {
+        let _alone = one_at_a_time();
         let mut admin = server.admin();
         // making a slot waits for the transactions running, and on a standby
         // for its primary: fail rather than hang

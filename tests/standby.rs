@@ -79,7 +79,6 @@ fn a_fill_from_a_standby_ends_equal_to_the_primarys_table() {
         .admin()
         .batch_execute(&format!(
             "create table far (id bigint primary key, note text);
-             alter table far replica identity full;
              insert into far select g, 'row ' || g from generate_series(1, {ROWS}) g;
              create publication far for table far;"
         ))
@@ -302,7 +301,6 @@ fn rows_are_read_again_from_a_standby() {
         .admin()
         .batch_execute(
             "create table again (id bigint primary key, note text);
-             alter table again replica identity full;
              create publication again for table again;
              insert into again values (1, 'first'), (2, 'gone'), (3, 'third');",
         )

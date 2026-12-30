@@ -14,7 +14,7 @@ use slip_stream::source::postgres::lsn;
 use support::copy::{Rows, copy_rows, hidden, progress, source_rows, wait_live, wait_rows};
 use support::pg::PgServer;
 use support::stream::{
-    HeldReads, Running, Slot, StreamFixture, Writer, dest_url, wait_schema_unlocked,
+    HeldReads, Running, Slot, StreamFixture, Writer, dest_url, run_sql, wait_schema_unlocked,
     wait_slot_inactive,
 };
 use support::*;
@@ -23,7 +23,7 @@ use support::*;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 fn sql(server: &PgServer, text: &str) {
-    server.admin().batch_execute(text).unwrap();
+    run_sql(&mut server.admin(), text).unwrap();
 }
 
 /// Runs `setup` (which creates table `table`), then makes publication `name`
@@ -46,10 +46,7 @@ fn simple(server: &PgServer, name: &str) -> (Slot, StreamFixture) {
         server,
         name,
         name,
-        &format!(
-            "create table public.{name} (id bigint primary key, note text);
-             alter table public.{name} replica identity full"
-        ),
+        &format!("create table public.{name} (id bigint primary key, note text)"),
     )
 }
 
@@ -156,7 +153,6 @@ fn built_in_types_keep_their_type_and_values() {
          create table public.built_in (id bigint primary key, s smallint, i int, b boolean,
            n numeric, n2 numeric(10,2), ts timestamptz, t3 timestamp(3), d date, iv interval,
            j jsonb, by bytea, t text, v varchar(5), ia int[], ta text[], u uuid, m built_in_mood);
-         alter table public.built_in replica identity full;
          insert into built_in values
         (1, -32768, -2147483648, true, -123456789012345678901234567890.123456789, -99999999.99,
          '1970-01-01 00:00:00.123456+00', '2000-02-29 23:59:59.999', '2000-02-29',
@@ -252,7 +248,6 @@ fn a_generated_column_is_left_out_of_the_copy() {
         "generated",
         "create table public.generated (id bigint primary key, n int,
            twice int generated always as (n * 2) stored);
-         alter table public.generated replica identity full;
          insert into generated (id, n) values (1, 5), (2, 6)",
     );
     f.with_models(&[("generated", "select id, n from generated")]);
@@ -370,8 +365,7 @@ fn a_table_whose_names_need_quoting_reaches_its_copy() {
     let server = PgServer::shared();
     sql(
         server,
-        r#"create table public."Order Lines" ("Note" text, position int, "select" int, id bigint primary key);
-           alter table public."Order Lines" replica identity full"#,
+        r#"create table public."Order Lines" ("Note" text, position int, "select" int, id bigint primary key)"#,
     );
     sql(
         server,
@@ -512,7 +506,6 @@ fn holding(server: &PgServer, name: &str, rows: i64) -> (Slot, StreamFixture) {
         name,
         &format!(
             "create table public.{name} (id bigint primary key, note text);
-             alter table public.{name} replica identity full;
              insert into public.{name} select g, 'row ' || g from generate_series(1, {rows}) g"
         ),
     )

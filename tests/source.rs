@@ -293,7 +293,6 @@ async fn inserts_updates_and_deletes_arrive_as_whole_transactions() {
     sql(
         server,
         "create table src_rows (id bigint primary key, note text, n int, flag boolean);
-         alter table src_rows replica identity full;
          create publication src_rows for table src_rows;",
     );
     let slot = Slot::logical(server, "src_rows");
@@ -375,7 +374,6 @@ async fn an_unchanged_large_key_is_not_a_new_key() {
         &format!(
             "create table {t} (code text primary key, n int);
              alter table {t} alter column code set storage external;
-             alter table {t} replica identity full;
              create publication {t} for table {t};
              insert into {t} values (repeat('k', 2500), 1);"
         ),
@@ -383,8 +381,6 @@ async fn an_unchanged_large_key_is_not_a_new_key() {
     assert!(kept_apart(server, t) > 0);
     let _slot = Slot::logical(server, t);
     let mut source = connect(server, t).await;
-    // The startup checks refuse a large key without FULL.
-    sql(server, &format!("alter table {t} replica identity default"));
     start(&mut source).await.unwrap();
 
     sql(server, &format!("update {t} set n = 2"));
@@ -395,7 +391,7 @@ async fn an_unchanged_large_key_is_not_a_new_key() {
 }
 
 /// Without an old row, the source names a large value that an update leaves out. With
-/// `FULL` it takes the value from that row.
+/// `FULL` it takes the value from that row. The identity can change while the stream goes on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_large_value_that_did_not_change_is_named() {
     let server = blocking(PgServer::shared);
@@ -405,7 +401,6 @@ async fn a_large_value_that_did_not_change_is_named() {
         &format!(
             "create table {t} (id int primary key, big text, n int);
              alter table {t} alter column big set storage external;
-             alter table {t} replica identity full;
              create publication {t} for table {t};
              insert into {t} values (1, repeat('x', 5000), 1);"
         ),
@@ -413,8 +408,6 @@ async fn a_large_value_that_did_not_change_is_named() {
     assert!(kept_apart(server, t) > 0);
     let _slot = Slot::logical(server, t);
     let mut source = connect(server, t).await;
-    // The startup checks refuse a large value without FULL.
-    sql(server, &format!("alter table {t} replica identity default"));
     start(&mut source).await.unwrap();
 
     let big = "x".repeat(5000);
@@ -448,6 +441,14 @@ async fn a_large_value_that_did_not_change_is_named() {
             vec![format!("upsert 7 \"{big}\" 3")],
             vec![],
         ),
+        (
+            format!(
+                "alter table {t} replica identity default; {}",
+                update("n = 4")
+            ),
+            vec!["upsert 7 null 4".into()],
+            vec![(0, 1)],
+        ),
     ] {
         sql(server, &change);
         let (_, sent, _) = transaction_changes(&mut source).await;
@@ -472,7 +473,6 @@ async fn a_row_that_moves_into_a_new_filter_is_an_upsert() {
         &format!(
             "create table {t} (id int primary key, big text, n int);
              alter table {t} alter column big set storage external;
-             alter table {t} replica identity full;
              create publication {t} for table {t};
              insert into {t} values (1, repeat('x', 5000), 1);"
         ),
@@ -480,8 +480,6 @@ async fn a_row_that_moves_into_a_new_filter_is_an_upsert() {
     assert!(kept_apart(server, t) > 0);
     let _slot = Slot::logical(server, t);
     let mut source = connect(server, t).await;
-    // The startup checks refuse a large value without FULL.
-    sql(server, &format!("alter table {t} replica identity default"));
     start(&mut source).await.unwrap();
 
     let filter = format!("alter publication {t} set table {t} where (id > 100)");
@@ -516,7 +514,6 @@ async fn the_rows_are_read_in_key_order_in_short_batches() {
     sql(
         server,
         "create table src_keyset (id bigint primary key, note text, n int, flag boolean);
-         alter table src_keyset replica identity full;
          insert into src_keyset values (3, 'c', 30, true);
          insert into src_keyset values (1, 'a', 10, true);
          insert into src_keyset values (5, 'e', 50, false);
@@ -554,7 +551,6 @@ async fn a_numeric_key_is_read_in_numeric_order() {
     sql(
         server,
         "create table src_numeric (id numeric primary key);
-         alter table src_numeric replica identity full;
          insert into src_numeric values (2), (100), (9.5), (10);
          create publication src_numeric for table src_numeric;",
     );
@@ -582,7 +578,6 @@ async fn text_keys_that_need_escaping_are_read_after_exactly() {
     sql(
         server,
         r"create table src_text_keys (region text, name text, primary key (region, name));
-          alter table src_text_keys replica identity full;
           insert into src_text_keys values
             ('eu', 'plain'), ('us', 'a'), ('eu', 'c\d'), ('eu', 'é'), ('eu', 'a''b');
           create publication src_text_keys for table src_text_keys;",
@@ -725,7 +720,6 @@ async fn rows_read_carry_the_same_text_as_the_stream() {
          create table src_same (id bigint primary key, s smallint, i int, b boolean,
            n numeric, n2 numeric(10,2), ts timestamptz, t3 timestamp(3), d date, iv interval,
            j jsonb, by bytea, t text, v varchar(5), ia int[], ta text[], u uuid, m src_same_mood);
-         alter table src_same replica identity full;
          create publication src_same for table src_same;",
     );
     let _slot = Slot::logical(server, "src_same");
@@ -1562,7 +1556,6 @@ async fn a_key_whose_collation_changed_during_the_fill_stops_before_the_stream()
             server,
             &format!(
                 "create table {t} (code text collate \"en-x-icu\" primary key, note text);
-                 alter table {t} replica identity full;
                  insert into {t} (code) values ('a'), ('A'), ('b'), ('B');
                  create publication {t} for table {t};"
             ),
@@ -1882,7 +1875,6 @@ async fn rows_are_read_again_by_their_keys() {
             server,
             &format!(
                 "create table {t} ({columns}, note text, n int, primary key ({}));
-                 alter table {t} replica identity full;
                  insert into {t} values ({a}, null, 1), ({b}, 'two', 2), ({c}, 'three', 3);",
                 names.join(", ")
             ),
@@ -1892,7 +1884,6 @@ async fn rows_are_read_again_by_their_keys() {
     sql(
         server,
         "create table src_again_many (n int, region text, primary key (region, n));
-         alter table src_again_many replica identity full;
          insert into src_again_many select g, 'r' || g % 3 from generate_series(1, 150) g;",
     );
     models.push(("many".into(), "select * from src_again_many".into()));
@@ -1968,8 +1959,6 @@ async fn a_row_under_another_spelling_is_not_the_one_asked_for() {
         "create schema src_spelled; create extension citext schema src_spelled;
          create table src_spelled_n (k numeric primary key, n int);
          create table src_spelled_c (k src_spelled.citext primary key, n int);
-         alter table src_spelled_n replica identity full;
-         alter table src_spelled_c replica identity full;
          insert into src_spelled_n values (1.0, 1);
          insert into src_spelled_c values ('A', 1);
          create publication src_spelled for table src_spelled_n, src_spelled_c;",
@@ -2009,7 +1998,6 @@ async fn a_row_is_read_only_once_its_transaction_is_over() {
         &server,
         &format!(
             "create table {t} (id bigint primary key, note text);
-             alter table {t} replica identity full;
              create publication {t} for table {t};
              insert into {t} values (1, 'first'), (2, 'other');"
         ),
@@ -2140,14 +2128,11 @@ async fn a_stream_can_be_stopped_and_started_again() {
         &format!(
             "create table {t} (id int primary key, big text, n int);
              alter table {t} alter column big set storage external;
-             alter table {t} replica identity full;
              create publication {t} for table {t};"
         ),
     );
     let slot = Slot::logical(server, t);
     let mut source = connect(server, t).await;
-    // The startup checks refuse a large value without FULL.
-    sql(server, &format!("alter table {t} replica identity default"));
     // There is nothing to stop yet, and the session can still start.
     source.stop().await.unwrap();
     start(&mut source).await.unwrap();
@@ -2298,7 +2283,6 @@ async fn a_table_altered_between_two_streams_is_noticed() {
             server,
             &format!(
                 "create table {t} (code text collate \"en-x-icu\" primary key, note text);
-                 alter table {t} replica identity full;
                  create publication {t} for table {t};"
             ),
         );

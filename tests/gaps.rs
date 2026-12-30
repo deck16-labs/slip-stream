@@ -34,7 +34,7 @@ use support::copy::{Rows, copy_rows, progress, source_rows, wait_rows};
 use support::pg::PgServer;
 use support::stream::{
     Slot, StreamFixture, complete_lines, confirmed_flush_lsn, copied_before, filled_ids,
-    one_at_a_time, open_state, position_in, replay, transactions, wait_schema_unlocked,
+    open_state, position_in, replay, run_sql, transactions, wait_schema_unlocked,
     wait_slot_inactive, wal_position, written_at,
 };
 use support::{DestinationKind, Pipeline, SourceKind, assert_no_secrets};
@@ -428,20 +428,16 @@ impl Pipe {
         let server = PgServer::shared();
         let name = format!("gap_{to:?}_{gap:?}").to_lowercase();
         let mut writer = server.admin();
-        let alone = one_at_a_time();
         for table in [name.clone(), format!("{name}_b")] {
-            writer
-                .batch_execute(&format!(
-                    "create table {table} (id bigint primary key, note text);
-                     alter table {table} replica identity full;
-                     insert into {table} select g, 'row ' || g from generate_series(1, {ROWS}) g;"
-                ))
-                .unwrap();
+            let make = format!(
+                "create table {table} (id bigint primary key, note text);
+                 insert into {table} select g, 'row ' || g from generate_series(1, {ROWS}) g;"
+            );
+            run_sql(&mut writer, &make).unwrap();
         }
         let publish = format!("create publication {name} for table {name}, {name}_b");
-        writer.batch_execute(&publish).unwrap();
+        run_sql(&mut writer, &publish).unwrap();
         let slot = Slot::logical(server, &name);
-        drop(alone);
         let mut f = match to {
             To::File => StreamFixture::new(server, &name, &name, &name),
             To::Postgres => StreamFixture::postgres(server, &name, &name, &name, &name),

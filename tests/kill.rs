@@ -5,9 +5,10 @@
 //! after a run has confirmed a position to the slot, and at random points.
 //! The change file must still replay to exactly what each model's SQL gives,
 //! with every transaction since the copies were written in it once, whole, in
-//! commit order, and each Postgres copy must equal its model's SQL. Each runs
-//! with truncates, and without: a truncate takes the copied rows with it, and
-//! whatever was wrong with them. Prints its seed; `SLIP_STREAM_TEST_SEED` repeats a run.
+//! commit order, and each Postgres copy must equal its model's SQL. With both, each
+//! mirror must equal its table. Each runs with truncates, and without: a truncate takes the
+//! copied rows with it, and whatever was wrong with them. Prints its seed;
+//! `SLIP_STREAM_TEST_SEED` repeats a run.
 
 mod support;
 
@@ -27,13 +28,13 @@ use slip_stream::state::{FirstCopy, Progress};
 use support::assert_no_secrets;
 use support::compare::{Table, compare, read};
 use support::copy::Rows;
-use support::harness::{Side, Sides, model_files, models};
+use support::harness::{Side, Sides, compare_mirrors, mirrored_tables, model_files, models};
 use support::pg::PgServer;
 use support::stream::{
-    Rng, Running, Slot, StreamFixture, copied_before, filled_ids, open_state, replay, transactions,
-    wait_for, wait_schema_unlocked, wait_slot_inactive, wal_position, written_at,
+    Rng, Running, Slot, StreamFixture, copied_before, filled_ids, open_state, replay, run_sql,
+    transactions, wait_for, wait_schema_unlocked, wait_slot_inactive, wal_position, written_at,
 };
-use support::workload::{Batch, Change, MARKER_ID, Workload};
+use support::workload::{Batch, Change, Identity, MARKER_ID, Workload};
 
 /// What each of `models` is, in their order: the place of its table among the
 /// workload's, and whether it has a filter.
@@ -291,7 +292,7 @@ fn kill_and_restart(
                     thread::sleep(wait);
                 }
                 let before = wal_position(&mut client);
-                if let Err(error) = client.batch_execute(sql) {
+                if let Err(error) = run_sql(&mut client, sql) {
                     panic!("the writer's transaction {i} failed: {error}");
                 }
                 notes.push((before, wal_position(&mut client)));
@@ -440,9 +441,19 @@ fn kill_and_restart(
 /// publication of both, then a slot, so that the slot knows nothing of the
 /// rows.
 fn seeded(server: &PgServer, name: &str) -> (Workload, Slot) {
-    let workload = Workload::full(&[name, &format!("{name}_b")], SEED_ROWS, IDS);
-    server.admin().batch_execute(&workload.setup_sql()).unwrap();
+    let tables = [name, &format!("{name}_b")];
+    let workload = Workload::full(&tables, Identity::Default, SEED_ROWS, IDS);
+    run_sql(&mut server.admin(), &workload.setup_sql()).unwrap();
     (workload, Slot::logical(server, name))
+}
+
+/// Compares the mirrors that the last run of `f` left, which stopped cleanly with everything
+/// the writer made, with their tables. Gives their rows.
+fn mirrors_are_right(f: &StreamFixture, server: &PgServer, slot: &str, seed: u64) -> usize {
+    wait_slot_inactive(server, slot);
+    let mut source = server.pinned("slip");
+    compare_mirrors(f, &mirrored_tables(f), &mut source, seed)
+        .unwrap_or_else(|failure| panic!("{failure}"))
 }
 
 /// The writer's `TRANSACTIONS` transactions. With `truncates`, those from
@@ -481,46 +492,154 @@ fn ids_after(changes: &[Vec<(usize, Change)>], table: usize) -> BTreeSet<i64> {
 }
 
 /// Whether `lines`, each `upsert 5`, `delete 5`, or `truncate`, are what a
-/// model may write for a transaction that makes `changes` to its table. A model
-/// without a filter has one line, or two for a new key, for each change. One
-/// with a filter writes nothing for a row it drops and did not hold, and deletes
-/// one that it held. `replay` tells whether it held it.
-fn fits(lines: &[String], changes: &[Change], filtered: bool) -> bool {
+/// model may write for a transaction that makes `changes` to its table, when it had the rows
+/// `held` before. A model without a filter has one line, or two for a new key, for each
+/// change. One with a filter writes nothing for a row it drops and did not hold, and must
+/// delete one that it held.
+fn fits(lines: &[String], changes: &[Change], filtered: bool, held: &BTreeSet<i64>) -> bool {
+    // Whether the model holds the row `id` once it has written the first `at` lines.
+    let holds = |at: usize, id: i64| {
+        let (upsert, delete) = (format!("upsert {id}"), format!("delete {id}"));
+        let last = lines[..at].iter().rev().find_map(|line| match line {
+            line if *line == upsert => Some(true),
+            line if *line == delete || line == "truncate" => Some(false),
+            _ => None,
+        });
+        last.unwrap_or_else(|| held.contains(&id))
+    };
     // how many of the lines the changes so far may have written
     let mut ends = BTreeSet::from([0]);
     for change in changes {
-        let steps: Vec<Vec<String>> = match *change {
-            Change::Insert(id) => vec![vec![format!("upsert {id}")]],
-            Change::Update(id) => vec![vec![format!("upsert {id}")]],
-            Change::Delete(id) => vec![vec![format!("delete {id}")]],
-            Change::Rekey { from, to } => {
-                vec![vec![format!("delete {from}"), format!("upsert {to}")]]
-            }
-            Change::Truncate => vec![vec!["truncate".to_string()]],
-        };
-        let or_else = match *change {
-            _ if !filtered => vec![],
-            Change::Insert(_) | Change::Delete(_) => vec![vec![]],
-            Change::Update(id) => vec![vec![format!("delete {id}")], vec![]],
-            Change::Rekey { from, to } => vec![
-                vec![format!("delete {from}")],
-                vec![format!("upsert {to}")],
-                vec![],
-            ],
-            Change::Truncate => vec![],
-        };
-        let steps: Vec<Vec<String>> = steps.into_iter().chain(or_else).collect();
-        ends = ends
-            .iter()
-            .flat_map(|&at| {
-                let steps = steps
+        // The row before the change, if the model may have held one, and the row after it.
+        let (from, to) = match *change {
+            Change::Insert(id) => (None, Some(id)),
+            Change::Update(id) => (Some(id), Some(id)),
+            Change::Delete(id) => (Some(id), None),
+            Change::Rekey { from, to } => (Some(from), Some(to)),
+            Change::Truncate => {
+                let truncated = ends
                     .iter()
-                    .filter(move |step| lines[at..].starts_with(step));
-                steps.map(move |step| at + step.len())
-            })
-            .collect();
+                    .filter(|&&at| lines[at..].starts_with(&["truncate".to_string()]));
+                ends = truncated.map(|at| at + 1).collect();
+                continue;
+            }
+        };
+        let after = |at: usize| {
+            let held = from.filter(|&id| !filtered || holds(at, id));
+            let deletes = held.map(|id| format!("delete {id}"));
+            // An upsert under the same key replaces the row.
+            let first = deletes.clone().filter(|_| from != to);
+            let passes = to.map(|id| {
+                let upsert = format!("upsert {id}");
+                first.into_iter().chain([upsert]).collect::<Vec<String>>()
+            });
+            let drops = (filtered || to.is_none()).then(|| Vec::from_iter(deletes));
+            let written = passes.into_iter().chain(drops);
+            let written = written.filter(|step| lines[at..].starts_with(step));
+            written.map(|step| at + step.len()).collect::<Vec<usize>>()
+        };
+        ends = ends.iter().flat_map(|&at| after(at)).collect();
     }
     ends.contains(&lines.len())
+}
+
+/// The rows of `held` that `changes` are about, for a message.
+fn held_of(changes: &[Change], held: &BTreeSet<i64>) -> BTreeSet<i64> {
+    let ids = changes.iter().flat_map(|change| match *change {
+        Change::Insert(id) | Change::Update(id) | Change::Delete(id) => vec![id],
+        Change::Rekey { from, to } => vec![from, to],
+        Change::Truncate => vec![],
+    });
+    ids.filter(|id| held.contains(id)).collect()
+}
+
+/// The rows a model holds after `lines`, which `fits` let through, when it had `held` before.
+fn held_after(lines: &[String], held: &mut BTreeSet<i64>) {
+    for line in lines {
+        match line.split_once(' ') {
+            Some(("upsert", id)) => _ = held.insert(id.parse().unwrap()),
+            Some(("delete", id)) => _ = held.remove(&id.parse().unwrap()),
+            _ => held.clear(),
+        }
+    }
+}
+
+#[test]
+fn a_line_that_is_missing_or_too_many_does_not_fit() {
+    use Change::*;
+    let held = BTreeSet::from([1, 2]);
+    let check = |lines: &[&str], changes: &[Change], filtered: bool| {
+        let lines: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+        fits(&lines, changes, filtered, &held)
+    };
+    let moved = [Rekey { from: 1, to: 7 }];
+    // what a model with a filter writes for a row that it held, and for one that it did not
+    let filtered: [(&[&str], &[Change]); 14] = [
+        (&["delete 1"], &[Delete(1)]),
+        (&[], &[Delete(3)]),
+        (&["delete 1"], &[Update(1)]),
+        (&["upsert 1"], &[Update(1)]),
+        (&["upsert 3"], &[Update(3)]),
+        (&[], &[Update(3)]),
+        (&["upsert 3"], &[Insert(3)]),
+        (&[], &[Insert(3)]),
+        (&["delete 1"], &moved),
+        (&["delete 1", "upsert 7"], &moved),
+        (&["upsert 7"], &[Rekey { from: 3, to: 7 }]),
+        (&[], &[Rekey { from: 3, to: 7 }]),
+        (&["truncate"], &[Truncate, Delete(1)]),
+        // the first update left it out and the second let it in, so the delete has a line
+        (
+            &["upsert 3", "delete 3"],
+            &[Update(3), Update(3), Delete(3)],
+        ),
+    ];
+    for (lines, changes) in filtered {
+        assert!(check(lines, changes, true), "{lines:?} for {changes:?}");
+    }
+    let wrong: [(&[&str], &[Change]); 11] = [
+        // lost deletes, some of which a later change heals
+        (&[], &[Delete(1)]),
+        (&["upsert 1"], &[Delete(1), Insert(1)]),
+        (&[], &[Update(1)]),
+        (&["upsert 2"], &[Update(1), Update(2)]),
+        (&["upsert 7"], &moved),
+        (&[], &moved),
+        (&["upsert 3"], &[Insert(3), Delete(3)]),
+        (&[], &[Truncate]),
+        // deletes of rows that it does not hold
+        (&["delete 3"], &[Delete(3)]),
+        (&["delete 3"], &[Update(3)]),
+        (&["truncate", "delete 1"], &[Truncate, Delete(1)]),
+    ];
+    for (lines, changes) in wrong {
+        assert!(!check(lines, changes, true), "{lines:?} for {changes:?}");
+    }
+    // without a filter each change has its line
+    for (lines, changes, fit) in [
+        (&["upsert 1"][..], &[Update(1)][..], true),
+        (&[], &[Update(1)], false),
+        (&["delete 1"], &[Update(1)], false),
+        (&["delete 1"], &[Delete(1)], true),
+        (&[], &[Delete(1)], false),
+        (&["upsert 3"], &[Insert(3)], true),
+        (&[], &[Insert(3)], false),
+        (&["delete 1", "upsert 7"], &moved, true),
+        (&["upsert 7"], &moved, false),
+        (&["delete 1"], &moved, false),
+    ] {
+        assert!(
+            check(lines, changes, false) == fit,
+            "{lines:?} for {changes:?}"
+        );
+    }
+
+    let mut held = held.clone();
+    let lines = ["upsert 3", "delete 1"].map(str::to_string);
+    held_after(&lines, &mut held);
+    assert_eq!(held, BTreeSet::from([2, 3]));
+    held_after(&["truncate", "upsert 4"].map(str::to_string), &mut held);
+    assert_eq!(held, BTreeSet::from([4]));
 }
 
 #[test]
@@ -636,6 +755,7 @@ fn kills_leave_a_complete_file(name: &str, truncates: bool) {
 
         // every transaction has its marker, and the model's lines in it are
         // whole, also for one that changes only the other table
+        let mut held = copied.clone();
         for (i, (lines, changes)) in found.iter().zip(changes).enumerate() {
             let lines: Vec<String> = lines
                 .iter()
@@ -648,16 +768,19 @@ fn kills_leave_a_complete_file(name: &str, truncates: bool) {
                 .map(|(_, change)| *change)
                 .collect();
             assert!(
-                fits(&lines, &changes, filtered),
-                "seed {seed}: transaction {i} after the {earlier} that were copied, of model {model}: the file has {lines:?}, the writer made {changes:?}"
+                fits(&lines, &changes, filtered, &held),
+                "seed {seed}: transaction {i} after the {earlier} that were copied, of model {model}: the file has {lines:?}, the writer made {changes:?}, and the model had {:?} of these rows",
+                held_of(&changes, &held)
             );
+            held_after(&lines, &mut held);
         }
         rows_held += replayed.rows.len();
         rows_copied += copied.len();
         commits = positions.len();
     }
+    let mirrored = mirrors_are_right(&f, server, name, seed);
     eprintln!(
-        "seed {seed}: {ended}; {rows_copied} rows copied with {earlier} transactions, {commits} after that, {rows_held} rows, in {:.2?}",
+        "seed {seed}: {ended}; {rows_copied} rows copied with {earlier} transactions, {commits} after that, {rows_held} rows, {mirrored} in the mirrors, in {:.2?}",
         started.elapsed()
     );
 }
@@ -700,8 +823,9 @@ fn kills_leave_an_equal_copy(name: &str, truncates: bool) {
         "seed {seed}: the last run did not stop cleanly; stderr:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let mirrored = mirrors_are_right(&f, server, name, seed);
     eprintln!(
-        "seed {seed}: {ended}; {rows} rows, in {:.2?}",
+        "seed {seed}: {ended}; {rows} rows, {mirrored} in the mirrors, in {:.2?}",
         started.elapsed()
     );
 }
