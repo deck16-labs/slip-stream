@@ -2,9 +2,11 @@
 //! What belongs together is saved together, so that slip-stream can be killed at any
 //! point.
 
+pub mod mirrors;
 pub mod redb;
 pub mod store;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,6 +15,7 @@ use bytes::Bytes;
 use serde_json::Value;
 use tokio::task::{JoinError, JoinHandle, spawn_blocking};
 
+use self::mirrors::{AGAIN, MIRRORS, MISSING, Mirrors};
 use self::redb::RedbStores;
 pub use self::redb::install_panic_hook;
 use crate::model::{
@@ -23,14 +26,18 @@ use crate::position::Position;
 use crate::source::{Record, RecordChange, Records, StreamNames};
 use store::{Store, StoreError, Stores, Table, Write};
 
-/// The format this slip-stream writes, and the only one it reads.
-pub const FORMAT: u32 = 1;
+/// The format this slip-stream writes, and the only one it goes on from. Format 1 had no
+/// mirrors.
+pub const FORMAT: u32 = 2;
 
 const META: Table = "meta";
 const MODELS: Table = "models";
 const TABLES: Table = "tables";
 const FILL: Table = "fill";
 const SOURCE: Table = "source";
+
+/// Every table of a state file.
+const EVERY_TABLE: [Table; 8] = [META, MODELS, TABLES, FILL, SOURCE, MIRRORS, MISSING, AGAIN];
 
 /// How many entries a loop over a table reads at once.
 const PAGE: usize = 256;
@@ -108,13 +115,41 @@ pub struct Saved {
     pub position: Position,
 }
 
+/// What `State::open` found.
+// There is one of it at a time, so its size costs nothing.
+#[expect(clippy::large_enum_variant)]
+pub enum Opened {
+    State(State),
+    Older(Older),
+}
+
+impl Opened {
+    /// The names of the stream that it is of, and the pairing of its copies.
+    pub fn whose(&self) -> (&StreamNames, PairingId) {
+        match self {
+            Opened::State(state) => (&state.saved.names, state.saved.pairing),
+            Opened::Older(older) => (&older.names, older.pairing),
+        }
+    }
+}
+
+/// A file of an earlier slip-stream, which stays locked as long as this lives.
+pub struct Older {
+    pub format: u32,
+    pub names: StreamNames,
+    pub pairing: PairingId,
+    /// Never read: it keeps the lock.
+    _store: Arc<dyn Store>,
+}
+
 /// An open state file.
 ///
 /// It makes one save at a time, on a thread that keeps the file locked until the save is
 /// done. So whoever lets go of a state while `is_saving` asks for `save_done` first, or the
 /// next one to open the file finds it in use. The other calls that save wait for that
 /// themselves, and must be awaited to their end, never dropped, as `select!` drops the
-/// branches that lose. None of them may be called while `is_saving`.
+/// branches that lose. None of them may be called while `is_saving`. The reads of `Mirrors`
+/// keep the file locked in the same way.
 pub struct State {
     path: PathBuf,
     /// Shared with a save, which runs on a thread of its own.
@@ -122,6 +157,7 @@ pub struct State {
     saved: Saved,
     /// The save that `begin_save` began, until `save_done` has given its result.
     running: Option<Running>,
+    mirrors: Mirrors,
 }
 
 struct Running {
@@ -131,37 +167,58 @@ struct Running {
 
 impl State {
     /// `None` when there is no file.
-    pub fn open(dir: &StateDir) -> Result<Option<State>, StateError> {
+    pub fn open(dir: &StateDir) -> Result<Option<Opened>, StateError> {
         let path = file_in(&dir.dir);
         let Some(store) = dir.stores.open(&path).map_err(problem(&path, "open"))? else {
             return Ok(None);
         };
-        let saved = Reader {
+        let reader = Reader {
             path: &path,
             store: &*store,
+        };
+        // First, because another format may have anything in the other entries.
+        let format = reader.format()?;
+        if format > FORMAT {
+            return Err(StateError::Format {
+                path,
+                found: format,
+            });
         }
-        .saved()?;
-        Ok(Some(State::of(path, store, saved)))
+        if format < FORMAT {
+            let (names, pairing) = (reader.names()?, reader.pairing()?);
+            return Ok(Some(Opened::Older(Older {
+                format,
+                names,
+                pairing,
+                _store: store,
+            })));
+        }
+        let (saved, numbers) = reader.saved()?;
+        let mirrors = Mirrors::open(&path, &store, numbers, &saved.tables)?;
+        Ok(Some(Opened::State(State {
+            path,
+            store,
+            saved,
+            running: None,
+            mirrors,
+        })))
     }
 
     /// Makes the file. When there is one by now, that is `InUse`.
     pub async fn make(dir: &StateDir, new: NewPipeline) -> Result<State, StateError> {
         let path = file_in(&dir.dir);
-        let (saved, writes) = begin(new);
+        let (saved, numbers, writes) = begin(new);
         let (stores, at) = (dir.stores.clone(), path.clone());
         let store = blocking(move || stores.make(&at, &writes))
             .await
             .map_err(problem(&path, "write"))?;
-        Ok(State::of(path, store, saved))
-    }
-
-    fn of(path: PathBuf, store: Arc<dyn Store>, saved: Saved) -> State {
-        State {
+        Ok(State {
+            mirrors: Mirrors::empty(&path, &store, numbers),
             path,
             store,
             saved,
             running: None,
-        }
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -177,18 +234,28 @@ impl State {
         SourceRecords(self)
     }
 
+    pub fn mirrors(&self) -> &Mirrors {
+        &self.mirrors
+    }
+
+    /// Changes to them wait in memory for the next `begin_save`.
+    pub fn mirrors_mut(&mut self) -> &mut Mirrors {
+        &mut self.mirrors
+    }
+
     /// Puts a new pipeline in place of one whose destination was never made.
     pub async fn make_again(&mut self, new: NewPipeline) -> Result<(), StateError> {
-        let (saved, first) = begin(new);
+        let (saved, numbers, first) = begin(new);
         let everything = |table| Write::DeleteRange {
             table,
             from: Bytes::new(),
             to: None,
         };
-        let mut writes: Vec<Write> = [META, MODELS, TABLES, FILL, SOURCE].map(everything).into();
+        let mut writes: Vec<Write> = EVERY_TABLE.map(everything).into();
         writes.extend(first);
         self.write(writes).await?;
         self.saved = saved;
+        self.mirrors = Mirrors::empty(&self.path, &self.store, numbers);
         Ok(())
     }
 
@@ -231,16 +298,20 @@ impl State {
     }
 
     /// The destination has everything up to `position`. `records` is what the source
-    /// wants to remember with it. Begins to save both on a thread of its own. Only when no
-    /// save runs.
+    /// wants to remember with it. Begins to save both, with every change of the mirrors that
+    /// waits, on a thread of its own. Only when no save runs.
     pub fn begin_save(&mut self, position: Position, records: Vec<RecordChange>) {
         self.assert_idle();
         let mut writes = vec![put(META, "position", position.to_bytes())];
         writes.extend(records.into_iter().map(record));
+        let changes = self.mirrors.begin_save();
         let store = self.store.clone();
         self.running = Some(Running {
             position,
-            done: spawn_blocking(move || store.save(&writes)),
+            done: spawn_blocking(move || {
+                changes.add_to(&mut writes);
+                store.save(&writes)
+            }),
         });
     }
 
@@ -261,6 +332,7 @@ impl State {
         self.running = None;
         done.unwrap_or_else(panic_on)
             .map_err(problem(&self.path, "write"))?;
+        self.mirrors.save_done();
         self.saved.position = position;
         Ok(Some(position))
     }
@@ -331,8 +403,9 @@ fn value_of(store: &dyn Store, table: Table, key: &[u8]) -> Result<Option<Bytes>
     Ok(values.pop().flatten())
 }
 
-/// What the file of a new pipeline says, and what to write for it.
-fn begin(new: NewPipeline) -> (Saved, Vec<Write>) {
+/// What the file of a new pipeline says, the number of each table's mirror, and what to
+/// write for them.
+fn begin(new: NewPipeline) -> (Saved, Vec<u32>, Vec<Write>) {
     let NewPipeline {
         pairing,
         names,
@@ -345,6 +418,7 @@ fn begin(new: NewPipeline) -> (Saved, Vec<Write>) {
     models.sort_by(|a, b| a.name.cmp(&b.name));
     tables.sort_by(|a, b| a.table.cmp(&b.table));
     let fill = vec![TableFill::default(); tables.len()];
+    let numbers: Vec<u32> = (0..).take(tables.len()).collect();
 
     let mut writes = vec![
         put(META, "version", FORMAT.to_be_bytes()),
@@ -358,8 +432,8 @@ fn begin(new: NewPipeline) -> (Saved, Vec<Write>) {
     for model in &models {
         writes.push(put(MODELS, &model.name, model_to_json(model)));
     }
-    for (table, fill) in tables.iter().zip(&fill) {
-        writes.push(put(TABLES, &table.table, table_to_json(table)));
+    for ((table, number), fill) in tables.iter().zip(&numbers).zip(&fill) {
+        writes.push(put(TABLES, &table.table, table_to_json(table, *number)));
         writes.push(put(FILL, &table.table, fill_to_json(fill)));
     }
     writes.extend(records.into_iter().map(record));
@@ -376,7 +450,7 @@ fn begin(new: NewPipeline) -> (Saved, Vec<Write>) {
         first: position,
         position,
     };
-    (saved, writes)
+    (saved, numbers, writes)
 }
 
 fn put(table: Table, key: &str, value: impl Into<Vec<u8>>) -> Write {
@@ -409,19 +483,33 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    fn saved(&self) -> Result<Saved, StateError> {
-        // First, because another format may have anything in the other entries.
-        let version = self.meta("version", |value| {
-            Some(u32::from_be_bytes(value.try_into().ok()?))
-        })?;
-        if version != FORMAT {
-            return Err(StateError::Format {
-                path: self.path.to_path_buf(),
-                found: version,
-            });
-        }
+    // These three are the same in every format.
+
+    fn format(&self) -> Result<u32, StateError> {
+        self.meta("version", |value| {
+            Some(u32::from_be_bytes(value.try_into().ok()?)).filter(|format| *format > 0)
+        })
+    }
+
+    fn names(&self) -> Result<StreamNames, StateError> {
+        self.meta("names", names_from_json)
+    }
+
+    fn pairing(&self) -> Result<PairingId, StateError> {
+        self.meta("pairing", |value| {
+            Some(PairingId::from_bytes(value.try_into().ok()?))
+        })
+    }
+
+    /// All of it, and the number of each table's mirror.
+    fn saved(&self) -> Result<(Saved, Vec<u32>), StateError> {
         let models = self.named(MODELS, model_from_json)?;
         let tables = self.named(TABLES, table_from_json)?;
+        let (tables, numbers): (Vec<RecordedTable>, Vec<u32>) = tables.into_iter().unzip();
+        // Two tables in one mirror would take each other's rows.
+        if numbers.iter().collect::<BTreeSet<_>>().len() < numbers.len() {
+            return Err(self.unreadable(TABLES));
+        }
         let fill = tables.iter().map(|table| {
             let fill = self.get(FILL, &table.table)?;
             fill.and_then(|fill| fill_from_json(&fill))
@@ -432,16 +520,14 @@ impl Reader<'_> {
             Some(end) => Some(position(&end).ok_or_else(|| self.unreadable("fill_end"))?),
             None => None,
         };
-        Ok(Saved {
-            pairing: self.meta("pairing", |value| {
-                Some(PairingId::from_bytes(value.try_into().ok()?))
-            })?,
+        let saved = Saved {
+            pairing: self.pairing()?,
             destination_made: self.meta("made", |value| match value {
                 [0] => Some(false),
                 [1] => Some(true),
                 _ => None,
             })?,
-            names: self.meta("names", names_from_json)?,
+            names: self.names()?,
             models,
             tables,
             fill,
@@ -451,7 +537,8 @@ impl Reader<'_> {
             })?,
             first: self.meta("first", position)?,
             position: self.meta("position", position)?,
-        })
+        };
+        Ok((saved, numbers))
     }
 
     fn get(&self, table: Table, key: &str) -> Result<Option<Bytes>, StateError> {
@@ -473,6 +560,17 @@ impl Reader<'_> {
         table: Table,
         read: impl Fn(String, &[u8]) -> Option<T>,
     ) -> Result<Vec<T>, StateError> {
+        self.entries(table, |key, value| {
+            read(String::from_utf8(key.into()).ok()?, value)
+        })
+    }
+
+    /// Every entry of a table, in the order of their keys.
+    fn entries<T>(
+        &self,
+        table: Table,
+        read: impl Fn(Bytes, &[u8]) -> Option<T>,
+    ) -> Result<Vec<T>, StateError> {
         let mut entries = Vec::new();
         let mut from = Vec::new();
         loop {
@@ -481,11 +579,9 @@ impl Reader<'_> {
             let Some((last, _)) = page.last() else {
                 return Ok(entries);
             };
-            // The first key that can follow it.
-            from = [&last[..], &[0]].concat();
+            from = following(last);
             for (key, value) in page {
-                let name = String::from_utf8(key.into()).ok();
-                let entry = name.and_then(|name| read(name, &value));
+                let entry = read(key, &value);
                 entries.push(entry.ok_or_else(|| self.unreadable(table))?);
             }
         }
@@ -494,6 +590,11 @@ impl Reader<'_> {
     fn unreadable(&self, entry: &str) -> StateError {
         unreadable(self.path, entry)
     }
+}
+
+/// The first key that can follow `key`.
+fn following(key: &[u8]) -> Vec<u8> {
+    [key, &[0]].concat()
 }
 
 /// Names the entry, or its table. A value may be of the customer's, so it stays out.
@@ -538,24 +639,27 @@ fn model_from_json(name: String, value: &[u8]) -> Option<RecordedModel> {
     })
 }
 
-/// `{"id":16389,"key":["id"],"columns":[{"name":"id","type":"bigint","id":1}]}`
-fn table_to_json(table: &RecordedTable) -> String {
+/// `{"id":16389,"mirror":0,"key":["id"],"columns":[{"name":"id","type":"bigint","id":1}]}`
+/// `mirror` is the number that the table's rows have in the mirrors.
+fn table_to_json(table: &RecordedTable, mirror: u32) -> String {
     format!(
-        "{{\"id\":{},\"key\":{},\"columns\":{}}}",
+        "{{\"id\":{},\"mirror\":{mirror},\"key\":{},\"columns\":{}}}",
         table.id,
         Value::from(&table.key[..]),
         columns_to_json(&table.columns)
     )
 }
 
-fn table_from_json(name: String, value: &[u8]) -> Option<RecordedTable> {
+fn table_from_json(name: String, value: &[u8]) -> Option<(RecordedTable, u32)> {
     let value: Value = serde_json::from_slice(value).ok()?;
-    Some(RecordedTable {
+    let table = RecordedTable {
         table: name,
         id: value.get("id")?.as_i64()?,
         key: key_from_json(value.get("key")?)?,
         columns: columns_from_json(value.get("columns")?)?,
-    })
+    };
+    let mirror = value.get("mirror")?.as_u64()?;
+    Some((table, mirror.try_into().ok()?))
 }
 
 /// `{"after":{"id":3},"rows_read":5,"done":false}`; `after` is null before the first row.
@@ -589,7 +693,7 @@ pub enum StateError {
     Damaged { path: PathBuf, reason: String },
     /// T2
     InUse { path: PathBuf },
-    /// T3
+    /// T3, for a format that a later slip-stream wrote
     Format { path: PathBuf, found: u32 },
 }
 
@@ -653,13 +757,16 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
-    use crate::engine::fake::{Call, FakeSource, Recorder, held_state_at};
+    use crate::engine::fake::{Call, Entries, FakeSource, Recorder};
+    use crate::engine::fake::{apply, held_state_at, state_dir_with};
+    use crate::fill::{KeyValue, RowKey};
     use crate::model::RecordedColumn;
     use crate::position::at;
-    use crate::source::Source;
+    use crate::source::{Source, TransactionId};
+    use mirrors::Mark;
     use store::Entry;
 
-    fn table(name: &str, id: i64, key: &[&str]) -> RecordedTable {
+    pub(super) fn table(name: &str, id: i64, key: &[&str]) -> RecordedTable {
         let column = |(at, name): (usize, &&str)| RecordedColumn {
             name: name.to_string(),
             source_type: "bigint".to_string(),
@@ -726,7 +833,7 @@ mod tests {
     }
 
     /// Another, with less of everything.
-    fn other_pipeline() -> NewPipeline {
+    pub(super) fn other_pipeline() -> NewPipeline {
         NewPipeline {
             pairing: PairingId::from_bytes([8; 16]),
             names: StreamNames(vec![("system_id".to_string(), "7556".to_string())]),
@@ -737,29 +844,54 @@ mod tests {
         }
     }
 
+    /// The state in `dir`, which has one of this format.
+    pub(super) fn open(dir: &StateDir) -> State {
+        match State::open(dir).unwrap() {
+            Some(Opened::State(state)) => state,
+            Some(Opened::Older(older)) => panic!("it has format {}", older.format),
+            None => panic!("there is no file"),
+        }
+    }
+
+    /// Gives each table of `pipeline` a row, with a mark. No key and no row looks like this.
+    fn change_mirrors(state: &mut State) {
+        let mark = |id: &[u8], columns: &[usize]| Mark {
+            columns: columns.iter().copied().collect(),
+            changed_by: TransactionId(id.to_vec()),
+        };
+        for (key, row, mark) in [
+            ("\0\0\0\0line", "a line", mark(b"", &[1, 0])),
+            ("\0\0\0\x01order", "an order", mark(b"tx", &[0])),
+        ] {
+            let mirrors = state.mirrors_mut();
+            mirrors.put(key.into(), row.into());
+            mirrors.mark(key.into(), Some(mark));
+        }
+    }
+
     /// Lets go of the file and opens it again, and finds the same in it.
     fn reopen(state: State, dir: &StateDir) -> State {
         let before = state.saved().clone();
         drop(state);
-        let state = State::open(dir).unwrap().expect("there is a file");
+        let state = open(dir);
         assert_eq!(*state.saved(), before);
         state
     }
 
     /// Every entry of the file, whose store must be closed.
-    fn contents(dir: &StateDir) -> Vec<(Table, String, Vec<u8>)> {
+    fn contents(dir: &StateDir) -> Vec<(Table, Bytes, Bytes)> {
         let store = RedbStores.open(&file_in(dir.path())).unwrap().unwrap();
         let mut contents = Vec::new();
-        for table in [META, MODELS, TABLES, FILL, SOURCE] {
+        for table in EVERY_TABLE {
             for (key, value) in store.page(table, b"", usize::MAX).unwrap() {
-                contents.push((table, String::from_utf8(key.into()).unwrap(), value.into()));
+                contents.push((table, key, value));
             }
         }
         contents
     }
 
     /// Changes the file from outside. Its store must be closed.
-    fn alter(dir: &StateDir, writes: &[Write]) {
+    pub(super) fn alter(dir: &StateDir, writes: &[Write]) {
         let store = RedbStores.open(&file_in(dir.path())).unwrap().unwrap();
         store.save(writes).unwrap();
     }
@@ -866,8 +998,9 @@ mod tests {
     async fn entries_are_laid_out_as_specified() {
         let folder = tempfile::tempdir().unwrap();
         let dir = StateDir::new(folder.path());
+        let bytes = Bytes::copy_from_slice;
         let entry =
-            |table: Table, key: &str, value: &[u8]| (table, key.to_string(), value.to_vec());
+            |table: Table, key: &str, value: &[u8]| (table, bytes(key.as_bytes()), bytes(value));
         let position = |n: u64| at(n).to_bytes();
 
         let mut state = State::make(&dir, pipeline()).await.unwrap();
@@ -882,7 +1015,7 @@ mod tests {
                 entry(META, "names", br#"[["system_id","7555"],["database","app"]]"#),
                 entry(META, "pairing", &[7; 16]),
                 entry(META, "position", &position(at)),
-                entry(META, "version", &[0, 0, 0, 1]),
+                entry(META, "version", &[0, 0, 0, 2]),
                 entry(
                     MODELS,
                     "lines",
@@ -897,12 +1030,12 @@ mod tests {
                 entry(
                     TABLES,
                     "public.\"order lines\"",
-                    br#"{"id":16402,"key":["order","line"],"columns":[{"name":"order","type":"bigint","id":1},{"name":"line","type":"bigint","id":2}]}"#,
+                    br#"{"id":16402,"mirror":0,"key":["order","line"],"columns":[{"name":"order","type":"bigint","id":1},{"name":"line","type":"bigint","id":2}]}"#,
                 ),
                 entry(
                     TABLES,
                     "public.order",
-                    br#"{"id":16389,"key":["id"],"columns":[{"name":"id","type":"bigint","id":1}]}"#,
+                    br#"{"id":16389,"mirror":1,"key":["id"],"columns":[{"name":"id","type":"bigint","id":1}]}"#,
                 ),
                 entry(
                     FILL,
@@ -926,7 +1059,7 @@ mod tests {
             )
         );
 
-        state = State::open(&dir).unwrap().unwrap();
+        state = open(&dir);
         state.destination_made().await.unwrap();
         let fill = TableFill {
             after: Some(json!({"id": 3})),
@@ -935,18 +1068,27 @@ mod tests {
         };
         state.filled(0x1234, 1, fill).await.unwrap();
         state.fill_ended(0x1235, at(0x20)).await.unwrap();
+        change_mirrors(&mut state);
         state.save(at(0x30), Vec::new()).await.unwrap();
         drop(state);
-        assert_eq!(
-            contents(&dir),
-            contents_of(
-                br#"{"after":{"id":3},"rows_read":5,"done":false}"#,
-                1,
-                0x1235,
-                0x30,
-                Some(0x20)
-            )
+        let mut expected = contents_of(
+            br#"{"after":{"id":3},"rows_read":5,"done":false}"#,
+            1,
+            0x1235,
+            0x30,
+            Some(0x20),
         );
+        // the mirror's number, then the key
+        let (line, order) = (b"\0\0\0\0line", b"\0\0\0\x01order");
+        // the length of the transaction's id, then that, then the columns
+        let (one, two) = (b"\0\x02tx\0\0", b"\0\0\0\0\0\x01");
+        expected.extend([
+            (MIRRORS, bytes(line), bytes(b"a line")),
+            (MIRRORS, bytes(order), bytes(b"an order")),
+            (MISSING, bytes(line), bytes(two)),
+            (MISSING, bytes(order), bytes(one)),
+        ]);
+        assert_eq!(contents(&dir), expected);
     }
 
     #[tokio::test]
@@ -957,7 +1099,27 @@ mod tests {
         // More than a start that was cut short leaves.
         state.filled(1, 0, TableFill::default()).await.unwrap();
         state.fill_ended(2, at(0x20)).await.unwrap();
+        change_mirrors(&mut state);
+        state.save(at(0x30), Vec::new()).await.unwrap();
+        drop(state);
+        let read_again = Write::Put {
+            table: AGAIN,
+            key: "\0\0\0\0line".into(),
+            value: Bytes::new(),
+        };
+        alter(&dir, &[read_again]);
+        for table in EVERY_TABLE {
+            let contents = contents(&dir);
+            assert!(contents.iter().any(|(of, ..)| *of == table), "{table}");
+        }
+        let mut state = open(&dir);
+        // and of what is in memory only
+        state.mirrors_mut().put("\0\0\0\0more".into(), "row".into());
         state.make_again(other_pipeline()).await.unwrap();
+        let mirrors = state.mirrors();
+        assert_eq!((mirrors.waiting(), mirrors.marks().len()), (0, 0));
+        assert!(!mirrors.was_read_again(&"\0\0\0\0line".into()));
+        state.save(at(0x50), Vec::new()).await.unwrap();
         let state = reopen(state, &dir);
 
         let fresh_folder = tempfile::tempdir().unwrap();
@@ -1061,6 +1223,26 @@ mod tests {
         reopen(state, &dir);
     }
 
+    /// The file lacks the changes of that one, and the next would not have them.
+    #[tokio::test]
+    async fn after_a_failed_save_no_other_begins() {
+        let folder = tempfile::tempdir().unwrap();
+        let stores = Failing::default();
+        let dir = StateDir::kept_by(folder.path(), Arc::new(stores.clone()));
+        let mut state = State::make(&dir, pipeline()).await.unwrap();
+        let key = state.mirrors().key(0, &RowKey(vec![KeyValue::Int(1)]));
+        state.mirrors_mut().put(key.clone(), "row".into());
+        stores.saves.store(true, Ordering::Relaxed);
+        assert!(state.save(at(0x20), Vec::new()).await.is_err());
+        stores.saves.store(false, Ordering::Relaxed);
+        let rows = state.mirrors().rows(&[key]).await;
+        assert_eq!(rows, Ok(vec![Some("row".into())]));
+        let second = tokio::spawn(async move { state.save(at(0x30), Vec::new()).await });
+        let panic = second.await.unwrap_err().into_panic();
+        let why = "the last save of the state failed";
+        assert_eq!(panic.downcast_ref(), Some(&why));
+    }
+
     /// As `select!` drops a branch that loses.
     #[tokio::test]
     async fn a_save_and_its_result_outlast_who_waits_for_them() {
@@ -1154,9 +1336,16 @@ mod tests {
         // T1: reads that fail, while it is opened and after.
         let stores = Failing::default();
         let failing = StateDir::kept_by(folder.path(), Arc::new(stores.clone()));
-        let state = State::open(&failing).unwrap().unwrap();
+        let state = open(&failing);
         stores.reads.store(true, Ordering::Relaxed);
         let cannot_read = format!("cannot read the state file {shown}: the disk is full");
+        let keys = [state.mirrors().key(0, &RowKey(vec![KeyValue::Int(1)]))];
+        for error in [
+            state.mirrors().rows(&keys).await.unwrap_err(),
+            state.mirrors().page(0, None, 1).await.unwrap_err(),
+        ] {
+            assert_eq!(error.to_string(), cannot_read);
+        }
         for error in [
             state.records().get(b"t").unwrap_err(),
             state.records().next(b"t").unwrap_err(),
@@ -1168,14 +1357,14 @@ mod tests {
 
         // T3, which comes before anything else is read.
         let newer = [
-            super::put(META, "version", [0, 0, 0, 2]),
+            super::put(META, "version", [0, 0, 0, 3]),
             super::put(META, "names", []),
         ];
         alter(&dir, &newer);
         assert_eq!(
             told(&dir),
             format!(
-                "the state file {shown} has format 2, and this slip-stream knows only format 1. Run the slip-stream that wrote it."
+                "the state file {shown} has format 3, and this slip-stream knows only format 2. Run the slip-stream that wrote it."
             )
         );
 
@@ -1192,22 +1381,79 @@ mod tests {
         );
     }
 
+    /// A file of another format may have anything else in it.
+    #[tokio::test]
+    async fn of_an_older_file_only_the_names_and_the_pairing_are_read() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = StateDir::new(folder.path());
+        let path = file_in(folder.path());
+        let new = pipeline();
+        let entries = [
+            super::put(META, "version", [0, 0, 0, 1]),
+            super::put(META, "names", names_to_json(&new.names)),
+            super::put(META, "pairing", new.pairing.to_bytes()),
+            super::put(META, "position", "secret"),
+            super::put(MODELS, "orders", "secret"),
+            super::put(TABLES, "public.order", "secret"),
+            super::put(MISSING, "secret", "secret"),
+        ];
+        drop(RedbStores.make(&path, &entries).unwrap());
+        let before = contents(&dir);
+
+        let opened = State::open(&dir).unwrap().unwrap();
+        assert_eq!(opened.whose(), (&new.names, new.pairing));
+        let Opened::Older(older) = opened else {
+            panic!("format 1 is taken for this one");
+        };
+        assert_eq!(older.format, 1);
+        // Nobody else may use the file until it is let go.
+        assert_eq!(
+            State::open(&dir).err(),
+            Some(StateError::InUse { path: path.clone() })
+        );
+        drop(older);
+        assert_eq!(contents(&dir), before);
+
+        for key in ["names", "pairing"] {
+            for value in [Some("secret"), None] {
+                fs::remove_file(&path).unwrap();
+                let mut entries = entries.to_vec();
+                entries.push(match value {
+                    Some(value) => super::put(META, key, value),
+                    None => Write::Delete {
+                        table: META,
+                        key: key.into(),
+                    },
+                });
+                drop(RedbStores.make(&path, &entries).unwrap());
+                let damaged = StateError::Damaged {
+                    path: path.clone(),
+                    reason: format!("its entry `{key}` cannot be read"),
+                };
+                assert_eq!(State::open(&dir).err(), Some(damaged), "{value:?}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn an_entry_that_cannot_be_read_is_told_without_its_value() {
         let folder = tempfile::tempdir().unwrap();
         let dir = StateDir::new(folder.path());
         drop(State::make(&dir, pipeline()).await.unwrap());
-        let path = file_in(folder.path());
-        let whole = fs::read(&path).unwrap();
+        let whole = contents(&dir).into_iter();
+        let whole: Entries = whole.map(|(table, k, v)| ((table, k), v)).collect();
+        let with = |change: Write| {
+            let mut entries = whole.clone();
+            apply(&[change], &mut entries);
+            state_dir_with(entries)
+        };
         let order = "public.order";
         let altered = |table: Table, key: &str, value: &str| {
-            fs::write(&path, &whole).unwrap();
-            alter(&dir, &[super::put(table, key, value)]);
-            State::open(&dir).err()
+            State::open(&with(super::put(table, key, value))).err()
         };
         let damaged = |name: &str| {
             Some(StateError::Damaged {
-                path: path.clone(),
+                path: "/srv/slip/state/state.redb".into(),
                 reason: format!("its entry `{name}` cannot be read"),
             })
         };
@@ -1216,6 +1462,7 @@ mod tests {
         ] {
             assert_eq!(altered(META, key, "secret"), damaged(key));
         }
+        assert_eq!(altered(META, "version", "\0\0\0\0"), damaged("version"));
         assert_eq!(altered(META, "made", "\u{2}"), damaged("made"));
         assert_eq!(altered(META, "names", r#"[["secret"]]"#), damaged("names"));
         for value in ["secret", "{}", r#"{"table":"secret","sql":1}"#] {
@@ -1227,9 +1474,15 @@ mod tests {
         }
         for value in [
             "secret",
-            r#"{"id":"secret","key":[],"columns":[]}"#,
-            r#"{"id":1,"key":[1],"columns":[]}"#,
-            r#"{"id":1,"key":[],"columns":["secret"]}"#,
+            r#"{"id":"secret","mirror":1,"key":[],"columns":[]}"#,
+            r#"{"id":1,"mirror":1,"key":[1],"columns":[]}"#,
+            r#"{"id":1,"mirror":1,"key":[],"columns":["secret"]}"#,
+            r#"{"id":1,"key":[],"columns":[]}"#,
+            r#"{"id":1,"mirror":"secret","key":[],"columns":[]}"#,
+            r#"{"id":1,"mirror":-1,"key":[],"columns":[]}"#,
+            r#"{"id":1,"mirror":4294967296,"key":[],"columns":[]}"#,
+            // the other table's
+            r#"{"id":1,"mirror":0,"key":[],"columns":[]}"#,
         ] {
             assert_eq!(altered(TABLES, order, value), damaged("tables"), "{value}");
         }
@@ -1242,35 +1495,62 @@ mod tests {
             assert_eq!(altered(FILL, order, value), damaged("fill"), "{value}");
         }
 
+        // A key without a mirror's number, or with one that no table has. Mirror 1 has one
+        // column, and mirror 0 two.
+        let (whole_mark, no_mark) = ("\0\u{1}s\0\0", "");
+        for (table, value) in [(MISSING, whole_mark), (AGAIN, no_mark)] {
+            for key in ["", "\0\0\u{1}", "\0\0\0\u{2}secret"] {
+                assert_eq!(altered(table, key, value), damaged(table), "{key:?}");
+            }
+            assert_eq!(altered(table, "\0\0\0\u{1}key", value), None);
+        }
+        for (mirror, mark, is_whole) in [
+            (1, "", false),
+            (1, "\0", false),
+            (1, "\0\u{6}secre", false),
+            (1, "\0\u{6}secret\0", false),
+            (1, "\0\u{6}secret\0\u{1}", false),
+            (0, "\0\u{6}secret\0\u{1}", true),
+            (0, "\0\u{6}secret\0\0\0\u{2}", false),
+            (0, "\0\u{6}secret\0\0\0\u{1}s", false),
+            // out of order, and there twice
+            (0, "\0\u{6}secret\0\u{1}\0\0", false),
+            (0, "\0\u{6}secret\0\0\0\0", false),
+        ] {
+            let key = format!("\0\0\0{}key", char::from(mirror));
+            let expected = damaged("missing").filter(|_| !is_whole);
+            assert_eq!(altered(MISSING, &key, mark), expected, "{mark:?}");
+        }
+        assert_eq!(altered(AGAIN, "\0\0\0\0key", "secret"), damaged("again"));
+
+        // A mirror's rows are not read at the start. A key that has no number is noticed when
+        // the rows before it are.
+        let state = open(&with(super::put(MIRRORS, "\0\0\u{1}", "secret")));
+        let page = state.mirrors().page(0, None, 9).await;
+        assert_eq!(page.err(), damaged("mirrors"));
+
         // The source's records, which only the source can read.
-        fs::write(&path, &whole).unwrap();
-        let state = State::open(&dir).unwrap().unwrap();
         assert_eq!(Some(state.records().unreadable()), damaged("source"));
-        drop(state);
 
         // Names that are no text.
         for table in [MODELS, TABLES] {
-            fs::write(&path, &whole).unwrap();
             let write = Write::Put {
                 table,
                 key: Bytes::from_static(&[0xFF]),
                 value: Bytes::from_static(b"{}"),
             };
-            alter(&dir, &[write]);
-            assert_eq!(State::open(&dir).err(), damaged(table));
+            assert_eq!(State::open(&with(write)).err(), damaged(table));
         }
 
         // Entries that are not there.
         let bytes = |text: &str| Bytes::copy_from_slice(text.as_bytes());
         let missing = |table: Table, key: &str, end: Option<&str>| {
-            fs::write(&path, &whole).unwrap();
             let write = Write::DeleteRange {
                 table,
                 from: bytes(key),
                 to: end.map(bytes),
             };
-            alter(&dir, &[write]);
-            State::open(&dir).err()
+            State::open(&with(write)).err()
         };
         assert_eq!(missing(FILL, order, None), damaged("fill"));
         assert_eq!(missing(META, "", None), damaged("version"));

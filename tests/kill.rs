@@ -22,14 +22,13 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use slip_stream::position::Position;
 use slip_stream::source::postgres::lsn;
-use slip_stream::state::{State, StateDir};
 use support::assert_no_secrets;
 use support::compare::{Table, compare, read};
 use support::copy::Rows;
 use support::harness::{Side, Sides, model_files, models};
 use support::pg::PgServer;
 use support::stream::{
-    Rng, Running, Slot, StreamFixture, filled_ids, replay, transactions, wait_for,
+    Rng, Running, Slot, StreamFixture, filled_ids, open_state, replay, transactions, wait_for,
     wait_schema_unlocked, wait_slot_inactive,
 };
 use support::workload::{Batch, Change, MARKER_ID, Workload};
@@ -118,8 +117,7 @@ enum Phase {
 fn phase(f: &StreamFixture) -> Phase {
     let dir = tempfile::tempdir().unwrap();
     fs::copy(f.state_path(), dir.path().join("state.redb")).unwrap();
-    let state = State::open(&StateDir::new(dir.path())).unwrap();
-    let state = state.expect("the run made its state file");
+    let state = open_state(dir.path()).expect("the run made its state file");
     let saved = state.saved();
     assert_eq!(saved.fill.len(), 2, "the tables in the state");
     match saved.fill_end {

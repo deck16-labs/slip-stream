@@ -17,11 +17,10 @@ use slip_stream::pairing::PairingId;
 use slip_stream::position::Position;
 use slip_stream::run::run_pipeline;
 use slip_stream::source::postgres::lsn;
-use slip_stream::state::{State, StateDir};
 use support::copy::source_rows;
 use support::pg::PgServer;
 use support::stream::{
-    HeldReads, Slot, StreamFixture, Writer, confirmed_flush_lsn, position_in, replay,
+    HeldReads, Slot, StreamFixture, Writer, confirmed_flush_lsn, open_state, position_in, replay,
     wait_confirmed, wait_for, wait_slot_inactive,
 };
 use support::*;
@@ -246,8 +245,7 @@ fn each_kind_of_change_reaches_the_file() {
             "commit",
         ]
     );
-    let state = State::open(&StateDir::new(&f.path("state"))).unwrap();
-    let state = state.expect("there is a state file");
+    let state = open_state(&f.path("state")).expect("there is a state file");
     assert_eq!(
         header_line(&f),
         header(

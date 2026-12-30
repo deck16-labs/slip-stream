@@ -17,7 +17,7 @@ use crate::pairing::PairingId;
 use crate::run::{Failed, RunError};
 use crate::source::{Resume, ResumeError, Source, StreamNames};
 use crate::start_over::{StartOver, StartsOver};
-use crate::state::{self, NewPipeline, Saved, State, StateDir, StateError};
+use crate::state::{self, NewPipeline, Opened, Saved, State, StateDir, StateError};
 
 /// A pipeline that is ready to go on.
 pub struct Started {
@@ -36,7 +36,7 @@ pub async fn start<S: Source, D: Destination>(
     source: &mut S,
     dest: &mut D,
     dir: &StateDir,
-    state: Option<State>,
+    state: Option<Opened>,
     stop: Pin<&mut impl Future<Output = ()>>,
 ) -> Result<Option<Started>, RunError> {
     // Whose copies these are is not known, so an error gets no steps.
@@ -55,7 +55,7 @@ pub async fn start<S: Source, D: Destination>(
     };
     let in_state = state.as_ref().and_then(|state| {
         let folder = dir.path().to_path_buf();
-        of_another(&state.saved().names, Holder::State(folder))
+        of_another(state.whose().0, Holder::State(folder))
     });
     let in_copies = found
         .as_ref()
@@ -70,15 +70,22 @@ pub async fn start<S: Source, D: Destination>(
         (None, Some(Err(error))) => {
             return Err(refuse(error, Failed::destination, dir, source, dest));
         }
-        (Some(state), Some(Ok(pairing))) if state.saved().pairing == pairing => {
+        // Copies whose pairing cannot be told never had this state, whatever made them.
+        (Some(state), Some(pairing)) if pairing.as_ref().ok() != Some(&state.whose().1) => {
+            StartError::OtherCopies { place, folder }
+        }
+        (Some(Opened::Older(older)), _) => StartError::OlderState {
+            path: state::file_in(dir.path()),
+            format: older.format,
+        },
+        (Some(Opened::State(state)), Some(_)) => {
             return resume(source, dest, dir, state, stop).await;
         }
-        // Copies whose pairing cannot be told never had this state, whatever made them.
-        (Some(_), Some(_)) => StartError::OtherCopies { place, folder },
-        (Some(state), None) if state.saved().destination_made => {
-            StartError::CopiesGone { place, folder }
-        }
-        (state, None) => return make(source, dest, dir, state).await.map(Some),
+        (Some(Opened::State(state)), None) => match state.saved().destination_made {
+            true => StartError::CopiesGone { place, folder },
+            false => return make(source, dest, dir, Some(state)).await.map(Some),
+        },
+        (None, None) => return make(source, dest, dir, None).await.map(Some),
     };
     Err(refuse(refused, Failed::Start, dir, source, dest))
 }
@@ -276,19 +283,20 @@ async fn make<S: Source, D: Destination>(
 
 /// `steps`, unless they could delete another pipeline's state or copies: `None` when the
 /// state or the copies carry other names than `names`, or when both are there and are not
-/// a pair (T5). `names` must be all that the stream is called, its server too.
+/// a pair (T5). `names` must be all that the stream is called, its server too. `state` is
+/// whose the state file is, as `Opened::whose` has it.
 pub fn steps_if_ours<E>(
     names: &StreamNames,
-    state: Option<&Saved>,
+    state: Option<(&StreamNames, PairingId)>,
     copies: Option<&Found<E>>,
     steps: StartOver,
 ) -> Option<StartOver> {
     let is_ours = |recorded: &StreamNames| names.difference(recorded).is_none();
-    let ours = state.is_none_or(|state| is_ours(&state.names))
+    let ours = state.is_none_or(|(names, _)| is_ours(names))
         && copies.is_none_or(|copies| is_ours(&copies.names));
     let paired = match (state, copies) {
         // Copies of an earlier slip-stream have no state.
-        (Some(state), Some(copies)) => matches!(&copies.pairing, Ok(id) if *id == state.pairing),
+        (Some((_, pairing)), Some(copies)) => matches!(&copies.pairing, Ok(id) if *id == pairing),
         _ => true,
     };
     (ours && paired).then_some(steps)
@@ -307,6 +315,8 @@ pub enum Holder {
 /// as the destination calls it, and `folder` the `state_dir`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartError {
+    /// T3: an earlier slip-stream wrote the state file.
+    OlderState { path: PathBuf, format: u32 },
     /// T4
     StateLost { place: String, folder: PathBuf },
     /// T5
@@ -358,6 +368,11 @@ pub enum StartError {
 impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            StartError::OlderState { path, format } => write!(
+                f,
+                "the state file {} was written by an earlier slip-stream (format {format}), which kept no mirrors of the source's tables. Start over.",
+                path.display()
+            ),
             StartError::StateLost { place, folder } => write!(
                 f,
                 "{place} has copies slip-stream made, but {} has no state for them. If the state folder was moved, point `state_dir` at it. Otherwise start over.",
@@ -451,7 +466,8 @@ impl std::error::Error for StartError {}
 impl StartsOver for StartError {
     fn starts_over(&self) -> bool {
         match self {
-            StartError::StateLost { .. }
+            StartError::OlderState { .. }
+            | StartError::StateLost { .. }
             | StartError::CopiesGone { .. }
             | StartError::Behind { .. }
             | StartError::BehindInFill { .. }
@@ -478,6 +494,7 @@ mod tests {
     /// The steps of the fakes, as they end a message.
     const STEPS: &str = "\n  To start over, delete the state file, if it is there:\n    rm -f /srv/slip/state/state.redb\n  then in the destination:\n    DROP TABLE search.orders;\n  and on the source:\n    SELECT drop_the_slot('slot_a');";
 
+    const T3: &str = "the state file /srv/slip/state/state.redb was written by an earlier slip-stream (format 1), which kept no mirrors of the source's tables. Start over.";
     const T4: &str = "schema search has copies slip-stream made, but /srv/slip/state has no state for them. If the state folder was moved, point `state_dir` at it. Otherwise start over.";
     const T5: &str = "the state in /srv/slip/state belongs to other copies than the ones in schema search. Correct `state_dir` or the destination's settings. If both are this pipeline's, start over as \"Starting over\" in docs/postgres-destination-setup.md says.";
     const T6: &str = "/srv/slip/state has the state of copies that are not in schema search. If the destination's settings changed, put them back. Otherwise start over.";
@@ -549,8 +566,16 @@ mod tests {
 
     /// Starts, and gives what was called.
     async fn run(
-        (mut source, mut dest): (FakeSource, FakeDest),
+        (source, dest): (FakeSource, FakeDest),
         state: Option<State>,
+    ) -> (Result<Started, RunError>, Vec<Call>) {
+        run_with((source, dest), state.map(Opened::State)).await
+    }
+
+    /// The same with a state file of any format.
+    async fn run_with(
+        (mut source, mut dest): (FakeSource, FakeDest),
+        state: Option<Opened>,
     ) -> (Result<Started, RunError>, Vec<Call>) {
         let recorder = source.recorder.clone();
         let dir = state_dir(&recorder, None);
@@ -730,6 +755,14 @@ mod tests {
         };
         let cases = [
             (
+                StartError::OlderState {
+                    path: "/srv/slip/state/state.redb".into(),
+                    format: 1,
+                },
+                T3,
+                true,
+            ),
+            (
                 StartError::StateLost {
                     place: place(),
                     folder: folder(),
@@ -824,8 +857,8 @@ mod tests {
 
     /// T5 and T8 are in the tests above. These are the steps of an error that came
     /// before anything was paired.
-    #[tokio::test]
-    async fn messages_about_another_pipeline_have_no_steps() {
+    #[test]
+    fn messages_about_another_pipeline_have_no_steps() {
         let steps = || StartOver {
             state: "/srv/slip/state/state.redb".into(),
             destination: "in the destination:\n    DROP TABLE search.orders;".into(),
@@ -836,14 +869,8 @@ mod tests {
             names.0.insert(0, ("system_id".into(), server.into()));
             names
         };
-        let saved = state_at(&sides().0, 0x100, None).await.saved().clone();
-        let state = |server: &str, slot: &str| {
-            let names = stream(server, slot);
-            Some(Saved {
-                names,
-                ..saved.clone()
-            })
-        };
+        let state =
+            |server: &str, slot: &str| Some((stream(server, slot), PairingId::from_bytes(PAIRING)));
         let copies = |server: &str, slot: &str, pairing: Result<[u8; 16], FakeError>| {
             Some(Found {
                 names: stream(server, slot),
@@ -935,8 +962,9 @@ mod tests {
             ),
         ] {
             let ours = stream("7555", "slot_a");
+            let state = state.as_ref().map(|(names, pairing)| (names, *pairing));
             assert_eq!(
-                steps_if_ours(&ours, state.as_ref(), copies.as_ref(), steps()),
+                steps_if_ours(&ours, state, copies.as_ref(), steps()),
                 printed.then(steps),
                 "{what}"
             );
@@ -1064,6 +1092,43 @@ mod tests {
         let (started, calls) = run((source, dest), None).await;
         assert_eq!(refused(started), format!("fake failure{STEPS}"));
         assert_eq!(calls, [Look]);
+    }
+
+    /// Of a file that is another pipeline's, or may be, no step says to delete it.
+    #[tokio::test]
+    async fn an_older_file_starts_over_unless_it_is_another_pipelines() {
+        let earlier = Ok(Some(Found {
+            names: names("slot_a"),
+            pairing: Err(FakeError { starts_over: true }),
+        }));
+        let other = |holder: &str| {
+            format!(
+                "{holder} of a stream with slot slot_b, but the source has slot slot_a. Each pipeline needs its own `state_dir` and destination."
+            )
+        };
+        let state_is = other("the state in /srv/slip/state is");
+        let copies_are = other("the copies in schema search are");
+        let t3 = format!("{T3}{STEPS}");
+        for (slot, found, expected) in [
+            // T8, whatever else is wrong
+            ("slot_b", Ok(None), &state_is[..]),
+            ("slot_b", copies("slot_b", PAIRING), &state_is),
+            ("slot_b", copies("slot_a", [8; 16]), &state_is),
+            ("slot_a", copies("slot_b", PAIRING), &copies_are),
+            // T5
+            ("slot_a", copies("slot_a", [8; 16]), T5),
+            ("slot_a", earlier, T5),
+            // T3, with its copies and without any
+            ("slot_a", copies("slot_a", PAIRING), &t3),
+            ("slot_a", Ok(None), &t3),
+        ] {
+            let (source, mut dest) = sides();
+            dest.found = found;
+            let state = older_state(slot, PAIRING);
+            let (started, calls) = run_with((source, dest), Some(state)).await;
+            assert_eq!(refused(started), expected);
+            assert_eq!(calls, [Look]);
+        }
     }
 
     /// Two models over public.orders, whose key is `id`.
@@ -1244,7 +1309,8 @@ mod tests {
         let recorder = source.recorder.clone();
         let dir = state_dir(&recorder, None);
         let stop = std::pin::pin!(tokio::time::sleep(Duration::from_millis(300)));
-        let started = start(&mut source, &mut dest, &dir, Some(state), stop).await;
+        let state = Some(Opened::State(state));
+        let started = start(&mut source, &mut dest, &dir, state, stop).await;
         assert!(matches!(started, Ok(None)));
         let asked = CheckResume(0x200, Some(0x300));
         assert_eq!(

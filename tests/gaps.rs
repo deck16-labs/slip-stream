@@ -34,7 +34,7 @@ use support::copy::{Rows, copy_rows, progress, source_rows, wait_rows};
 use support::pg::PgServer;
 use support::stream::{
     Slot, StreamFixture, complete_lines, confirmed_flush_lsn, filled_ids, one_at_a_time,
-    position_in, replay, transactions, wait_schema_unlocked, wait_slot_inactive,
+    open_state, position_in, replay, transactions, wait_schema_unlocked, wait_slot_inactive,
 };
 use support::{DestinationKind, Pipeline, SourceKind, assert_no_secrets};
 
@@ -509,7 +509,7 @@ impl Pipe {
 
     /// The first run died where it was to, and left what `gap` says.
     fn assert_left(&self, gap: Gap) {
-        let state = State::open(&StateDir::new(&self.f.path("state"))).unwrap();
+        let state = open_state(&self.f.path("state"));
         let saved = state.expect("the run made its state file").saved().clone();
         let slot = confirmed_flush_lsn(self.server, &self.name);
         let (position, flush) = self.reached();

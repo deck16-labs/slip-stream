@@ -10,15 +10,18 @@ use std::process::{Command, Output};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use serde_json::{Value, json};
 use slip_stream::position::Position;
 use slip_stream::source::postgres::lsn;
-use slip_stream::state::{Saved, State, StateDir, TableFill};
+use slip_stream::state::redb::RedbStores;
+use slip_stream::state::store::{Stores, Table, Write};
+use slip_stream::state::{Saved, TableFill};
 use support::copy::{Rows, copy_rows, hidden, source_rows, wait_rows};
 use support::pg::PgServer;
 use support::stream::{
     HeldReads, Running, Slot, StreamFixture, complete_lines, confirmed_flush_lsn, dest_url,
-    position_in, replay, wait_confirmed, wait_schema_unlocked, wait_slot_inactive,
+    open_state, position_in, replay, wait_confirmed, wait_schema_unlocked, wait_slot_inactive,
 };
 use support::*;
 
@@ -174,9 +177,9 @@ impl<'a> Pipe<'a> {
     /// The error a run ends with, and that it changed neither the state nor what the
     /// destination has.
     fn refused(&self) -> String {
-        let before = (self.state(), self.rows(), self.recorded());
+        let before = (self.entries(), self.rows(), self.recorded());
         let error = error_of(&self.f.run_binary(TIMEOUT));
-        let after = (self.state(), self.rows(), self.recorded());
+        let after = (self.entries(), self.rows(), self.recorded());
         assert!(
             after == before,
             "{:?}: it changed something: {error}",
@@ -267,8 +270,68 @@ impl<'a> Pipe<'a> {
 
     /// What the state file says, if there is one. Only while nothing runs.
     fn state(&self) -> Option<Saved> {
-        let state = State::open(&StateDir::new(&self.state_dir())).unwrap();
-        state.map(|state| state.saved().clone())
+        open_state(&self.state_dir()).map(|state| state.saved().clone())
+    }
+
+    /// Every entry of the state file, whatever its format. Only while nothing runs.
+    fn entries(&self) -> Vec<(Table, Bytes, Bytes)> {
+        let Some(store) = RedbStores.open(&self.f.state_path()).unwrap() else {
+            return Vec::new();
+        };
+        let entries = |table: Table| {
+            let page = store.page(table, b"", usize::MAX).unwrap().into_iter();
+            page.map(move |(key, value)| (table, key, value))
+        };
+        [
+            "meta", "models", "tables", "fill", "source", "mirrors", "missing", "again",
+        ]
+        .into_iter()
+        .flat_map(entries)
+        .collect()
+    }
+
+    /// Puts a state file of format 1 in the place of this one, with all that the
+    /// slip-stream of that time had in it.
+    fn write_format_1(&self) {
+        let saved = self.state().expect("there is a state file");
+        let (model, table) = (&saved.models[0], &saved.tables[0]);
+        let model_json = format!(
+            r#"{{"table":{},"sql":{}}}"#,
+            json!(model.table),
+            json!(model.sql)
+        );
+        let table_json = format!(
+            r#"{{"id":{},"key":["id"],"columns":[{{"name":"id","type":"bigint","id":1}},{{"name":"note","type":"text","id":2}}]}}"#,
+            table.id
+        );
+        let fill_json = r#"{"after":{"id":2},"rows_read":2,"done":true}"#;
+        let position = Bytes::copy_from_slice(&saved.position.to_bytes());
+
+        // These, and what the source remembers, were as they are now.
+        let mut entries = self.entries();
+        entries.retain(|(table, key, _)| match *table {
+            "meta" => ["names", "pairing", "position"].contains(&str::from_utf8(key).unwrap()),
+            table => table == "source",
+        });
+        assert!(entries.len() > 3, "the source remembers nothing");
+        entries.extend([
+            ("meta", "version".into(), Bytes::from_static(&[0, 0, 0, 1])),
+            ("meta", "made".into(), Bytes::from_static(&[1])),
+            (
+                "meta",
+                "flush".into(),
+                Bytes::from_static(&[0, 0, 0, 0, 0, 0, 0, 2]),
+            ),
+            ("meta", "first".into(), position.clone()),
+            ("meta", "fill_end".into(), position),
+            ("models", model.name.clone().into(), model_json.into()),
+            ("tables", table.table.clone().into(), table_json.into()),
+            ("fill", table.table.clone().into(), fill_json.into()),
+        ]);
+        let put = |(table, key, value)| Write::Put { table, key, value };
+        let writes: Vec<Write> = entries.into_iter().map(put).collect();
+        fs::remove_file(self.f.state_path()).unwrap();
+        drop(RedbStores.make(&self.f.state_path(), &writes).unwrap());
     }
 
     /// The saved position. Only while nothing runs.
@@ -401,6 +464,35 @@ fn a_lost_state_folder_is_t4_and_its_steps_work() {
         let stderr = pipe.run();
         let resuming = format!("\ninfo: resuming after {}\n", lsn::show(saved));
         assert!(stderr.contains(&resuming), "{stderr}");
+    }
+}
+
+#[test]
+fn an_older_state_file_gives_the_steps_and_they_work() {
+    let server = PgServer::shared();
+    for to in BOTH {
+        let pipe = Pipe::new(server, to, "rs_t3");
+        let _slot = pipe.slot();
+        pipe.run();
+        pipe.write_format_1();
+        pipe.insert(3);
+
+        let error = pipe.refused();
+        assert_eq!(
+            error,
+            format!(
+                "error: the state file {} was written by an earlier slip-stream (format 1), which kept no mirrors of the source's tables. Start over.{}",
+                pipe.f.state_path().display(),
+                pipe.steps()
+            )
+        );
+        follow_steps(&pipe, &error);
+        let stderr = pipe.run();
+        assert!(stderr.contains("\ninfo: starting at "), "{stderr}");
+        // and that pipeline goes on
+        pipe.insert(4);
+        let stderr = pipe.run();
+        assert!(stderr.contains("\ninfo: resuming after "), "{stderr}");
     }
 }
 
@@ -875,10 +967,9 @@ fn no_output_has_a_key_value() {
         assert!(resumed.contains(resuming), "{resumed}");
 
         // a key that is not one of the table
-        let dir = StateDir::new(&pipe.state_dir());
         let backup = pipe.f.path("backup.redb");
         fs::copy(pipe.f.state_path(), &backup).unwrap();
-        let mut state = State::open(&dir).unwrap().unwrap();
+        let mut state = open_state(&pipe.state_dir()).unwrap();
         let (flush, fill) = (state.saved().flush, state.saved().fill[0].clone());
         let key = fill.after.as_ref().unwrap()["id"].as_str().unwrap();
         assert_eq!(key, format!("{SECRET} 02048"));

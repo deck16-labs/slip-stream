@@ -29,7 +29,7 @@ use crate::source::{
 };
 use crate::start_over::StartsOver;
 use crate::state::store::{Entry, Store, StoreError, Stores, Table, Write};
-use crate::state::{NewPipeline, State, StateDir};
+use crate::state::{NewPipeline, Opened, State, StateDir};
 
 /// What the fakes were asked to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -587,6 +587,8 @@ pub(crate) struct FakeStores {
     recorder: Recorder,
     fail: Option<Fail>,
     held: Option<Held>,
+    /// What a file has that is there from the beginning.
+    there: Option<Entries>,
 }
 
 struct FakeStore {
@@ -669,6 +671,31 @@ fn kept_by_fakes(recorder: &Recorder, fail: Option<Fail>, held: Option<Held>) ->
         recorder: recorder.clone(),
         fail,
         held,
+        there: None,
+    };
+    StateDir::kept_by(Path::new("/srv/slip/state"), Arc::new(stores))
+}
+
+/// A state file of format 1, for a stream of this slot. It has only what is read of one.
+pub(crate) fn older_state(slot: &str, pairing: [u8; 16]) -> Opened {
+    let names = format!(r#"[["database","app"],["slot","{slot}"]]"#);
+    let entries = [
+        ("version", Bytes::from_static(&[0, 0, 0, 1])),
+        ("names", names.into()),
+        ("pairing", pairing.to_vec().into()),
+    ];
+    let entries = entries.map(|(key, value)| (("meta", key.into()), value));
+    let opened = State::open(&state_dir_with(entries.into()));
+    opened.unwrap().expect("the file is there")
+}
+
+/// A `state_dir` with a file that has these entries. Nobody else finds what is saved there.
+pub(crate) fn state_dir_with(entries: Entries) -> StateDir {
+    let stores = FakeStores {
+        recorder: Recorder::new(),
+        fail: None,
+        held: None,
+        there: Some(entries),
     };
     StateDir::kept_by(Path::new("/srv/slip/state"), Arc::new(stores))
 }
@@ -716,19 +743,26 @@ async fn new_state(source: &FakeSource, saved: u64, dir: &StateDir) -> State {
 
 impl Stores for FakeStores {
     fn open(&self, _path: &Path) -> Result<Option<Arc<dyn Store>>, StoreError> {
-        Ok(None)
+        let there = self.there.clone();
+        Ok(there.map(|entries| -> Arc<dyn Store> { Arc::new(self.store_of(entries)) }))
     }
 
     fn make(&self, _path: &Path, first: &[Write]) -> Result<Arc<dyn Store>, StoreError> {
-        let store = FakeStore {
-            recorder: self.recorder.clone(),
-            fail: self.fail,
-            held: self.held.clone(),
-            entries: Mutex::default(),
-        };
+        let store = self.store_of(Entries::new());
         self.recorder.record(Call::Make);
         store.write(first);
         Ok(Arc::new(store))
+    }
+}
+
+impl FakeStores {
+    fn store_of(&self, entries: Entries) -> FakeStore {
+        FakeStore {
+            recorder: self.recorder.clone(),
+            fail: self.fail,
+            held: self.held.clone(),
+            entries: Mutex::new(entries),
+        }
     }
 }
 

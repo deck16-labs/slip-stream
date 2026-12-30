@@ -22,7 +22,7 @@ use crate::source::postgres::slot::recreate_steps;
 use crate::source::{Source, StreamNames};
 use crate::start::{StartError, Started, start, steps_if_ours};
 use crate::start_over::{StartOver, StartsOver};
-use crate::state::{self, Saved, State, StateDir, StateError, TableFill};
+use crate::state::{self, Opened, Saved, State, StateDir, StateError, TableFill};
 
 /// Why a run ended, and the steps to start over if nothing less will do.
 #[derive(Debug)]
@@ -246,7 +246,7 @@ fn is_handover(error: &RunError) -> bool {
 async fn connect_source(
     pipeline: &Pipeline,
     dir: &StateDir,
-    state: Option<&State>,
+    state: Option<&Opened>,
     dest: &mut impl Destination,
     timings: Timings,
     stop: &mut (impl Future<Output = ()> + Unpin),
@@ -298,7 +298,7 @@ async fn steps_without_source(
     names: &StreamNames,
     source: String,
     dir: &StateDir,
-    state: Option<&State>,
+    state: Option<&Opened>,
     dest: &mut impl Destination,
 ) -> Option<StartOver> {
     let found = dest.look().await.ok()?;
@@ -307,7 +307,7 @@ async fn steps_without_source(
         destination: dest.start_over(),
         source,
     };
-    steps_if_ours(names, state.map(State::saved), found.as_ref(), steps)
+    steps_if_ours(names, state.map(Opened::whose), found.as_ref(), steps)
 }
 
 /// The run itself, for any source and destination: pairs `state`, the one in `dir`, with
@@ -319,7 +319,7 @@ pub async fn run_with<S: Source, D: Destination>(
     mut source: S,
     mut dest: D,
     dir: &StateDir,
-    state: Option<State>,
+    state: Option<Opened>,
     timings: Timings,
     stop: impl Future<Output = ()>,
 ) -> Result<(), RunError> {
@@ -453,6 +453,8 @@ mod tests {
     use crate::source::{
         RecordChange, Resume, ResumeError, SourceEvent, TableShape, TransactionId,
     };
+    use crate::state::redb::RedbStores;
+    use crate::state::store::{Stores, Write};
 
     impl StartsOver for io::Error {
         fn starts_over(&self) -> bool {
@@ -648,7 +650,8 @@ mod tests {
         }));
         let dir = StateDir::new(Path::new("/srv/slip/state"));
         let stop = tokio::time::sleep(Duration::from_secs(1));
-        let run = run_with(source, dest, &dir, Some(state), Timings::default(), stop);
+        let state = Some(Opened::State(state));
+        let run = run_with(source, dest, &dir, state, Timings::default(), stop);
         assert!(run.await.is_ok());
         assert_eq!(
             recorder.made(),
@@ -703,7 +706,8 @@ mod tests {
             });
             let dir = state_dir(&recorder, None);
             let stop = tokio::time::sleep(Duration::from_secs(1));
-            let run = run_with(source, dest, &dir, Some(state), Timings::default(), stop);
+            let state = Some(Opened::State(state));
+            let run = run_with(source, dest, &dir, state, Timings::default(), stop);
             assert!(run.await.is_ok());
             let numbers: Vec<Call> = recorder
                 .made()
@@ -769,7 +773,9 @@ mod tests {
         /// The state's last flush, and how many rows it has.
         fn saved(&self) -> (u64, u64) {
             let state = State::open(&StateDir::new(&self.at("state")));
-            let state = state.unwrap().unwrap();
+            let Some(Opened::State(state)) = state.unwrap() else {
+                panic!("the run left no state");
+            };
             (state.saved().flush, state.saved().fill[0].rows_read)
         }
 
@@ -821,6 +827,31 @@ mod tests {
         assert_eq!(files.saved(), (1, 1));
         files.copy("state.new", "state/state.redb");
         files.is_behind(1, 2).await;
+    }
+
+    /// Whoever follows the steps finds nothing that still holds the file.
+    #[tokio::test(start_paused = true)]
+    async fn an_older_state_file_is_let_go_when_the_run_ends() {
+        let files = Files::new();
+        files.run(&[1]).await.unwrap();
+        let path = files.at("state/state.redb");
+        {
+            let store = RedbStores.open(&path).unwrap().unwrap();
+            let version = Write::Put {
+                table: "meta",
+                key: "version".into(),
+                value: vec![0, 0, 0, 1].into(),
+            };
+            store.save(&[version]).unwrap();
+        }
+        let error = files.run(&[2]).await.expect_err("T3").to_string();
+        let expected = format!(
+            "the state file {path} was written by an earlier slip-stream (format 1), which kept no mirrors of the source's tables. Start over.\n  To start over, delete the state file, if it is there:\n    rm -f {path}\n",
+            path = path.display()
+        );
+        assert!(error.starts_with(&expected), "{error}");
+        let opened = State::open(&StateDir::new(&files.at("state"))).unwrap();
+        assert!(matches!(opened, Some(Opened::Older(_))));
     }
 
     #[tokio::test]

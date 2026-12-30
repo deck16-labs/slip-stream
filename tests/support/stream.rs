@@ -20,7 +20,7 @@ use slip_stream::pairing::PairingId;
 use slip_stream::position::Position;
 use slip_stream::source::postgres::lsn;
 use slip_stream::source::{Source, StreamNames};
-use slip_stream::state::{NewPipeline, State, StateDir};
+use slip_stream::state::{NewPipeline, Opened, State, StateDir};
 
 use super::pg::{PG_PASSWORD, PgServer};
 use super::{Fixture, TableName, names::is_valid_name};
@@ -792,6 +792,14 @@ pub async fn new_state(source: &mut impl Source, dir: &Path) -> State {
         records,
     };
     State::make(&StateDir::new(dir), new).await.unwrap()
+}
+
+/// The state in `dir`, if there is one. Only while nothing runs.
+pub fn open_state(dir: &Path) -> Option<State> {
+    match State::open(&StateDir::new(dir)).unwrap()? {
+        Opened::State(state) => Some(state),
+        Opened::Older(older) => panic!("the state file has format {}", older.format),
+    }
 }
 
 /// The change file's lines after the header, up to and including its last
