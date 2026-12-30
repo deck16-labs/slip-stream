@@ -173,6 +173,14 @@ impl Mirrors {
         unreadable(&self.path, MIRRORS)
     }
 
+    /// Asserts that no row has a missing value.
+    pub(super) fn assert_whole(&self) {
+        assert!(
+            self.marks.is_empty(),
+            "a row of the mirrors has a missing value"
+        );
+    }
+
     /// Asserts that the file has every change.
     pub(super) fn assert_saved(&self) {
         assert!(
@@ -220,6 +228,13 @@ impl Mirrors {
         &self.marks
     }
 
+    /// Those of one mirror, by the names of their rows, in order.
+    pub fn marks_of(&self, place: usize) -> impl Iterator<Item = (&Bytes, &Mark)> {
+        let number = self.numbers[place].to_be_bytes();
+        let from = self.marks.range(Bytes::copy_from_slice(&number)..);
+        from.take_while(move |(key, _)| key.starts_with(&number))
+    }
+
     /// Says what is missing in a row from now on, until the row changes. `None` for nothing.
     pub fn mark(&mut self, key: Bytes, mark: Option<Mark>) {
         match &mark {
@@ -232,6 +247,11 @@ impl Mirrors {
     /// Whether the row was read again in this round.
     pub fn was_read_again(&self, key: &Bytes) -> bool {
         self.read_again.contains(key)
+    }
+
+    /// The file has these as the rows of this round, and no others.
+    pub(super) fn set_read_again(&mut self, rows: BTreeSet<Bytes>) {
+        self.read_again = rows;
     }
 
     /// What is in memory only, the newest first.
@@ -897,6 +917,22 @@ mod tests {
         let left = BTreeMap::from([(kept.key(A, 1), first.clone())]);
         assert_eq!(*kept.mirrors().marks(), left);
         assert_eq!(kept.rows(B, &[2]).await, ["row"]);
+    }
+
+    #[tokio::test]
+    async fn the_marks_of_a_mirror_are_its_own() {
+        for numbers in [[0, 1, 2], [u32::MAX, u32::MAX - 1, 0]] {
+            let mut kept = Kept::with_numbers(numbers).await;
+            for (place, id) in [(A, 2), (A, -1), (B, 1)] {
+                kept.put(place, id, "row");
+                kept.mark(place, id, Some(mark(&[0], b"7")));
+            }
+            for (place, ids) in [(A, &[-1, 2][..]), (B, &[1]), (C, &[])] {
+                let marks = kept.mirrors().marks_of(place);
+                let keys = ids.iter().map(|id| kept.key(place, *id));
+                assert!(marks.map(|(key, _)| key.clone()).eq(keys), "{numbers:?}");
+            }
+        }
     }
 
     /// Whether the mark is in the file, in the save that runs, or in neither yet.

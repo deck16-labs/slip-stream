@@ -25,7 +25,8 @@ use crate::model::{Plan, plan_over};
 use crate::pairing::PairingId;
 use crate::position::{Position, at};
 use crate::source::{
-    RecordChange, Resume, ResumeError, Source, SourceEvent, StreamNames, TableShape, TransactionId,
+    READ_AGAIN, RecordChange, Resume, ResumeError, Source, SourceEvent, StreamNames, TableShape,
+    TransactionId,
 };
 use crate::start_over::StartsOver;
 use crate::state::store::{Entry, Store, StoreError, Stores, Table, Write};
@@ -68,6 +69,12 @@ pub(crate) enum Call {
     SaveTableRead(u64),
     /// The state was told that every table is read, and where the mirrors are right.
     SaveReadEnd(u64),
+    /// The source was asked for this many rows of a table again. Each of them comes next.
+    ReadAgain(usize, usize),
+    /// One of those: its id, and the transaction that last changed it, by its `commit`.
+    Asked(i64, u64),
+    /// The state was told that rows were read again, and where the mirrors are right now.
+    SaveReadAgain(u64),
     /// The state was told that the mirrors are right.
     SaveCaughtUp,
     /// This copy was given its first rows, the last of which has this id.
@@ -259,6 +266,14 @@ pub(crate) enum ReadStep {
     Fail,
 }
 
+/// The source as it is when rows are read again: the rows of each of the plan's tables, and
+/// where it ends then.
+#[derive(Clone)]
+pub(crate) struct Moment {
+    pub(crate) tables: Vec<ChangeBatch>,
+    pub(crate) end: u64,
+}
+
 /// Plays its reads to a first copy, then a script of events, then waits forever.
 pub(crate) struct FakeSource {
     pub(crate) names: StreamNames,
@@ -272,8 +287,14 @@ pub(crate) struct FakeSource {
     pub(crate) script: VecDeque<Step>,
     /// The script of the stream that is started after `stop`.
     pub(crate) second: VecDeque<Step>,
+    /// What each `read_again` finds, and `fill_end` after it. The last one stays.
+    pub(crate) moments: VecDeque<Moment>,
+    /// How long `read_again` takes.
+    pub(crate) again_takes: Duration,
     /// Whether it streams: from `start` until `stop`.
     streams: bool,
+    /// The end of the last transaction it gave.
+    given: Position,
     /// Whether it was stopped.
     stopped: bool,
     /// Kept across cancelled `next` calls, so a wait is never restarted.
@@ -311,7 +332,10 @@ impl FakeSource {
             plan: plan(&["orders"], &[("orders", "select id from orders")]),
             script: VecDeque::new(),
             second: VecDeque::new(),
+            moments: VecDeque::new(),
+            again_takes: Duration::ZERO,
             streams: false,
+            given: at(0),
             stopped: false,
             until: None,
             awaited: None,
@@ -407,12 +431,47 @@ impl Source for FakeSource {
         Ok(None)
     }
 
+    /// A transaction can wait until this source knows that slip-stream has it. So everything
+    /// it gave must be confirmed by now.
     async fn read_again(
         &mut self,
-        _table: usize,
-        _rows: &[(RowKey, TransactionId)],
+        table: usize,
+        rows: &[(RowKey, TransactionId)],
     ) -> Result<Option<ChangeBatch>, FakeError> {
-        panic!("the script has no rows to read again");
+        assert!(self.streams, "rows are read again while it streams");
+        assert!(!self.saving, "a save runs");
+        assert!(self.given <= self.confirmed, "not all is confirmed");
+        let saved = self.recorder.positions.lock().unwrap().saved;
+        assert_eq!(saved, Some(self.confirmed), "not all is confirmed");
+        assert!((1..=READ_AGAIN).contains(&rows.len()), "{}", rows.len());
+        let made = self.recorder.made().into_iter();
+        let rounds = made.filter(|call| matches!(call, Call::SaveReadAgain(_)));
+        assert!(rounds.count() < 100, "it goes round for ever");
+        self.recorder.record(Call::ReadAgain(table, rows.len()));
+        for (key, TransactionId(id)) in rows {
+            let id = u64::from_be_bytes(id[..].try_into().unwrap());
+            self.recorder.record(Call::Asked(id_of(key), id));
+        }
+        if !self.again_takes.is_zero() {
+            tokio::time::sleep(self.again_takes).await;
+        }
+        let now = match self.moments.len() {
+            0 => panic!("the script has no rows to read again"),
+            1 => self.moments[0].clone(),
+            _ => self.moments.pop_front().unwrap(),
+        };
+        self.fill_end = at(now.end);
+        let TableShape { columns, key, .. } = &self.plan.tables[table];
+        let there = &now.tables[table];
+        let mut found = ChangeBatchBuilder::new(columns, key);
+        for row in 0..there.num_rows() {
+            let own = RowKey::of(there, key, row);
+            if rows.iter().any(|(asked, _)| *asked == own) {
+                let values = (0..columns.len()).map(|column| there.value(column, row));
+                found.push(Op::Insert, &values.collect::<Vec<_>>());
+            }
+        }
+        Ok((!found.is_empty()).then(|| found.finish(&there.table)))
     }
 
     async fn fill_end(&mut self) -> Result<Position, FakeError> {
@@ -467,7 +526,12 @@ impl Source for FakeSource {
                 self.until = None;
             }
             match self.script.pop_front() {
-                Some(Step::Event(event)) => return Ok(Some(event)),
+                Some(Step::Event(event)) => {
+                    if let SourceEvent::Commit { end, .. } = event {
+                        self.given = end;
+                    }
+                    return Ok(Some(event));
+                }
                 Some(Step::Wait(wait)) => self.until = Some(Instant::now() + wait),
                 Some(Step::After(call)) => self.awaited = Some(call),
                 Some(Step::Note(note)) => self.recorder.record(Call::Note(note)),
@@ -1027,6 +1091,9 @@ impl Store for FakeStore {
             (None, None, None, Some([0, rest @ ..])) => Call::SaveRead(number(&rest[..8])),
             (None, None, None, Some([1, rest @ ..])) => Call::SaveTableRead(number(&rest[..8])),
             (None, Some([2]), None, None) => Call::SaveReadEnd(position("mirror_end").unwrap()),
+            (None, None, None, None) if meta("round").is_some() => {
+                Call::SaveReadAgain(position("mirror_end").unwrap())
+            }
             (None, Some([3]), None, None) => Call::SaveCaughtUp,
             (None, None, Some(flush), None) => Call::SaveFill(flush),
             (None, Some([4]), Some(flush), None) => {

@@ -58,8 +58,8 @@ async fn every_step<S: Source, D: Destination>(
         let stop = stop.as_mut();
         let is_over = match state.saved().first_copy {
             FirstCopy::Read => read(source, dest, state, &tables, timings, stop).await?,
-            FirstCopy::CatchUp { end, .. } => {
-                catch_up(source, dest, state, &tables, end, timings, stop).await?
+            FirstCopy::CatchUp { .. } => {
+                catch_up(source, dest, state, &tables, timings, stop).await?
             }
             FirstCopy::Write => write(source, dest, state, &tables, flush, timings, stop).await?,
             FirstCopy::Written { .. } => return Ok(true),

@@ -99,7 +99,8 @@ pub struct NewPipeline {
 pub enum FirstCopy {
     /// The source's tables are read into the mirrors.
     Read,
-    /// The mirrors are right once they reach `end`. `round` is 1 until rows are read again.
+    /// The mirrors are right once they reach `end`, but for the rows that are marked then.
+    /// `round` is 1 until rows are read again, and one more each time.
     CatchUp { end: Position, round: u32 },
     /// The mirrors are the tables as of `Saved::position`.
     Write,
@@ -270,12 +271,7 @@ impl State {
     /// Puts a new pipeline in place of one whose destination was never made.
     pub async fn make_again(&mut self, new: NewPipeline) -> Result<(), StateError> {
         let (saved, numbers, first) = begin(new);
-        let everything = |table| Write::DeleteRange {
-            table,
-            from: Bytes::new(),
-            to: None,
-        };
-        let mut writes: Vec<Write> = EVERY_TABLE.map(everything).into();
+        let mut writes: Vec<Write> = EVERY_TABLE.map(delete_all).into();
         writes.extend(first);
         self.write(writes).await?;
         self.saved = saved;
@@ -313,12 +309,45 @@ impl State {
         Ok(())
     }
 
+    /// Step 2: saves the rows that were read again, which wait in the mirrors, with their
+    /// marks gone, `rows` as the ones of this round, and the new end of the step. All
+    /// together: until the mirrors reach that end, such a row can have a value that is newer
+    /// than the rest of it. `rows` are the names that `Mirrors::key` gave. Nothing else may
+    /// wait in the mirrors, because the position stays.
+    pub async fn read_again(
+        &mut self,
+        rows: BTreeSet<Bytes>,
+        end: Position,
+    ) -> Result<(), StateError> {
+        let FirstCopy::CatchUp { round, .. } = self.saved.first_copy else {
+            panic!("rows are read again in step 2 only");
+        };
+        let round = round + 1;
+        let mut writes = vec![
+            put(META, "mirror_end", end.to_bytes()),
+            put(META, "round", round.to_be_bytes()),
+            delete_all(AGAIN),
+        ];
+        writes.extend(rows.iter().map(|row| Write::Put {
+            table: AGAIN,
+            key: row.clone(),
+            value: Bytes::new(),
+        }));
+        self.write_with_mirrors(writes).await?;
+        self.mirrors.set_read_again(rows);
+        self.saved.first_copy = FirstCopy::CatchUp { end, round };
+        Ok(())
+    }
+
     /// Step 2 is over: the mirrors are the tables as of the saved position. Only once
-    /// everything in them is saved.
+    /// everything in them is saved, and no row has a missing value.
     pub async fn caught_up(&mut self) -> Result<(), StateError> {
         self.assert_idle();
         self.mirrors.assert_saved();
-        self.write(vec![put(META, "step", [WRITING])]).await?;
+        self.mirrors.assert_whole();
+        self.write(vec![put(META, "step", [WRITING]), delete_all(AGAIN)])
+            .await?;
+        self.mirrors.set_read_again(BTreeSet::new());
         self.saved.first_copy = FirstCopy::Write;
         Ok(())
     }
@@ -535,6 +564,15 @@ fn begin(new: NewPipeline) -> (Saved, Vec<u32>, Vec<Write>) {
         position,
     };
     (saved, numbers, writes)
+}
+
+/// Deletes every entry of `table`.
+fn delete_all(table: Table) -> Write {
+    Write::DeleteRange {
+        table,
+        from: Bytes::new(),
+        to: None,
+    }
 }
 
 fn put(table: Table, key: &str, value: impl Into<Vec<u8>>) -> Write {
@@ -1133,18 +1171,83 @@ mod tests {
 
     /// The next step takes the file's rows for the tables.
     #[tokio::test]
-    async fn step_2_does_not_end_while_changes_wait() {
+    async fn step_2_does_not_end_before_every_row_is_right() {
+        for why in [
+            "changes of the mirrors wait to be saved",
+            "a row of the mirrors has a missing value",
+        ] {
+            let folder = tempfile::tempdir().unwrap();
+            let dir = StateDir::new(folder.path());
+            let mut state = State::make(&dir, pipeline()).await.unwrap();
+            state.read_ended(at(0x10)).await.unwrap();
+            if why.starts_with("changes") {
+                // Nothing that counts as waiting: the rows are to be deleted.
+                state.mirrors_mut().truncate(0);
+                assert_eq!(state.mirrors().waiting(), 0);
+            } else {
+                change_mirrors(&mut state);
+                state.save(at(0x20), Vec::new()).await.unwrap();
+            }
+            let ended = tokio::spawn(async move { state.caught_up().await });
+            let panic = ended.await.unwrap_err().into_panic();
+            assert_eq!(panic.downcast_ref(), Some(&why));
+        }
+    }
+
+    /// What a run finds that goes on after one of these saves: the round, its end, whether
+    /// each of the rows of `change_mirrors` was read again in it, and which are marked.
+    #[tokio::test]
+    async fn rows_read_again_are_saved_with_the_new_end() {
         let folder = tempfile::tempdir().unwrap();
         let dir = StateDir::new(folder.path());
         let mut state = State::make(&dir, pipeline()).await.unwrap();
-        state.read_ended(at(0x10)).await.unwrap();
-        // Nothing that counts as waiting: the rows are to be deleted.
-        state.mirrors_mut().truncate(0);
-        assert_eq!(state.mirrors().waiting(), 0);
-        let ended = tokio::spawn(async move { state.caught_up().await });
-        let panic = ended.await.unwrap_err().into_panic();
-        let why = "changes of the mirrors wait to be saved";
-        assert_eq!(panic.downcast_ref(), Some(&why));
+        state.read_ended(at(0x20)).await.unwrap();
+        change_mirrors(&mut state);
+        state.save(at(0x30), Vec::new()).await.unwrap();
+        let keys: [Bytes; 2] = ["\0\0\0\0line".into(), "\0\0\0\x01order".into()];
+        let found = |state: &State| {
+            let FirstCopy::CatchUp { end, round } = state.saved().first_copy else {
+                panic!("the state is in step 2");
+            };
+            let mirrors = state.mirrors();
+            let again = keys.each_ref().map(|key| mirrors.was_read_again(key));
+            let marked = keys.each_ref().map(|key| mirrors.marks().contains_key(key));
+            (round, end, again, marked)
+        };
+        let expected = (1, at(0x20), [false, false], [true, true]);
+        assert_eq!(found(&state), expected);
+
+        // One is found, and then the other one. Each round forgets the rows of the last.
+        let mut rows = [Some("a line".into()), Some("an order".into())];
+        for (round, end, row) in [(2, 0x40, 0), (3, 0x38, 1)] {
+            let value = Bytes::from(format!("whole {row}"));
+            rows[row] = Some(value.clone());
+            state.mirrors_mut().put(keys[row].clone(), value);
+            let read = BTreeSet::from([keys[row].clone()]);
+            state.read_again(read, at(end)).await.unwrap();
+            let again = [row == 0, row == 1];
+            let expected = (round, at(end), again, [false, row == 0]);
+            assert_eq!(found(&state), expected);
+            state = reopen(state, &dir);
+            assert_eq!(found(&state), expected);
+            // The position is not moved by it.
+            assert_eq!(state.saved().position, at(0x30));
+            assert_eq!(state.mirrors().rows(&keys).await.unwrap(), rows);
+        }
+
+        // Also when none was there any more.
+        state.read_again(BTreeSet::new(), at(0x50)).await.unwrap();
+        let expected = (4, at(0x50), [false, false], [false, false]);
+        assert_eq!(found(&state), expected);
+        state = reopen(state, &dir);
+        assert_eq!(found(&state), expected);
+
+        let read = BTreeSet::from(keys.clone());
+        state.read_again(read, at(0x60)).await.unwrap();
+        state.caught_up().await.unwrap();
+        assert!(!keys.iter().any(|key| state.mirrors().was_read_again(key)));
+        let state = reopen(state, &dir);
+        assert!(!keys.iter().any(|key| state.mirrors().was_read_again(key)));
     }
 
     /// More of them than are read at once.
@@ -1264,7 +1367,7 @@ mod tests {
         state.save(at(0x30), Vec::new()).await.unwrap();
         drop(state);
         // whether it is done, then the rows, then the key
-        let read = b"\x01\0\0\0\0\0\0\x01\x05\x80\0\0\0\0\0\0\x03".to_vec();
+        let read_so_far = b"\x01\0\0\0\0\0\0\x01\x05\x80\0\0\0\0\0\0\x03".to_vec();
         let end = ("mirror_end", position(0x30).to_vec());
         let round = ("round", vec![0, 0, 0, 1]);
         // the mirror's number, then the key
@@ -1283,10 +1386,37 @@ mod tests {
             flush: 0,
             position: 0x30,
             step: 2,
-            read: read.clone(),
+            read: read_so_far.clone(),
             written: nothing.clone(),
         });
         expected.extend(mirrors.clone());
+        assert_eq!(contents(&dir), expected);
+
+        // Both rows are read again.
+        state = open(&dir);
+        for (key, row) in [(&line[..], "a line"), (order, "an order")] {
+            state.mirrors_mut().put(bytes(key), row.into());
+        }
+        let read = BTreeSet::from([bytes(line), bytes(order)]);
+        state.read_again(read, at(0x38)).await.unwrap();
+        drop(state);
+        let end = ("mirror_end", position(0x38).to_vec());
+        let round = ("round", vec![0, 0, 0, 2]);
+        let mirrors = &mirrors[..2];
+        let mut expected = contents_of(Now {
+            meta: vec![end.clone(), round.clone()],
+            made: 1,
+            flush: 0,
+            position: 0x30,
+            step: 2,
+            read: read_so_far.clone(),
+            written: nothing.clone(),
+        });
+        expected.extend(mirrors.to_vec());
+        expected.extend([
+            (AGAIN, bytes(line), Bytes::new()),
+            (AGAIN, bytes(order), Bytes::new()),
+        ]);
         assert_eq!(contents(&dir), expected);
 
         // Step 3, and then step 4.
@@ -1315,10 +1445,10 @@ mod tests {
                 flush: if step == 3 { 0x1234 } else { 0x1235 },
                 position: 0x30,
                 step,
-                read: read.clone(),
+                read: read_so_far.clone(),
                 written: b"\0\0\0\0\0\0\0\0\x02\x80\0\0\0\0\0\0\x03".to_vec(),
             });
-            expected.extend(mirrors.clone());
+            expected.extend(mirrors.to_vec());
             assert_eq!(contents(&dir), expected);
         }
     }
@@ -1330,10 +1460,11 @@ mod tests {
         let mut state = State::make(&dir, pipeline()).await.unwrap();
         // More than a start that was cut short leaves.
         state.read_ended(at(0x20)).await.unwrap();
-        change_mirrors(&mut state);
         state.save(at(0x30), Vec::new()).await.unwrap();
         state.caught_up().await.unwrap();
         state.copies_written(1, at(0x40)).await.unwrap();
+        change_mirrors(&mut state);
+        state.save(at(0x40), Vec::new()).await.unwrap();
         drop(state);
         let read_again = Write::Put {
             table: AGAIN,
@@ -1464,6 +1595,20 @@ mod tests {
         }
         let record = state.records().get(b"t").unwrap();
         assert_eq!(record.as_deref(), Some(&b"1"[..]));
+
+        // The same in step 2. The new values must not be there with the old end.
+        stores.saves.store(false, Ordering::Relaxed);
+        state.read_ended(at(0x20)).await.unwrap();
+        let before = state.saved().clone();
+        stores.saves.store(true, Ordering::Relaxed);
+        state.mirrors_mut().put(key.clone(), "row".into());
+        let read = BTreeSet::from([key.clone()]);
+        assert_eq!(state.read_again(read, at(0x40)).await, full);
+        assert_eq!(*state.saved(), before);
+        state = reopen(state, &dir);
+        assert!(!state.mirrors().was_read_again(&key));
+        let rows = state.mirrors().rows(&[key]).await;
+        assert_eq!(rows, Ok(vec![None]));
     }
 
     /// The file lacks the changes of that one, and the next would not have them.
@@ -1526,9 +1671,10 @@ mod tests {
 
     #[tokio::test]
     async fn nothing_else_is_saved_while_a_save_runs() {
-        for call in 0..8 {
+        for call in 0..9 {
             let mut source = FakeSource::new(&Recorder::new(), 0x10);
             let (mut state, _gate) = held_state_at(&source, 0x10).await;
+            state.read_ended(at(0x20)).await.unwrap();
             state.begin_save(at(0x20), source.remember(at(0x20)));
             let second = tokio::spawn(async move {
                 match call {
@@ -1539,6 +1685,7 @@ mod tests {
                     4 => state.caught_up().await,
                     5 => state.rows_written(1, 0, Progress::default()).await,
                     6 => state.copies_written(1, at(0x20)).await,
+                    7 => state.read_again(BTreeSet::new(), at(0x30)).await,
                     _ => state.make_again(pipeline()).await,
                 }
             });

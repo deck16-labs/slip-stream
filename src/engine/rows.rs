@@ -1,7 +1,7 @@
 //! The rows of a source's changes, made complete before a mirror or a model has them, and the
 //! way of a row into its mirror and out of it.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use bytes::Bytes;
@@ -11,9 +11,9 @@ use crate::config::TableName;
 use crate::fill::RowKey;
 use crate::model::Plan;
 use crate::row::RowForm;
-use crate::source::TableShape;
+use crate::source::{TableShape, TransactionId};
 use crate::start_over::StartsOver;
-use crate::state::mirrors::Mirrors;
+use crate::state::mirrors::{Mark, Mirrors};
 use crate::state::store::Entry;
 use crate::state::{Saved, StateError};
 
@@ -117,6 +117,32 @@ impl Mirrored {
         names.all(own).then_some(batch)
     }
 
+    /// The rows of its mirror that are in `found`, by their names, each with its missing
+    /// values from there and everything else as it is. `found` has them as the source has
+    /// them now, and none that has no mark. Must be awaited to its end, as `Mirrors::rows`.
+    pub async fn completed(
+        &self,
+        found: &ChangeBatch,
+        mirrors: &Mirrors,
+    ) -> Result<Vec<(Bytes, Bytes)>, StateError> {
+        let names = (0..found.num_rows()).map(|row| self.name(found, row, mirrors));
+        let names: Vec<Bytes> = names.collect();
+        let before = mirrors.rows(&names).await?;
+        let mut completed = Vec::with_capacity(names.len());
+        for (row, (name, before)) in names.into_iter().zip(before).enumerate() {
+            let mark = mirrors.marks().get(&name);
+            let mark = mark.expect("a source gives only the rows that it was asked for");
+            let values = before.as_ref().and_then(|before| self.form.read(before));
+            let mut values = values.ok_or_else(|| mirrors.unreadable())?;
+            for &column in &mark.columns {
+                values[column] = found.value(column, row);
+            }
+            let whole = self.form.write(&values).into();
+            completed.push((name, whole));
+        }
+        Ok(completed)
+    }
+
     /// What a row of a batch is called in the mirror.
     fn name(&self, batch: &ChangeBatch, row: usize, mirrors: &Mirrors) -> Bytes {
         mirrors.key(self.place, &RowKey::of(batch, &self.shape.key, row))
@@ -128,11 +154,70 @@ impl Mirrored {
     }
 }
 
-/// A source's batch with every value, and what it does to the mirror.
+/// A source's batch with every value that is known, and what it does to the mirror.
 pub(super) struct Placed {
     pub batch: ChangeBatch,
     /// Each row's name in the mirror, and the row: `None` for a delete. In the batch's order.
-    rows: Vec<(Bytes, Option<Bytes>)>,
+    rows: Vec<(Bytes, Option<Version>)>,
+}
+
+/// A row as one change made it.
+#[derive(Clone)]
+struct Version {
+    /// As the mirror has it. A missing value is a NULL here.
+    row: Bytes,
+    mark: Option<Mark>,
+}
+
+impl Version {
+    /// Its value in each column, and `None` for a missing one. `None` outside when it is not
+    /// a row of this form.
+    fn known(&self, form: &RowForm) -> Option<Vec<Option<ValueRef<'_>>>> {
+        let is_missing = |column| {
+            let mark = self.mark.as_ref();
+            mark.is_some_and(|mark| mark.columns.contains(&column))
+        };
+        let values = form.read(&self.row)?.into_iter().enumerate();
+        let known = values.map(|(column, value)| (!is_missing(column)).then_some(value));
+        Some(known.collect())
+    }
+}
+
+/// Where `Placed::of` takes omitted values from.
+pub(super) enum Filling<'a> {
+    /// The mirrors are current: from the row before, and else R2.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "for the stream, once it keeps the mirrors")
+    )]
+    Current,
+    /// Step 2: what cannot be known is marked. `by` is the transaction of the changes.
+    CatchingUp { round: u32, by: &'a TransactionId },
+}
+
+impl Filling<'_> {
+    /// Whether a row that moves takes values from the one that its old key, `from`, has in the
+    /// mirror. In the first round that can be another row, which got the key since and which
+    /// a read found. In a later one it is the same row. But if it was read again in this
+    /// round, it can have a value that is newer than the change, or another row's.
+    fn lends(&self, from: &Bytes, mirrors: &Mirrors) -> bool {
+        match self {
+            Filling::Current => true,
+            Filling::CatchingUp { round, .. } => *round > 1 && !mirrors.was_read_again(from),
+        }
+    }
+
+    /// The mark for a row that a change leaves without the values in `columns`.
+    fn mark(&self, columns: BTreeSet<usize>) -> Result<Option<Mark>, NotPlaced> {
+        match self {
+            _ if columns.is_empty() => Ok(None),
+            Filling::Current => Err(NotPlaced::Unknown),
+            Filling::CatchingUp { by, .. } => Ok(Some(Mark {
+                columns,
+                changed_by: (*by).clone(),
+            })),
+        }
+    }
 }
 
 /// Why a batch has no place in the mirror.
@@ -145,12 +230,14 @@ pub(super) enum NotPlaced {
 }
 
 impl Placed {
-    /// `changes` with every value: an omitted one is the one of the row just before, which an
-    /// earlier change of the batch may have made, or else is in the mirror. Must be awaited to
-    /// its end, as `Mirrors::rows`.
+    /// `changes` with the omitted values that `filling` finds. They are those of the row just
+    /// before, which an earlier change of the batch may have made, or else is in the mirror.
+    /// For a row whose key changed, that is the one under its old key. Must be awaited to its
+    /// end, as `Mirrors::rows`.
     pub async fn of(
         table: &Mirrored,
         changes: SourceChanges,
+        filling: Filling<'_>,
         mirrors: &Mirrors,
     ) -> Result<Placed, NotPlaced> {
         let SourceChanges { batch, omitted } = changes;
@@ -164,38 +251,66 @@ impl Placed {
         for (row, column) in omitted {
             lacking.entry(row).or_default().push(column);
         }
-        // An insert lacks values only when its row had another key before.
-        if lacking.keys().any(|&row| batch.op(row) == Op::Insert) {
-            return Err(NotPlaced::Unknown);
-        }
+        // An insert lacks values only when its row had another key. The delete right before it
+        // names that.
+        let moved = |row| lacking.contains_key(&row) && batch.op(row) == Op::Insert;
+        let stayed = |row| lacking.contains_key(&row) && batch.op(row) != Op::Insert;
+        let lends = |row: usize| {
+            let leaves = batch.op(row) == Op::Delete && moved(row + 1);
+            leaves && filling.lends(&names[row], mirrors)
+        };
         // The rows that no earlier change of the batch made or deleted.
         let mut seen = HashSet::new();
         let asked = names.iter().enumerate();
-        let asked = asked.filter(|(row, name)| seen.insert(*name) && lacking.contains_key(row));
+        let asked = asked.filter(|(row, name)| seen.insert(*name) && (stayed(*row) || lends(*row)));
         let asked: Vec<Bytes> = asked.map(|(_, name)| name.clone()).collect();
         let found = mirrors.rows(&asked).await.map_err(NotPlaced::State)?;
         // The newest version of each row, as the changes of the batch come.
-        let mut newest: HashMap<Bytes, Option<Bytes>> = asked.into_iter().zip(found).collect();
+        let version = |(name, row): (Bytes, Option<Bytes>)| {
+            let mark = mirrors.marks().get(&name).cloned();
+            (name, row.map(|row| Version { row, mark }))
+        };
+        let mut newest: HashMap<Bytes, Option<Version>> =
+            asked.into_iter().zip(found).map(version).collect();
 
         let mut whole = ChangeBatchBuilder::new(&table.shape.columns, &table.shape.key);
         let mut rows = Vec::with_capacity(names.len());
-        for (row, name) in names.into_iter().enumerate() {
-            let before;
+        // The row that the last change deleted, if the next one takes values from it.
+        let mut lent: Option<Version> = None;
+        for (row, name) in names.iter().enumerate() {
+            let op = batch.op(row);
             let mut values = table.values(&batch, row);
+            let mut missing = BTreeSet::new();
+            let before;
             if let Some(columns) = lacking.get(&row) {
-                before = newest.get(&name).cloned().flatten();
-                let before = before.as_ref().ok_or(NotPlaced::Unknown)?;
-                let before = table.form.read(before);
-                let before = before.ok_or_else(|| NotPlaced::State(mirrors.unreadable()))?;
+                before = match op {
+                    Op::Insert => lent.take(),
+                    _ => newest.get(name).cloned().flatten(),
+                };
+                let mut known = match &before {
+                    Some(before) => before
+                        .known(&table.form)
+                        .ok_or_else(|| NotPlaced::State(mirrors.unreadable()))?,
+                    None => vec![None; values.len()],
+                };
                 for &column in columns {
-                    values[column] = before[column].clone();
+                    match known[column].take() {
+                        Some(value) => values[column] = value,
+                        None => _ = missing.insert(column),
+                    }
                 }
             }
-            let op = batch.op(row);
+            if lends(row) {
+                lent = newest.get(name).cloned().flatten();
+            }
+            let mark = filling.mark(missing)?;
             whole.push(op, &values);
-            let written = (op != Op::Delete).then(|| Bytes::from(table.form.write(&values)));
+            let written = (op != Op::Delete).then(|| Version {
+                row: table.form.write(&values).into(),
+                mark,
+            });
             newest.insert(name.clone(), written.clone());
-            rows.push((name, written));
+            rows.push((name.clone(), written));
         }
         Ok(Placed {
             batch: whole.finish(&table.shape.table),
@@ -206,7 +321,10 @@ impl Placed {
     /// The same for a batch that has every value already.
     pub fn whole(table: &Mirrored, batch: ChangeBatch, mirrors: &Mirrors) -> Placed {
         let row = |row| {
-            let written = || Bytes::from(table.form.write(&table.values(&batch, row)));
+            let written = || Version {
+                row: table.form.write(&table.values(&batch, row)).into(),
+                mark: None,
+            };
             let written = (batch.op(row) != Op::Delete).then(written);
             (table.name(&batch, row, mirrors), written)
         };
@@ -217,9 +335,15 @@ impl Placed {
     }
 
     pub fn apply(self, mirrors: &mut Mirrors) {
-        for (name, row) in self.rows {
-            match row {
-                Some(row) => mirrors.put(name, row),
+        for (name, version) in self.rows {
+            match version {
+                Some(Version { row, mark }) => {
+                    // This takes the mark of the version before away.
+                    mirrors.put(name.clone(), row);
+                    if mark.is_some() {
+                        mirrors.mark(name, mark);
+                    }
+                }
                 None => mirrors.delete(name),
             }
         }
@@ -228,6 +352,8 @@ impl Placed {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::super::fake::{FakeSource, Recorder, plan, state_at};
     use super::*;
     use crate::change::ColumnSpec;
@@ -312,13 +438,16 @@ mod tests {
     }
 
     /// What a value of a change is.
-    #[derive(Clone, Copy)]
+    #[derive(Debug, Clone, Copy)]
     enum Sent {
         Is(&'static str),
         Null,
         LeftOut,
     }
     use Sent::{Is, LeftOut, Null};
+
+    /// An `n` that the source left out.
+    const OMITTED: i64 = i64::MIN;
 
     /// Changes to such a table, each an operation, an id, a note, and an n.
     fn changes_of(table: &Mirrored, rows: &[(Op, i64, Sent, i64)]) -> SourceChanges {
@@ -333,9 +462,13 @@ mod tests {
                     ValueRef::Null
                 }
             };
-            let n = match op {
-                Op::Delete => ValueRef::Null,
-                _ => ValueRef::Int(*n),
+            let n = match (op, *n) {
+                (Op::Delete, _) => ValueRef::Null,
+                (_, OMITTED) => {
+                    omitted.push((row, 2));
+                    ValueRef::Null
+                }
+                (_, n) => ValueRef::Int(n),
             };
             batch.push(*op, &[note, ValueRef::Int(*id), n]);
         }
@@ -377,6 +510,14 @@ mod tests {
 
     use Op::{Delete, Insert, Upsert};
 
+    type Row = (Op, i64, Sent, i64);
+
+    /// Puts these rows, which have every value, into the mirror.
+    fn put(state: &mut State, table: &Mirrored, rows: &[Row]) {
+        let rows = changes_of(table, rows).batch;
+        Placed::whole(table, rows, state.mirrors()).apply(state.mirrors_mut());
+    }
+
     #[tokio::test]
     async fn a_batch_changes_its_mirror_row_by_row() {
         let (mut state, table) = notes().await;
@@ -391,7 +532,8 @@ mod tests {
         ];
         let changes = changes_of(&table, &rows);
         let sent = show(&changes.batch);
-        let placed = Placed::of(&table, changes, state.mirrors()).await.unwrap();
+        let placed = Placed::of(&table, changes, Filling::Current, state.mirrors());
+        let placed = placed.await.unwrap();
         assert_eq!(show(&placed.batch), sent);
         // Until it is applied, nothing has changed.
         assert_eq!(state.mirrors().waiting(), 0);
@@ -409,8 +551,7 @@ mod tests {
     async fn an_omitted_value_is_the_one_of_the_row_just_before() {
         let (mut state, table) = notes().await;
         let before = [(Insert, 1, Is("one"), 10), (Insert, 2, Null, 20)];
-        let before = Placed::of(&table, changes_of(&table, &before), state.mirrors()).await;
-        before.unwrap().apply(state.mirrors_mut());
+        put(&mut state, &table, &before);
         // In the file, and then in memory.
         mirror(&mut state, &table).await;
         let rows = [
@@ -426,8 +567,12 @@ mod tests {
             (Delete, 2, Null, 0),
             (Insert, 2, Is("two"), 22),
             (Upsert, 2, LeftOut, 23),
+            // under its old key
+            (Delete, 1, Null, 0),
+            (Insert, 4, LeftOut, 14),
         ];
-        let placed = Placed::of(&table, changes_of(&table, &rows), state.mirrors());
+        let changes = changes_of(&table, &rows);
+        let placed = Placed::of(&table, changes, Filling::Current, state.mirrors());
         let placed = placed.await.unwrap();
         assert_eq!(
             show(&placed.batch),
@@ -442,11 +587,14 @@ mod tests {
                 "delete Int(2)",
                 "insert Int(2) Text(\"two\") Int(22)",
                 "upsert Int(2) Text(\"two\") Int(23)",
+                "delete Int(1)",
+                "insert Int(4) Text(\"uno\") Int(14)",
             ]
         );
         placed.apply(state.mirrors_mut());
         let later = changes_of(&table, &[(Upsert, 3, LeftOut, 33)]);
-        let later = Placed::of(&table, later, state.mirrors()).await.unwrap();
+        let later = Placed::of(&table, later, Filling::Current, state.mirrors());
+        let later = later.await.unwrap();
         assert_eq!(
             show(&later.batch),
             ["upsert Int(3) Text(\"three\") Int(33)"]
@@ -455,9 +603,9 @@ mod tests {
         assert_eq!(
             mirror(&mut state, &table).await,
             [
-                "insert Int(1) Text(\"uno\") Int(13)",
                 "insert Int(2) Text(\"two\") Int(23)",
                 "insert Int(3) Text(\"three\") Int(33)",
+                "insert Int(4) Text(\"uno\") Int(14)",
             ]
         );
     }
@@ -466,16 +614,15 @@ mod tests {
     #[tokio::test]
     async fn an_omitted_value_that_nobody_knows_has_no_place() {
         let (mut state, table) = notes().await;
-        let before = [(Insert, 1, Is("one"), 10)];
-        let before = Placed::of(&table, changes_of(&table, &before), state.mirrors()).await;
-        before.unwrap().apply(state.mirrors_mut());
+        put(&mut state, &table, &[(Insert, 1, Is("one"), 10)]);
         for rows in [
-            // no such row, none any more, and one whose key changed
+            // no such row, none any more, and none under the old key
             &[(Upsert, 2, LeftOut, 20)][..],
             &[(Delete, 1, Null, 0), (Upsert, 1, LeftOut, 11)],
-            &[(Delete, 1, Null, 0), (Insert, 2, LeftOut, 10)],
+            &[(Delete, 3, Null, 0), (Insert, 2, LeftOut, 10)],
         ] {
-            let placed = Placed::of(&table, changes_of(&table, rows), state.mirrors()).await;
+            let changes = changes_of(&table, rows);
+            let placed = Placed::of(&table, changes, Filling::Current, state.mirrors()).await;
             assert!(matches!(placed, Err(NotPlaced::Unknown)));
         }
 
@@ -483,11 +630,235 @@ mod tests {
         let name = state.mirrors().key(0, &RowKey(vec![KeyValue::Int(5)]));
         state.mirrors_mut().put(name, "s3cret".into());
         let changes = changes_of(&table, &[(Upsert, 5, LeftOut, 50)]);
-        let placed = Placed::of(&table, changes, state.mirrors()).await;
+        let placed = Placed::of(&table, changes, Filling::Current, state.mirrors()).await;
         let Err(NotPlaced::State(error)) = placed else {
             panic!("a row that cannot be read was taken");
         };
         assert_eq!(error, state.mirrors().unreadable());
+    }
+
+    fn transaction(name: &str) -> TransactionId {
+        TransactionId(name.into())
+    }
+
+    /// The row with this id in the mirror as it is now, as `one 10`, and what its mark says.
+    async fn row_of(state: &State, table: &Mirrored, id: i64) -> String {
+        let name = state
+            .mirrors()
+            .key(table.place, &RowKey(vec![KeyValue::Int(id)]));
+        let row = state.mirrors().rows(std::slice::from_ref(&name)).await;
+        let mut shown = match row.unwrap().remove(0) {
+            None => "none".to_string(),
+            Some(row) => {
+                let values = table.form.read(&row).unwrap();
+                assert_eq!(values[1], ValueRef::Int(id));
+                let value = |column: usize| match &values[column] {
+                    ValueRef::Text(text) => text.to_string(),
+                    ValueRef::Int(n) => n.to_string(),
+                    _ => "-".to_string(),
+                };
+                format!("{} {}", value(0), value(2))
+            }
+        };
+        if let Some(Mark {
+            columns,
+            changed_by: TransactionId(by),
+        }) = state.mirrors().marks().get(&name)
+        {
+            let by = String::from_utf8(by.clone()).unwrap();
+            shown += &format!(", {columns:?} missing since {by}");
+        }
+        shown
+    }
+
+    /// The state in this round of step 2. The mirror has the row 1 whole. In 2 the note is
+    /// missing, and in 3 the n too, since `t0`. After the first round, 4 is whole and was read
+    /// again in this one.
+    async fn catching_up(round: u32) -> (State, Mirrored) {
+        let (mut state, table) = notes().await;
+        state.read_ended(at(0x20)).await.unwrap();
+        let rows = [
+            (Insert, 1, Is("one"), 10),
+            (Insert, 2, Null, 20),
+            (Insert, 3, Null, OMITTED),
+            (Insert, 4, Is("four"), 40),
+        ];
+        put(&mut state, &table, &rows);
+        let name = |id| {
+            state
+                .mirrors()
+                .key(table.place, &RowKey(vec![KeyValue::Int(id)]))
+        };
+        let names = [2, 3, 4].map(name);
+        for (name, columns) in names.iter().zip([&[0][..], &[0, 2]]) {
+            let mark = Mark {
+                columns: columns.iter().copied().collect(),
+                changed_by: transaction("t0"),
+            };
+            state.mirrors_mut().mark(name.clone(), Some(mark));
+        }
+        for this in 2..=round {
+            let read = match this == round {
+                true => BTreeSet::from([names[2].clone()]),
+                false => BTreeSet::new(),
+            };
+            state.read_again(read, at(0x20)).await.unwrap();
+        }
+        (state, table)
+    }
+
+    #[tokio::test]
+    async fn in_step_2_what_cannot_be_known_is_marked() {
+        let gone = |id| (Delete, id, Null, 0);
+        let every_round = &[1, 2, 3][..];
+        let later = &every_round[1..];
+        for (rounds, rows, id, expected) in [
+            // the same key: in the mirror, marked there, and not there
+            (every_round, &[(Upsert, 1, LeftOut, 11)][..], 1, "one 11"),
+            (every_round, &[(Upsert, 4, LeftOut, 41)], 4, "four 41"),
+            (
+                every_round,
+                &[(Upsert, 2, LeftOut, 21)],
+                2,
+                "- 21, {0} missing since t1",
+            ),
+            (
+                every_round,
+                &[(Upsert, 9, LeftOut, 90)],
+                9,
+                "- 90, {0} missing since t1",
+            ),
+            // Each value is by itself.
+            (every_round, &[(Upsert, 1, LeftOut, OMITTED)], 1, "one 10"),
+            (
+                every_round,
+                &[(Upsert, 3, LeftOut, 31)],
+                3,
+                "- 31, {0} missing since t1",
+            ),
+            (
+                every_round,
+                &[(Upsert, 3, Is("three"), OMITTED)],
+                3,
+                "three -, {2} missing since t1",
+            ),
+            (every_round, &[(Upsert, 3, Null, 32)], 3, "- 32"),
+            // a row that an earlier change of the batch made, marked, or deleted
+            (
+                every_round,
+                &[(Upsert, 2, Is("two"), 21), (Upsert, 2, LeftOut, 22)],
+                2,
+                "two 22",
+            ),
+            (
+                every_round,
+                &[(Upsert, 9, LeftOut, 90), (Upsert, 9, LeftOut, 91)],
+                9,
+                "- 91, {0} missing since t1",
+            ),
+            (
+                every_round,
+                &[gone(1), (Upsert, 1, LeftOut, 11)],
+                1,
+                "- 11, {0} missing since t1",
+            ),
+            (every_round, &[(Upsert, 9, LeftOut, 90), gone(9)], 9, "none"),
+            // The first round never takes a value from the old key's row.
+            (
+                &[1],
+                &[gone(1), (Insert, 5, LeftOut, 11)],
+                5,
+                "- 11, {0} missing since t1",
+            ),
+            (
+                &[1],
+                &[
+                    (Upsert, 1, Is("uno"), 11),
+                    gone(1),
+                    (Insert, 5, LeftOut, 12),
+                ],
+                5,
+                "- 12, {0} missing since t1",
+            ),
+            // A later one does,
+            (later, &[gone(1), (Insert, 5, LeftOut, 11)], 5, "one 11"),
+            (
+                later,
+                &[
+                    (Upsert, 1, Is("uno"), 11),
+                    gone(1),
+                    (Insert, 5, LeftOut, 12),
+                ],
+                5,
+                "uno 12",
+            ),
+            (
+                later,
+                &[
+                    gone(1),
+                    (Insert, 5, LeftOut, 11),
+                    (Insert, 1, Is("new"), 12),
+                    gone(5),
+                    (Insert, 6, LeftOut, OMITTED),
+                ],
+                6,
+                "one 11",
+            ),
+            // unless there is none,
+            (
+                later,
+                &[gone(9), (Insert, 5, LeftOut, 90)],
+                5,
+                "- 90, {0} missing since t1",
+            ),
+            (
+                later,
+                &[(Upsert, 6, Is("six"), 60), (Insert, 5, LeftOut, 50)],
+                5,
+                "- 50, {0} missing since t1",
+            ),
+            // it was read again in this round, whatever happened to that key since,
+            (
+                later,
+                &[gone(4), (Insert, 5, LeftOut, OMITTED)],
+                5,
+                "- -, {0, 2} missing since t1",
+            ),
+            (
+                later,
+                &[
+                    gone(4),
+                    (Insert, 4, Is("new"), 41),
+                    gone(4),
+                    (Insert, 5, LeftOut, 42),
+                ],
+                5,
+                "- 42, {0} missing since t1",
+            ),
+            // or it lacks this value.
+            (
+                later,
+                &[gone(2), (Insert, 5, LeftOut, OMITTED)],
+                5,
+                "- 20, {0} missing since t1",
+            ),
+        ] {
+            for &round in rounds {
+                let (mut state, table) = catching_up(round).await;
+                let by = &transaction("t1");
+                let filling = Filling::CatchingUp { round, by };
+                let changes = changes_of(&table, rows);
+                let placed = Placed::of(&table, changes, filling, state.mirrors()).await;
+                placed.unwrap().apply(state.mirrors_mut());
+                let found = row_of(&state, &table, id).await;
+                assert_eq!(found, expected, "round {round}: {rows:?}");
+                // what no change was about
+                if !rows.iter().any(|row| row.1 == 3) {
+                    let other = row_of(&state, &table, 3).await;
+                    assert_eq!(other, "- -, {0, 2} missing since t0");
+                }
+            }
+        }
     }
 
     #[tokio::test]
