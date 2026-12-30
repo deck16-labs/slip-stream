@@ -4,6 +4,10 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use slip_stream::pairing::PairingId;
+use slip_stream::position::Position;
+use slip_stream::source::StreamNames;
+use slip_stream::state::{NewPipeline, State, StateDir, StateError};
 use support::pg::free_port;
 use support::{cases::cases, *};
 
@@ -50,6 +54,63 @@ fn run_prints_the_pipeline_it_loaded() {
     let stderr = String::from_utf8(out.stderr.clone()).unwrap();
     assert!(stderr.starts_with(OFFLINE_START), "{stderr}");
     assert_no_secrets(&out);
+}
+
+/// The state file is opened first, so nothing has to be reached for this.
+#[test]
+fn a_state_file_that_makes_redb_panic_ends_the_run_with_its_damage() {
+    const REASON: &str = "redb stopped with an internal error";
+    let f = Fixture::valid();
+    let (dir, path) = (StateDir::new(&f.path("state")), f.path("state/state.redb"));
+    fs::create_dir(dir.path()).unwrap();
+    let new = NewPipeline {
+        pairing: PairingId::random().unwrap(),
+        names: StreamNames(vec![("database".to_string(), "secret".to_string())]),
+        models: Vec::new(),
+        tables: Vec::new(),
+        position: Position::from_bytes([0; 16]),
+        records: Vec::new(),
+    };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    drop(runtime.block_on(State::make(&dir, new)).unwrap());
+
+    // One of its pages says that it has more entries than fit in it.
+    let whole = fs::read(&path).unwrap();
+    let panics = |page: &usize| {
+        let mut altered = whole.clone();
+        altered[page * 4096 + 2] = 0xF0;
+        fs::write(&path, &altered).unwrap();
+        let panics = matches!(State::open(&dir), Err(StateError::Damaged { reason, .. }) if reason == REASON);
+        fs::write(&path, &altered).unwrap();
+        panics
+    };
+    let page = (1..whole.len() / 4096).find(panics);
+    assert!(page.is_some(), "redb does not panic for any page");
+
+    let out = command(&f)
+        .arg("run")
+        .arg("--config")
+        .arg(f.config_path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let mut lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(
+        lines.pop().unwrap(),
+        format!(
+            "error: the state file {} is damaged: {REASON}. If it is this pipeline's, delete it and start slip-stream again: it then gives the steps to start over.",
+            path.display()
+        )
+    );
+    assert!(!lines.is_empty());
+    for line in lines {
+        let start = "redb, which keeps the state file, stopped with an internal error at ";
+        let place = line.strip_prefix(start).and_then(|at| at.rsplit_once(':'));
+        let (file, number) = place.unwrap_or_else(|| panic!("{stderr}"));
+        assert!(file.ends_with(".rs"), "{stderr}");
+        assert!(number.parse::<u32>().is_ok(), "{stderr}");
+    }
 }
 
 #[test]

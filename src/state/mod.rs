@@ -13,6 +13,7 @@ use bytes::Bytes;
 use serde_json::Value;
 
 use self::redb::RedbStores;
+pub use self::redb::install_panic_hook;
 use crate::model::{
     RecordedModel, RecordedTable, columns_from_json, columns_to_json, key_from_json,
 };

@@ -1,10 +1,11 @@
 //! The state as one redb file. Only this module knows redb.
 
+use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Write as _};
 use std::ops::Bound;
 use std::os::unix::fs::OpenOptionsExt;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{self, AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -135,6 +136,30 @@ fn folder(path: &Path) -> &Path {
     }
 }
 
+thread_local! {
+    /// Whether this thread is in `caught`.
+    static IN_REDB: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Keeps the text of redb's panics off stderr, for the rest of the process: on a damaged
+/// file it can have a part of a row. One line says where redb panicked instead. Every other
+/// panic goes to the hook that is there now.
+pub fn install_panic_hook() {
+    let before = panic::take_hook();
+    panic::set_hook(Box::new(move |panic| {
+        if !IN_REDB.get() {
+            return before(panic);
+        }
+        let place = panic.location().map(|at| (at.file(), at.line()));
+        let (file, line) = place.unwrap_or(("an unknown place", 0));
+        // `eprintln` would panic if nobody reads it, and that ends the process here.
+        let _ = writeln!(
+            io::stderr(),
+            "redb, which keeps the state file, stopped with an internal error at {file}:{line}"
+        );
+    }));
+}
+
 /// Does `work`, which calls redb, and gives an error if that panicked. redb trusts what it
 /// reads, so on a damaged file nearly every call of it can panic, also the drop that closes
 /// the file.
@@ -142,34 +167,44 @@ fn folder(path: &Path) -> &Path {
 /// Rust lets nobody catch a panic that comes while another one unwinds. redb has a few of
 /// those, in a commit on a damaged file, and they end the process.
 fn caught<T>(work: impl FnOnce() -> T) -> Result<T, StoreError> {
-    catch_unwind(AssertUnwindSafe(work)).map_err(|_| panicked())
+    let before = IN_REDB.replace(true);
+    let done = catch_unwind(AssertUnwindSafe(work));
+    IN_REDB.set(before);
+    done.map_err(|_| panicked())
 }
 
-/// What a panic of redb means here. Its own text went to stderr.
+/// What a panic of redb means here.
 fn panicked() -> StoreError {
     StoreError::Damaged("redb stopped with an internal error".to_string())
 }
 
-/// What a redb error means here.
+/// What a redb error means here. No text with something that redb read from the file goes
+/// on: after damage, that can be a part of a row.
 fn told(error: impl Into<Error>) -> StoreError {
+    let damaged = |reason: &str| StoreError::Damaged(reason.to_string());
     match error.into() {
         Error::DatabaseAlreadyOpen | Error::LockProtocolMismatch => StoreError::InUse,
-        Error::Corrupted(reason) => StoreError::Damaged(reason),
+        Error::Corrupted(_) => damaged("redb found it corrupted"),
         // By a panic in a call on another thread.
         Error::LockPoisoned(_) => panicked(),
+        // It is empty, or no redb file.
         Error::Io(error) if error.kind() == io::ErrorKind::InvalidData => {
             StoreError::Damaged(error.to_string())
         }
         // The error's own text speaks of a buffer.
         Error::Io(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
-            StoreError::Damaged("it ends too early".to_string())
+            damaged("it ends too early")
         }
         Error::Io(error) => StoreError::Io(error),
         // redb files, but none that a slip-stream wrote.
-        error @ (Error::UpgradeRequired(_)
-        | Error::TableTypeMismatch(_)
-        | Error::TableIsMultimap(_)
-        | Error::TypeDefinitionChanged(_)) => StoreError::Damaged(error.to_string()),
+        Error::TableTypeMismatch(_) | Error::TypeDefinitionChanged(_) => {
+            damaged("one of its tables has other types")
+        }
+        // Their texts have the format's number, and the name that was asked for.
+        error @ (Error::UpgradeRequired(_) | Error::TableIsMultimap(_)) => {
+            StoreError::Damaged(error.to_string())
+        }
+        // Fixed texts, or with the length of a value that was to be written.
         error => StoreError::Io(io::Error::other(error.to_string())),
     }
 }
@@ -308,6 +343,8 @@ fn apply(write: &Write, table: &mut redb::Table<Slice, Slice>) -> Result<(), Sto
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
     use std::sync::Barrier;
     use std::sync::atomic::AtomicUsize;
     use std::thread;
@@ -780,16 +817,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.redb");
         let [killed, closed] = killed_and_closed(&path);
-        assert_told(&path, "empty", b"");
-        assert_told(&path, "foreign", b"hello\n");
+        let empty = "Database file is empty and creating a new database was not requested";
+        assert_eq!(told_for(&path, b""), empty);
+        let foreign = "Not a redb database: magic number mismatch";
+        assert_eq!(told_for(&path, b"hello\n"), foreign);
         for (name, bytes) in [("killed", &killed), ("closed", &closed)] {
             fs::write(&path, bytes).unwrap();
             assert!(holds(&*open(&path), &first()).unwrap(), "{name}");
+            assert_eq!(told_for(&path, &bytes[..1]), foreign, "{name}");
             // Also in the header, and to whole pages.
-            let mut cuts = vec![1, 14, 100, 315, 320, 8192, 65536, bytes.len() - 1];
+            let mut cuts = vec![14, 100, 315, 320, 8192, 65536, bytes.len() - 1];
             cuts.extend([10, 50, 99].map(|percent| bytes.len() * percent / 100));
             for cut in cuts {
-                assert_told(&path, &format!("{name}, cut to {cut}"), &bytes[..cut]);
+                let reason = told_for(&path, &bytes[..cut]);
+                assert!(
+                    ["it ends too early", "redb found it corrupted"].contains(&&reason[..]),
+                    "{name}, cut to {cut}: {reason}"
+                );
             }
         }
 
@@ -820,14 +864,45 @@ mod tests {
         eprintln!("100 altered copies: {counts:?}");
     }
 
-    /// Asserts that a file with these bytes is refused when it is opened, or read.
-    fn assert_told(path: &Path, name: &str, bytes: &[u8]) {
+    /// How a file with these bytes is told to be damaged, when it is opened or read.
+    fn told_for(path: &Path, bytes: &[u8]) -> String {
         fs::write(path, bytes).unwrap();
         let opened = RedbStores.open(path);
-        let read = opened.and_then(|store| holds(&*store.expect("there is a file"), &first()));
-        match read {
-            Err(StoreError::Damaged(reason)) if !reason.is_empty() => {}
-            read => panic!("{name}: {read:?}"),
+        match opened.and_then(|store| holds(&*store.expect("there is a file"), &first())) {
+            Err(StoreError::Damaged(reason)) => reason,
+            read => panic!("with {} bytes: {read:?}", bytes.len()),
+        }
+    }
+
+    /// redb's own texts can have an offset that it read out of a row, or the name of a type.
+    #[test]
+    fn what_redb_read_is_not_told() {
+        let offset = "Leaf page r0.0/3 corrupted. Last offset 1847604025 beyond end of data 4096";
+        let StoreError::Damaged(reason) = told(Error::Corrupted(offset.to_string())) else {
+            panic!("it is damaged");
+        };
+        assert_eq!(reason, "redb found it corrupted");
+
+        // Files of redb with tables that no slip-stream makes.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        let database = Database::create(&path).unwrap();
+        let transaction = database.begin_write().unwrap();
+        let texts = TableDefinition::<&str, &str>::new(A);
+        transaction.open_table(texts).unwrap();
+        let many = redb::MultimapTableDefinition::<Slice, Slice>::new(B);
+        transaction.open_multimap_table(many).unwrap();
+        transaction.commit().unwrap();
+        drop(database);
+        let store = open(&path);
+        for (table, expected) in [
+            (A, "one of its tables has other types"),
+            (B, "b is a multimap table"),
+        ] {
+            let Err(StoreError::Damaged(reason)) = store.get(table, &[]) else {
+                panic!("{table} was opened");
+            };
+            assert_eq!(reason, expected);
         }
     }
 
@@ -882,6 +957,78 @@ mod tests {
             return Some("read");
         }
         is_panic(&store.save(&first())).then_some("save")
+    }
+
+    /// Runs itself again, because a hook is the whole process's.
+    #[test]
+    fn a_panic_of_redb_is_printed_without_its_text() {
+        const AGAIN: &str = "SLIP_STREAM_TEST_PANICS";
+        if std::env::var_os(AGAIN).is_some() {
+            panic_in_every_way();
+        }
+        let again = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("state::redb::tests::a_panic_of_redb_is_printed_without_its_text")
+            .env(AGAIN, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(again.stderr).unwrap();
+        assert!(!stderr.contains("secret"), "{stderr}");
+        // Only the file of a place, because the lines of this one move.
+        let printed = stderr.lines().map(|line| {
+            let start = "redb, which keeps the state file, stopped with an internal error at ";
+            let place = line.strip_prefix(start).and_then(|at| at.rsplit_once(':'));
+            match place {
+                Some((file, number)) if number.parse::<u32>().is_ok() => format!("redb at {file}"),
+                _ => line.to_string(),
+            }
+        });
+        let printed: Vec<String> = printed.collect();
+        // In the order of `panic_in_every_way`. Rust's own come after it.
+        let expected = [
+            "redb at src/state/redb.rs",
+            "the hook before: on another thread",
+            "redb at src/state/redb.rs",
+            "the hook before: after it",
+            "redb at src/state/redb.rs",
+            "redb at src/state/redb.rs",
+        ];
+        assert!(printed.starts_with(&expected.map(String::from)), "{stderr}");
+        assert_eq!(again.status.signal(), Some(6), "it was no abort: {stderr}");
+    }
+
+    /// Ends the process.
+    fn panic_in_every_way() -> ! {
+        std::panic::set_hook(Box::new(|panic| {
+            let text = panic.payload_as_str().unwrap_or_default();
+            eprintln!("the hook before: {text}");
+        }));
+        install_panic_hook();
+
+        assert!(caught(|| panic!("secret {}", 1)).is_err());
+        // One within another.
+        let done = caught(|| {
+            assert!(caught(|| ()).is_ok());
+            thread::scope(|scope| {
+                let other = scope.spawn(|| panic!("on another thread"));
+                let _ = other.join();
+            });
+            panic!("secret {}", 2)
+        });
+        assert!(done.is_err());
+        assert!(catch_unwind(|| panic!("after it")).is_err());
+
+        struct PanicsToo;
+        impl Drop for PanicsToo {
+            fn drop(&mut self) {
+                panic!("secret {}", 4);
+            }
+        }
+        let _ = caught(|| {
+            let _panics_too = PanicsToo;
+            panic!("secret {}", 3);
+        });
+        unreachable!("nobody can catch both");
     }
 
     #[test]

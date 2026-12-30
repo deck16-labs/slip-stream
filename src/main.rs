@@ -11,6 +11,7 @@ use clap::{Parser, Subcommand};
 use slip_stream::config::{Pipeline, ProcessEnv, load};
 use slip_stream::engine::Timings;
 use slip_stream::run::run_pipeline;
+use slip_stream::state::install_panic_hook;
 use slip_stream::summary::render;
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -37,6 +38,7 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    install_panic_hook();
     match Cli::parse().command {
         Command::Run { config } => run(config),
     }
