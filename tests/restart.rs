@@ -151,11 +151,7 @@ impl<'a> Pipe<'a> {
 
     /// Stops a run that is meant to be going on still.
     fn stop(&self, running: Running) -> String {
-        let out = running.stop();
-        assert_no_secrets(&out);
-        let stderr = String::from_utf8(out.stderr).unwrap();
-        assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
-        assert!(!stderr.contains("error:"), "{stderr}");
+        let stderr = clean_exit(&running.stop());
         self.wait_free();
         stderr
     }
@@ -1333,7 +1329,7 @@ fn a_source_crash_stops_neither_destination() {
 }
 
 fn a_source_crash_does_not_stop(to: To) {
-    let mut server = PgServer::start(&[], &[]);
+    let server = PgServer::start(&[], &[]);
     let pipe = Pipe::new(&server, to, "rs_crash");
     // no Slot guard: the crash would end its session, and the server goes
     // with the test anyway

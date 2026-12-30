@@ -6,9 +6,8 @@
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
@@ -37,7 +36,7 @@ pub struct PgServer {
     settings: Vec<String>,
     /// The server started by `restart_immediately`, stopped before the
     /// wrapper deletes the folder.
-    restarted: Option<Child>,
+    restarted: Mutex<Option<Child>>,
 }
 
 impl PgServer {
@@ -158,7 +157,7 @@ impl PgServer {
             stdin,
             wrapper,
             settings,
-            restarted: None,
+            restarted: Mutex::new(None),
         };
         let version: String = server
             .wait_until_ready()
@@ -268,7 +267,11 @@ impl PgServer {
     /// Stops the server in immediate mode (SIGQUIT, as in a crash), then
     /// starts it again on the same port with the same arguments, as this
     /// test's own child, and waits until it accepts connections.
-    pub fn restart_immediately(&mut self) {
+    pub fn restart_immediately(&self) {
+        let mut restarted = self
+            .restarted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let pid_file = self.dir.join("data/postmaster.pid");
         let pid = fs::read_to_string(&pid_file)
             .unwrap()
@@ -284,7 +287,7 @@ impl PgServer {
             assert!(Instant::now() < deadline, "Postgres did not stop");
             thread::sleep(Duration::from_millis(20));
         }
-        if let Some(mut old) = self.restarted.take() {
+        if let Some(mut old) = restarted.take() {
             let _ = old.wait();
         }
         let log = fs::OpenOptions::new()
@@ -301,7 +304,7 @@ impl PgServer {
             .stderr(log)
             .spawn()
             .unwrap();
-        self.restarted = Some(child);
+        *restarted = Some(child);
         self.wait_until_ready();
     }
 
@@ -375,7 +378,8 @@ impl PgServer {
 
 impl Drop for PgServer {
     fn drop(&mut self) {
-        if let Some(mut child) = self.restarted.take() {
+        let restarted = self.restarted.get_mut();
+        if let Some(mut child) = restarted.unwrap_or_else(PoisonError::into_inner).take() {
             let _ = Command::new("kill")
                 .args(["-INT", &child.id().to_string()])
                 .status();

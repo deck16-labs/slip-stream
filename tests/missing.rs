@@ -223,6 +223,10 @@ fn a_row_that_moves_while_it_is_read_again_is_whole() {
 /// A standby shows what a commit did while it still replays it: the files of dropped tables are
 /// removed after that, for one. The row is read again just then, and finds another one under
 /// its key. A round that ended before that commit would take the other row's value for right.
+///
+/// Nothing here shows that the read did come before the replay had ended. Mostly it does, but the
+/// run says the same when it did not. Without that chance
+/// `the_fill_ends_on_a_standby_past_what_it_replays` in `source::postgres::fill` guards the rule.
 #[test]
 fn a_commit_that_is_seen_before_its_replay_ends_is_before_the_rounds_end() {
     let primary = PgServer::start(&[], &[]);

@@ -356,9 +356,10 @@ fn a_standby_promoted_between_two_streams_ends_the_run() {
     );
 }
 
-/// Its role sees of the WAL receiver only that there is one, and that is enough: nothing is
-/// waited for on a standby whose primary is silent. The stream has to get to that end by
-/// itself, also when the last record ends with its page.
+/// Its role sees of the WAL receiver only that there is one, and that is enough: while there is,
+/// nothing is waited for, also when the primary is silent. The stream has to get to that end by
+/// itself, also when the last record ends with its page. After a restart the receiver says that
+/// it is at the start of a segment, before what is replayed, until something new comes.
 #[test]
 fn the_fill_ends_where_a_standby_has_received() {
     let primary = PgServer::start(&[], &[]);
@@ -380,13 +381,18 @@ fn the_fill_ends_where_a_standby_has_received() {
     let mut f = StreamFixture::new(&standby, "received", "received", "received");
     f.replace("user = \"postgres\"", "user = \"received\"");
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    for ends_a_page in [false, true] {
-        match ends_a_page {
-            false => {
+    for last in ["a record", "a page", "a restart"] {
+        match last {
+            "a record" => {
                 let message = "select pg_logical_emit_message(true, '', 'x')";
                 primary.admin().batch_execute(message).unwrap();
             }
-            true => primary.end_wal_at_a_page_boundary(),
+            "a page" => primary.end_wal_at_a_page_boundary(),
+            _ => {
+                standby.restart_immediately();
+                let receives = "select exists (select 1 from pg_stat_wal_receiver)";
+                wait_until(&standby, receives, "the standby has no stream");
+            }
         }
         wait_replayed(&standby, &primary);
         let written = wal_position(&mut primary.admin());
@@ -397,9 +403,9 @@ fn the_fill_ends_where_a_standby_has_received() {
             let took = started.elapsed();
             // a silent primary still writes something of its own now and then
             let after = tokio::task::block_in_place(|| wal_position(&mut primary.admin()));
-            let positions = [written, end, after].map(lsn::show);
-            assert!(written <= end && end <= after, "{positions:?}");
-            assert!(took < Duration::from_secs(4), "took {took:?}");
+            let positions = [written, end, after];
+            assert!(positions.is_sorted(), "{:?}", positions.map(lsn::show));
+            assert!(took < Duration::from_secs(4), "took {took:?} after {last}");
 
             let after = source.startup().confirmed;
             source.start(after).await.unwrap();

@@ -659,7 +659,12 @@ impl Stopped {
 
 impl Drop for Stopped {
     fn drop(&mut self) {
-        signal(self.0, "-CONT");
+        // It may be gone, and a panic during another one ends every test of this binary.
+        let id = self.0.to_string();
+        let sent = Command::new("kill").args(["-CONT", &id]).status();
+        if !sent.as_ref().is_ok_and(ExitStatus::success) {
+            eprintln!("process {id} may be stopped still: {sent:?}");
+        }
     }
 }
 
@@ -916,9 +921,15 @@ impl Slot {
     /// writes by itself.
     pub fn on_standby(standby: &PgServer, primary: &PgServer, name: &str) -> Slot {
         let mut admin = primary.admin();
+        // more than its statement may take
+        let deadline = Instant::now() + Duration::from_secs(60);
         thread::scope(|scope| {
             let making = scope.spawn(|| Slot::logical(standby, name));
             while !making.is_finished() {
+                assert!(
+                    Instant::now() < deadline,
+                    "slot {name} was not made on the standby within 60 s"
+                );
                 admin
                     .batch_execute("select pg_log_standby_snapshot()")
                     .unwrap();
@@ -936,7 +947,8 @@ impl Drop for Slot {
             let dropped = self
                 .admin
                 .execute("select pg_drop_replication_slot($1)", &[&self.name]);
-            if dropped.is_ok() {
+            // after a crash of the server its session is gone
+            if dropped.is_ok() || self.admin.is_closed() {
                 return;
             }
             thread::sleep(Duration::from_millis(50));

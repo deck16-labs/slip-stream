@@ -46,7 +46,8 @@ pub const CONFLICT_WAITS: [Duration; 4] = [
 const FINISHED_POLL: Duration = Duration::from_millis(20);
 
 /// How long to ask a standby that has no stream from its primary whether it has replayed more.
-/// After that it is taken to have nothing to replay.
+/// After that it is taken to have nothing to replay. So a commit is missed that a read saw, and
+/// that then takes longer than this to remove the files of the tables it dropped.
 const REPLAY_WAIT: Duration = Duration::from_secs(5);
 
 /// Whether an error is a standby cancelling a read because it held up WAL
@@ -117,17 +118,22 @@ impl Standby {
     /// had replayed when it was asked first.
     ///
     /// Not simply `replayed`: a standby shows what a commit did while it still replays it, and
-    /// moves `replayed` only after that. A read may have seen such a commit. If it came over
-    /// the stream, it was received before. If not, it begins where `replayed` was, and is over
-    /// once that has moved.
+    /// moves `replayed` only after that. A read may have seen such a commit. While a receiver
+    /// runs, that was received before: Postgres starts one only once it has replayed all that
+    /// it finds elsewhere. Without one, the commit begins where `replayed` was, and is over once
+    /// that has moved.
     fn fill_end(self, first: Position) -> Option<Position> {
         let Standby {
             receives,
             received,
             replayed,
         } = self;
-        let received = received.filter(|received| receives && *received >= replayed);
-        received.or_else(|| (replayed > first).then_some(replayed))
+        if !receives {
+            return (replayed > first).then_some(replayed);
+        }
+        // One that has just started says that it is at the start of a segment, and that can be
+        // replayed already.
+        Some(received.map_or(replayed, |received| received.max(replayed)))
     }
 }
 
@@ -900,10 +906,11 @@ mod tests {
         assert_eq!(end(true, Some(180), 100), Some(180));
         assert_eq!(end(true, Some(100), 100), Some(100));
         assert_eq!(end(true, Some(180), 150), Some(180));
-        // It begins at a segment's start, before what the standby had already.
-        assert_eq!(end(true, Some(64), 100), None);
+        // After a restart it says that it is at a segment's start, until the primary writes
+        // something new. There is nothing left to replay then.
+        assert_eq!(end(true, Some(64), 100), Some(100));
         assert_eq!(end(true, Some(64), 150), Some(150));
-        assert_eq!(end(true, None, 100), None);
+        assert_eq!(end(true, None, 100), Some(100));
         // None runs: what was received is from before, wherever that is.
         assert_eq!(end(false, Some(180), 100), None);
         assert_eq!(end(false, Some(100), 100), None);
