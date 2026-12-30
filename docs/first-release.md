@@ -213,9 +213,10 @@ write, go live.
   whose updates omit values can lag. `REPLICA IDENTITY FULL` avoids those lookups.
 - A damaged state file is not always noticed at the start. A damaged row is refused when it
   is read. A row that is missing, or is as it was before an earlier save, is not noticed: a
-  copy can then lack it, or have the old one. In rare cases, a damaged file ends the
-  process without slip-stream's own error, because redb panics twice (3 of 12,000 runs over
-  damaged files).
+  copy can then lack it, or have the old one. Damage in what the file has beside the rows,
+  such as which values are still missing, can also go unnoticed and put a wrong value into a
+  copy. In rare cases, a damaged file ends the process without slip-stream's own error,
+  because redb panics twice (3 of 12,000 runs over damaged files).
 - A model that cannot compute an old version of a row still stops all models when that
   version is replayed in step 4.
 - A delete can still name a row the copy never had, when the model cannot compute the row

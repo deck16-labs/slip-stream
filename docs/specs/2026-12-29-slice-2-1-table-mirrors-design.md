@@ -352,10 +352,10 @@ The rest stays as slice 1.8 has it. The file's format becomes 2.
   changes go by that too: an update of a `numeric` key from `1.0` to `1.00` is a key change
   there.
 - **Every value comes back from the mirror as it went in,** for every type of slice 1.7.
-- **Each row has a checksum behind it in the file,** 4 bytes: the CRC-32C of its key there and
-  of its bytes. A save computes it on its own thread, and it is checked and taken off where
-  the file is read. Rows in memory do not have it. A save copies its rows for that, so while
-  it runs they are in memory twice.
+- **Each row has a checksum behind it in the file,** 4 bytes: the CRC-32C of the length of its
+  key there, the key, and its bytes. A save computes it on its own thread, and it is checked
+  and taken off where the file is read. Rows in memory do not have it. A save copies its rows
+  for that, so while it runs they are in memory twice.
 - **A truncate** must not take time for each row of a large mirror while the stream waits.
 - **Size:** in the measurement, the file was about twice as large as the rows in it. Once
   built, it was up to three times as large while it grew, and four to five times for rows of
@@ -367,21 +367,33 @@ The rest stays as slice 1.8 has it. The file's format becomes 2.
 
 - redb's quick repair is on for every save, and the check of the whole file at the start is
   off.
-- A file that is no redb file, was cut short, or has a damaged header is still refused at
-  the start (T1).
+- A file that is no redb file or was cut short is still refused at the start (T1). So is one
+  with a damaged header, unless the damage is where it changes nothing that is read, or in
+  the one bit that is told of below.
 - Other damage shows when that part of the file is read. redb may panic there. A panic of
   redb is caught and ends the run with T1. Only a second panic, while the first one unwinds,
   cannot be caught: the process ends without T1 (3 of 12,000 runs over damaged files).
-- redb does not notice all damage, but the checksums do where it is in a row. A row that
-  does not fit its checksum, or is under another row's key, is not used: the run ends with
-  T1. Of 10,000 copies of a file with mirrors, each with up to 64 bytes altered, none gave
-  an altered row. Without the check, 1,095 did.
-- What stays unnoticed: a row that is missing, because its key or redb's way to it is
-  damaged (in 22 of those copies, but reading all of the file gave T1 for each); a row, or
-  the whole file, that is as it was before an earlier save, for which one bit of the file's
-  header is enough; and a wrong value in the small tables beside the mirrors, such as how
-  far a step is, unless no such value could be there. A copy can then lack a row, or have an
-  old one.
+- redb does not notice all damage, but the checksums do where it is in a row of a mirror. A
+  row that does not fit its checksum, or is under another row's key, is not used: the run
+  ends with T1. Of 10,000 copies of a file with mirrors, each with up to 64 bytes altered,
+  none gave an altered row. Without the check, 1,095 did.
+- A row that is missing or old stays unnoticed. It is missing when its key or redb's way to
+  it is damaged (in 22 of those copies, but reading all of the file gave T1 for each). It is
+  as it was before an earlier save when, for example, the disk has lost the write of a page.
+  A copy can then lack the row, or have the old one.
+- The checksums guard the mirrors' rows, not the small tables beside them. Damage there is
+  noticed only if no such value could be there. Otherwise it can put a wrong value into a
+  copy: when the mark of a missing value is altered or gone, step 3 writes the NULL that the
+  row has in its place. Or a copy lacks rows, when it is noted that they are written.
+- One bit of the header says which of the file's two latest saves counts. If it is wrong, the
+  whole file is as it was before the last save, or redb notices it (T1). An older file does
+  no harm in any step of the first copy, nor in the stream. The start refuses it if the slot
+  was told a later position (S29), if the copies are of a pipeline that the last save began
+  (T5), or if that was the file's first save (T1). Otherwise slip-stream goes on as after a
+  kill before that save.
+- That bit can do harm if slip-stream was also killed while it wrote to the file, because a
+  save uses the room of the one before the last. As a rule, the start or a read then gives
+  T1. But rows from different saves can also come together unnoticed.
 - A kill or a power cut does not cause any of this: a save is whole or absent. It takes a
   faulty disk, or someone who writes to the file.
 
@@ -501,10 +513,10 @@ Their shape in code is the builder's call.
 - **The file:** a 2 GB file opens in well under a second after a kill. The damage tests of
   slice 1.8 pass in their new form: damage is either told as T1, or the rows read right,
   or, where only redb's full check would find it, the test counts and reports it.
-- **Damaged rows:** a row with any byte altered, one that is cut short, and one under another
-  row's key are T1, by a lookup and in a page. Such a row ends the run in step 2, in step 3
-  before anything of its page is written, and in the stream. No altered copy of a file with
-  mirrors gives a row with a wrong value.
+- **Damaged rows:** a row with any byte altered, one that is cut short, one under another
+  row's key, and one whose border with its key has moved are T1. Such a row ends the run in
+  step 2, in step 3 before anything of its page is written, and in the stream. No altered
+  copy of a file with mirrors gives a row with a wrong value.
 - **Messages:** R2 in both cases, T1 for a panic, and T3 with its steps, which are followed
   as printed.
 
@@ -547,6 +559,8 @@ Everything below holds on Postgres 14 to 19.
   whose updates omit values can lag. `REPLICA IDENTITY FULL` avoids those lookups.
 - A damaged state file is not always noticed at the start. A damaged row is refused when it
   is read, but a row that is missing, or is as it was before an earlier save, is not noticed.
+  Nor is all damage in the small tables beside the mirrors, which can put a wrong value into
+  a copy.
 - A model that cannot compute an old version of a row still stops all models when that
   version is replayed in step 4.
 - A delete can still name a row the copy never had, in the one case under "Deletes".
