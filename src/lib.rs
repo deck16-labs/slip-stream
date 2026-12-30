@@ -7,6 +7,7 @@ pub mod model;
 pub mod pairing;
 pub mod pg;
 pub mod position;
+pub mod row;
 pub mod run;
 pub mod source;
 pub mod start;
