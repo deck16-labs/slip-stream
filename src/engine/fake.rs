@@ -876,6 +876,27 @@ pub(crate) fn older_state(slot: &str, pairing: [u8; 16]) -> Opened {
     opened.unwrap().expect("the file is there")
 }
 
+/// Alters one bit in the second value of the row with this id, in the mirror with this number,
+/// as a faulty disk can. The second column is an integer, and so the row is still one of its
+/// table.
+pub(crate) fn damage_row(file: &mut Entries, number: u32, id: i64) {
+    let key = RowKey(vec![KeyValue::Int(id)]).to_bytes();
+    let name = [&number.to_be_bytes()[..], &key].concat();
+    let value = file.get_mut(&("mirrors", name.into()));
+    let value = value.expect("the file has the row");
+    let mut altered = value.to_vec();
+    // The NULL bits, and the id.
+    altered[1 + 8] ^= 1;
+    *value = altered.into();
+}
+
+/// The text of T1 for an entry of the fakes' state file that cannot be read.
+pub(crate) fn t1(entry: &str) -> String {
+    format!(
+        "the state file /srv/slip/state/state.redb is damaged: its entry `{entry}` cannot be read. If it is this pipeline's, delete it and start slip-stream again: it then gives the steps to start over."
+    )
+}
+
 /// A `state_dir` with a file that has these entries. Nobody else finds what is saved there.
 pub(crate) fn state_dir_with(entries: Entries) -> StateDir {
     state_dir_from(&Recorder::new(), entries, None)

@@ -350,6 +350,8 @@ mod tests {
 
     use redb::BackendError;
 
+    use super::super::mirrors::Mirrors;
+    use super::super::{StateError, problem, unreadable};
     use super::*;
 
     const A: Table = "a";
@@ -865,6 +867,144 @@ mod tests {
         for found in ["wrong", "told as damaged"] {
             assert!(counts.contains_key(found), "none was {found}: {counts:?}");
         }
+    }
+
+    /// The names of 40 rows in each of two mirrors, and what each row is after each of three
+    /// saves.
+    fn saved_rows() -> BTreeMap<Bytes, [Bytes; 3]> {
+        let name = |n: u32| [(n / 40).to_be_bytes(), n.to_be_bytes()].concat();
+        let row = |n: u32, save: u32| {
+            // Of every length up to 300, and one that takes more than a page.
+            let length = if n == 50 { 20_000 } else { n * 67 % 301 };
+            let text = format!("row {n} of save {save}, ").into_bytes();
+            text.into_iter().cycle().take(length as usize).collect()
+        };
+        let rows = (0..80).map(|n| (name(n).into(), [0, 1, 2].map(|save| row(n, save))));
+        rows.collect()
+    }
+
+    /// The bytes of a file with those mirrors, as a kill after the last save leaves it.
+    fn killed_with_mirrors(path: &Path, rows: &BTreeMap<Bytes, [Bytes; 3]>) -> Vec<u8> {
+        let store: Arc<dyn Store> = RedbStores.make(path, &[]).unwrap();
+        let mut mirrors = Mirrors::empty(path, &store, vec![0, 1]);
+        for save in 0..3 {
+            for (name, versions) in rows {
+                mirrors.put(name.clone(), versions[save].clone());
+            }
+            let mut writes = Vec::new();
+            mirrors.begin_save().add_to(&mut writes);
+            store.save(&writes).unwrap();
+            mirrors.save_done();
+        }
+        fs::read(path).unwrap()
+    }
+
+    /// Reads every row of those mirrors, in pages or each by its name. Gives the ones that came,
+    /// what was told of the others, and how many are missing without a word. After an error of
+    /// redb it stops, as a run does.
+    async fn read_mirrors(
+        path: &Path,
+        names: &[Bytes],
+        in_pages: bool,
+    ) -> (Vec<Entry>, Vec<StateError>, usize) {
+        let store: Arc<dyn Store> = match open_quickly(path) {
+            Ok(store) => Arc::new(store),
+            Err(error) => return (Vec::new(), vec![problem(path, "open")(error)], 0),
+        };
+        let mirrors = Mirrors::empty(path, &store, vec![0, 1]);
+        let (mut rows, mut told, mut missing) = (Vec::new(), Vec::new(), 0);
+        // One name at a time, so that a damaged row keeps no other one back.
+        let parts = names.chunks(if in_pages { 40 } else { 1 });
+        for (index, part) in parts.enumerate() {
+            let read = match in_pages {
+                true => whole_mirror(&mirrors, index).await,
+                false => mirrors.rows(part).await.map(|found| {
+                    let named = part.iter().cloned().zip(found);
+                    named.filter_map(|(name, row)| Some((name, row?))).collect()
+                }),
+            };
+            match read {
+                Ok(found) => {
+                    missing += part.len().saturating_sub(found.len());
+                    rows.extend(found);
+                }
+                Err(error) => {
+                    let is_over = error != mirrors.unreadable();
+                    told.push(error);
+                    if is_over {
+                        break;
+                    }
+                }
+            }
+        }
+        (rows, told, missing)
+    }
+
+    /// Every row of a mirror, in pages of 7.
+    async fn whole_mirror(mirrors: &Mirrors, place: usize) -> Result<Vec<Entry>, StateError> {
+        let mut rows: Vec<Entry> = Vec::new();
+        loop {
+            let after = rows.last().map(|(name, _)| name.clone());
+            let page = mirrors.page(place, after.as_ref(), 7).await?;
+            if page.is_empty() {
+                return Ok(rows);
+            }
+            rows.extend(page);
+        }
+    }
+
+    /// Below the checksums, damage stays unnoticed as in `damage_is_told_or_counted`. A row can
+    /// then be missing, or be as it was before an earlier save, but never be a wrong one.
+    #[tokio::test]
+    async fn no_damaged_file_gives_a_wrong_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        let saved = saved_rows();
+        let names: Vec<Bytes> = saved.keys().cloned().collect();
+        let killed = killed_with_mirrors(&path, &saved);
+
+        let refused = unreadable(&path, "mirrors");
+        let mut counts = BTreeMap::new();
+        let altered = Damaged {
+            whole: &killed,
+            random: 1,
+        };
+        for (copy, bytes) in altered.take(100).enumerate() {
+            let mut found = BTreeSet::new();
+            for in_pages in [true, false] {
+                fs::write(&path, &bytes).unwrap();
+                let (rows, told, missing) = read_mirrors(&path, &names, in_pages).await;
+                for (name, row) in rows {
+                    let versions = saved.get(&name);
+                    let versions = versions.unwrap_or_else(|| panic!("copy {copy}: a wrong name"));
+                    if row != versions[2] {
+                        assert!(versions.contains(&row), "copy {copy}: a wrong row");
+                        found.insert("an older row");
+                    }
+                }
+                for error in told {
+                    match error {
+                        StateError::Damaged { .. } if error == refused => {
+                            found.insert("a row refused")
+                        }
+                        StateError::Damaged { .. } => found.insert("told by redb"),
+                        error => panic!("copy {copy}: {error:?}"),
+                    };
+                }
+                if missing > 0 {
+                    found.insert("a row missing");
+                }
+            }
+            if found.is_empty() {
+                found.insert("all right");
+            }
+            for found in found {
+                *counts.entry(found).or_insert(0) += 1;
+            }
+        }
+        eprintln!("100 altered copies with mirrors: {counts:?}");
+        // Otherwise the copies no longer show what this is about.
+        assert!(counts.contains_key("a row refused"), "{counts:?}");
     }
 
     /// How a file with these bytes is told to be damaged, when it is opened or read.

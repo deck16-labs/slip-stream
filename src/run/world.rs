@@ -49,6 +49,7 @@ use crate::source::{
     RecordChange, Resume, ResumeError, Source, SourceEvent, StreamNames, TableShape, TransactionId,
 };
 use crate::start_over::StartsOver;
+use crate::state::checksum::without_checksum;
 use crate::state::store::{Entry, Store, StoreError, Stores, Table, Write};
 use crate::state::{State, StateDir};
 
@@ -462,6 +463,7 @@ impl Lasting {
         let mut mirrors = [Rows::new(), Rows::new()];
         for (key, row) in page_of(state, "mirrors", &[], usize::MAX) {
             let (table, id) = row_named(&key);
+            let row = without_checksum(&key, &row).expect("its checksum is right");
             let row = form.read(&row).expect("it is a row");
             let row: Vec<Option<i64>> = row.into_iter().map(number_in).collect();
             assert_eq!(

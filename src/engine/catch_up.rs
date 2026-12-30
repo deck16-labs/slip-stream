@@ -1084,6 +1084,22 @@ mod tests {
         assert_eq!(asked(&calls), [[]; 0]);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_damaged_row_ends_it() {
+        let script = does(0x100, &[Keeps((1, 11, BIG))], 0x180).into();
+        let mut source = source_of(script);
+        drop(state_of(&source, [&[(1, 10)], &[]], 0x180).await);
+        let mut file = source.recorder.files().pop().unwrap();
+        damage_row(&mut file, 1, 1);
+        let mut state = state_from(&source.recorder, file, None);
+        let (result, calls) = run(&mut source, &mut state, 60_000).await;
+        let Err(EngineError::State(error)) = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(error.to_string(), t1("mirrors"));
+        assert_eq!(calls, [(0, Start(0x100))]);
+    }
+
     /// The reads were at 5 and at 3 before the rows moved there, and at 10 and at 7 after it.
     #[tokio::test(start_paused = true)]
     async fn a_moved_row_that_no_read_found_is_read_again() {

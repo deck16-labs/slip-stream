@@ -186,10 +186,13 @@ mod tests {
     use super::super::fake::*;
     use super::super::rows::mirrored;
     use super::*;
+    use crate::change::{ChangeBatchBuilder, ColumnSpec, Op, ValueKind, ValueRef};
     use crate::config::TableName;
     use crate::fill::{KeyValue, RowKey};
-    use crate::model::Plan;
+    use crate::model::{Plan, plan_over};
     use crate::position::at;
+    use crate::source::TableShape;
+    use crate::state::checksum::with_checksum;
     use crate::state::{FirstCopy, Progress};
     use Call::*;
 
@@ -617,18 +620,16 @@ mod tests {
         assert_eq!(calls.last(), Some(&(0, FillRows(0, 1))));
     }
 
+    fn refused(result: Result<bool, EngineError<FakeError, FakeError>>) -> String {
+        match result {
+            Err(EngineError::State(error)) => error.to_string(),
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// The values are the customer's, so the messages leave them out.
     #[tokio::test(start_paused = true)]
     async fn a_key_or_a_row_that_cannot_be_read_is_t1() {
-        let t1 = |entry: &str| {
-            format!(
-                "the state file /srv/slip/state/state.redb is damaged: its entry `{entry}` cannot be read. If it is this pipeline's, delete it and start slip-stream again: it then gives the steps to start over."
-            )
-        };
-        let refused = |result: Result<bool, EngineError<FakeError, FakeError>>| match result {
-            Err(EngineError::State(error)) => error.to_string(),
-            other => panic!("{other:?}"),
-        };
         let before = Progress {
             after: Some("s3cret".into()),
             ..part(1, 1)
@@ -645,7 +646,7 @@ mod tests {
             [&[0; 4], &key[..]].concat().into()
         };
         for (name, value) in [
-            // no row, one of another key, and no key
+            // no row, one of another key, and no key, each with a checksum that is right
             (key(2), Bytes::from_static(b"s3cret")),
             (key(2), row(3)),
             (Bytes::from_static(b"\0\0\0\0s3cret"), row(2)),
@@ -654,12 +655,49 @@ mod tests {
             drop(state_with(&source, &[&[1, 2]], &[], None).await);
             let mut file = source.recorder.files().pop().unwrap();
             assert!(file.contains_key(&("mirrors", key(1))));
+            let value = with_checksum(&name, &value);
             file.insert(("mirrors", name), value);
             let mut state = state_from(&source.recorder, file, None);
             let (result, calls) = run(&mut source, &mut state, 60_000).await;
             assert_eq!(refused(result), t1("mirrors"));
             assert_eq!(calls, [(0, begins(0, 2))]);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_damaged_row_ends_it_before_its_page_is_written() {
+        let column = |name: &str| ColumnSpec {
+            name: name.to_string(),
+            kind: ValueKind::Int64,
+            size: None,
+            source_type: None,
+        };
+        let shape = TableShape {
+            table: TableName::parse("a").unwrap(),
+            columns: vec![column("id"), column("n")],
+            key: vec![0],
+        };
+        let mut rows = ChangeBatchBuilder::new(&shape.columns, &shape.key);
+        for id in first(LAST) {
+            rows.push(Op::Insert, &[ValueRef::Int(id), ValueRef::Int(7)]);
+        }
+        let rows = rows.finish(&shape.table);
+        let mut source = source_of(plan_over(vec![shape], &[("a_all", "select id, n from a")]));
+        let mut state = state_at(&source, 0x10, None).await;
+        let tables = mirrored(&source.plan, state.saved());
+        read_rows(&mut state, &tables[0], rows).await;
+        state.read_ended(at(0x10)).await.unwrap();
+        state.caught_up().await.unwrap();
+        let mut file = source.recorder.files().pop().unwrap();
+        source.recorder.clear();
+
+        // The last row, which is in the second page.
+        damage_row(&mut file, 0, LAST);
+        let mut state = state_from(&source.recorder, file, None);
+        let (result, calls) = run(&mut source, &mut state, 60_000).await;
+        assert_eq!(refused(result), t1("mirrors"));
+        let made = [(0, begins(0, LAST as u64)), (0, FillRows(0, PAGE))];
+        assert_eq!(calls, made);
     }
 
     #[tokio::test(start_paused = true)]

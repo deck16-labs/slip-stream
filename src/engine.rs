@@ -886,6 +886,39 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_damaged_row_that_is_looked_up_ends_the_run() {
+        const MADE: [Made; 2] = [
+            (0x10, &[Some(&[(Insert, 1, 10)])], 0x100),
+            (0x100, &[Some(&[(Upsert, 1, LEFT_OUT)])], 0x110),
+        ];
+        let mut source = FakeSource::new(&Recorder::new(), 0x100);
+        source.plan = numbers();
+        source.script = steps(MADE[1]).into();
+        drop(state_of(&source, &MADE, 0x100).await);
+        let mut file = source.recorder.files().pop().unwrap();
+        damage_row(&mut file, 0, 1);
+        let mut state = state_from(&source.recorder, file, None);
+        let mut dest = FakeDest::new(&source.recorder, Some(at(0x100)));
+        source.is_started();
+        let (held, timings) = (at(0x100), Timings::default());
+        let stop = tokio::time::sleep(Duration::from_secs(1));
+        let result = stream(
+            &mut source,
+            &mut dest,
+            &mut state,
+            held,
+            None,
+            timings,
+            stop,
+        );
+        let Err(EngineError::State(error)) = result.await else {
+            panic!("a damaged row was used");
+        };
+        assert_eq!(error.to_string(), t1("mirrors"));
+        assert_eq!(source.recorder.calls(), []);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn changes_and_truncates_go_to_every_model_that_wants_them() {
         let models = [
             ("a", "select id from orders"),

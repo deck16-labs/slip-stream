@@ -9,13 +9,15 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
+use super::checksum::{with_checksum, without_checksum};
 use super::store::{Entry, Store, Table, Write};
 use super::{Reader, StateError, blocking, following, problem, unreadable};
 use crate::fill::RowKey;
 use crate::model::RecordedTable;
 use crate::source::TransactionId;
 
-/// Every row, under the number of its mirror and then its key.
+/// Every row, under the number of its mirror and then its key: the row's bytes, as
+/// `crate::row` has them, and then the checksum that `checksum` adds. Only the file has that.
 pub(super) const MIRRORS: Table = "mirrors";
 /// The marks, each under the same as its row.
 pub(super) const MISSING: Table = "missing";
@@ -114,8 +116,9 @@ impl Mirrors {
     }
 
     /// The newest version of each row, `None` where there is none. Reads the file, on a
-    /// thread of its own, only for those that are not in memory. Must be awaited to its end:
-    /// that thread keeps the file locked.
+    /// thread of its own, only for those that are not in memory. When one of them is damaged,
+    /// that is `unreadable`, and none comes. Must be awaited to its end: that thread keeps the
+    /// file locked.
     pub async fn rows(&self, keys: &[Bytes]) -> Result<Vec<Option<Bytes>>, StateError> {
         let mut rows = Vec::with_capacity(keys.len());
         // The keys that only the file knows, and where they are in `keys`.
@@ -130,8 +133,16 @@ impl Mirrors {
         }
         if !asked.is_empty() {
             let store = self.store.clone();
-            let found = blocking(move || store.get(MIRRORS, &asked)).await;
-            let found = found.map_err(problem(&self.path, "read"))?;
+            let found = blocking(move || {
+                let found = asked.iter().zip(store.get(MIRRORS, &asked)?);
+                let row = |(name, value): (&Bytes, Option<Bytes>)| match value {
+                    Some(value) => without_checksum(name, &value).map(Some),
+                    None => Some(None),
+                };
+                Ok(found.map(row).collect::<Option<Vec<_>>>())
+            });
+            let found = found.await.map_err(problem(&self.path, "read"))?;
+            let found = found.ok_or_else(|| self.unreadable())?;
             for (index, row) in at.into_iter().zip(found) {
                 rows[index] = row;
             }
@@ -142,7 +153,7 @@ impl Mirrors {
     /// At most `limit` rows of the file after `after`, in the order of their keys. `after` is
     /// what `key` gave for this mirror: with another one's, the rows would be over too early,
     /// or not this mirror's. Only while nothing waits to be saved. Must be awaited to its end,
-    /// as `rows`.
+    /// as `rows`, and is refused as that is when a row is damaged.
     pub async fn page(
         &self,
         place: usize,
@@ -157,8 +168,17 @@ impl Mirrors {
         );
         let from = after.map_or(number.to_vec(), |after| following(after));
         let store = self.store.clone();
-        let page = blocking(move || store.page(MIRRORS, &from, limit)).await;
-        let mut page = page.map_err(problem(&self.path, "read"))?;
+        let page = blocking(move || {
+            let page = store.page(MIRRORS, &from, limit)?;
+            // Those of the next mirror too: a damaged number can have put one of this one's there.
+            let row = |(name, value): Entry| {
+                let row = without_checksum(&name, &value)?;
+                Some((name, row))
+            };
+            Ok(page.into_iter().map(row).collect::<Option<Vec<_>>>())
+        });
+        let page = page.await.map_err(problem(&self.path, "read"))?;
+        let mut page = page.ok_or_else(|| self.unreadable())?;
         if page.iter().any(|(key, _)| number_of(key).is_none()) {
             return Err(self.unreadable());
         }
@@ -168,7 +188,7 @@ impl Mirrors {
         Ok(page)
     }
 
-    /// The error for a row that is not one of its table, or whose key is not.
+    /// The error for a row that is damaged or not one of its table, or whose key is not.
     pub fn unreadable(&self) -> StateError {
         unreadable(&self.path, MIRRORS)
     }
@@ -322,7 +342,8 @@ impl Layer {
     }
 
     /// Adds what to write for these changes. The rows are in key order, in which redb is much
-    /// quicker.
+    /// quicker. Each is copied, with its checksum behind it, so the rows of a save are in
+    /// memory twice until it is done.
     pub(super) fn add_to(&self, writes: &mut Vec<Write>) {
         // There can be millions, and a list that grows by itself can take twice the memory.
         let most = |changes: &Changes| changes.rows.len() + changes.marks.len() + 2;
@@ -330,7 +351,10 @@ impl Layer {
         for (number, changes) in &self.0 {
             writes.extend(changes.emptied.then(|| delete_mirror(MIRRORS, *number)));
             let rows = changes.rows.iter();
-            writes.extend(rows.map(|(key, row)| write(MIRRORS, key, row.clone())));
+            writes.extend(rows.map(|(key, row)| {
+                let value = row.as_ref().map(|row| with_checksum(key, row));
+                write(MIRRORS, key, value)
+            }));
         }
         for (number, changes) in &self.0 {
             writes.extend(changes.emptied.then(|| delete_mirror(MISSING, *number)));
@@ -415,9 +439,12 @@ mod tests {
     use super::super::tests::{alter, open, other_pipeline, table};
     use super::super::{NewPipeline, RedbStores, State, StateDir, TABLES, put, table_to_json};
     use super::*;
-    use crate::engine::fake::LIMIT;
+    use crate::change::{ColumnSpec, ValueKind, ValueRef};
+    use crate::engine::fake::{Entries, FakeSource, LIMIT, Recorder};
+    use crate::engine::fake::{plan, save_all, state_at, state_from};
     use crate::fill::KeyValue;
     use crate::position::at;
+    use crate::row::RowForm;
 
     /// Redb files that note how many keys each lookup asks them for. Each save waits twice
     /// for the test: before it writes, and once it is durable, before it returns.
@@ -888,6 +915,128 @@ mod tests {
             let why = "a page goes on after a row of another mirror";
             assert_eq!(panic.downcast_ref(), Some(&why));
         }
+    }
+
+    #[tokio::test]
+    async fn a_row_comes_back_from_the_file_as_it_went_in() {
+        let column = ColumnSpec {
+            name: "c".to_string(),
+            kind: ValueKind::Text,
+            size: None,
+            source_type: None,
+        };
+        let form = RowForm::new(&[column.clone(), column]);
+        let long = "é".repeat(2 * 1024 * 1024);
+        let row = |values: [ValueRef<'_>; 2]| Bytes::from(form.write(&values));
+        let rows = [
+            row([ValueRef::Text(""), ValueRef::Text("")]),
+            row([ValueRef::Null, ValueRef::Null]),
+            row([ValueRef::Text(&long), ValueRef::Null]),
+            row([ValueRef::Null, ValueRef::Text("last")]),
+        ];
+        let mut kept = Kept::new().await;
+        let names = [1, 2, 3, 4].map(|id| kept.key(A, id));
+        for (name, row) in names.iter().zip(&rows) {
+            kept.state().mirrors_mut().put(name.clone(), row.clone());
+        }
+        let expected = rows.clone().map(Some);
+        // not `assert_eq!`: the long one would fill the screen
+        let in_memory = kept.mirrors().rows(&names).await.unwrap();
+        assert!(in_memory == expected, "before the save");
+        kept.save().await;
+        kept.reopen();
+        assert!(kept.mirrors().rows(&names).await.unwrap() == expected);
+        let page = kept.mirrors().page(A, None, 9).await.unwrap();
+        assert!(page.into_iter().eq(names.into_iter().zip(rows)));
+    }
+
+    /// The entries of a file in which mirrors 0 and 1 have these rows, each after its id.
+    async fn file_with(mirrors: [&[(i64, &[u8])]; 2]) -> Entries {
+        let mut source = FakeSource::new(&Recorder::new(), 0x10);
+        let models = [("a_all", "select id from a"), ("b_all", "select id from b")];
+        source.plan = plan(&["a", "b"], &models);
+        let mut state = state_at(&source, 0x10, None).await;
+        for (number, rows) in (0..).zip(mirrors) {
+            for (id, row) in rows {
+                let row = Bytes::copy_from_slice(row);
+                state.mirrors_mut().put(name(number, *id), row);
+            }
+        }
+        save_all(&mut state).await;
+        source.recorder.files().pop().unwrap()
+    }
+
+    /// What the file calls the row of mirror `number` with this id.
+    fn name(number: u32, id: i64) -> Bytes {
+        let key = RowKey(vec![KeyValue::Int(id)]).to_bytes();
+        [&number.to_be_bytes()[..], &key].concat().into()
+    }
+
+    /// Asserts that a file with these entries does not give row 1 of mirror 0, nor the one that
+    /// is asked for with it. The error is the one for a row that is none of its table's.
+    async fn assert_refused(file: Entries, what: &str) {
+        let state = state_from(&Recorder::new(), file, None);
+        let mirrors = state.mirrors();
+        let rows = mirrors.rows(&[name(0, 2), name(0, 1)]).await;
+        assert_eq!(rows, Err(mirrors.unreadable()), "{what}, by its key");
+        for limit in [1, 9] {
+            let page = mirrors.page(0, None, limit).await;
+            assert_eq!(page, Err(mirrors.unreadable()), "{what}, in a page");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_row_with_an_altered_byte_comes_back() {
+        let long: Vec<u8> = (0..300).map(|n| n as u8).collect();
+        // Of a short row each byte becomes every other one, so that each bit is altered alone.
+        for (row, differences) in [
+            (&b""[..], 1..=u8::MAX),
+            (b"a row", 1..=u8::MAX),
+            (&long, 0x5A..=0x5A),
+        ] {
+            let file = file_with([&[(1, row), (2, b"right")], &[]]).await;
+            let value = &file[&(MIRRORS, name(0, 1))];
+            assert_eq!(value.len(), row.len() + 4);
+            let with = |value: Vec<u8>| {
+                let mut file = file.clone();
+                file.insert((MIRRORS, name(0, 1)), value.into());
+                file
+            };
+            for at in 0..value.len() {
+                for difference in differences.clone() {
+                    let mut altered = value.to_vec();
+                    altered[at] ^= difference;
+                    let what = format!("byte {at} of {}, by {difference:#x}", value.len());
+                    assert_refused(with(altered), &what).await;
+                }
+                let what = format!("the first {at} bytes of {}", value.len());
+                assert_refused(with(value[..at].to_vec()), &what).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn no_row_comes_back_under_another_name() {
+        let whole = file_with([&[(1, b"one"), (2, b"two")], &[(1, b"uno"), (2, b"two")]]).await;
+        let value = |number: u32, id: i64| whole[&(MIRRORS, name(number, id))].clone();
+
+        let mut exchanged = whole.clone();
+        exchanged.insert((MIRRORS, name(0, 1)), value(0, 2));
+        exchanged.insert((MIRRORS, name(0, 2)), value(0, 1));
+        assert_refused(exchanged, "two rows with their values exchanged").await;
+
+        let mut others = whole.clone();
+        others.insert((MIRRORS, name(0, 1)), value(1, 1));
+        assert_refused(others, "the row of the same key in another mirror").await;
+
+        // The mirror's last row, and its number is another one now. Its page would only be
+        // shorter.
+        let mut moved = whole.clone();
+        moved.remove(&(MIRRORS, name(0, 2)));
+        moved.insert((MIRRORS, name(1, -2)), value(0, 2));
+        let state = state_from(&Recorder::new(), moved, None);
+        let page = state.mirrors().page(0, None, 9).await;
+        assert_eq!(page, Err(state.mirrors().unreadable()));
     }
 
     #[tokio::test]

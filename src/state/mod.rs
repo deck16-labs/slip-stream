@@ -2,6 +2,7 @@
 //! What belongs together is saved together, so that slip-stream can be killed at any
 //! point.
 
+pub(crate) mod checksum;
 pub mod mirrors;
 pub mod redb;
 pub mod store;
@@ -930,6 +931,7 @@ mod tests {
     use crate::model::RecordedColumn;
     use crate::position::at;
     use crate::source::{Source, TransactionId};
+    use checksum::with_checksum;
     use mirrors::Mark;
     use store::Entry;
 
@@ -1392,13 +1394,13 @@ mod tests {
         let read_so_far = b"\x01\0\0\0\0\0\0\x01\x05\x80\0\0\0\0\0\0\x03".to_vec();
         let end = ("mirror_end", position(0x30).to_vec());
         let round = ("round", vec![0, 0, 0, 1]);
-        // the mirror's number, then the key
+        // the mirror's number, then the key; and a row, then its checksum
         let (line, order) = (b"\0\0\0\0line", b"\0\0\0\x01order");
         // the length of the transaction's id, then that, then the columns
         let (one, two) = (b"\0\x02tx\0\0", b"\0\0\0\0\0\x01");
         let mirrors = [
-            (MIRRORS, bytes(line), bytes(b"a line")),
-            (MIRRORS, bytes(order), bytes(b"an order")),
+            (MIRRORS, bytes(line), bytes(b"a line\x96.Q>")),
+            (MIRRORS, bytes(order), bytes(b"an order\xe3\xfc\xe6w")),
             (MISSING, bytes(line), bytes(two)),
             (MISSING, bytes(order), bytes(one)),
         ];
@@ -1996,7 +1998,8 @@ mod tests {
 
         // A mirror's rows are not read at the start. A key that has no number is noticed when
         // the rows before it are.
-        let state = open(&with(super::put(MIRRORS, "\0\0\u{1}", "secret")));
+        let row = with_checksum(b"\0\0\x01", b"secret");
+        let state = open(&with(super::put(MIRRORS, "\0\0\u{1}", row)));
         let page = state.mirrors().page(0, None, 9).await;
         assert_eq!(page.err(), damaged("mirrors"));
 
