@@ -139,30 +139,46 @@ impl Mirrors {
         Ok(rows)
     }
 
-    /// At most `limit` rows of the file after `after`, in the order of their keys. Only while
-    /// nothing waits to be saved. Must be awaited to its end, as `rows`.
+    /// At most `limit` rows of the file after `after`, in the order of their keys. `after` is
+    /// what `key` gave for this mirror: with another one's, the rows would be over too early,
+    /// or not this mirror's. Only while nothing waits to be saved. Must be awaited to its end,
+    /// as `rows`.
     pub async fn page(
         &self,
         place: usize,
         after: Option<&Bytes>,
         limit: usize,
     ) -> Result<Vec<Entry>, StateError> {
-        assert!(
-            self.layers().all(|layer| layer.0.is_empty()),
-            "changes of the mirrors wait to be saved"
-        );
+        self.assert_saved();
         let number = self.numbers[place].to_be_bytes();
+        assert!(
+            after.is_none_or(|after| after.starts_with(&number)),
+            "a page goes on after a row of another mirror"
+        );
         let from = after.map_or(number.to_vec(), |after| following(after));
         let store = self.store.clone();
         let page = blocking(move || store.page(MIRRORS, &from, limit)).await;
         let mut page = page.map_err(problem(&self.path, "read"))?;
         if page.iter().any(|(key, _)| number_of(key).is_none()) {
-            return Err(unreadable(&self.path, MIRRORS));
+            return Err(self.unreadable());
         }
         // After its last row come those of the next mirror.
         let end = page.partition_point(|(key, _)| key.starts_with(&number));
         page.truncate(end);
         Ok(page)
+    }
+
+    /// The error for a row that is not one of its table, or whose key is not.
+    pub fn unreadable(&self) -> StateError {
+        unreadable(&self.path, MIRRORS)
+    }
+
+    /// Asserts that the file has every change.
+    pub(super) fn assert_saved(&self) {
+        assert!(
+            self.layers().all(|layer| layer.0.is_empty()),
+            "changes of the mirrors wait to be saved"
+        );
     }
 
     pub fn put(&mut self, key: Bytes, row: Bytes) {
@@ -830,6 +846,23 @@ mod tests {
             let panic = page.await.unwrap_err().into_panic();
             let why = "changes of the mirrors wait to be saved";
             assert_eq!(panic.downcast_ref(), Some(&why), "{call}");
+        }
+    }
+
+    /// Such an `after` would leave the mirror's own rows out, or bring others, and nobody
+    /// would notice. The panic does not quote the key.
+    #[tokio::test]
+    async fn no_page_goes_on_after_a_row_of_another_mirror() {
+        for (place, other) in [(A, B), (B, A)] {
+            let kept = Kept::new().await;
+            let after = kept.key(other, 1);
+            let page = tokio::spawn(async move {
+                let page = kept.mirrors().page(place, Some(&after), 1);
+                page.await
+            });
+            let panic = page.await.unwrap_err().into_panic();
+            let why = "a page goes on after a row of another mirror";
+            assert_eq!(panic.downcast_ref(), Some(&why));
         }
     }
 

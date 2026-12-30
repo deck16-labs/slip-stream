@@ -22,7 +22,7 @@ use crate::source::postgres::slot::recreate_steps;
 use crate::source::{Source, StreamNames};
 use crate::start::{StartError, Started, start, steps_if_ours};
 use crate::start_over::{StartOver, StartsOver};
-use crate::state::{self, Opened, Saved, State, StateDir, StateError, TableFill};
+use crate::state::{self, FirstCopy, Opened, Progress, Saved, State, StateDir, StateError};
 
 /// Why a run ended, and the steps to start over if nothing less will do.
 #[derive(Debug)]
@@ -311,10 +311,9 @@ async fn steps_without_source(
 }
 
 /// The run itself, for any source and destination: pairs `state`, the one in `dir`, with
-/// the destination, fills that with the source's rows if it is still to be filled,
-/// starts the source after the saved position, and streams until `stop` resolves. A stop
-/// during the fill commits what was copied and ends the run; one while the source is
-/// asked or starts ends it at once.
+/// the destination, goes on with the first copy if that is not over, starts the source after
+/// the saved position, and streams until `stop` resolves. A stop during the first copy saves
+/// what was done and ends the run; one while the source is asked or starts ends it at once.
 pub async fn run_with<S: Source, D: Destination>(
     mut source: S,
     mut dest: D,
@@ -328,31 +327,31 @@ pub async fn run_with<S: Source, D: Destination>(
     let Some(Started { mut state, reached }) = started else {
         return stopped_before_streaming();
     };
-    let saved = state.saved().position;
-    // Without a position of its own, the destination is where the state is.
-    let held = reached.position.unwrap_or(saved);
     let line = started_line(&source, state.saved(), reached.position);
     eprintln!("info: {line}");
-    let fill_end = match state.saved().fill_end {
-        Some(end) => still_to_reach(end, reached.position),
-        None => {
-            // A run may have died before the state had the destination's last flush.
-            let flush = state.saved().flush.max(reached.flush.unwrap_or(0));
-            let stop = stop.as_mut();
-            let filled =
-                engine::fill(&mut source, &mut dest, &mut state, flush, timings, stop).await;
-            match filled.map_err(|error| run_error(error, dir, &source, &dest))? {
-                Some(end) => Some(end),
-                // Stopped: the next start resumes the fill. Nothing was
-                // confirmed, so there is nothing for `shutdown` to deliver.
-                None => return Ok(()),
-            }
+    if !matches!(state.saved().first_copy, FirstCopy::Written { .. }) {
+        // A run may have died before the state had the destination's last flush.
+        let flush = state.saved().flush.max(reached.flush.unwrap_or(0));
+        let stop = stop.as_mut();
+        let copied = engine::first_copy(&mut source, &mut dest, &mut state, flush, timings, stop);
+        let copied = copied.await;
+        if !copied.map_err(|error| run_error(error, dir, &source, &dest))? {
+            // The last confirmation may not have gone out yet.
+            source.shutdown().await;
+            return Ok(());
         }
+    }
+    let FirstCopy::Written { at, end } = state.saved().first_copy else {
+        unreachable!("the first copy is over only once the copies are written");
     };
+    let saved = state.saved().position;
+    // Without a position of its own, the destination has the copies as they were written.
+    let held = reached.position.unwrap_or(at);
+    let fill_end = still_to_reach(end, reached.position);
     tokio::select! {
         biased;
-        // Nothing was confirmed yet. The source is dropped: its start did
-        // not finish, so there is nothing for `shutdown` to deliver.
+        // Every confirmation of the first copy went out when that stopped the source. This
+        // start did not finish, so there is nothing for `shutdown` to deliver.
         () = &mut stop => return stopped_before_streaming(),
         // The saved position and not the destination's: the source takes it as
         // confirmed, and the state does not have what is in between.
@@ -381,7 +380,7 @@ pub async fn run_with<S: Source, D: Destination>(
     Ok(())
 }
 
-/// The fill end, unless the destination is there: only then are its copies live.
+/// The end of the first copy, unless the destination is there: only then are its copies live.
 fn still_to_reach(fill_end: Position, held: Option<Position>) -> Option<Position> {
     held.is_none_or(|held| held < fill_end).then_some(fill_end)
 }
@@ -389,13 +388,25 @@ fn still_to_reach(fill_end: Position, held: Option<Position>) -> Option<Position
 /// Where a run goes on, for the log. `held` is the destination's position.
 fn started_line(source: &impl Source, state: &Saved, held: Option<Position>) -> String {
     let saved = source.show(state.position);
-    let Some(fill_end) = state.fill_end else {
-        let nothing = TableFill::default();
-        if state.fill.iter().all(|fill| *fill == nothing) {
+    let rows = |of: &[Progress]| of.iter().map(|table| table.rows).sum::<u64>();
+    let nothing = Progress::default();
+    let fill_end = match state.first_copy {
+        FirstCopy::Read if state.read.iter().all(|table| *table == nothing) => {
             return format!("starting at the source's confirmed position {saved}");
         }
-        let rows_read: u64 = state.fill.iter().map(|fill| fill.rows_read).sum();
-        return format!("resuming the fill after {rows_read} rows");
+        FirstCopy::Read => {
+            let rows = rows(&state.read);
+            return format!("resuming the first copy after {rows} rows read");
+        }
+        FirstCopy::CatchUp { end, .. } => {
+            let end = source.show(end);
+            return format!("resuming the first copy at {saved}; catching up to {end}");
+        }
+        FirstCopy::Write => {
+            let rows = rows(&state.written);
+            return format!("resuming the first copy after {rows} rows written");
+        }
+        FirstCopy::Written { end, .. } => end,
     };
     let mut line = format!("resuming after {saved}");
     if let Some(held) = held.filter(|held| *held > state.position) {
@@ -440,6 +451,7 @@ mod tests {
     use std::io;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    use std::task::Poll;
     use std::time::Duration;
 
     use super::*;
@@ -468,6 +480,8 @@ mod tests {
         plan: Arc<Plan>,
         /// What the first read gives.
         rows: Option<ChangeBatch>,
+        /// Where it was last.
+        ends: u64,
     }
 
     impl NeverStarts {
@@ -491,6 +505,7 @@ mod tests {
             NeverStarts {
                 names: StreamNames(vec![("slot".to_string(), "slot_a".to_string())]),
                 rows: Some(rows.finish(&shape.table)),
+                ends: 0,
                 plan: plan_over(vec![shape], &[("orders", sql)]),
             }
         }
@@ -534,7 +549,7 @@ mod tests {
             None
         }
 
-        async fn begin_fill(&mut self, _rows_read: u64) -> Result<FillReport, io::Error> {
+        async fn begin_fill(&mut self, _stage: FillStage) -> Result<FillReport, io::Error> {
             Ok(FillReport::default())
         }
 
@@ -554,8 +569,11 @@ mod tests {
             panic!("read rows again before streaming");
         }
 
+        /// Where the pipeline began, so that no stream is needed before the copies are
+        /// written, and then past it.
         async fn fill_end(&mut self) -> Result<Position, io::Error> {
-            Ok(at(0x20))
+            self.ends += 0x10;
+            Ok(at(self.ends))
         }
 
         async fn check_fill(&mut self, _stage: FillStage) -> Result<FillReport, io::Error> {
@@ -587,7 +605,7 @@ mod tests {
         let path = dir.path().join("changes.jsonl");
         let dest = JsonlFile::lock(&path).unwrap();
         let source = NeverStarts::new("select id from orders", &[]);
-        // after the fill, which takes no time here
+        // after the copies are written, which takes no time here
         let stop = tokio::time::sleep(Duration::from_secs(1));
         let state = StateDir::new(dir.path());
         let run = run_with(source, dest, &state, None, Timings::default(), stop);
@@ -634,15 +652,14 @@ mod tests {
     /// The destination is ahead: a run died before it could save what that had.
     #[tokio::test(start_paused = true)]
     async fn the_source_starts_after_the_saved_position() {
+        use crate::engine::fake::write_copies;
         use crate::engine::fake::{Call, FakeDest, FakeSource, Recorder, names, state_at};
 
         let recorder = Recorder::new();
         let source = FakeSource::new(&recorder, 0x100);
         let mut state = state_at(&source, 0x100, None).await;
-        recorder.flushed(1);
         // where the destination is: the copies are live, and nothing has to say so
-        state.fill_ended(1, at(0x300)).await.unwrap();
-        recorder.clear();
+        write_copies(&mut state, &source, 1, 0x300).await;
         let mut dest = FakeDest::new(&recorder, Some(at(0x300)));
         dest.found = Ok(Some(Found {
             names: names("slot_a"),
@@ -666,32 +683,29 @@ mod tests {
                 Call::Open(false),
                 Call::Start(0x100),
                 Call::Flush(Some(0x300)),
+                Call::Shutdown,
             ]
         );
     }
 
-    /// A run died in its fill, after a flush of the destination that the state did not get
-    /// any more.
+    /// A run died while it wrote the copies, after a flush of the destination that the state
+    /// did not get any more.
     #[tokio::test(start_paused = true)]
-    async fn a_fill_goes_on_after_the_destinations_last_flush() {
-        use crate::engine::fake::{Call, FakeDest, FakeSource, ReadStep, Recorder, names};
-        use crate::engine::fake::{state_at, state_dir};
+    async fn the_writing_goes_on_after_the_destinations_last_flush() {
+        use crate::engine::fake::{Call, FakeDest, FakeSource, Recorder, names};
+        use crate::engine::fake::{mirrored_state_at, state_dir};
 
-        // The first flush of all, the one that ended the fill, and none: a destination
+        // The first flush of all, the one that ended the writing, and none: a destination
         // that cannot tell its last one has the state's.
         for (state_has, destination_has, last) in [(0, Some(1), 1), (1, Some(2), 2), (1, None, 1)] {
             let recorder = Recorder::new();
             let mut source = FakeSource::new(&recorder, 0x100);
-            source.reads = vec![vec![ReadStep::Rows(vec![7])].into()];
             source.fill_end = at(0x200);
-            let mut state = state_at(&source, 0x100, None).await;
+            let mut state = mirrored_state_at(&source, 0x100, &[&[7]]).await;
             if state_has == 1 {
                 recorder.flushed(1);
-                let done = TableFill {
-                    done: true,
-                    ..TableFill::default()
-                };
-                state.filled(1, 0, done).await.unwrap();
+                let done = state.saved().read[0].clone();
+                state.rows_written(1, 0, done).await.unwrap();
             }
             recorder.flushed(last);
             recorder.clear();
@@ -734,6 +748,84 @@ mod tests {
         }
     }
 
+    /// The whole way of a new pipeline: the stream is started twice, each time at the saved
+    /// position, and what comes after the copies were written goes to them.
+    #[tokio::test(start_paused = true)]
+    async fn the_stream_goes_on_where_the_copies_were_written() {
+        use crate::engine::fake::{Call::*, FakeDest, FakeSource, ReadStep, Recorder};
+        use crate::engine::fake::{begin, commit};
+        use crate::engine::fake::{inserted, state_dir, txn, wait};
+
+        let recorder = Recorder::new();
+        let mut source = FakeSource::new(&recorder, 0x100);
+        source.reads = vec![[ReadStep::Rows(vec![1, 2])].into()];
+        source.fill_end = at(0x200);
+        source.script = txn(0x100, 3, 0x200).into();
+        // The source sends again what the slot was not told.
+        source.second = [begin(0x100), inserted(3), commit(0x200)].into();
+        source.second.extend(txn(0x200, 4, 0x300));
+        source.second.push_back(wait(60_000));
+        let mut dest = FakeDest::new(&recorder, None);
+        dest.checked = Ok(Reached::default());
+        let dir = state_dir(&recorder, None);
+        let stop = tokio::time::sleep(Duration::from_secs(5));
+        let run = run_with(source, dest, &dir, None, Timings::default(), stop);
+        assert!(run.await.is_ok());
+        let mut made = recorder.made();
+        let caught_up = made.iter().position(|call| *call == SaveCaughtUp).unwrap();
+        assert_eq!(
+            made.drain(caught_up..).collect::<Vec<_>>(),
+            [
+                SaveCaughtUp,
+                Stop,
+                BeginFill(FillStage::Writing {
+                    rows_written: 0,
+                    of: 2,
+                }),
+                FillRows(0, 3),
+                FillFlush(1),
+                SaveFill(1),
+                FillEnd(2, 0x200),
+                SaveFillEnd(2, 0x200),
+                Start(0x200),
+                // The copies are at their end already.
+                Progress(0x200),
+                Flush(Some(0x200)),
+                Changes(0, 4),
+                Commit(0x300),
+                Flush(Some(0x300)),
+                Save(0x300),
+                Confirm(0x300),
+                Flush(Some(0x300)),
+                Shutdown,
+            ]
+        );
+    }
+
+    /// The run ends with the last confirmation of the second step on its way.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_in_the_first_copy_shuts_the_source_down() {
+        use crate::engine::fake::{Call, FakeDest, FakeSource, Recorder, state_dir, txn, wait};
+
+        let recorder = Recorder::new();
+        let mut source = FakeSource::new(&recorder, 0x100);
+        source.fill_end = at(0x900);
+        source.script = txn(0x100, 3, 0x200).into();
+        source.script.push_back(wait(60_000));
+        let mut dest = FakeDest::new(&recorder, None);
+        dest.checked = Ok(Reached::default());
+        let dir = state_dir(&recorder, None);
+        let stop = tokio::time::sleep(Duration::from_secs(5));
+        let run = run_with(source, dest, &dir, None, Timings::default(), stop);
+        assert!(run.await.is_ok());
+        let made = recorder.made();
+        let end = [Call::Save(0x200), Call::Confirm(0x200), Call::Shutdown];
+        assert!(made.ends_with(&end), "{made:?}");
+    }
+
+    /// How many rows are written at once.
+    const PAGE: u64 = crate::change::BATCH_ROWS as u64;
+
     /// A pipeline with a real change file and a real state file, in a folder of its own.
     struct Files {
         folder: tempfile::TempDir,
@@ -754,34 +846,54 @@ mod tests {
             std::fs::copy(self.at(from), self.at(to)).unwrap();
         }
 
-        /// Fills with these ids, one a read, until it is stopped, which is before the fill
-        /// flushes by itself.
-        async fn run(&self, ids: &[i64]) -> Result<(), RunError> {
-            use crate::engine::fake::{FakeSource, ReadStep, Recorder};
+        /// Writes so many more pages of a mirror, each with a flush of its own, and is stopped
+        /// then. The first run reads the four pages that there are.
+        async fn run(&self, pages: u64) -> Result<(), RunError> {
+            use crate::engine::fake::{Call, FakeSource, ReadStep, Recorder};
 
-            let mut source = FakeSource::new(&Recorder::new(), 0x100);
-            let rows = ids.iter().map(|id| ReadStep::Rows(vec![*id]));
-            let wait = ReadStep::Wait(Duration::from_secs(60));
-            source.reads = vec![rows.chain([wait]).collect()];
+            let recorder = Recorder::new();
+            let mut source = FakeSource::new(&recorder, 0x100);
+            source.reads = vec![[ReadStep::Rows((1..=4 * PAGE as i64).collect())].into()];
+            // No stream is needed before the copies are written.
+            source.fill_end = at(0x100);
             let dest = JsonlFile::lock(&self.at("changes.jsonl")).unwrap();
             let dir = StateDir::new(&self.at("state"));
             let state = State::open(&dir).unwrap();
-            let stop = tokio::time::sleep(Duration::from_millis(100));
-            run_with(source, dest, &dir, state, Timings::default(), stop).await
+            // Every page is flushed, and then the source is checked.
+            let timings = Timings {
+                fill_flush_every: Duration::ZERO,
+                report_every: Duration::ZERO,
+                ..Timings::default()
+            };
+            let stop = std::future::poll_fn(move |_| {
+                let calls = recorder.made().into_iter();
+                let written = calls.filter(|call| {
+                    let (Call::BeginFill(stage) | Call::Check(stage)) = call else {
+                        return false;
+                    };
+                    matches!(stage, FillStage::Writing { .. })
+                });
+                // It is asked again before each page, so nothing has to wake it.
+                match written.count() as u64 > pages {
+                    true => Poll::Ready(()),
+                    false => Poll::Pending,
+                }
+            });
+            run_with(source, dest, &dir, state, timings, stop).await
         }
 
-        /// The state's last flush, and how many rows it has.
+        /// The state's last flush, and how many pages it has.
         fn saved(&self) -> (u64, u64) {
             let state = State::open(&StateDir::new(&self.at("state")));
             let Some(Opened::State(state)) = state.unwrap() else {
                 panic!("the run left no state");
             };
-            (state.saved().flush, state.saved().fill[0].rows_read)
+            (state.saved().flush, state.saved().written[0].rows / PAGE)
         }
 
         /// The next start is refused with T7, for these flushes.
         async fn is_behind(&self, file: u64, state: u64) {
-            let error = self.run(&[4]).await.expect_err("T7").to_string();
+            let error = self.run(1).await.expect_err("T7").to_string();
             let expected = format!(
                 "{} is behind the state in {}: it has flush {file} of the first copy, and the state flush {state}, for example after a restore of the destination. Rows are missing from it. Start over.",
                 self.at("changes.jsonl").display(),
@@ -797,18 +909,18 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_file_put_back_from_between_a_kill_and_the_next_start_is_t7() {
         let files = Files::new();
-        files.run(&[1]).await.unwrap();
+        files.run(1).await.unwrap();
         files.copy("state/state.redb", "state.old");
-        files.run(&[2]).await.unwrap();
+        files.run(1).await.unwrap();
         // killed before the state had flush 2
         files.copy("state.old", "state/state.redb");
         assert_eq!(files.saved(), (1, 1));
         files.copy("changes.jsonl", "changes.old");
 
-        files.run(&[2, 3]).await.unwrap();
-        assert_eq!(files.saved().1, 3);
+        files.run(2).await.unwrap();
+        assert_eq!(files.saved(), (4, 3));
         files.copy("changes.old", "changes.jsonl");
-        files.is_behind(2, 3).await;
+        files.is_behind(2, 4).await;
     }
 
     /// An older state cuts the file back to its own flush. The newer one that is put back
@@ -816,14 +928,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_state_put_back_after_an_older_one_cut_the_file_is_t7() {
         let files = Files::new();
-        files.run(&[1]).await.unwrap();
+        files.run(1).await.unwrap();
         files.copy("state/state.redb", "state.old");
-        files.run(&[2]).await.unwrap();
+        files.run(1).await.unwrap();
         assert_eq!(files.saved(), (2, 2));
         files.copy("state/state.redb", "state.new");
 
         files.copy("state.old", "state/state.redb");
-        files.run(&[]).await.unwrap();
+        files.run(0).await.unwrap();
         assert_eq!(files.saved(), (1, 1));
         files.copy("state.new", "state/state.redb");
         files.is_behind(1, 2).await;
@@ -833,7 +945,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_older_state_file_is_let_go_when_the_run_ends() {
         let files = Files::new();
-        files.run(&[1]).await.unwrap();
+        files.run(1).await.unwrap();
         let path = files.at("state/state.redb");
         {
             let store = RedbStores.open(&path).unwrap().unwrap();
@@ -844,7 +956,7 @@ mod tests {
             };
             store.save(&[version]).unwrap();
         }
-        let error = files.run(&[2]).await.expect_err("T3").to_string();
+        let error = files.run(1).await.expect_err("T3").to_string();
         let expected = format!(
             "the state file {path} was written by an earlier slip-stream (format 1), which kept no mirrors of the source's tables. Start over.\n  To start over, delete the state file, if it is there:\n    rm -f {path}\n",
             path = path.display()
@@ -860,47 +972,84 @@ mod tests {
 
         let source = FakeSource::new(&Recorder::new(), 0x10);
         let state = state_at(&source, 0x10, None).await.saved().clone();
-        let line = |fill: &[TableFill], fill_end: Option<u64>, held: Option<u64>| {
-            let state = Saved {
-                fill: fill.to_vec(),
-                fill_end: fill_end.map(at),
-                ..state.clone()
-            };
-            started_line(&source, &state, held.map(at))
-        };
-        let nothing = TableFill::default;
-        let read = |rows_read, done| TableFill {
-            after: Some(serde_json::json!({ "id": 7 })),
-            rows_read,
+        let line = |state: Saved, held: Option<u64>| started_line(&source, &state, held.map(at));
+        let done = |rows, done| Progress {
+            after: Some("key".into()),
+            rows,
             done,
         };
-        let empty = TableFill {
+        let empty = Progress {
             done: true,
-            ..nothing()
+            ..Progress::default()
         };
-        for (fill, expected) in [
+        for (read, expected) in [
             (
-                [nothing(), nothing()],
+                [Progress::default(), Progress::default()],
                 "starting at the source's confirmed position at 0x10",
             ),
             // in a table, between two, and after them
             (
-                [read(3072, false), nothing()],
-                "resuming the fill after 3072 rows",
+                [done(3072, false), Progress::default()],
+                "resuming the first copy after 3072 rows read",
             ),
             (
-                [read(3072, true), nothing()],
-                "resuming the fill after 3072 rows",
+                [done(3072, true), Progress::default()],
+                "resuming the first copy after 3072 rows read",
             ),
             (
-                [read(3072, true), read(5, true)],
-                "resuming the fill after 3077 rows",
+                [done(3072, true), done(5, true)],
+                "resuming the first copy after 3077 rows read",
             ),
-            ([empty, nothing()], "resuming the fill after 0 rows"),
+            (
+                [empty, Progress::default()],
+                "resuming the first copy after 0 rows read",
+            ),
         ] {
-            assert_eq!(line(&fill, None, None), expected);
+            let state = Saved {
+                read: read.to_vec(),
+                ..state.clone()
+            };
+            assert_eq!(line(state, None), expected);
         }
-        let filled = [read(3072, true)];
+
+        // Step 2, which another number of rounds does not change, and step 3.
+        for round in [1, 2] {
+            let state = Saved {
+                first_copy: FirstCopy::CatchUp {
+                    end: at(0x200),
+                    round,
+                },
+                read: vec![done(3072, true)],
+                ..state.clone()
+            };
+            assert_eq!(
+                line(state, None),
+                "resuming the first copy at at 0x10; catching up to at 0x200"
+            );
+        }
+        for (written, rows) in [
+            ([Progress::default(), Progress::default()], 0),
+            ([done(3072, true), done(5, false)], 3077),
+        ] {
+            let state = Saved {
+                first_copy: FirstCopy::Write,
+                read: vec![done(4000, true), done(1000, true)],
+                written: written.to_vec(),
+                ..state.clone()
+            };
+            assert_eq!(
+                line(state, None),
+                format!("resuming the first copy after {rows} rows written")
+            );
+        }
+
+        let written = |end: u64| Saved {
+            first_copy: FirstCopy::Written {
+                at: at(0x10),
+                end: at(end),
+            },
+            ..state.clone()
+        };
         for (held, expected) in [
             (
                 Some(0x150),
@@ -919,11 +1068,8 @@ mod tests {
                 "resuming after at 0x10; the destination already has everything up to at 0x300",
             ),
         ] {
-            assert_eq!(line(&filled, Some(0x200), held), expected);
+            assert_eq!(line(written(0x200), held), expected);
         }
-        assert_eq!(
-            line(&filled, Some(0x10), Some(0x10)),
-            "resuming after at 0x10"
-        );
+        assert_eq!(line(written(0x10), Some(0x10)), "resuming after at 0x10");
     }
 }

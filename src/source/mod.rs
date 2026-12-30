@@ -168,11 +168,12 @@ pub trait Source {
     fn plan(&self) -> &Arc<Plan>;
     /// About how many rows a table holds; `None` when the source cannot say.
     fn estimated_rows(&self, table: usize) -> Option<u64>;
-    /// Once, before the first `read_rows` of a run. `rows_read` is what earlier runs
-    /// read of every table, for the source's messages.
+    /// Before a run first reads its tables, with `Reading`, and before it first writes the
+    /// copies, with `Writing`: the source's stream is closed meanwhile. The stage counts what
+    /// earlier runs did, for the source's messages.
     fn begin_fill(
         &mut self,
-        rows_read: u64,
+        stage: FillStage,
     ) -> impl Future<Output = Result<FillReport, Self::Error>> + Send;
     /// Up to `BATCH_ROWS` rows of a table after `after`, or from the start, in key order:
     /// one batch of inserts with the plan's columns for it; `None` when none are left.
@@ -190,9 +191,10 @@ pub trait Source {
         table: usize,
         rows: &[(RowKey, TransactionId)],
     ) -> impl Future<Output = Result<Option<ChangeBatch>, Self::Error>> + Send;
-    /// At or past the commit of every change an earlier read could have seen.
+    /// Where the source is now: at or past the commit of every change that an earlier read
+    /// could have seen.
     fn fill_end(&mut self) -> impl Future<Output = Result<Position, Self::Error>> + Send;
-    /// At each progress line of the fill and the catch-up; an error stops the run.
+    /// At each progress line of the first copy; an error stops the run.
     fn check_fill(
         &mut self,
         stage: FillStage,

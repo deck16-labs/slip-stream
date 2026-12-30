@@ -13,14 +13,14 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use slip_stream::change::{BATCH_ROWS, ChangeBatch};
 use slip_stream::dest::jsonl::JsonlFile;
 use slip_stream::dest::jsonl::lines::{Made, parse_header};
 use slip_stream::dest::postgres::PostgresDest;
 use slip_stream::dest::{Destination, Found, OpenError, Opening, Reached};
 use slip_stream::engine::Timings;
-use slip_stream::fill::{FillReport, FillStage, RowKey};
+use slip_stream::fill::{FillReport, FillStage, KeyValue, RowKey};
 use slip_stream::model::Plan;
 use slip_stream::position::Position;
 use slip_stream::run::run_with;
@@ -29,12 +29,13 @@ use slip_stream::source::{
     RecordChange, Resume, ResumeError, Source, SourceEvent, StreamNames, TransactionId,
 };
 use slip_stream::start_over::StartsOver;
-use slip_stream::state::{State, StateDir};
+use slip_stream::state::{FirstCopy, State, StateDir};
 use support::copy::{Rows, copy_rows, progress, source_rows, wait_rows};
 use support::pg::PgServer;
 use support::stream::{
-    Slot, StreamFixture, complete_lines, confirmed_flush_lsn, filled_ids, one_at_a_time,
-    open_state, position_in, replay, transactions, wait_schema_unlocked, wait_slot_inactive,
+    Slot, StreamFixture, complete_lines, confirmed_flush_lsn, copied_before, filled_ids,
+    one_at_a_time, open_state, position_in, replay, transactions, wait_schema_unlocked,
+    wait_slot_inactive, wal_position, written_at,
 };
 use support::{DestinationKind, Pipeline, SourceKind, assert_no_secrets};
 
@@ -43,8 +44,8 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The rows each table holds before its slot is made, with the ids 1 to this.
 const ROWS: i64 = 2500;
-/// The reads that a table's fill takes, before the one that finds no more rows.
-const READS: u64 = (ROWS as u64).div_ceil(BATCH_ROWS as u64);
+/// The pages of a table's mirror, before the one that has no more rows.
+const PAGES: u64 = (ROWS as u64).div_ceil(BATCH_ROWS as u64);
 
 /// Where a pipeline writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,8 +59,10 @@ enum To {
 enum Gap {
     /// The destination has its copies, and the state does not know.
     Open,
-    /// The destination has a flush of the fill that the state has not: the very first, the
-    /// one that ends the first table, and the one that ends the fill.
+    /// The mirrors are at a position that the slot was not told.
+    ConfirmMirrors,
+    /// The destination has a flush of the first copy that the state has not: the very first,
+    /// the one that ends the first table, and the one that ends them all.
     FillFlush,
     TableEnd,
     FillEnd,
@@ -75,6 +78,8 @@ enum Gap {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Call {
     Open,
+    /// Only before the copies are written.
+    ConfirmMirrors,
     FillFlush,
     FillEnd,
     /// Only a flush at or past the fill's end counts.
@@ -82,6 +87,7 @@ enum Call {
     /// Only a flush that begins when the state is at or past the fill's end counts. Saves
     /// run beside the stream, so there can be others between `GoLive` and this one.
     Flush,
+    /// Only once the copies are written.
     Confirm,
 }
 
@@ -90,9 +96,11 @@ impl Gap {
     fn call(self) -> (Call, u64) {
         match self {
             Gap::Open => (Call::Open, 1),
+            // `next` waits for it, or the mirrors could be current by then.
+            Gap::ConfirmMirrors => (Call::ConfirmMirrors, 1),
             Gap::FillFlush => (Call::FillFlush, 1),
-            // One after each read, and this one.
-            Gap::TableEnd => (Call::FillFlush, READS + 1),
+            // One after each page, and this one.
+            Gap::TableEnd => (Call::FillFlush, PAGES + 1),
             Gap::FillEnd => (Call::FillEnd, 1),
             Gap::GoLive => (Call::GoLive, 1),
             Gap::Flush => (Call::Flush, 1),
@@ -138,8 +146,11 @@ struct Dying<T> {
     call: Call,
     /// How many of these calls are still to come, the one it dies at included.
     left: u64,
-    /// Where the fill ended, once it has.
+    /// The destination's: where the first copy ended, once it has.
     fill_end: Option<Position>,
+    /// The source's: whether the mirrors are current, and whether they have a transaction.
+    mirrored: bool,
+    has_one: bool,
     /// The last position that the source was told, which the state then has.
     told: Told,
 }
@@ -155,6 +166,8 @@ impl<T> Dying<T> {
             call,
             left,
             fill_end: None,
+            mirrored: false,
+            has_one: false,
             told: told.clone(),
         }
     }
@@ -296,8 +309,9 @@ impl<S: Source + Send> Source for Dying<S> {
         Source::estimated_rows(&self.side, table)
     }
 
-    async fn begin_fill(&mut self, rows_read: u64) -> Result<FillReport, Self::Error> {
-        let begun = Source::begin_fill(&mut self.side, rows_read).await;
+    async fn begin_fill(&mut self, stage: FillStage) -> Result<FillReport, Self::Error> {
+        self.mirrored = matches!(stage, FillStage::Writing { .. });
+        let begun = Source::begin_fill(&mut self.side, stage).await;
         begun.map_err(Broken::Real)
     }
 
@@ -342,12 +356,21 @@ impl<S: Source + Send> Source for Dying<S> {
         if self.left == 0 {
             return Err(Broken::Died);
         }
-        self.side.next().await.map_err(Broken::Real)
+        if self.call == Call::ConfirmMirrors && self.has_one {
+            std::future::pending::<()>().await;
+        }
+        let event = self.side.next().await.map_err(Broken::Real)?;
+        self.has_one |= matches!(event, Some(SourceEvent::Commit { .. }));
+        Ok(event)
     }
 
     fn confirm(&mut self, position: Position) {
         *self.told.lock().unwrap() = Some(position);
-        if !self.dies_at(Call::Confirm) {
+        let call = match self.mirrored {
+            true => Call::Confirm,
+            false => Call::ConfirmMirrors,
+        };
+        if !self.dies_at(call) {
             self.side.confirm(position);
         }
     }
@@ -363,7 +386,8 @@ async fn run_until(gap: Gap, pipeline: Pipeline) -> String {
     let source = PostgresSource::connect(config, &pipeline.models).await;
     let told = Told::default();
     let source = Dying::at(gap, source.unwrap(), &told);
-    // Every read is a flush of its own, and a save is due with every flush.
+    // Every page is a flush of its own, and a save is due with every flush and with every
+    // transaction of the mirrors.
     let timings = Timings {
         fill_flush_every: Duration::ZERO,
         confirm_every: Duration::ZERO,
@@ -395,8 +419,8 @@ struct Pipe {
     f: StreamFixture,
     _slot: Slot,
     writer: postgres::Client,
-    /// How many transactions were made.
-    made: i64,
+    /// The source's position before and after each transaction that was made.
+    made: Vec<(Position, Position)>,
 }
 
 impl Pipe {
@@ -431,18 +455,18 @@ impl Pipe {
             f,
             _slot: slot,
             writer,
-            made: 0,
+            made: Vec::new(),
         }
     }
 
     /// Makes `count` more transactions. Each adds a row to the first table and deletes one,
-    /// and changes one of the second, and no two touch the same row. The new rows come
-    /// before the others, so they give the fill no more to read.
+    /// and changes one of the second, and no two touch the same row. So each table has the
+    /// same number of rows at any position.
     fn write(&mut self, count: usize) {
         let name = &self.name;
         for _ in 0..count {
-            self.made += 1;
-            let (new, old) = (-self.made, self.made);
+            let old = self.made.len() as i64 + 1;
+            let new = -old;
             let sql = format!(
                 "begin;
                  insert into {name} values ({new}, 'new {new}');
@@ -450,7 +474,9 @@ impl Pipe {
                  update {name}_b set note = 'changed {old}' where id = {old};
                  commit;"
             );
+            let before = wal_position(&mut self.writer);
             self.writer.batch_execute(&sql).unwrap();
+            self.made.push((before, wal_position(&mut self.writer)));
         }
     }
 
@@ -479,7 +505,7 @@ impl Pipe {
     }
 
     /// How far the destination is by itself, which must have its copies: its position and
-    /// its last flush of the fill.
+    /// its last flush of the first copy.
     fn reached(&self) -> (Option<Position>, u64) {
         match self.to {
             To::File => {
@@ -513,34 +539,49 @@ impl Pipe {
         let saved = state.expect("the run made its state file").saved().clone();
         let slot = confirmed_flush_lsn(self.server, &self.name);
         let (position, flush) = self.reached();
-        let done: Vec<bool> = saved.fill.iter().map(|table| table.done).collect();
+        let done: Vec<bool> = saved.written.iter().map(|table| table.done).collect();
         let left = format!("at {position:?} with flush {flush}, the slot at {slot:?}: {saved:?}");
         assert_eq!(saved.destination_made, gap != Gap::Open, "{left}");
         assert!(slot <= saved.position, "the slot is past the state: {left}");
-        let in_the_fill = match gap {
-            Gap::Open => Some((0, 0, [false, false])),
+        match gap {
+            Gap::Open => assert_eq!(saved.first_copy, FirstCopy::Read, "{left}"),
+            Gap::ConfirmMirrors => {
+                let step = saved.first_copy;
+                assert!(matches!(step, FirstCopy::CatchUp { .. }), "{left}");
+                assert!(slot < saved.position, "the slot was told: {left}");
+            }
+            Gap::FillFlush | Gap::TableEnd | Gap::FillEnd => {
+                assert_eq!(saved.first_copy, FirstCopy::Write, "{left}");
+            }
+            Gap::GoLive | Gap::Flush | Gap::Confirm => {}
+        }
+        let before_the_end = match gap {
+            Gap::Open | Gap::ConfirmMirrors => Some((0, 0, [false, false])),
             Gap::FillFlush => Some((0, 1, [false, false])),
-            Gap::TableEnd => Some((READS, READS + 1, [false, false])),
-            Gap::FillEnd => Some((2 * READS + 2, 2 * READS + 3, [true, true])),
+            Gap::TableEnd => Some((PAGES, PAGES + 1, [false, false])),
+            Gap::FillEnd => Some((2 * PAGES + 2, 2 * PAGES + 3, [true, true])),
             Gap::GoLive | Gap::Flush | Gap::Confirm => None,
         };
-        if let Some((in_state, in_destination, tables)) = in_the_fill {
+        if let Some((in_state, in_destination, tables)) = before_the_end {
             assert_eq!((saved.flush, flush), (in_state, in_destination), "{left}");
             assert_eq!(done, tables, "{left}");
-            assert_eq!((saved.fill_end, position), (None, None), "{left}");
+            assert_eq!(position, None, "{left}");
             if gap == Gap::TableEnd {
                 // It was the table's last one: the state had every row before it.
-                assert_eq!(saved.fill[0].after, Some(json!({ "id": ROWS })), "{left}");
+                let last = RowKey(vec![KeyValue::Int(ROWS)]).to_bytes();
+                let first = &saved.written[0];
+                assert_eq!(first.after.as_deref(), Some(&last[..]), "{left}");
+                assert_eq!(first.rows, ROWS as u64, "{left}");
             }
             return;
         }
-        let (Some(fill_end), Some(position)) = (saved.fill_end, position) else {
+        let (FirstCopy::Written { at, end }, Some(position)) = (saved.first_copy, position) else {
             panic!("{left}");
         };
         let is_there = match gap {
-            Gap::GoLive => saved.position < fill_end && fill_end <= position,
-            Gap::Flush => fill_end <= saved.position && saved.position < position,
-            _ => saved.first < slot && slot < saved.position && saved.position <= position,
+            Gap::GoLive => saved.position < end && end <= position,
+            Gap::Flush => end <= saved.position && saved.position < position,
+            _ => at < slot && slot < saved.position && saved.position <= position,
         };
         assert!(is_there, "{left}");
         // So the copies are live. A change file has only its position to say that.
@@ -575,36 +616,32 @@ impl Pipe {
         ]
     }
 
-    /// Waits until the change file has the last transaction. Its rows say too little: when
-    /// the fill has read them all they are right, and the stream is still to come.
-    fn wait_for_the_last_transaction(&self) {
-        let last = self.lines_of(self.made);
+    /// Waits until the change file has every copied row. The lines of the last table may be
+    /// there before the state knows that this was the end.
+    fn wait_for_the_copies(&self) {
+        let is_done = |line: &String| line.starts_with(r#"{"fill":"done""#);
         let deadline = Instant::now() + TIMEOUT;
-        while transactions(&self.f.changes_path()).last() != Some(&last) {
-            assert!(
-                Instant::now() < deadline,
-                "transaction {} did not come within {TIMEOUT:?}",
-                self.made
-            );
+        while !complete_lines(&self.f.changes_path()).iter().any(is_done) {
+            assert!(Instant::now() < deadline, "the copies were not written");
             thread::sleep(Duration::from_millis(20));
         }
     }
 
-    /// The change file has every copied row and every transaction once, in order.
+    /// The change file has the rows of both tables as they were at one position, each once
+    /// and in order, and then every transaction after it, each once and in order.
     fn assert_whole_file(&self) {
         let path = self.f.changes_path();
-        let expected: Vec<_> = (1..=self.made).map(|n| self.lines_of(n)).collect();
-        assert_eq!(transactions(&path), expected);
+        let found = transactions(&path);
+        let at = written_at(&self.f.path("state"));
+        let copied = copied_before(&self.made, at, found.len()) as i64;
+        let made = self.made.len() as i64;
+        let expected: Vec<_> = (copied + 1..=made).map(|n| self.lines_of(n)).collect();
+        assert_eq!(found, expected);
 
-        // The fill has seen some of the first table's rows come and go.
         let [(a, _), (b, _)] = models(&self.name);
-        let copied = filled_ids(&path, &a, "id");
-        assert!(copied.is_sorted_by(|a, b| a < b), "{copied:?}");
-        let stayed = |id: &i64| (self.made + 1..=ROWS).contains(id);
-        let stayed: Vec<i64> = copied.into_iter().filter(stayed).collect();
-        assert_eq!(stayed, Vec::from_iter(self.made + 1..=ROWS));
-        let copied = filled_ids(&path, &b, "id");
-        assert_eq!(copied, Vec::from_iter(1..=ROWS));
+        let ids = (-copied..=-1).chain(copied + 1..=ROWS);
+        assert_eq!(filled_ids(&path, &a, "id"), Vec::from_iter(ids));
+        assert_eq!(filled_ids(&path, &b, "id"), Vec::from_iter(1..=ROWS));
     }
 }
 
@@ -625,16 +662,26 @@ fn models(name: &str) -> [(String, String); 2] {
 /// What every test does: a run that dies at `gap`, and then the binary, which goes on.
 fn dies_and_goes_on(to: To, gap: Gap) {
     let mut pipe = Pipe::new(to, gap);
-    // The fill sees what these did, and the stream brings them again.
+    // The first copy reads what these did, and the slot brings them again.
     pipe.write(20);
     pipe.die_at(gap);
     pipe.assert_left(gap);
 
     pipe.write(5);
     let running = pipe.f.spawn();
+    let resumes = match gap {
+        Gap::Open => "starting at the source's confirmed position ".to_string(),
+        Gap::ConfirmMirrors => "resuming the first copy at ".to_string(),
+        Gap::FillFlush => "resuming the first copy after 0 rows written\n".to_string(),
+        Gap::TableEnd => format!("resuming the first copy after {ROWS} rows written\n"),
+        Gap::FillEnd => format!("resuming the first copy after {} rows written\n", 2 * ROWS),
+        Gap::GoLive | Gap::Flush | Gap::Confirm => "resuming after ".to_string(),
+    };
+    let resumes = format!("\ninfo: {resumes}");
+    running.wait_stderr(|stderr| stderr.contains(&resumes), TIMEOUT);
     pipe.write(5);
     if to == To::File {
-        pipe.wait_for_the_last_transaction();
+        pipe.wait_for_the_copies();
     }
     for (model, sql) in models(&pipe.name) {
         let expected = source_rows(pipe.server, &format!("({sql}) q"), COLUMNS);
@@ -672,9 +719,10 @@ macro_rules! gaps {
 
 gaps! {
     after_the_copies_are_made: Open,
-    after_the_first_flush_of_the_fill: FillFlush,
+    before_a_confirmation_of_the_mirrors: ConfirmMirrors,
+    after_the_first_flush_of_the_copies: FillFlush,
     after_a_tables_last_flush: TableEnd,
-    after_the_fill_ended: FillEnd,
+    after_the_copies_are_written: FillEnd,
     after_the_copies_go_live: GoLive,
     after_a_later_flush: Flush,
     before_a_confirmation: Confirm,

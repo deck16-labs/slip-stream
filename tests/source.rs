@@ -903,13 +903,16 @@ async fn the_fill_reports_the_slots_room_and_warns_as_it_shrinks() {
     );
     let mut source = connect(&server, "fill_room").await;
 
-    let begun = source.begin_fill(0).await.unwrap();
+    let begun = source
+        .begin_fill(FillStage::Reading { rows_read: 0 })
+        .await
+        .unwrap();
     assert!(begun.status.contains("can hold"), "{}", begun.status);
     if idle_timeout {
         assert_eq!(
             begun.warnings,
             [
-                "idle_replication_slot_timeout is 1d on the source, and nothing reads replication slot fill_room until slip-stream has copied the tables (their row count is unknown). If the slot goes unread for longer than that, counted from when it was made or last read, a checkpoint invalidates it and the copy must start over. Turn the timeout off, or raise it to cover the copy too:\n  ALTER SYSTEM SET idle_replication_slot_timeout = 0;\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings. slip-stream keeps going and needs no restart."
+                "idle_replication_slot_timeout is 1d on the source, and nothing reads replication slot fill_room while slip-stream reads the tables (their row count is unknown), nor while it writes the copies. If the slot goes unread for longer than that, counted from when it was made or last read, a checkpoint invalidates it and the copy must start over. Turn the timeout off, or raise it to cover the longer of the two:\n  ALTER SYSTEM SET idle_replication_slot_timeout = 0;\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings. slip-stream keeps going and needs no restart."
             ]
         );
     } else {
@@ -919,9 +922,9 @@ async fn the_fill_reports_the_slots_room_and_warns_as_it_shrinks() {
     let (start, _) = slot_room(&server, "fill_room");
     let start = start.unwrap();
 
-    let copying = FillStage::Copying { rows_read: 1 };
+    let reading = FillStage::Reading { rows_read: 1 };
     shrink_until(&server, "fill_room", |room| room * 4 < start);
-    let report = source.check_fill(copying).await.unwrap();
+    let report = source.check_fill(reading).await.unwrap();
     assert!(report.status.contains("can hold"), "{}", report.status);
     let [warning] = &report.warnings[..] else {
         panic!("{:?}", report.warnings);
@@ -930,11 +933,11 @@ async fn the_fill_reports_the_slots_room_and_warns_as_it_shrinks() {
         warning.starts_with("replication slot fill_room can hold only"),
         "{warning}"
     );
-    let again = source.check_fill(copying).await.unwrap();
+    let again = source.check_fill(reading).await.unwrap();
     assert_eq!(again.warnings, Vec::<String>::new());
 
     shrink_until(&server, "fill_room", |room| room * 10 < start);
-    let report = source.check_fill(copying).await.unwrap();
+    let report = source.check_fill(reading).await.unwrap();
     let [warning] = &report.warnings[..] else {
         panic!("{:?}", report.warnings);
     };
@@ -954,7 +957,7 @@ async fn the_fill_reports_the_slots_room_and_warns_as_it_shrinks() {
         sql(&server, "checkpoint");
     }
     assert_eq!(status.as_deref(), Some("lost"));
-    let error = source.check_fill(copying).await.unwrap_err();
+    let error = source.check_fill(reading).await.unwrap_err();
     assert!(
         matches!(
             &error,
@@ -983,14 +986,17 @@ async fn without_a_limit_the_fill_says_the_disk_is_the_limit() {
     let _slot = Slot::logical(server, "src_no_limit");
     let mut source = connect(server, "src_no_limit").await;
 
-    let begun = source.begin_fill(0).await.unwrap();
+    let begun = source
+        .begin_fill(FillStage::Reading { rows_read: 0 })
+        .await
+        .unwrap();
     assert!(
         begun.status.contains("max_slot_wal_keep_size is -1"),
         "{}",
         begun.status
     );
     assert_eq!(begun.warnings, Vec::<String>::new());
-    let report = source.check_fill(FillStage::CatchingUp).await.unwrap();
+    let report = source.check_fill(FillStage::CopiesCatchUp).await.unwrap();
     assert!(
         report.status.starts_with("the slot holds ") && !report.status.contains("can hold"),
         "{}",
@@ -1373,7 +1379,7 @@ async fn a_server_that_stops_answering_ends_the_run_at_the_limit() {
     let next = error_between_timers(&mut source, Duration::from_secs(10)).await;
     let took = started.elapsed();
     // what the engine asks at a progress line of the catch-up
-    let check = source.check_fill(FillStage::CatchingUp);
+    let check = source.check_fill(FillStage::CopiesCatchUp);
     let check = tokio::time::timeout(Duration::from_secs(10), check).await;
     for pid in [parent, reader] {
         signal(pid, "-CONT");

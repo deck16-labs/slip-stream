@@ -20,7 +20,7 @@ use slip_stream::pairing::PairingId;
 use slip_stream::position::Position;
 use slip_stream::source::postgres::lsn;
 use slip_stream::source::{Source, StreamNames};
-use slip_stream::state::{NewPipeline, Opened, State, StateDir};
+use slip_stream::state::{FirstCopy, NewPipeline, Opened, State, StateDir};
 
 use super::pg::{PG_PASSWORD, PgServer};
 use super::{Fixture, TableName, names::is_valid_name};
@@ -471,8 +471,9 @@ pub fn wait_slot_inactive(server: &PgServer, slot: &str) {
     }
 }
 
-/// Holds a table of the source locked against every read, so that a fill
-/// waits at its next one. Dropping it lets the reads go on.
+/// Holds a table of the source locked against every read, so that the first step of the
+/// first copy waits at its next one. Nothing is written to the destination before every
+/// table is read. Dropping it lets the reads go on.
 pub struct HeldReads<'a> {
     server: &'a PgServer,
     table: String,
@@ -800,6 +801,45 @@ pub fn open_state(dir: &Path) -> Option<State> {
         Opened::State(state) => Some(state),
         Opened::Older(older) => panic!("the state file has format {}", older.format),
     }
+}
+
+/// Where the copies were written, which the state in `dir` has to know. Only while nothing
+/// runs.
+pub fn written_at(dir: &Path) -> Position {
+    let state = open_state(dir).expect("there is a state file");
+    match state.saved().first_copy {
+        FirstCopy::Written { at, .. } => at,
+        step => panic!("the copies are not written: {step:?}"),
+    }
+}
+
+/// How far the source's WAL is written.
+pub fn wal_position(client: &mut postgres::Client) -> Position {
+    let row = client.query_one("select pg_current_wal_lsn()::text", &[]);
+    lsn::parse(row.unwrap().get(0)).unwrap()
+}
+
+/// How many of a writer's transactions are in the copies as they were written, at `at`: all
+/// but the last `streamed`, which the change file has. `notes` holds the `wal_position` before
+/// and after each transaction, in order. Panics if one that began at or past `at` is not in
+/// the file, or one that was over by `at` is.
+pub fn copied_before(notes: &[(Position, Position)], at: Position, streamed: usize) -> usize {
+    let copied = notes.len().checked_sub(streamed);
+    let copied = copied.expect("the file has transactions that nobody made");
+    for (i, &(before, after)) in notes.iter().enumerate() {
+        let is_right = match i < copied {
+            true => before < at,
+            false => at < after,
+        };
+        assert!(
+            is_right,
+            "the file has the transactions from {copied} on, and the copies are as of {}, but transaction {i} was made between {} and {}",
+            lsn::show(at),
+            lsn::show(before),
+            lsn::show(after)
+        );
+    }
+    copied
 }
 
 /// The change file's lines after the header, up to and including its last

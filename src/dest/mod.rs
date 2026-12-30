@@ -49,7 +49,8 @@ pub struct Found<E> {
 pub enum Standing {
     /// The copies are still to be made.
     New,
-    /// The rows are being copied. The state has them up to this flush.
+    /// The first copy is not over. The state has the copies' rows up to this flush, 0 for
+    /// none.
     Filling { flush: u64 },
     /// The rows are copied; `flush` was the last one of them. The copies go live at the
     /// first flush at or past `fill_end`, unless they are. `saved` is the saved position.
@@ -108,7 +109,9 @@ pub struct ColumnRefused {
 }
 
 /// Is asked first, in this order, whose copies it has (`look`), whether they fit
-/// (`check`), and to make or take up its copies (`open`).
+/// (`check`), and to make or take up its copies (`open`). The source is then read, for hours
+/// at times. Meanwhile `look` may come again, now and then, to see that the destination is
+/// still there: only an error counts then.
 ///
 /// Then receives the rows of the first copy, unless the state has them all: `fill_rows`
 /// as often as there are some, a `fill_flush` now and then, and `fill_end` once. Then a

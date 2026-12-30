@@ -1,12 +1,13 @@
 //! The kill tests: a writer changes two tables that already hold rows, at
 //! random, while slip-stream, with four models over them, is killed with
-//! SIGKILL and restarted: during each table's fill, as the fill ends, just
+//! SIGKILL and restarted: while each table is read, while the changes since then
+//! are applied to the mirrors, while the copies are written, as that ends, just
 //! after a run has confirmed a position to the slot, and at random points.
 //! The change file must still replay to exactly what each model's SQL gives,
-//! with every transaction in it once, whole, in commit order, and each
-//! Postgres copy must equal its model's SQL. Each runs with truncates, and
-//! without: a truncate takes the fill's rows with it, and whatever was wrong
-//! with them. Prints its seed; `SLIP_STREAM_TEST_SEED` repeats a run.
+//! with every transaction since the copies were written in it once, whole, in
+//! commit order, and each Postgres copy must equal its model's SQL. Each runs
+//! with truncates, and without: a truncate takes the copied rows with it, and
+//! whatever was wrong with them. Prints its seed; `SLIP_STREAM_TEST_SEED` repeats a run.
 
 mod support;
 
@@ -22,14 +23,15 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use slip_stream::position::Position;
 use slip_stream::source::postgres::lsn;
+use slip_stream::state::{FirstCopy, Progress};
 use support::assert_no_secrets;
 use support::compare::{Table, compare, read};
 use support::copy::Rows;
 use support::harness::{Side, Sides, model_files, models};
 use support::pg::PgServer;
 use support::stream::{
-    Rng, Running, Slot, StreamFixture, filled_ids, open_state, replay, transactions, wait_for,
-    wait_schema_unlocked, wait_slot_inactive,
+    Rng, Running, Slot, StreamFixture, copied_before, filled_ids, open_state, replay, transactions,
+    wait_for, wait_schema_unlocked, wait_slot_inactive, wal_position, written_at,
 };
 use support::workload::{Batch, Change, MARKER_ID, Workload};
 
@@ -39,14 +41,14 @@ const SHAPES: [(usize, bool); 4] = [(0, false), (0, true), (1, false), (1, true)
 /// Transactions the writer runs before its last one.
 const TRANSACTIONS: usize = 600;
 /// The first of them that may truncate a table. The writer sends it only
-/// once the runs that end during the fill are over: a truncate leaves the
-/// fill nothing to copy, so it would finish at once.
-const FIRST_TRUNCATE: usize = 100;
+/// once the runs that end while the copies are made are over: a truncate leaves
+/// nothing to read or write, so these steps would finish at once.
+const FIRST_TRUNCATE: usize = 300;
 /// The rows each table holds before its slot is made, with the ids 1 to this.
-/// Enough that a fill is still going a moment after it starts.
+/// Enough that reading and writing them still goes on a moment after it starts.
 const SEED_ROWS: i64 = 40_000;
 /// Inserts, updates, and deletes pick one of this many ids, spread evenly
-/// over the seeded ones, so that every part of the fill has changes in it.
+/// over the seeded ones, so that every part of the first copy has changes in it.
 /// Enough that many rows change only once: another change to a row would hide
 /// from a copy's final state that one was lost.
 const IDS: i64 = 3000;
@@ -54,24 +56,32 @@ const IDS: i64 = 3000;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// For pacing the writer: about how long a restart takes before it streams,
-/// how long a fill takes, and how long a run then takes to confirm a position
-/// to the slot, which it does once per status interval of 1 s.
+/// how long reading the tables and writing the copies takes, each, and how long a
+/// run then takes to confirm a position to the slot, which it does once per
+/// status interval of 1 s.
 const RESTART: Duration = Duration::from_millis(100);
-const FILL: Duration = Duration::from_millis(500);
+const COPY: Duration = Duration::from_millis(500);
 const CONFIRMS: Duration = Duration::from_millis(1100);
 
-/// When a run ends, and how: by SIGKILL, except for `StopDuringFill`.
+/// When a run ends, and how: by SIGKILL, except for the two stops.
+#[derive(Debug, Clone, Copy)]
 enum Kill {
-    /// This long after the fill has started to read.
-    DuringFill(Duration),
-    /// The same, but by SIGTERM: the run saves the rows it copied, so the
+    /// This long after the run has started to read the first table.
+    Reading(Duration),
+    /// The same, but by SIGTERM: the run saves the rows it read, so the
     /// next one resumes after them.
-    StopDuringFill(Duration),
-    /// This long after the fill has started on the second table. No later run
+    StopReading(Duration),
+    /// This long after the run has started on the second table. No later run
     /// may read the first.
-    InSecondTable(Duration),
-    /// As soon as the fill's end is saved.
-    AtFillEnd,
+    ReadingSecond(Duration),
+    /// This long after every table is read, while the mirrors catch up, or just after.
+    CatchingUp(Duration),
+    /// This long after the run has started to write the copies.
+    Writing(Duration),
+    /// The same, but by SIGTERM.
+    StopWriting(Duration),
+    /// As soon as it is saved that the copies are written.
+    Written,
     /// As soon as the slot's confirmed position is past where it was. A
     /// restart then finds the slot inside the file, or past it if the run
     /// confirmed a position before its marker left the process's buffer.
@@ -80,19 +90,28 @@ enum Kill {
     After(Duration),
 }
 
+impl Kill {
+    /// Whether it comes before the copies are written.
+    fn is_early(self) -> bool {
+        !matches!(self, Kill::AfterMove | Kill::After(_))
+    }
+}
+
 /// About how long `kills` take.
 fn expected(kills: &[Kill]) -> Duration {
     kills
         .iter()
         .map(|kill| {
             RESTART
-                + match kill {
-                    Kill::DuringFill(delay) | Kill::StopDuringFill(delay) | Kill::After(delay) => {
-                        *delay
-                    }
-                    // the rest of the first table comes before
-                    Kill::InSecondTable(delay) => FILL + *delay,
-                    Kill::AtFillEnd => FILL,
+                + match *kill {
+                    Kill::Reading(delay)
+                    | Kill::StopReading(delay)
+                    | Kill::Writing(delay)
+                    | Kill::StopWriting(delay)
+                    | Kill::After(delay) => delay,
+                    // the rest of a step comes before
+                    Kill::ReadingSecond(delay) | Kill::CatchingUp(delay) => COPY + delay,
+                    Kill::Written => COPY,
                     Kill::AfterMove => CONFIRMS,
                 }
         })
@@ -102,13 +121,19 @@ fn expected(kills: &[Kill]) -> Duration {
 /// How far the state was when a run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    /// The fill: how many tables are filled, and how many rows of them all are read.
-    Filling {
-        filled: usize,
+    /// How many tables are read, and how many rows of them all.
+    Reading {
+        tables: usize,
+        rows: u64,
+    },
+    /// The mirrors are not current yet.
+    Mirrors,
+    /// How many rows are written.
+    Writing {
         rows: u64,
     },
     CatchingUp,
-    /// The stream has passed the fill's end.
+    /// The stream has passed the end of the first copy.
     Current,
 }
 
@@ -119,14 +144,19 @@ fn phase(f: &StreamFixture) -> Phase {
     fs::copy(f.state_path(), dir.path().join("state.redb")).unwrap();
     let state = open_state(dir.path()).expect("the run made its state file");
     let saved = state.saved();
-    assert_eq!(saved.fill.len(), 2, "the tables in the state");
-    match saved.fill_end {
-        None => Phase::Filling {
-            filled: saved.fill.iter().filter(|table| table.done).count(),
-            rows: saved.fill.iter().map(|table| table.rows_read).sum(),
+    assert_eq!(saved.read.len(), 2, "the tables in the state");
+    let rows = |of: &[Progress]| of.iter().map(|table| table.rows).sum();
+    match saved.first_copy {
+        FirstCopy::Read => Phase::Reading {
+            tables: saved.read.iter().filter(|table| table.done).count(),
+            rows: rows(&saved.read),
         },
-        Some(end) if saved.position < end => Phase::CatchingUp,
-        Some(_) => Phase::Current,
+        FirstCopy::CatchUp { .. } => Phase::Mirrors,
+        FirstCopy::Write => Phase::Writing {
+            rows: rows(&saved.written),
+        },
+        FirstCopy::Written { end, .. } if saved.position < end => Phase::CatchingUp,
+        FirstCopy::Written { .. } => Phase::Current,
     }
 }
 
@@ -157,18 +187,22 @@ fn wait_slot_past(admin: &mut postgres::Client, slot: &str, before: Position, se
     }
 }
 
-/// Three runs that end during the first table's fill, the second of them by a
+/// Three runs that end while the first table is read, the second of them by a
 /// stop: the third resumes after the rows it recorded, and is killed with more
-/// rows written that it has not. Then a kill during the second table's fill,
-/// one as the fill ends, and five more, two of them when the slot moves.
+/// rows read that it has not. Then a kill while the second table is read, one while
+/// the mirrors catch up, a stop and a kill while the copies are written, one as that
+/// ends, and five more, two of them when the slot moves.
 fn random_kills(rng: &mut Rng) -> Vec<Kill> {
     let mut within = |low, high| Duration::from_millis(rng.range(low, high) as u64);
     vec![
-        Kill::DuringFill(Duration::ZERO),
-        Kill::StopDuringFill(within(20, 100)),
-        Kill::DuringFill(within(20, 100)),
-        Kill::InSecondTable(within(20, 100)),
-        Kill::AtFillEnd,
+        Kill::Reading(Duration::ZERO),
+        Kill::StopReading(within(20, 100)),
+        Kill::Reading(within(20, 100)),
+        Kill::ReadingSecond(within(20, 100)),
+        Kill::CatchingUp(within(0, 50)),
+        Kill::StopWriting(within(20, 100)),
+        Kill::Writing(within(20, 100)),
+        Kill::Written,
         Kill::AfterMove,
         Kill::After(within(50, 500)),
         Kill::After(within(50, 500)),
@@ -181,9 +215,11 @@ fn random_kills(rng: &mut Rng) -> Vec<Kill> {
 /// when the slot moved came with the writer still writing.
 #[derive(Default)]
 struct Ended {
-    /// By SIGKILL or a stop, with that table's fill not yet done.
-    first_fill: usize,
-    second_fill: usize,
+    /// By SIGKILL or a stop, with that table not yet read.
+    first_table: usize,
+    second_table: usize,
+    mirrors: usize,
+    writing: usize,
     catching_up: usize,
     current: usize,
     moved: usize,
@@ -194,9 +230,11 @@ impl fmt::Display for Ended {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} runs ended during the first table's fill, {} during the second's, {} during the catch-up, and {} after it; {} of {} after the slot moved with the writer still writing",
-            self.first_fill,
-            self.second_fill,
+            "{} runs ended while the first table was read, {} while the second was, {} while the mirrors caught up, {} while the copies were written, {} while these caught up, and {} after that; {} of {} after the slot moved with the writer still writing",
+            self.first_table,
+            self.second_table,
+            self.mirrors,
+            self.writing,
             self.catching_up,
             self.current,
             self.moved_while_writing,
@@ -205,10 +243,13 @@ impl fmt::Display for Ended {
     }
 }
 
+/// A transaction's place in the source's WAL: the `wal_position` before it and after it.
+type Note = (Position, Position);
+
 /// Runs the writer's `sql` against the source while `f`, with slot `slot` and, for a
-/// Postgres destination, `schema`, is started and ended as `kills` say; then starts the last run, waits for the
-/// writer to finish, and returns that run, still going, with how the others
-/// ended.
+/// Postgres destination, `schema`, is started and ended as `kills` say; then starts the
+/// last run, waits for the writer to finish, and returns that run, still going, with how
+/// the others ended and the writer's note of each transaction.
 fn kill_and_restart(
     f: &StreamFixture,
     server: &PgServer,
@@ -217,7 +258,7 @@ fn kill_and_restart(
     sql: Vec<String>,
     kills: &[Kill],
     seed: u64,
-) -> (Running, Ended) {
+) -> (Running, Ended, Vec<Note>) {
     // When the writer is to be done, in milliseconds after `start`: the end
     // of the kills, as far as the killer can tell. The writer spreads its
     // transactions up to it, so that every kill comes while changes stream
@@ -232,62 +273,68 @@ fn kill_and_restart(
     let transactions = sql.len();
     let mut client = server.admin();
     let (done, finished) = mpsc::channel();
-    // held while the runs that end during the fill go on
-    let (filling, fills_over) = mpsc::channel::<()>();
-    let mut filling = Some(filling);
-    let during_fill = |kill: &Kill| {
-        matches!(
-            kill,
-            Kill::DuringFill(_) | Kill::StopDuringFill(_) | Kill::InSecondTable(_)
-        )
-    };
+    // held while the runs that end before the copies are written go on
+    let (copying, copies_written) = mpsc::channel::<()>();
+    let mut copying = Some(copying);
     let writer = {
         let finish_by = finish_by.clone();
         thread::spawn(move || {
+            let mut notes = Vec::new();
             for (i, sql) in sql.iter().enumerate() {
                 if i == FIRST_TRUNCATE {
-                    // returns once `filling` is dropped
-                    let _ = fills_over.recv();
+                    // returns once `copying` is dropped
+                    let _ = copies_written.recv();
                 }
                 let end = Duration::from_millis(finish_by.load(Ordering::Relaxed));
                 let due = start + end * i as u32 / transactions as u32;
                 if let Some(wait) = due.checked_duration_since(Instant::now()) {
                     thread::sleep(wait);
                 }
+                let before = wal_position(&mut client);
                 if let Err(error) = client.batch_execute(sql) {
                     panic!("the writer's transaction {i} failed: {error}");
                 }
+                notes.push((before, wal_position(&mut client)));
             }
             let _ = done.send(());
+            notes
         })
     };
 
     let mut admin = server.admin();
     let mut ended = Ended::default();
-    let mut recorded = 0;
-    // whether a run has been killed in the second table's fill
+    // the rows that the last stop recorded
+    let (mut read, mut written) = (0, 0);
+    // whether a run has been killed while it read the second table
     let mut first_done = false;
-    for (i, kill) in kills.iter().enumerate() {
+    for (i, &kill) in kills.iter().enumerate() {
         finish_after(expected(&kills[i..]));
-        if !kills[i..].iter().any(during_fill) {
-            drop(filling.take());
+        if !kills[i..].iter().any(|kill| kill.is_early()) {
+            drop(copying.take());
         }
         let before = slot_position(&mut admin, slot);
         let running = f.spawn();
-        let fill_starts =
-            || running.wait_stderr(|e| e.contains("info: copying the rows of"), TIMEOUT);
+        let logs = |text: &str| running.wait_stderr(|e| e.contains(text), TIMEOUT);
         match kill {
-            Kill::DuringFill(delay) | Kill::StopDuringFill(delay) => {
-                fill_starts();
-                thread::sleep(*delay);
+            Kill::Reading(delay) | Kill::StopReading(delay) => {
+                logs("info: reading the rows of");
+                thread::sleep(delay);
             }
-            Kill::InSecondTable(delay) => {
-                running.wait_stderr(|e| e.contains(", table 2 of 2"), TIMEOUT);
-                thread::sleep(*delay);
+            Kill::ReadingSecond(delay) => {
+                logs(", table 2 of 2");
+                thread::sleep(delay);
             }
-            Kill::AtFillEnd => {
-                running.wait_stderr(|e| e.contains("; the fill ended at "), TIMEOUT);
+            Kill::CatchingUp(delay) => {
+                logs("; catching up to ");
+                thread::sleep(delay);
             }
+            Kill::Writing(delay) | Kill::StopWriting(delay) => {
+                // the second where the run before ended in this step
+                let texts = ["; writing the copies\n", " rows written\n"];
+                running.wait_stderr(|e| texts.iter().any(|text| e.contains(text)), TIMEOUT);
+                thread::sleep(delay);
+            }
+            Kill::Written => logs("info: wrote "),
             Kill::AfterMove => {
                 wait_slot_past(&mut admin, slot, before, seed);
                 ended.moved += 1;
@@ -297,17 +344,19 @@ fn kill_and_restart(
             }
             Kill::After(delay) => {
                 // starting takes longer than some of the delays
-                running.wait_stderr(|e| e.contains("info: resuming after "), TIMEOUT);
-                thread::sleep(*delay);
+                logs("info: resuming after ");
+                thread::sleep(delay);
             }
         }
-        let out = if let Kill::StopDuringFill(_) = kill {
+        let out = if let Kill::StopReading(_) | Kill::StopWriting(_) = kill {
             let out = running.stop();
-            assert_eq!(
-                out.status.code(),
-                Some(0),
-                "seed {seed}: the run stopped during the fill did not exit cleanly; stderr:\n{}",
-                String::from_utf8_lossy(&out.stderr)
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.code() == Some(0)
+                    && stderr.ends_with(
+                        "\ninfo: stopped during the first copy; the next start resumes it\n"
+                    ),
+                "seed {seed}: run {i}, for {kill:?}, did not stop as it should; stderr:\n{stderr}"
             );
             out
         } else {
@@ -320,7 +369,7 @@ fn kill_and_restart(
                 "seed {seed}: run {i} read the first table again; stderr:\n{stderr}"
             );
         }
-        first_done |= matches!(kill, Kill::InSecondTable(_));
+        first_done |= matches!(kill, Kill::ReadingSecond(_));
         wait_slot_inactive(server, slot);
         if let Some(schema) = schema {
             wait_schema_unlocked(server, schema);
@@ -328,40 +377,47 @@ fn kill_and_restart(
 
         let phase = phase(f);
         match phase {
-            Phase::Filling { filled: 0, .. } => ended.first_fill += 1,
-            Phase::Filling { filled: 1, .. } => ended.second_fill += 1,
-            // both tables are filled, and the fill's end is not saved
-            Phase::Filling { .. } => {}
+            Phase::Reading { tables: 0, .. } => ended.first_table += 1,
+            Phase::Reading { tables: 1, .. } => ended.second_table += 1,
+            // both tables are read, and the end of that is not saved
+            Phase::Reading { .. } => {}
+            Phase::Mirrors => ended.mirrors += 1,
+            Phase::Writing { .. } => ended.writing += 1,
             Phase::CatchingUp => ended.catching_up += 1,
             Phase::Current => ended.current += 1,
         }
-        match (kill, phase) {
-            (Kill::DuringFill(_), Phase::Filling { filled: 0, rows }) => assert!(
-                rows >= recorded,
-                "seed {seed}: the fill had recorded {recorded} rows, and then only {rows}"
+        // No run may lose what the last stop recorded, and a stop records something.
+        let is_right = match (kill, phase) {
+            (Kill::Reading(_), Phase::Reading { tables: 0, rows })
+            | (Kill::ReadingSecond(_), Phase::Reading { tables: 1, rows }) => rows >= read,
+            (Kill::StopReading(_), Phase::Reading { tables: 0, rows }) => {
+                read = rows;
+                rows > 0
+            }
+            (Kill::Writing(_), Phase::Writing { rows }) => rows >= written,
+            (Kill::StopWriting(_), Phase::Writing { rows }) => {
+                written = rows;
+                rows > 0
+            }
+            // Each logs its end once that is saved.
+            (Kill::CatchingUp(_), Phase::Reading { .. }) => false,
+            (Kill::Written, phase) => matches!(phase, Phase::CatchingUp | Phase::Current),
+            (Kill::CatchingUp(_) | Kill::AfterMove | Kill::After(_), _) => true,
+            _ => panic!(
+                "seed {seed}: the step was over before run {i}, for {kill:?}, was ended, at {phase:?}: raise SEED_ROWS"
             ),
-            (Kill::StopDuringFill(_), Phase::Filling { filled: 0, rows }) => {
-                assert!(rows > 0, "seed {seed}: a stop recorded no rows of the fill");
-                recorded = rows;
-            }
-            (Kill::InSecondTable(_), Phase::Filling { filled: 1, rows }) => assert!(
-                rows >= recorded,
-                "seed {seed}: the fill had recorded {recorded} rows, and then only {rows}"
-            ),
-            (Kill::DuringFill(_) | Kill::StopDuringFill(_) | Kill::InSecondTable(_), _) => {
-                panic!(
-                    "seed {seed}: the table's fill finished before run {i} was ended, at {phase:?}: raise SEED_ROWS"
-                )
-            }
-            (Kill::AtFillEnd, Phase::Filling { .. }) => {
-                panic!("seed {seed}: the fill logged its end before it was saved")
-            }
-            _ => {}
-        }
+        };
+        assert!(
+            is_right,
+            "seed {seed}: run {i}, for {kill:?}, left the state at {phase:?}, after stops with {read} rows read and {written} written"
+        );
     }
     // a run whose kills all came too late would have proved nothing
     assert!(
-        ended.first_fill > 0 && ended.second_fill > 0 && ended.moved_while_writing > 0,
+        ended.first_table > 0
+            && ended.second_table > 0
+            && ended.writing > 0
+            && ended.moved_while_writing > 0,
         "seed {seed}: {ended}"
     );
 
@@ -373,8 +429,9 @@ fn kill_and_restart(
         panic!("seed {seed}: the writer did not finish within {TIMEOUT:?}");
     }
     // on a panic, the channel closes and the writer's message is above
-    assert!(writer.join().is_ok(), "seed {seed}: the writer failed");
-    (running, ended)
+    let notes = writer.join();
+    let notes = notes.unwrap_or_else(|_| panic!("seed {seed}: the writer failed"));
+    (running, ended, notes)
 }
 
 /// New tables `name` and `{name}_b`, each with its `SEED_ROWS` rows, and a
@@ -391,6 +448,10 @@ fn seeded(server: &PgServer, name: &str) -> (Workload, Slot) {
 fn writes(workload: &mut Workload, rng: &mut Rng, truncates: bool) -> Batch {
     let mut batch = workload.batch(rng, FIRST_TRUNCATE, false);
     let rest = workload.batch(rng, TRANSACTIONS - FIRST_TRUNCATE, truncates);
+    let sent = batch.sql.len();
+    batch
+        .places
+        .extend(rest.places.iter().map(|place| sent + place));
     batch.sql.extend(rest.sql);
     batch.changes.extend(rest.changes);
     batch
@@ -458,12 +519,15 @@ fn kills_leave_a_complete_file(name: &str, truncates: bool) {
     let Batch {
         mut sql,
         mut changes,
+        mut places,
     } = writes(&mut workload, &mut rng, truncates);
     // the last transaction inserts id -1, which the last run waits for
+    places.push(sql.len());
     sql.push(workload.marker().ensure);
     changes.push(vec![(0, Change::Insert(MARKER_ID))]);
     let kills = random_kills(&mut rng);
-    let (running, ended) = kill_and_restart(&f, server, name, None, sql, &kills, seed);
+    let (running, ended, notes) = kill_and_restart(&f, server, name, None, sql, &kills, seed);
+    let notes: Vec<Note> = places.iter().map(|&place| notes[place]).collect();
     wait_for(&f, has_last_transaction, TIMEOUT);
     let out = running.stop();
     assert_no_secrets(&out);
@@ -493,6 +557,9 @@ fn kills_leave_a_complete_file(name: &str, truncates: bool) {
         );
     }
     let found = transactions(&path);
+    let earlier = copied_before(&notes, written_at(&f.path("state")), found.len());
+    assert!(earlier > 0, "seed {seed}: the copies had no transaction");
+    let changes = &changes[earlier..];
     assert_eq!(models.len(), SHAPES.len());
     let (mut rows_held, mut rows_copied, mut commits) = (0, 0, 0);
     for (Side { model, sql, key }, (table, filtered)) in models.iter().zip(SHAPES) {
@@ -515,16 +582,16 @@ fn kills_leave_a_complete_file(name: &str, truncates: bool) {
                 lsn::show(pair[0])
             );
         }
-        // the fill resumed exactly after the last row it recorded, each time
+        // the writing resumed exactly after the last row it recorded, each time
         let copied = filled_ids(&path, model, &key[0]);
         assert!(
             !copied.is_empty() && copied.is_sorted_by(|a, b| a < b),
-            "seed {seed}: the fill's rows of model {model} are not each there once, in key order"
+            "seed {seed}: the copied rows of model {model} are not each there once, in key order"
         );
 
         // every transaction has its marker, and the model's lines in it are
         // whole, also for one that changes only the other table
-        for (i, (lines, changes)) in found.iter().zip(&changes).enumerate() {
+        for (i, (lines, changes)) in found.iter().zip(changes).enumerate() {
             let lines: Vec<String> = lines
                 .iter()
                 .filter(|(of, _)| of == model)
@@ -537,23 +604,15 @@ fn kills_leave_a_complete_file(name: &str, truncates: bool) {
                 .collect();
             assert!(
                 fits(&lines, &changes, filtered),
-                "seed {seed}: transaction {i} of model {model}: the file has {lines:?}, the writer made {changes:?}"
+                "seed {seed}: transaction {i} after the {earlier} that were copied, of model {model}: the file has {lines:?}, the writer made {changes:?}"
             );
         }
-        // counted after the loop, so that a failure shows where they first differ
-        assert_eq!(
-            found.len(),
-            changes.len(),
-            "seed {seed}: the file has {} transactions, the writer committed {} that change a table",
-            found.len(),
-            changes.len()
-        );
         rows_held += replayed.rows.len();
         rows_copied += copied.len();
         commits = positions.len();
     }
     eprintln!(
-        "seed {seed}: {ended}; {rows_copied} rows copied, {commits} transactions, {rows_held} rows, in {:.2?}",
+        "seed {seed}: {ended}; {rows_copied} rows copied with {earlier} transactions, {commits} after that, {rows_held} rows, in {:.2?}",
         started.elapsed()
     );
 }
@@ -580,7 +639,7 @@ fn kills_leave_an_equal_copy(name: &str, truncates: bool) {
 
     let sql = writes(&mut workload, &mut rng, truncates).sql;
     let kills = random_kills(&mut rng);
-    let (mut running, ended) = kill_and_restart(&f, server, name, Some(name), sql, &kills, seed);
+    let (mut running, ended, _) = kill_and_restart(&f, server, name, Some(name), sql, &kills, seed);
 
     let mut sides = Sides::new(server, name, models);
     // before the stop, so that a failure still shows what slip-stream wrote
@@ -608,7 +667,7 @@ fn replay_keeps_only_complete_transactions() {
     let path = dir.path().join("changes.jsonl");
     let lines = [
         r#"{"slip_stream":"changes","version":4}"#,
-        // the fill: a row that changes later, and one that does not
+        // the first copy: a row that changes later, and one that does not
         r#"{"model":"t","op":"upsert","key":{"id":1},"row":{"id":1,"n":0,"s":null,"amount":null,"flag":null}}"#,
         r#"{"model":"t","op":"upsert","key":{"id":9},"row":{"id":9,"n":9,"s":null,"amount":null,"flag":null}}"#,
         r#"{"fill":"rows","flush":1}"#,

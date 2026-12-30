@@ -94,7 +94,7 @@ fn a_fill_from_a_standby_ends_equal_to_the_primarys_table() {
 
     let writer = Writer::start(&primary, "far", ROWS, false);
     let run = f.spawn();
-    // so that the writer goes on through the fill and the catch-up
+    // so that the writer goes on through the whole first copy
     wait_live(&primary, "far", TIMEOUT);
     writer.finish();
     wait_replayed(&standby, &primary);

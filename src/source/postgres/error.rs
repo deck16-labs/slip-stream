@@ -135,8 +135,8 @@ pub enum StreamError {
         startup: Position,
         now: Position,
     },
-    /// S21: the source invalidated the slot during the fill or the catch-up.
-    /// `progress` says how far the fill had come.
+    /// S21: the source invalidated the slot during the first copy.
+    /// `progress` says how far that had come.
     SlotLost {
         slot: String,
         loss: SlotLoss,
@@ -550,7 +550,7 @@ mod tests {
         let lost = |loss| StreamError::SlotLost {
             slot: "slot_a".into(),
             loss,
-            progress: "slip-stream had copied 500 of about 2000 rows".into(),
+            progress: "slip-stream had read 500 of about 2000 rows".into(),
         };
         let wal_removed = lost(SlotLoss::WalRemoved {
             held: 3 << 30,
@@ -560,7 +560,7 @@ mod tests {
         assert!(wal_removed.starts_over());
         assert_eq!(
             wal_removed.to_string(),
-            "replication slot slot_a was invalidated: it held more WAL than max_slot_wal_keep_size (10.0 GB) allows, 3.0 GB when last checked. slip-stream had copied 500 of about 2000 rows. Raise the limit before starting over; about 24 GB should cover the copy and the catch-up (an estimate):\n  ALTER SYSTEM SET max_slot_wal_keep_size = '24GB';\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings."
+            "replication slot slot_a was invalidated: it held more WAL than max_slot_wal_keep_size (10.0 GB) allows, 3.0 GB when last checked. slip-stream had read 500 of about 2000 rows. Raise the limit before starting over; about 24 GB should cover the copy and the catch-up (an estimate):\n  ALTER SYSTEM SET max_slot_wal_keep_size = '24GB';\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings."
         );
         let idle = lost(SlotLoss::IdleTimeout {
             timeout: "1d".into(),
@@ -568,7 +568,7 @@ mod tests {
         assert!(idle.starts_over());
         assert_eq!(
             idle.to_string(),
-            "replication slot slot_a was invalidated: it was idle for longer than idle_replication_slot_timeout (1d), and nothing reads it while slip-stream copies the tables. slip-stream had copied 500 of about 2000 rows. Turn the timeout off before starting over:\n  ALTER SYSTEM SET idle_replication_slot_timeout = 0;\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings."
+            "replication slot slot_a was invalidated: it was idle for longer than idle_replication_slot_timeout (1d), and nothing reads it while slip-stream copies the tables. slip-stream had read 500 of about 2000 rows. Turn the timeout off before starting over:\n  ALTER SYSTEM SET idle_replication_slot_timeout = 0;\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings."
         );
         let other = lost(SlotLoss::Other {
             reason: "rows_removed".into(),
@@ -576,7 +576,7 @@ mod tests {
         assert!(other.starts_over());
         assert_eq!(
             other.to_string(),
-            "replication slot slot_a was invalidated; Postgres gives the reason rows_removed. slip-stream had copied 500 of about 2000 rows."
+            "replication slot slot_a was invalidated; Postgres gives the reason rows_removed. slip-stream had read 500 of about 2000 rows."
         );
     }
 

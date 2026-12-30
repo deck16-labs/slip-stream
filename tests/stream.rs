@@ -17,6 +17,7 @@ use slip_stream::pairing::PairingId;
 use slip_stream::position::Position;
 use slip_stream::run::run_pipeline;
 use slip_stream::source::postgres::lsn;
+use slip_stream::state::FirstCopy;
 use support::copy::source_rows;
 use support::pg::PgServer;
 use support::stream::{
@@ -210,6 +211,9 @@ fn each_kind_of_change_reaches_the_file() {
         "create table e2e_kinds (id bigint primary key, n int)",
     );
     let slot_start = confirmed_flush_lsn(server, "e2e_kinds");
+
+    let running = f.spawn();
+    wait_for(&f, is_filled, TIMEOUT);
     for statement in [
         "insert into e2e_kinds values (1, 10)",
         "update e2e_kinds set n = 11 where id = 1",
@@ -220,13 +224,10 @@ fn each_kind_of_change_reaches_the_file() {
     ] {
         sql(server, statement);
     }
-
-    let running = f.spawn();
     let found = wait_for(&f, |lines| commits(lines) == 6, TIMEOUT);
     let out = running.stop();
     let stderr = clean_exit(&out);
 
-    // the table is empty by the start, so the fill copies nothing
     assert_eq!(
         lines(&f),
         [
@@ -255,20 +256,31 @@ fn each_kind_of_change_reaches_the_file() {
             r#"{"name":"e2e_kinds","columns":[{"name":"id","type":"bigint"},{"name":"n","type":"integer"}],"key":["id"]}"#
         )
     );
-    assert_eq!(state.saved().first, slot_start);
     assert_eq!(state.saved().position, last_in_file(&f));
+    let FirstCopy::Written { at, end } = state.saved().first_copy else {
+        panic!("{:?}", state.saved().first_copy);
+    };
+    assert_eq!(fill_end(&found), Some(end));
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(
         stdout.starts_with(&format!("loaded {}\n", f.config_path().display())),
         "{stdout}"
     );
     // what depends on the shared server's other tests and on timing
+    let slot = "info: the slot holds .. of WAL; max_slot_wal_keep_size is -1, so the source keeps the slot's WAL on its disk until the catch-up passes it, and its free disk space is the limit";
+    let mut read_until = None;
     let stderr: Vec<String> = stderr
         .lines()
         .map(|line| {
+            if let Some((line, until)) = line.split_once(" s; catching up to ")
+                && line.starts_with("info: read ")
+            {
+                read_until = Some(lsn::parse(until).unwrap());
+                return "info: read 0 rows in .. s; catching up to ..".to_string();
+            }
             for (start, end) in [
                 ("info: the slot holds ", " of WAL; "),
-                ("info: copied 0 rows in ", " s; "),
+                ("info: wrote 0 rows in ", " s; "),
             ] {
                 let rest = line.strip_prefix(start);
                 if let Some((_, rest)) = rest.and_then(|rest| rest.split_once(end)) {
@@ -288,15 +300,17 @@ fn each_kind_of_change_reaches_the_file() {
             ),
             "info: source checks passed for public.e2e_kinds, publication e2e_kinds, slot e2e_kinds".to_string(),
             format!("info: starting at the source's confirmed position {}", lsn::show(slot_start)),
-            "info: copying the rows of public.e2e_kinds, table 1 of 1: its row count is unknown until it is analyzed".to_string(),
-            "info: the slot holds .. of WAL; max_slot_wal_keep_size is -1, so the source keeps the slot's WAL on its disk until the catch-up passes it, and its free disk space is the limit".to_string(),
-            format!(
-                "info: copied 0 rows in .. s; the fill ended at {}",
-                lsn::show(fill_end(&found).unwrap())
-            ),
+            "info: reading the rows of public.e2e_kinds, table 1 of 1: its row count is unknown until it is analyzed".to_string(),
+            slot.to_string(),
+            "info: read 0 rows in .. s; catching up to ..".to_string(),
+            format!("info: the mirrors are current at {}; writing the copies", lsn::show(at)),
+            slot.to_string(),
+            format!("info: wrote 0 rows in .. s; catching up to {}", lsn::show(end)),
             format!("info: stopped cleanly at {}", lsn::show(last_in_file(&f))),
         ]
     );
+    let read_until = read_until.unwrap();
+    assert!(slot_start <= read_until && read_until <= at && at <= end);
 }
 
 #[test]
@@ -325,14 +339,21 @@ fn typed_and_text_values_are_written_as_specified() {
     sql(server, "insert into e2e_types (id) values (0)");
 
     let running = f.spawn();
+    wait_for(&f, is_filled, TIMEOUT);
+    for id in ["9223372036854775807", "-9223372036854775808", "0"] {
+        sql(
+            server,
+            &format!("update e2e_types set i = i where id = {id}"),
+        );
+    }
     wait_for(&f, |lines| commits(lines) == 3, TIMEOUT);
     clean_exit(&running.stop());
 
     let first = r#"{"model":"e2e_types","op":"upsert","key":{"id":9223372036854775807},"row":{"id":9223372036854775807,"s":-32768,"i":2147483647,"b":true,"n":"12.50","ts":"2026-01-02 03:04:05.123456+00","j":"{\"a\": [1, \"x\"]}","by":"\\x0102","t":"line1\nline2 \"q\" \\ é 😀"}}"#;
     let second = r#"{"model":"e2e_types","op":"upsert","key":{"id":-9223372036854775808},"row":{"id":-9223372036854775808,"s":0,"i":-1,"b":false,"n":"-0.001","ts":null,"j":"null","by":"\\x","t":""}}"#;
     let third = r#"{"model":"e2e_types","op":"upsert","key":{"id":0},"row":{"id":0,"s":null,"i":null,"b":null,"n":null,"ts":null,"j":null,"by":null,"t":null}}"#;
-    // the fill copies them in key order, and the stream brings the inserts:
-    // both write a value the same way
+    // the first copy writes them in key order, as the mirror has them, and the stream
+    // brings the updates: both write a value the same way
     assert_eq!(
         lines(&f),
         [
@@ -358,20 +379,24 @@ fn unchanged_large_values_are_filled_from_the_old_row() {
         server,
         "insert into e2e_toast values (1, 1, repeat('x', 5000))",
     );
-    // leaves the large value out of the new row
+    // each leaves the large value out of the new row: one that the mirror gets, and one that
+    // the stream brings to the file
     sql(server, "update e2e_toast set n = 2 where id = 1");
-
     let running = f.spawn();
-    let found = wait_for(&f, |lines| commits(lines) == 2, TIMEOUT);
+    wait_for(&f, is_filled, TIMEOUT);
+    sql(server, "update e2e_toast set n = 3 where id = 1");
+    wait_for(&f, |lines| commits(lines) == 1, TIMEOUT);
     clean_exit(&running.stop());
 
     let big = "x".repeat(5000);
-    let updated = json!({"model": "e2e_toast", "op": "upsert", "key": {"id": 1},
-                         "row": {"id": 1, "n": 2, "big": big}});
-    // the fill's row, then the insert and the update
-    assert_eq!(found[0], updated);
-    assert_eq!(streamed(&found)[2], updated);
-    assert_eq!(lines(&f).len(), 5);
+    let row = |n| {
+        json!({"model": "e2e_toast", "op": "upsert", "key": {"id": 1},
+               "row": {"id": 1, "n": n, "big": big}})
+    };
+    let lines = lines(&f);
+    let found = |line: usize| serde_json::from_str::<Value>(&lines[line]).unwrap();
+    assert_eq!((found(0), found(1)), (row(2), row(3)));
+    assert_eq!(lines[2..], ["commit"]);
 }
 
 #[test]
@@ -382,24 +407,20 @@ fn interleaved_transactions_arrive_in_commit_order() {
         "e2e_interleaved",
         "create table e2e_interleaved (id bigint primary key)",
     );
+    let running = f.spawn();
+    wait_for(&f, is_filled, TIMEOUT);
     let mut a = server.admin();
     let mut a = a.transaction().unwrap();
     a.execute("insert into e2e_interleaved values (1)", &[])
         .unwrap();
     sql(server, "insert into e2e_interleaved values (2)");
     a.commit().unwrap();
-
-    let running = f.spawn();
     wait_for(&f, |lines| commits(lines) == 2, TIMEOUT);
     clean_exit(&running.stop());
 
     assert_eq!(
         lines(&f),
         [
-            // the fill, in key order
-            r#"{"model":"e2e_interleaved","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
-            r#"{"model":"e2e_interleaved","op":"upsert","key":{"id":2},"row":{"id":2}}"#,
-            // the stream, in commit order
             r#"{"model":"e2e_interleaved","op":"upsert","key":{"id":2},"row":{"id":2}}"#,
             "commit",
             r#"{"model":"e2e_interleaved","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
@@ -419,6 +440,8 @@ fn rolled_back_and_other_tables_never_appear() {
     );
     let _slot = Slot::logical(server, "e2e_rollback");
     let f = StreamFixture::new(server, "e2e_rollback", "e2e_rollback", "e2e_rollback");
+    let running = f.spawn();
+    wait_for(&f, is_filled, TIMEOUT);
     let mut admin = server.admin();
     let mut rolled_back = admin.transaction().unwrap();
     rolled_back
@@ -435,15 +458,12 @@ fn rolled_back_and_other_tables_never_appear() {
     // The one change to the table, after all of that: when it is in the
     // file, everything before it has been read.
     sql(server, "insert into e2e_rollback values (3)");
-
-    let running = f.spawn();
     wait_for(&f, |lines| commits(lines) == 1, TIMEOUT);
     clean_exit(&running.stop());
 
     assert_eq!(
         lines(&f),
         [
-            r#"{"model":"e2e_rollback","op":"upsert","key":{"id":3},"row":{"id":3}}"#,
             r#"{"model":"e2e_rollback","op":"upsert","key":{"id":3},"row":{"id":3}}"#,
             "commit",
         ]
@@ -460,16 +480,19 @@ fn a_large_transaction_streams_in_batches() {
         "create table e2e_large (id bigint primary key, note text);
          alter table e2e_large replica identity full;",
     );
-    sql(
-        server,
-        &format!("insert into e2e_large select g, 'row ' || g from generate_series(1, {ROWS}) g"),
-    );
-
+    // one that the mirror gets, and one that the stream brings to the file
+    let insert = |first: i64| {
+        let last = first + ROWS - 1;
+        let rows = format!("select g, 'row ' || g from generate_series({first}, {last}) g");
+        sql(server, &format!("insert into e2e_large {rows}"));
+    };
+    insert(1);
     let running = f.spawn();
+    wait_for(&f, is_filled, TIMEOUT);
+    insert(ROWS + 1);
     let found = wait_for(&f, |lines| commits(lines) == 1, TIMEOUT);
     clean_exit(&running.stop());
 
-    // every row twice: from the fill, then from the transaction
     let rows: Vec<&Value> = found
         .iter()
         .filter(|line| line.get("op").is_some())
@@ -481,7 +504,7 @@ fn a_large_transaction_streams_in_batches() {
                "row": {"id": 1, "note": "row 1"}})
     );
     for (i, line) in rows.iter().enumerate() {
-        let id = i as i64 % ROWS + 1;
+        let id = i as i64 + 1;
         assert!(
             line["op"] == "upsert" && line["key"]["id"] == id && line["row"]["id"] == id,
             "line {} is {line}",
@@ -502,14 +525,8 @@ fn a_stop_and_restart_resume_without_duplicates() {
     for id in 1..=3 {
         sql(server, &format!("insert into e2e_restart values ({id})"));
     }
-    // The fill ends past this, and so past the third commit: a progress marker follows that.
-    sql(server, "select pg_logical_emit_message(true, '', 'x')");
     let running = f.spawn();
-    let found = wait_for(
-        &f,
-        |lines| commits(lines) == 3 && is_caught_up(lines),
-        TIMEOUT,
-    );
+    let found = wait_for(&f, is_caught_up, TIMEOUT);
     assert!(found.last().unwrap().get("progress").is_some(), "{found:?}");
     let stderr = clean_exit(&running.stop());
     let last = last_in_file(&f);
@@ -525,7 +542,7 @@ fn a_stop_and_restart_resume_without_duplicates() {
     }
     wait_slot_inactive(server, "e2e_restart");
     let running = f.spawn();
-    wait_for(&f, |lines| commits(lines) == 5, TIMEOUT);
+    wait_for(&f, |lines| commits(lines) == 2, TIMEOUT);
     let stderr = clean_exit(&running.stop());
 
     assert!(
@@ -537,10 +554,10 @@ fn a_stop_and_restart_resume_without_duplicates() {
             r#"{{"model":"e2e_restart","op":"upsert","key":{{"id":{id}}},"row":{{"id":{id}}}}}"#
         )
     };
-    // the rows the first start found, copied once, then every insert
+    // the rows the first start found, copied once, then the inserts after that
     let expected: Vec<String> = (1..=3)
         .map(row)
-        .chain((1..=5).flat_map(|id| [row(id), "commit".to_string()]))
+        .chain((4..=5).flat_map(|id| [row(id), "commit".to_string()]))
         .collect();
     assert_eq!(lines(&f), expected);
     assert_eq!(header_line(&f), header);
@@ -559,7 +576,7 @@ fn a_new_file_starts_at_the_slots_position() {
         "insert into e2e_newfile values (1); insert into e2e_newfile values (2);",
     );
     let running = f.spawn();
-    wait_for(&f, |lines| commits(lines) == 1, TIMEOUT);
+    wait_for(&f, is_caught_up, TIMEOUT);
     clean_exit(&running.stop());
     let last = last_in_file(&f);
     assert_eq!(wait_confirmed(server, "e2e_newfile", last), last);
@@ -568,10 +585,12 @@ fn a_new_file_starts_at_the_slots_position() {
     fs::rename(f.changes_path(), f.path("changes.old.jsonl")).unwrap();
     fs::remove_file(f.state_path()).unwrap();
     sql(server, "insert into e2e_newfile values (3)");
-    sql(server, "insert into e2e_newfile values (4)");
+    sql(server, "update e2e_newfile set id = 4 where id = 1");
     wait_slot_inactive(server, "e2e_newfile");
     let running = f.spawn();
-    wait_for(&f, |lines| commits(lines) == 2, TIMEOUT);
+    wait_for(&f, is_filled, TIMEOUT);
+    sql(server, "insert into e2e_newfile values (5)");
+    wait_for(&f, |lines| commits(lines) == 1, TIMEOUT);
     let stderr = clean_exit(&running.stop());
 
     assert!(
@@ -584,15 +603,12 @@ fn a_new_file_starts_at_the_slots_position() {
     assert_eq!(
         lines(&f),
         [
-            // every row the table holds, then the changes since the slot's
-            // position
-            r#"{"model":"e2e_newfile","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
+            // every row the table holds, which has the changes since the slot's position,
+            // then the changes since these rows were written
             r#"{"model":"e2e_newfile","op":"upsert","key":{"id":2},"row":{"id":2}}"#,
             r#"{"model":"e2e_newfile","op":"upsert","key":{"id":3},"row":{"id":3}}"#,
             r#"{"model":"e2e_newfile","op":"upsert","key":{"id":4},"row":{"id":4}}"#,
-            r#"{"model":"e2e_newfile","op":"upsert","key":{"id":3},"row":{"id":3}}"#,
-            "commit",
-            r#"{"model":"e2e_newfile","op":"upsert","key":{"id":4},"row":{"id":4}}"#,
+            r#"{"model":"e2e_newfile","op":"upsert","key":{"id":5},"row":{"id":5}}"#,
             "commit",
         ]
     );
@@ -630,11 +646,7 @@ fn a_quiet_tables_slot_moves_forward() {
 
     // past the fill's end: until then, progress does not wait for the quiet
     // period
-    let found = wait_for(
-        &f,
-        |lines| commits(lines) == 1 && is_caught_up(lines),
-        TIMEOUT,
-    );
+    let found = wait_for(&f, is_caught_up, TIMEOUT);
     let last = last_marker(&found);
     for _ in 0..3 {
         sql(server, "insert into e2e_quiet_unpublished default values");
@@ -668,11 +680,7 @@ fn a_quiet_tables_slot_moves_forward() {
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(
         lines(&f),
-        [
-            r#"{"model":"e2e_quiet","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
-            r#"{"model":"e2e_quiet","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
-            "commit",
-        ]
+        [r#"{"model":"e2e_quiet","op":"upsert","key":{"id":1},"row":{"id":1}}"#]
     );
 }
 
@@ -684,8 +692,9 @@ fn a_killed_walsender_exits_1_and_a_restart_resumes() {
         "e2e_killed",
         "create table e2e_killed (id bigint primary key)",
     );
-    sql(server, "insert into e2e_killed values (1)");
     let running = f.spawn();
+    wait_for(&f, is_filled, TIMEOUT);
+    sql(server, "insert into e2e_killed values (1)");
     wait_for(&f, |lines| commits(lines) == 1, TIMEOUT);
     sql(
         server,
@@ -709,7 +718,6 @@ fn a_killed_walsender_exits_1_and_a_restart_resumes() {
         lines(&f),
         [
             r#"{"model":"e2e_killed","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
-            r#"{"model":"e2e_killed","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
             "commit",
             r#"{"model":"e2e_killed","op":"upsert","key":{"id":2},"row":{"id":2}}"#,
             "commit",
@@ -730,6 +738,8 @@ fn a_table_whose_name_needs_quoting_streams() {
     sql(server, r#"insert into "Order Lines" values (1, 10)"#);
 
     let running = f.spawn();
+    wait_for(&f, is_filled, TIMEOUT);
+    sql(server, r#"insert into "Order Lines" values (2, 20)"#);
     wait_for(&f, |lines| commits(lines) == 1, TIMEOUT);
     let stderr = clean_exit(&running.stop());
 
@@ -766,7 +776,7 @@ fn a_table_whose_name_needs_quoting_streams() {
         lines(&f),
         [
             r#"{"model":"changes","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
-            r#"{"model":"changes","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
+            r#"{"model":"changes","op":"upsert","key":{"id":2},"row":{"id":2,"n":20}}"#,
             "commit",
         ]
     );
@@ -781,8 +791,9 @@ fn a_new_column_is_ignored_while_running() {
         "e2e_newcol",
         "create table e2e_newcol (id bigint primary key, n int)",
     );
-    sql(server, "insert into e2e_newcol values (1, 10)");
     let running = f.spawn();
+    wait_for(&f, is_filled, TIMEOUT);
+    sql(server, "insert into e2e_newcol values (1, 10)");
     wait_for(&f, |lines| commits(lines) == 1, TIMEOUT);
 
     sql(server, "alter table e2e_newcol add column extra text");
@@ -794,7 +805,6 @@ fn a_new_column_is_ignored_while_running() {
     assert_eq!(
         lines(&f),
         [
-            r#"{"model":"e2e_newcol","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
             r#"{"model":"e2e_newcol","op":"upsert","key":{"id":1},"row":{"id":1,"n":10}}"#,
             "commit",
             r#"{"model":"e2e_newcol","op":"upsert","key":{"id":2},"row":{"id":2,"n":20}}"#,
@@ -911,9 +921,6 @@ fn a_slot_made_before_its_publication() {
     let f = StreamFixture::new(server, "e2e_early", "e2e_early", "e2e_early");
 
     let running = f.spawn();
-    wait_for(&f, |_| true, TIMEOUT);
-    sql(server, "insert into e2e_early values (2)");
-
     if server.version_num < 180000 {
         let stderr = failed(&running.wait(TIMEOUT));
         assert!(
@@ -924,18 +931,18 @@ fn a_slot_made_before_its_publication() {
             "{stderr}"
         );
     } else {
-        let second = |line: &Value| line["op"] == "upsert" && line["key"]["id"] == 2;
-        wait_for(
-            &f,
-            |lines| {
-                lines
-                    .iter()
-                    .position(second)
-                    .is_some_and(|i| lines[i..].iter().any(is_commit))
-            },
-            TIMEOUT,
-        );
+        wait_for(&f, is_filled, TIMEOUT);
+        sql(server, "insert into e2e_early values (2)");
+        wait_for(&f, |lines| commits(lines) == 1, TIMEOUT);
         clean_exit(&running.stop());
+        assert_eq!(
+            lines(&f),
+            [
+                r#"{"model":"e2e_early","op":"upsert","key":{"id":1},"row":{"id":1}}"#,
+                r#"{"model":"e2e_early","op":"upsert","key":{"id":2},"row":{"id":2}}"#,
+                "commit",
+            ]
+        );
     }
 }
 
@@ -1087,8 +1094,8 @@ fn the_rows_a_table_already_holds_are_written_first() {
 }
 
 /// Copies a table while a writer changes it, from before the start until the
-/// stream has taken over. A truncate empties what the fill copied too, which
-/// would hide a gap in it, so one of the two tables is never truncated.
+/// stream has taken over. A truncate empties the mirror and the copy too, which
+/// would hide a gap in them, so one of the two tables is never truncated.
 #[test]
 fn a_table_written_to_during_the_start_is_copied_without_gaps_or_repeats() {
     const ROWS: i64 = 2000;
@@ -1129,7 +1136,7 @@ fn a_table_written_to_during_the_start_is_copied_without_gaps_or_repeats() {
         );
         // checks that the markers increase
         lines(&f);
-        // the fill reads each key once, in order
+        // the mirror has each key once, in order
         let copied: Vec<i64> = found[..found.len() - streamed(&found).len()]
             .iter()
             .filter_map(|line| line["key"]["id"].as_i64())
@@ -1153,8 +1160,7 @@ fn a_stop_during_the_fill_exits_0_and_the_next_start_resumes() {
     held.wait_for_the_fill(TIMEOUT);
     let stderr = clean_exit(&running.stop());
     assert!(
-        stderr
-            .ends_with("\ninfo: stopped during the fill after 0 rows; the next start resumes it\n"),
+        stderr.ends_with("\ninfo: stopped during the first copy; the next start resumes it\n"),
         "{stderr}"
     );
     held.release();
@@ -1434,8 +1440,8 @@ fn the_limit_holds_while_the_catch_up_reports() {
         report_every: Duration::from_millis(300),
         ..Timings::default()
     };
-    // the first table is filled, and the second is not: what commits now is
-    // before the fill's end
+    // the first table is read, and the second is not: what commits now is before the end that
+    // the mirrors have to reach
     let mut held = HeldReads::of(&server, "public.e2e_limit_z");
     let error = error_within(&f, timings, Duration::from_secs(12), || {
         held.wait_for_the_fill(TIMEOUT);

@@ -173,6 +173,7 @@ fn changed_once_leaves_out_repeated_ids_and_key_changes() {
     use Change::*;
     let batch = Batch {
         sql: Vec::new(),
+        places: Vec::new(),
         changes: vec![
             vec![
                 (0, Insert(1)),

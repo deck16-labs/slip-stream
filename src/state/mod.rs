@@ -33,11 +33,22 @@ pub const FORMAT: u32 = 2;
 const META: Table = "meta";
 const MODELS: Table = "models";
 const TABLES: Table = "tables";
-const FILL: Table = "fill";
+/// How far the reads of the first copy are with each source table.
+const READ: Table = "read";
+/// The same for the copies' rows of it.
+const WRITTEN: Table = "written";
 const SOURCE: Table = "source";
 
+/// The steps of the first copy, as `meta` has them.
+const READING: u8 = 1;
+const CATCHING_UP: u8 = 2;
+const WRITING: u8 = 3;
+const COPIES_WRITTEN: u8 = 4;
+
 /// Every table of a state file.
-const EVERY_TABLE: [Table; 8] = [META, MODELS, TABLES, FILL, SOURCE, MIRRORS, MISSING, AGAIN];
+const EVERY_TABLE: [Table; 9] = [
+    META, MODELS, TABLES, READ, WRITTEN, SOURCE, MIRRORS, MISSING, AGAIN,
+];
 
 /// How many entries a loop over a table reads at once.
 const PAGE: usize = 256;
@@ -83,12 +94,25 @@ pub struct NewPipeline {
     pub records: Vec<RecordChange>,
 }
 
-/// How far the first copy of a source table is.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct TableFill {
-    /// The key of the last row read, as `RowKey::to_json` writes it.
-    pub after: Option<Value>,
-    pub rows_read: u64,
+/// Which step the first copy is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstCopy {
+    /// The source's tables are read into the mirrors.
+    Read,
+    /// The mirrors are right once they reach `end`. `round` is 1 until rows are read again.
+    CatchUp { end: Position, round: u32 },
+    /// The mirrors are the tables as of `Saved::position`.
+    Write,
+    /// The copies were written at `at`. They go live at the first flush at or past `end`.
+    Written { at: Position, end: Position },
+}
+
+/// How far a step is with one table.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Progress {
+    /// The last row's key, as `RowKey::to_bytes` gives it.
+    pub after: Option<Bytes>,
+    pub rows: u64,
     pub done: bool,
 }
 
@@ -103,15 +127,15 @@ pub struct Saved {
     pub models: Vec<RecordedModel>,
     /// In the order of their recorded names, which is not always the plan's.
     pub tables: Vec<RecordedTable>,
-    /// One for each of `tables`.
-    pub fill: Vec<TableFill>,
-    /// Where the stream must be for the copies to be whole; `None` until the fill ended.
-    pub fill_end: Option<Position>,
-    /// The number of the last flush of the fill.
+    pub first_copy: FirstCopy,
+    /// What was read into the mirror of each of `tables`.
+    pub read: Vec<Progress>,
+    /// What was written from it to the copies.
+    pub written: Vec<Progress>,
+    /// The number of the last flush of the copies' first rows.
     pub flush: u64,
-    /// Where the pipeline began.
-    pub first: Position,
-    /// The saved position: the destination has everything up to it.
+    /// The saved position. The mirrors have everything up to it from step 2 of the first
+    /// copy on, and the destination from step 4 on.
     pub position: Position,
 }
 
@@ -266,40 +290,79 @@ impl State {
         Ok(())
     }
 
-    /// The destination has flush `flush` of the fill, and with it every row of `table`
-    /// that `fill` counts. `table` is an index into `Saved::tables`.
-    pub async fn filled(
-        &mut self,
-        flush: u64,
-        table: usize,
-        fill: TableFill,
-    ) -> Result<(), StateError> {
-        let name = &self.saved.tables[table].table;
-        self.write(vec![
-            put(META, "flush", flush.to_be_bytes()),
-            put(FILL, name, fill_to_json(&fill)),
-        ])
-        .await?;
-        self.saved.flush = flush;
-        self.saved.fill[table] = fill;
+    /// Step 1: the mirror of the table at `place` has the rows that `progress` counts. Saves
+    /// both together. `place` is an index into `Saved::tables`, here and below.
+    pub async fn rows_read(&mut self, place: usize, progress: Progress) -> Result<(), StateError> {
+        let name = &self.saved.tables[place].table;
+        let writes = vec![put(READ, name, progress.to_bytes())];
+        self.write_with_mirrors(writes).await?;
+        self.saved.read[place] = progress;
         Ok(())
     }
 
-    /// The destination has flush `flush`, the fill's last.
-    pub async fn fill_ended(&mut self, flush: u64, end: Position) -> Result<(), StateError> {
+    /// Step 1 is over. The mirrors are right once they reach `end`.
+    pub async fn read_ended(&mut self, end: Position) -> Result<(), StateError> {
+        let round = 1;
+        self.write_with_mirrors(vec![
+            put(META, "step", [CATCHING_UP]),
+            put(META, "mirror_end", end.to_bytes()),
+            put(META, "round", u32::to_be_bytes(round)),
+        ])
+        .await?;
+        self.saved.first_copy = FirstCopy::CatchUp { end, round };
+        Ok(())
+    }
+
+    /// Step 2 is over: the mirrors are the tables as of the saved position. Only once
+    /// everything in them is saved.
+    pub async fn caught_up(&mut self) -> Result<(), StateError> {
+        self.assert_idle();
+        self.mirrors.assert_saved();
+        self.write(vec![put(META, "step", [WRITING])]).await?;
+        self.saved.first_copy = FirstCopy::Write;
+        Ok(())
+    }
+
+    /// Step 3: the destination has flush `flush`, and with it what the models give for every
+    /// row of the table at `place` that `progress` counts.
+    pub async fn rows_written(
+        &mut self,
+        flush: u64,
+        place: usize,
+        progress: Progress,
+    ) -> Result<(), StateError> {
+        let name = &self.saved.tables[place].table;
         self.write(vec![
             put(META, "flush", flush.to_be_bytes()),
+            put(WRITTEN, name, progress.to_bytes()),
+        ])
+        .await?;
+        self.saved.flush = flush;
+        self.saved.written[place] = progress;
+        Ok(())
+    }
+
+    /// Step 3 is over: the destination has flush `flush`, its last. The copies were written at
+    /// the saved position, and are whole once the stream reaches `end`.
+    pub async fn copies_written(&mut self, flush: u64, end: Position) -> Result<(), StateError> {
+        let at = self.saved.position;
+        self.write(vec![
+            put(META, "step", [COPIES_WRITTEN]),
+            put(META, "flush", flush.to_be_bytes()),
+            put(META, "written_at", at.to_bytes()),
             put(META, "fill_end", end.to_bytes()),
         ])
         .await?;
         self.saved.flush = flush;
-        self.saved.fill_end = Some(end);
+        self.saved.first_copy = FirstCopy::Written { at, end };
         Ok(())
     }
 
-    /// The destination has everything up to `position`. `records` is what the source
-    /// wants to remember with it. Begins to save both, with every change of the mirrors that
-    /// waits, on a thread of its own. Only when no save runs.
+    /// The engine has gone through everything up to `position`, and from step 4 of the first
+    /// copy on the destination has it all. `records` is what the source wants to remember with
+    /// it. Begins to save both, with every change of the mirrors that waits, on a thread of its
+    /// own. Only when no save runs. Panics after a save that failed: the file does not have
+    /// that one's changes, and this one would leave them out.
     pub fn begin_save(&mut self, position: Position, records: Vec<RecordChange>) {
         self.assert_idle();
         let mut writes = vec![put(META, "position", position.to_bytes())];
@@ -347,13 +410,32 @@ impl State {
         self.save_done().await.map(|_| ())
     }
 
-    /// The error for a table's last key that is not one of the table.
-    pub fn fill_unreadable(&self) -> StateError {
-        unreadable(&self.path, FILL)
+    /// The error for a last key in `Saved::read` that is not one of its table.
+    pub fn read_unreadable(&self) -> StateError {
+        unreadable(&self.path, READ)
+    }
+
+    /// The same for `Saved::written`.
+    pub fn written_unreadable(&self) -> StateError {
+        unreadable(&self.path, WRITTEN)
     }
 
     fn assert_idle(&self) {
         assert!(!self.is_saving(), "a save of the state runs already");
+    }
+
+    /// `write`, with every change of the mirrors that waits.
+    async fn write_with_mirrors(&mut self, mut writes: Vec<Write>) -> Result<(), StateError> {
+        self.assert_idle();
+        let changes = self.mirrors.begin_save();
+        let store = self.store.clone();
+        let done = blocking(move || {
+            changes.add_to(&mut writes);
+            store.save(&writes)
+        });
+        done.await.map_err(problem(&self.path, "write"))?;
+        self.mirrors.save_done();
+        Ok(())
     }
 
     async fn write(&self, writes: Vec<Write>) -> Result<(), StateError> {
@@ -417,7 +499,7 @@ fn begin(new: NewPipeline) -> (Saved, Vec<u32>, Vec<Write>) {
     // As they come out of the file.
     models.sort_by(|a, b| a.name.cmp(&b.name));
     tables.sort_by(|a, b| a.table.cmp(&b.table));
-    let fill = vec![TableFill::default(); tables.len()];
+    let progress = vec![Progress::default(); tables.len()];
     let numbers: Vec<u32> = (0..).take(tables.len()).collect();
 
     let mut writes = vec![
@@ -425,16 +507,18 @@ fn begin(new: NewPipeline) -> (Saved, Vec<u32>, Vec<Write>) {
         put(META, "pairing", pairing.to_bytes()),
         put(META, "made", [0]),
         put(META, "names", names_to_json(&names)),
+        put(META, "step", [READING]),
         put(META, "flush", 0_u64.to_be_bytes()),
-        put(META, "first", position.to_bytes()),
         put(META, "position", position.to_bytes()),
     ];
     for model in &models {
         writes.push(put(MODELS, &model.name, model_to_json(model)));
     }
-    for ((table, number), fill) in tables.iter().zip(&numbers).zip(&fill) {
-        writes.push(put(TABLES, &table.table, table_to_json(table, *number)));
-        writes.push(put(FILL, &table.table, fill_to_json(fill)));
+    for ((table, number), progress) in tables.iter().zip(&numbers).zip(&progress) {
+        let name = &table.table;
+        writes.push(put(TABLES, name, table_to_json(table, *number)));
+        writes.push(put(READ, name, progress.to_bytes()));
+        writes.push(put(WRITTEN, name, progress.to_bytes()));
     }
     writes.extend(records.into_iter().map(record));
 
@@ -444,10 +528,10 @@ fn begin(new: NewPipeline) -> (Saved, Vec<u32>, Vec<Write>) {
         names,
         models,
         tables,
-        fill,
-        fill_end: None,
+        first_copy: FirstCopy::Read,
+        read: progress.clone(),
+        written: progress,
         flush: 0,
-        first: position,
         position,
     };
     (saved, numbers, writes)
@@ -510,16 +594,16 @@ impl Reader<'_> {
         if numbers.iter().collect::<BTreeSet<_>>().len() < numbers.len() {
             return Err(self.unreadable(TABLES));
         }
-        let fill = tables.iter().map(|table| {
-            let fill = self.get(FILL, &table.table)?;
-            fill.and_then(|fill| fill_from_json(&fill))
-                .ok_or_else(|| self.unreadable(FILL))
-        });
-        let fill = fill.collect::<Result<_, _>>()?;
-        let fill_end = match self.get(META, "fill_end")? {
-            Some(end) => Some(position(&end).ok_or_else(|| self.unreadable("fill_end"))?),
-            None => None,
+        let progress = |of: Table| {
+            let progress = tables.iter().map(|table| {
+                let progress = self.get(of, &table.table)?;
+                progress
+                    .and_then(|progress| Progress::from_bytes(&progress))
+                    .ok_or_else(|| self.unreadable(of))
+            });
+            progress.collect::<Result<Vec<Progress>, StateError>>()
         };
+        let (read, written) = (progress(READ)?, progress(WRITTEN)?);
         let saved = Saved {
             pairing: self.pairing()?,
             destination_made: self.meta("made", |value| match value {
@@ -530,15 +614,37 @@ impl Reader<'_> {
             names: self.names()?,
             models,
             tables,
-            fill,
-            fill_end,
+            first_copy: self.first_copy()?,
+            read,
+            written,
             flush: self.meta("flush", |value| {
                 Some(u64::from_be_bytes(value.try_into().ok()?))
             })?,
-            first: self.meta("first", position)?,
             position: self.meta("position", position)?,
         };
         Ok((saved, numbers))
+    }
+
+    /// The step, and what it needs to know. What an earlier step left is not read.
+    fn first_copy(&self) -> Result<FirstCopy, StateError> {
+        let step = self.meta("step", |step| match step {
+            [step @ READING..=COPIES_WRITTEN] => Some(*step),
+            _ => None,
+        })?;
+        Ok(match step {
+            READING => FirstCopy::Read,
+            CATCHING_UP => FirstCopy::CatchUp {
+                end: self.meta("mirror_end", position)?,
+                round: self.meta("round", |round| {
+                    Some(u32::from_be_bytes(round.try_into().ok()?))
+                })?,
+            },
+            WRITING => FirstCopy::Write,
+            _ => FirstCopy::Written {
+                at: self.meta("written_at", position)?,
+                end: self.meta("fill_end", position)?,
+            },
+        })
     }
 
     fn get(&self, table: Table, key: &str) -> Result<Option<Bytes>, StateError> {
@@ -662,23 +768,28 @@ fn table_from_json(name: String, value: &[u8]) -> Option<(RecordedTable, u32)> {
     Some((table, mirror.try_into().ok()?))
 }
 
-/// `{"after":{"id":3},"rows_read":5,"done":false}`; `after` is null before the first row.
-fn fill_to_json(fill: &TableFill) -> String {
-    format!(
-        "{{\"after\":{},\"rows_read\":{},\"done\":{}}}",
-        fill.after.as_ref().unwrap_or(&Value::Null),
-        fill.rows_read,
-        fill.done
-    )
-}
+impl Progress {
+    /// One byte for `done`, the rows in eight, big-endian, and then the key. No key is empty.
+    fn to_bytes(&self) -> Vec<u8> {
+        let after = self.after.as_deref().unwrap_or_default();
+        [&[self.done.into()], &self.rows.to_be_bytes()[..], after].concat()
+    }
 
-fn fill_from_json(value: &[u8]) -> Option<TableFill> {
-    let value: Value = serde_json::from_slice(value).ok()?;
-    Some(TableFill {
-        after: Some(value.get("after")?.clone()).filter(|after| !after.is_null()),
-        rows_read: value.get("rows_read")?.as_u64()?,
-        done: value.get("done")?.as_bool()?,
-    })
+    /// `None` for anything that `to_bytes` does not give. Whether the key is one of its table
+    /// only the table's columns say.
+    fn from_bytes(bytes: &Bytes) -> Option<Progress> {
+        let (done, rest) = bytes.split_first()?;
+        let (rows, after) = rest.split_first_chunk()?;
+        Some(Progress {
+            after: (!after.is_empty()).then(|| bytes.slice_ref(after)),
+            rows: u64::from_be_bytes(*rows),
+            done: match done {
+                0 => false,
+                1 => true,
+                _ => return None,
+            },
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -753,7 +864,6 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    use serde_json::json;
     use tokio::time::timeout;
 
     use super::*;
@@ -896,8 +1006,21 @@ mod tests {
         store.save(writes).unwrap();
     }
 
+    fn progress(after: Option<&RowKey>, rows: u64, done: bool) -> Progress {
+        Progress {
+            after: after.map(|key| key.to_bytes().into()),
+            rows,
+            done,
+        }
+    }
+
+    /// A key of the table at place 0, whose columns are an integer and a text.
+    fn line_key(line: &str) -> RowKey {
+        RowKey(vec![KeyValue::Int(3), KeyValue::Text(line.into())])
+    }
+
     #[tokio::test]
-    async fn a_state_reads_back_what_was_saved() {
+    async fn each_step_reads_back_what_it_saved() {
         let folder = tempfile::tempdir().unwrap();
         let dir = StateDir::new(folder.path());
         assert!(State::open(&dir).unwrap().is_none());
@@ -909,10 +1032,10 @@ mod tests {
             names: new.names.clone(),
             models: new.models.clone(),
             tables: vec![new.tables[1].clone(), new.tables[0].clone()],
-            fill: vec![TableFill::default(); 2],
-            fill_end: None,
+            first_copy: FirstCopy::Read,
+            read: vec![Progress::default(); 2],
+            written: vec![Progress::default(); 2],
             flush: 0,
-            first: at(0x10),
             position: at(0x10),
         };
         let state = State::make(&dir, new).await.unwrap();
@@ -925,31 +1048,36 @@ mod tests {
         assert_eq!(*state.saved(), expected);
         let mut state = reopen(state, &dir);
 
-        let some = TableFill {
-            after: Some(json!({"order": 3, "line": "a \"é\""})),
-            rows_read: 5,
-            done: false,
-        };
-        state.filled(1, 0, some.clone()).await.unwrap();
-        expected.flush = 1;
-        expected.fill[0] = some;
+        // Step 1, with the rows that wait: a table that has more, and one read to its end.
+        let line = line_key("a \"\u{0}é\"");
+        let line_row = state.mirrors().key(0, &line);
+        state.mirrors_mut().put(line_row.clone(), "a line".into());
+        let some = progress(Some(&line), 5, false);
+        state.rows_read(0, some.clone()).await.unwrap();
+        expected.read[0] = some.clone();
+        assert_eq!(*state.saved(), expected);
+        assert_eq!(state.mirrors().waiting(), 0);
+        let mut state = reopen(state, &dir);
+        let order = RowKey(vec![KeyValue::Int(i64::MIN)]);
+        let order_row = state.mirrors().key(1, &order);
+        state
+            .mirrors_mut()
+            .put(order_row.clone(), "an order".into());
+        let all = progress(Some(&order), u64::MAX, true);
+        state.rows_read(1, all.clone()).await.unwrap();
+        expected.read[1] = all.clone();
         assert_eq!(*state.saved(), expected);
         let mut state = reopen(state, &dir);
+        let found = state.mirrors().rows(&[line_row.clone(), order_row]).await;
+        let rows = vec![Some("a line".into()), Some("an order".into())];
+        assert_eq!(found.unwrap(), rows);
 
-        let all = TableFill {
-            after: Some(json!({"id": i64::MIN})),
-            rows_read: u64::MAX,
-            done: true,
+        // Step 2.
+        state.read_ended(at(0x20)).await.unwrap();
+        expected.first_copy = FirstCopy::CatchUp {
+            end: at(0x20),
+            round: 1,
         };
-        state.filled(2, 1, all.clone()).await.unwrap();
-        expected.flush = 2;
-        expected.fill[1] = all;
-        assert_eq!(*state.saved(), expected);
-        let mut state = reopen(state, &dir);
-
-        state.fill_ended(3, at(0x20)).await.unwrap();
-        expected.flush = 3;
-        expected.fill_end = Some(at(0x20));
         assert_eq!(*state.saved(), expected);
         let mut state = reopen(state, &dir);
 
@@ -958,10 +1086,12 @@ mod tests {
         assert_eq!(records.get(b"u").unwrap(), None);
         drop(records);
         let changes = vec![put("c1", ""), put("c3", "x"), delete("s", "t")];
+        state.mirrors_mut().delete(line_row.clone());
         state.save(at(0x30), changes).await.unwrap();
         expected.position = at(0x30);
         assert_eq!(*state.saved(), expected);
-        let state = reopen(state, &dir);
+        let mut state = reopen(state, &dir);
+        assert_eq!(state.mirrors().rows(&[line_row]).await, Ok(vec![None]));
         let records = state.records();
         let record = |key: &str, value: &str| Some((key.into(), value.into()));
         assert_eq!(records.next(b"").unwrap(), record("c1", ""));
@@ -969,6 +1099,52 @@ mod tests {
         assert_eq!(records.next(b"c2").unwrap(), record("c3", "x"));
         assert_eq!(records.next(b"d").unwrap(), record("t", "1"));
         assert_eq!(records.next(b"u").unwrap(), None);
+        drop(records);
+
+        // Step 3.
+        state.caught_up().await.unwrap();
+        expected.first_copy = FirstCopy::Write;
+        assert_eq!(*state.saved(), expected);
+        let mut state = reopen(state, &dir);
+
+        state.rows_written(1, 0, some.clone()).await.unwrap();
+        (expected.flush, expected.written[0]) = (1, some);
+        assert_eq!(*state.saved(), expected);
+        let mut state = reopen(state, &dir);
+        state.rows_written(2, 1, all.clone()).await.unwrap();
+        (expected.flush, expected.written[1]) = (2, all);
+        assert_eq!(*state.saved(), expected);
+        let mut state = reopen(state, &dir);
+
+        // Step 4. The saved position moves on, and the one of the writing stays.
+        state.copies_written(3, at(0x40)).await.unwrap();
+        expected.flush = 3;
+        expected.first_copy = FirstCopy::Written {
+            at: at(0x30),
+            end: at(0x40),
+        };
+        assert_eq!(*state.saved(), expected);
+        let mut state = reopen(state, &dir);
+        state.save(at(0x50), Vec::new()).await.unwrap();
+        expected.position = at(0x50);
+        assert_eq!(*state.saved(), expected);
+        reopen(state, &dir);
+    }
+
+    /// The next step takes the file's rows for the tables.
+    #[tokio::test]
+    async fn step_2_does_not_end_while_changes_wait() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = StateDir::new(folder.path());
+        let mut state = State::make(&dir, pipeline()).await.unwrap();
+        state.read_ended(at(0x10)).await.unwrap();
+        // Nothing that counts as waiting: the rows are to be deleted.
+        state.mirrors_mut().truncate(0);
+        assert_eq!(state.mirrors().waiting(), 0);
+        let ended = tokio::spawn(async move { state.caught_up().await });
+        let panic = ended.await.unwrap_err().into_panic();
+        let why = "changes of the mirrors wait to be saved";
+        assert_eq!(panic.downcast_ref(), Some(&why));
     }
 
     /// More of them than are read at once.
@@ -1005,17 +1181,37 @@ mod tests {
 
         let mut state = State::make(&dir, pipeline()).await.unwrap();
         drop(state);
-        let contents_of = |fill: &[u8], made: u8, flush: u64, at: u64, end: Option<u64>| {
-            let end = end.map(|end| entry(META, "fill_end", &position(end)));
-            let mut entries: Vec<_> = end.into_iter().collect();
+        /// What differs between the steps: the entries of `meta` that not every step has,
+        /// then the others.
+        struct Now {
+            meta: Vec<(&'static str, Vec<u8>)>,
+            made: u8,
+            flush: u64,
+            position: u64,
+            step: u8,
+            read: Vec<u8>,
+            written: Vec<u8>,
+        }
+        let nothing = vec![0; 9];
+        let contents_of = |now: Now| {
+            let mut meta: Vec<(&str, Vec<u8>)> = now.meta;
+            meta.extend([
+                ("flush", now.flush.to_be_bytes().into()),
+                ("made", vec![now.made]),
+                (
+                    "names",
+                    br#"[["system_id","7555"],["database","app"]]"#.into(),
+                ),
+                ("pairing", vec![7; 16]),
+                ("position", position(now.position).into()),
+                ("step", vec![now.step]),
+                ("version", vec![0, 0, 0, 2]),
+            ]);
+            meta.sort();
+            let meta = meta.iter().map(|(key, value)| entry(META, key, value));
+            let mut entries: Vec<_> = meta.collect();
+            let (lines, order) = ("public.\"order lines\"", "public.order");
             entries.extend([
-                entry(META, "first", &position(0x10)),
-                entry(META, "flush", &flush.to_be_bytes()),
-                entry(META, "made", &[made]),
-                entry(META, "names", br#"[["system_id","7555"],["database","app"]]"#),
-                entry(META, "pairing", &[7; 16]),
-                entry(META, "position", &position(at)),
-                entry(META, "version", &[0, 0, 0, 2]),
                 entry(
                     MODELS,
                     "lines",
@@ -1029,66 +1225,102 @@ mod tests {
                 ),
                 entry(
                     TABLES,
-                    "public.\"order lines\"",
+                    lines,
                     br#"{"id":16402,"mirror":0,"key":["order","line"],"columns":[{"name":"order","type":"bigint","id":1},{"name":"line","type":"bigint","id":2}]}"#,
                 ),
                 entry(
                     TABLES,
-                    "public.order",
+                    order,
                     br#"{"id":16389,"mirror":1,"key":["id"],"columns":[{"name":"id","type":"bigint","id":1}]}"#,
                 ),
-                entry(
-                    FILL,
-                    "public.\"order lines\"",
-                    br#"{"after":null,"rows_read":0,"done":false}"#,
-                ),
-                entry(FILL, "public.order", fill),
+                entry(READ, lines, &nothing),
+                entry(READ, order, &now.read),
+                entry(WRITTEN, lines, &nothing),
+                entry(WRITTEN, order, &now.written),
                 entry(SOURCE, "s", b"10"),
                 entry(SOURCE, "t", b"1"),
             ]);
             entries
         };
-        assert_eq!(
-            contents(&dir),
-            contents_of(
-                br#"{"after":null,"rows_read":0,"done":false}"#,
-                0,
-                0,
-                0x10,
-                None
-            )
-        );
+        let new = Now {
+            meta: Vec::new(),
+            made: 0,
+            flush: 0,
+            position: 0x10,
+            step: 1,
+            read: nothing.clone(),
+            written: nothing.clone(),
+        };
+        assert_eq!(contents(&dir), contents_of(new));
 
+        // Step 2, after some rows and changes.
         state = open(&dir);
         state.destination_made().await.unwrap();
-        let fill = TableFill {
-            after: Some(json!({"id": 3})),
-            rows_read: 5,
-            done: false,
-        };
-        state.filled(0x1234, 1, fill).await.unwrap();
-        state.fill_ended(0x1235, at(0x20)).await.unwrap();
+        let three = RowKey(vec![KeyValue::Int(3)]);
+        let read = progress(Some(&three), 0x105, true);
+        state.rows_read(1, read).await.unwrap();
+        state.read_ended(at(0x30)).await.unwrap();
         change_mirrors(&mut state);
         state.save(at(0x30), Vec::new()).await.unwrap();
         drop(state);
-        let mut expected = contents_of(
-            br#"{"after":{"id":3},"rows_read":5,"done":false}"#,
-            1,
-            0x1235,
-            0x30,
-            Some(0x20),
-        );
+        // whether it is done, then the rows, then the key
+        let read = b"\x01\0\0\0\0\0\0\x01\x05\x80\0\0\0\0\0\0\x03".to_vec();
+        let end = ("mirror_end", position(0x30).to_vec());
+        let round = ("round", vec![0, 0, 0, 1]);
         // the mirror's number, then the key
         let (line, order) = (b"\0\0\0\0line", b"\0\0\0\x01order");
         // the length of the transaction's id, then that, then the columns
         let (one, two) = (b"\0\x02tx\0\0", b"\0\0\0\0\0\x01");
-        expected.extend([
+        let mirrors = [
             (MIRRORS, bytes(line), bytes(b"a line")),
             (MIRRORS, bytes(order), bytes(b"an order")),
             (MISSING, bytes(line), bytes(two)),
             (MISSING, bytes(order), bytes(one)),
-        ]);
+        ];
+        let mut expected = contents_of(Now {
+            meta: vec![end.clone(), round.clone()],
+            made: 1,
+            flush: 0,
+            position: 0x30,
+            step: 2,
+            read: read.clone(),
+            written: nothing.clone(),
+        });
+        expected.extend(mirrors.clone());
         assert_eq!(contents(&dir), expected);
+
+        // Step 3, and then step 4.
+        for (step, more) in [
+            (3, Vec::new()),
+            (
+                4,
+                vec![
+                    ("fill_end", position(0x40).to_vec()),
+                    ("written_at", position(0x30).to_vec()),
+                ],
+            ),
+        ] {
+            let mut state = open(&dir);
+            if step == 3 {
+                state.caught_up().await.unwrap();
+                let written = progress(Some(&three), 2, false);
+                state.rows_written(0x1234, 1, written).await.unwrap();
+            } else {
+                state.copies_written(0x1235, at(0x40)).await.unwrap();
+            }
+            drop(state);
+            let mut expected = contents_of(Now {
+                meta: [vec![end.clone(), round.clone()], more].concat(),
+                made: 1,
+                flush: if step == 3 { 0x1234 } else { 0x1235 },
+                position: 0x30,
+                step,
+                read: read.clone(),
+                written: b"\0\0\0\0\0\0\0\0\x02\x80\0\0\0\0\0\0\x03".to_vec(),
+            });
+            expected.extend(mirrors.clone());
+            assert_eq!(contents(&dir), expected);
+        }
     }
 
     #[tokio::test]
@@ -1097,10 +1329,11 @@ mod tests {
         let dir = StateDir::new(folder.path());
         let mut state = State::make(&dir, pipeline()).await.unwrap();
         // More than a start that was cut short leaves.
-        state.filled(1, 0, TableFill::default()).await.unwrap();
-        state.fill_ended(2, at(0x20)).await.unwrap();
+        state.read_ended(at(0x20)).await.unwrap();
         change_mirrors(&mut state);
         state.save(at(0x30), Vec::new()).await.unwrap();
+        state.caught_up().await.unwrap();
+        state.copies_written(1, at(0x40)).await.unwrap();
         drop(state);
         let read_again = Write::Put {
             table: AGAIN,
@@ -1208,19 +1441,29 @@ mod tests {
         let mut state = State::make(&dir, pipeline()).await.unwrap();
         let before = state.saved().clone();
         stores.saves.store(true, Ordering::Relaxed);
-        let fill = TableFill {
-            rows_read: 1,
-            ..TableFill::default()
-        };
+        let some = progress(None, 1, false);
         assert_eq!(state.destination_made().await, full);
-        assert_eq!(state.filled(1, 0, fill).await, full);
-        assert_eq!(state.fill_ended(2, at(0x20)).await, full);
-        assert_eq!(state.save(at(0x30), vec![put("t", "2")]).await, full);
+        assert_eq!(state.caught_up().await, full);
+        assert_eq!(state.rows_written(1, 0, some.clone()).await, full);
+        assert_eq!(state.copies_written(2, at(0x20)).await, full);
         assert_eq!(state.make_again(other_pipeline()).await, full);
-        assert_eq!(*state.saved(), before);
+        // These take the mirrors' changes along, so after one of them fails, none may follow.
+        let key = state.mirrors().key(0, &line_key("a"));
+        for call in 0..3 {
+            state.mirrors_mut().put(key.clone(), "row".into());
+            let failed = match call {
+                0 => state.rows_read(0, some.clone()).await,
+                1 => state.read_ended(at(0x20)).await,
+                _ => state.save(at(0x30), vec![put("t", "2")]).await,
+            };
+            assert_eq!(failed, full);
+            assert_eq!(*state.saved(), before);
+            state = reopen(state, &dir);
+            let rows = state.mirrors().rows(std::slice::from_ref(&key)).await;
+            assert_eq!(rows, Ok(vec![None]));
+        }
         let record = state.records().get(b"t").unwrap();
         assert_eq!(record.as_deref(), Some(&b"1"[..]));
-        reopen(state, &dir);
     }
 
     /// The file lacks the changes of that one, and the next would not have them.
@@ -1283,7 +1526,7 @@ mod tests {
 
     #[tokio::test]
     async fn nothing_else_is_saved_while_a_save_runs() {
-        for call in 0..5 {
+        for call in 0..8 {
             let mut source = FakeSource::new(&Recorder::new(), 0x10);
             let (mut state, _gate) = held_state_at(&source, 0x10).await;
             state.begin_save(at(0x20), source.remember(at(0x20)));
@@ -1291,8 +1534,11 @@ mod tests {
                 match call {
                     0 => state.save(at(0x20), Vec::new()).await,
                     1 => state.destination_made().await,
-                    2 => state.filled(1, 0, TableFill::default()).await,
-                    3 => state.fill_ended(1, at(0x20)).await,
+                    2 => state.rows_read(0, Progress::default()).await,
+                    3 => state.read_ended(at(0x20)).await,
+                    4 => state.caught_up().await,
+                    5 => state.rows_written(1, 0, Progress::default()).await,
+                    6 => state.copies_written(1, at(0x20)).await,
                     _ => state.make_again(pipeline()).await,
                 }
             });
@@ -1458,12 +1704,44 @@ mod tests {
             })
         };
         for key in [
-            "version", "flush", "pairing", "first", "position", "fill_end", "made", "names",
+            "version", "flush", "pairing", "position", "step", "made", "names",
         ] {
             assert_eq!(altered(META, key, "secret"), damaged(key));
         }
         assert_eq!(altered(META, "version", "\0\0\0\0"), damaged("version"));
         assert_eq!(altered(META, "made", "\u{2}"), damaged("made"));
+        for step in ["\0", "\u{5}", "", "\u{1}\u{1}"] {
+            assert_eq!(altered(META, "step", step), damaged("step"), "{step:?}");
+        }
+        // What only some steps need, each with the step that asks for it first. An earlier
+        // step does not look at it.
+        let (end, round) = ("0123456789abcdef", "\0\0\0\u{1}");
+        for (step, needed) in [
+            (1, &[][..]),
+            (2, &[("mirror_end", end), ("round", round)]),
+            (3, &[]),
+            (4, &[("written_at", end), ("fill_end", end)]),
+        ] {
+            let opened = |entries: &[(&str, &str)]| {
+                let mut writes = vec![super::put(META, "step", [step])];
+                writes.extend(
+                    entries
+                        .iter()
+                        .map(|(key, value)| super::put(META, key, *value)),
+                );
+                let mut all = whole.clone();
+                apply(&writes, &mut all);
+                State::open(&state_dir_with(all)).err()
+            };
+            assert_eq!(opened(needed), None, "step {step}");
+            for (index, (key, _)) in needed.iter().enumerate() {
+                let mut entries = needed.to_vec();
+                entries[index].1 = "secret";
+                assert_eq!(opened(&entries), damaged(key), "step {step}");
+                entries.remove(index);
+                assert_eq!(opened(&entries), damaged(key), "step {step}");
+            }
+        }
         assert_eq!(altered(META, "names", r#"[["secret"]]"#), damaged("names"));
         for value in ["secret", "{}", r#"{"table":"secret","sql":1}"#] {
             assert_eq!(
@@ -1486,13 +1764,13 @@ mod tests {
         ] {
             assert_eq!(altered(TABLES, order, value), damaged("tables"), "{value}");
         }
-        for value in [
-            "secret",
-            r#"{"rows_read":5,"done":false}"#,
-            r#"{"after":{"id":"secret"},"rows_read":-1,"done":false}"#,
-            r#"{"after":{"id":"secret"},"rows_read":5}"#,
-        ] {
-            assert_eq!(altered(FILL, order, value), damaged("fill"), "{value}");
+        for table in [READ, WRITTEN] {
+            // Too short, and a byte for `done` that is neither.
+            for value in ["", "\0\0\0\0\0\0\0\0", "\u{2}\0\0\0\0\0\0\0\0secret"] {
+                assert_eq!(altered(table, order, value), damaged(table), "{value:?}");
+            }
+            // Whether the key is one of the table, only whoever goes on from it can say.
+            assert_eq!(altered(table, order, "\0\0\0\0\0\0\0\0\0secret"), None);
         }
 
         // A key without a mirror's number, or with one that no table has. Mirror 1 has one
@@ -1529,8 +1807,11 @@ mod tests {
         let page = state.mirrors().page(0, None, 9).await;
         assert_eq!(page.err(), damaged("mirrors"));
 
-        // The source's records, which only the source can read.
+        // What only the source can read, and what only a table's columns can.
         assert_eq!(Some(state.records().unreadable()), damaged("source"));
+        assert_eq!(Some(state.read_unreadable()), damaged("read"));
+        assert_eq!(Some(state.written_unreadable()), damaged("written"));
+        assert_eq!(Some(state.mirrors().unreadable()), damaged("mirrors"));
 
         // Names that are no text.
         for table in [MODELS, TABLES] {
@@ -1552,7 +1833,8 @@ mod tests {
             };
             State::open(&with(write)).err()
         };
-        assert_eq!(missing(FILL, order, None), damaged("fill"));
+        assert_eq!(missing(READ, order, None), damaged("read"));
+        assert_eq!(missing(WRITTEN, order, None), damaged("written"));
         assert_eq!(missing(META, "", None), damaged("version"));
         assert_eq!(missing(META, "flush", Some("made")), damaged("flush"));
     }

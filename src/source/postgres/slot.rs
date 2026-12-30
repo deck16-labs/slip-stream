@@ -1,4 +1,4 @@
-//! The replication slot during the fill: the WAL it holds, the room it has
+//! The replication slot during the first copy: the WAL it holds, the room it has
 //! left before the source invalidates it, and the texts that report them.
 //! The reader runs the query; the source keeps the watch.
 
@@ -65,19 +65,19 @@ impl SlotState {
     }
 }
 
-/// The share of the rows copied so far, from the estimate; 1 while catching up.
+/// The share of the rows that the step has done so far, by the estimate of what the tables
+/// hold; 1 while catching up.
 pub fn share(stage: FillStage, estimate: Option<u64>) -> Option<f64> {
-    match (stage, estimate) {
-        (FillStage::CatchingUp, _) => Some(1.0),
-        (FillStage::Copying { rows_read }, Some(estimate)) if rows_read > 0 && estimate > 0 => {
-            Some((rows_read as f64 / estimate as f64).min(1.0))
-        }
-        _ => None,
-    }
+    let (rows, of) = match stage {
+        FillStage::Reading { rows_read } => (rows_read, estimate?),
+        FillStage::Writing { rows_written, of } => (rows_written, of),
+        FillStage::MirrorsCatchUp | FillStage::CopiesCatchUp => return Some(1.0),
+    };
+    (rows > 0 && of > 0).then(|| (rows as f64 / of as f64).min(1.0))
 }
 
 /// A `max_slot_wal_keep_size`, in whole GB, that should let the copy and
-/// the catch-up finish: twice the WAL held, divided by the share copied, or
+/// the catch-up finish: twice the WAL held, divided by the share done, or
 /// four times the limit without a share; at least 1 GB above the limit.
 pub fn suggested_limit_gb(held: u64, limit_mb: i64, share: Option<f64>) -> u64 {
     let limit = limit_bytes(limit_mb) as f64;
@@ -107,23 +107,29 @@ pub fn room_level(start_room: Option<i64>, state: &SlotState) -> u8 {
     }
 }
 
-/// How far the fill has come, as a sentence without its full stop.
+/// How far the first copy has come, as a sentence without its full stop.
 pub fn progress_text(stage: FillStage, estimate: Option<u64>, past: bool) -> String {
     let (has, is) = if past { ("had", "was") } else { ("has", "is") };
     match (stage, estimate) {
-        (FillStage::Copying { rows_read }, Some(estimate)) => {
-            format!("slip-stream {has} copied {rows_read} of about {estimate} rows")
+        (FillStage::Reading { rows_read }, Some(estimate)) => {
+            format!("slip-stream {has} read {rows_read} of about {estimate} rows")
         }
-        (FillStage::Copying { rows_read }, None) => {
-            format!("slip-stream {has} copied {rows_read} rows")
+        (FillStage::Reading { rows_read }, None) => {
+            format!("slip-stream {has} read {rows_read} rows")
         }
-        (FillStage::CatchingUp, _) => {
-            format!("slip-stream {has} copied every row and {is} catching up")
+        (FillStage::MirrorsCatchUp, _) => {
+            format!("slip-stream {has} read every row and {is} catching up")
+        }
+        (FillStage::Writing { rows_written, of }, _) => {
+            format!("slip-stream {has} written {rows_written} of about {of} rows to the copies")
+        }
+        (FillStage::CopiesCatchUp, _) => {
+            format!("slip-stream {has} written the copies and {is} catching up")
         }
     }
 }
 
-/// The slot's room when the fill starts, and how to raise its limit.
+/// The slot's room when a step begins in which nothing reads it, and how to raise its limit.
 pub fn fill_start_status(state: &SlotState) -> String {
     let held = size(state.held());
     if state.has_limit() {
@@ -179,14 +185,14 @@ pub fn low_room_warning(
     )
 }
 
-/// W2: an idle-slot timeout could invalidate the slot during the copy.
+/// W2: an idle-slot timeout could invalidate the slot while nothing reads it.
 pub fn idle_timeout_warning(slot: &str, timeout: &str, estimate: Option<u64>) -> String {
     let rows = match estimate {
         Some(estimate) => format!("about {estimate} rows"),
         None => "their row count is unknown".to_string(),
     };
     format!(
-        "idle_replication_slot_timeout is {timeout} on the source, and nothing reads replication slot {slot} until slip-stream has copied the tables ({rows}). If the slot goes unread for longer than that, counted from when it was made or last read, a checkpoint invalidates it and the copy must start over. Turn the timeout off, or raise it to cover the copy too:\n  ALTER SYSTEM SET idle_replication_slot_timeout = 0;\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings. slip-stream keeps going and needs no restart."
+        "idle_replication_slot_timeout is {timeout} on the source, and nothing reads replication slot {slot} while slip-stream reads the tables ({rows}), nor while it writes the copies. If the slot goes unread for longer than that, counted from when it was made or last read, a checkpoint invalidates it and the copy must start over. Turn the timeout off, or raise it to cover the longer of the two:\n  ALTER SYSTEM SET idle_replication_slot_timeout = 0;\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings. slip-stream keeps going and needs no restart."
     )
 }
 
@@ -273,14 +279,23 @@ mod tests {
     }
 
     #[test]
-    fn the_share_copied_comes_from_the_estimate() {
-        let copying = |rows_read| FillStage::Copying { rows_read };
-        assert_eq!(share(copying(500), Some(2000)), Some(0.25));
-        assert_eq!(share(copying(3000), Some(2000)), Some(1.0));
-        assert_eq!(share(copying(0), Some(2000)), None);
-        assert_eq!(share(copying(500), None), None);
-        assert_eq!(share(copying(500), Some(0)), None);
-        assert_eq!(share(FillStage::CatchingUp, None), Some(1.0));
+    fn the_share_done_comes_from_the_estimate_or_from_what_was_read() {
+        let reading = |rows_read| FillStage::Reading { rows_read };
+        assert_eq!(share(reading(500), Some(2000)), Some(0.25));
+        assert_eq!(share(reading(3000), Some(2000)), Some(1.0));
+        assert_eq!(share(reading(0), Some(2000)), None);
+        assert_eq!(share(reading(500), None), None);
+        assert_eq!(share(reading(500), Some(0)), None);
+        // What was read says it better than the estimate.
+        let writing = |rows_written, of| FillStage::Writing { rows_written, of };
+        for estimate in [None, Some(10)] {
+            assert_eq!(share(writing(500, 2000), estimate), Some(0.25));
+            assert_eq!(share(writing(3000, 2000), estimate), Some(1.0));
+            assert_eq!(share(writing(0, 2000), estimate), None);
+            assert_eq!(share(writing(0, 0), estimate), None);
+        }
+        assert_eq!(share(FillStage::MirrorsCatchUp, None), Some(1.0));
+        assert_eq!(share(FillStage::CopiesCatchUp, None), Some(1.0));
     }
 
     #[test]
@@ -363,11 +378,11 @@ mod tests {
                 "slip_stream_app",
                 &shrinking,
                 Some(9 * GB as i64),
-                FillStage::Copying { rows_read: 500 },
+                FillStage::Reading { rows_read: 500 },
                 Some(2000)
             ),
             format!(
-                "replication slot slip_stream_app can hold only 2.0 GB more WAL before the source invalidates it, down from 9.0 GB when slip-stream first checked it; it holds 3.0 GB. slip-stream has copied 500 of about 2000 rows. Raise max_slot_wal_keep_size to about 24 GB (an estimate) so the copy and the catch-up can finish:\n  ALTER SYSTEM SET max_slot_wal_keep_size = '24GB';{W1_TAIL}"
+                "replication slot slip_stream_app can hold only 2.0 GB more WAL before the source invalidates it, down from 9.0 GB when slip-stream first checked it; it holds 3.0 GB. slip-stream has read 500 of about 2000 rows. Raise max_slot_wal_keep_size to about 24 GB (an estimate) so the copy and the catch-up can finish:\n  ALTER SYSTEM SET max_slot_wal_keep_size = '24GB';{W1_TAIL}"
             )
         );
         let unreserved = state("unreserved", Some(-50 * MB as i64), 3 * GB / 2, 1024);
@@ -376,25 +391,25 @@ mod tests {
                 "slip_stream_app",
                 &unreserved,
                 Some(GB as i64),
-                FillStage::CatchingUp,
+                FillStage::CopiesCatchUp,
                 Some(2000)
             ),
             format!(
-                "replication slot slip_stream_app is past max_slot_wal_keep_size (1.0 GB), and the source removes the WAL it needs at the next checkpoint (wal_status is unreserved); it holds 1.5 GB. slip-stream has copied every row and is catching up. Raise max_slot_wal_keep_size to about 3 GB (an estimate) so the copy and the catch-up can finish:\n  ALTER SYSTEM SET max_slot_wal_keep_size = '3GB';{W1_TAIL}"
+                "replication slot slip_stream_app is past max_slot_wal_keep_size (1.0 GB), and the source removes the WAL it needs at the next checkpoint (wal_status is unreserved); it holds 1.5 GB. slip-stream has written the copies and is catching up. Raise max_slot_wal_keep_size to about 3 GB (an estimate) so the copy and the catch-up can finish:\n  ALTER SYSTEM SET max_slot_wal_keep_size = '3GB';{W1_TAIL}"
             )
         );
 
-        let w2_tail = ". If the slot goes unread for longer than that, counted from when it was made or last read, a checkpoint invalidates it and the copy must start over. Turn the timeout off, or raise it to cover the copy too:\n  ALTER SYSTEM SET idle_replication_slot_timeout = 0;\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings. slip-stream keeps going and needs no restart.";
+        let w2_tail = ". If the slot goes unread for longer than that, counted from when it was made or last read, a checkpoint invalidates it and the copy must start over. Turn the timeout off, or raise it to cover the longer of the two:\n  ALTER SYSTEM SET idle_replication_slot_timeout = 0;\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings. slip-stream keeps going and needs no restart.";
         assert_eq!(
             idle_timeout_warning("slip_stream_app", "1d", Some(2000)),
             format!(
-                "idle_replication_slot_timeout is 1d on the source, and nothing reads replication slot slip_stream_app until slip-stream has copied the tables (about 2000 rows){w2_tail}"
+                "idle_replication_slot_timeout is 1d on the source, and nothing reads replication slot slip_stream_app while slip-stream reads the tables (about 2000 rows), nor while it writes the copies{w2_tail}"
             )
         );
         assert_eq!(
             idle_timeout_warning("slip_stream_app", "30min", None),
             format!(
-                "idle_replication_slot_timeout is 30min on the source, and nothing reads replication slot slip_stream_app until slip-stream has copied the tables (their row count is unknown){w2_tail}"
+                "idle_replication_slot_timeout is 30min on the source, and nothing reads replication slot slip_stream_app while slip-stream reads the tables (their row count is unknown), nor while it writes the copies{w2_tail}"
             )
         );
 
@@ -419,23 +434,46 @@ mod tests {
         );
         assert_eq!(status(&unlimited), "the slot holds 2 MB of WAL");
 
-        let copying = FillStage::Copying { rows_read: 500 };
-        assert_eq!(
-            progress_text(copying, Some(2000), true),
-            "slip-stream had copied 500 of about 2000 rows"
-        );
-        assert_eq!(
-            progress_text(copying, None, false),
-            "slip-stream has copied 500 rows"
-        );
-        assert_eq!(
-            progress_text(copying, None, true),
-            "slip-stream had copied 500 rows"
-        );
-        assert_eq!(
-            progress_text(FillStage::CatchingUp, Some(2000), true),
-            "slip-stream had copied every row and was catching up"
-        );
+        let reading = FillStage::Reading { rows_read: 500 };
+        let writing = FillStage::Writing {
+            rows_written: 500,
+            of: 1900,
+        };
+        for (stage, estimate, has, had) in [
+            (
+                reading,
+                Some(2000),
+                "slip-stream has read 500 of about 2000 rows",
+                "slip-stream had read 500 of about 2000 rows",
+            ),
+            (
+                reading,
+                None,
+                "slip-stream has read 500 rows",
+                "slip-stream had read 500 rows",
+            ),
+            (
+                FillStage::MirrorsCatchUp,
+                Some(2000),
+                "slip-stream has read every row and is catching up",
+                "slip-stream had read every row and was catching up",
+            ),
+            (
+                writing,
+                Some(2000),
+                "slip-stream has written 500 of about 1900 rows to the copies",
+                "slip-stream had written 500 of about 1900 rows to the copies",
+            ),
+            (
+                FillStage::CopiesCatchUp,
+                Some(2000),
+                "slip-stream has written the copies and is catching up",
+                "slip-stream had written the copies and was catching up",
+            ),
+        ] {
+            assert_eq!(progress_text(stage, estimate, false), has);
+            assert_eq!(progress_text(stage, estimate, true), had);
+        }
 
         assert_eq!(
             recreate_steps("slip_stream_app"),

@@ -328,7 +328,8 @@ fn several_models_over_two_tables_reach_postgres() {
         "{stderr}"
     );
     // every row of both tables was read, once for all the models of each
-    assert!(stderr.contains("\ninfo: copied 1520 rows in "), "{stderr}");
+    assert!(stderr.contains("\ninfo: read 1520 rows in "), "{stderr}");
+    assert!(stderr.contains("\ninfo: wrote 1520 rows in "), "{stderr}");
 
     // the recorded source names no table
     let recorded = copy_rows(
@@ -409,10 +410,8 @@ fn all_models_go_live_in_one_commit() {
     pipe.stop(running);
 }
 
-/// The fill reads the first table, then waits before it writes what it read.
-/// Meanwhile amounts move, so the second table is read as of later than the
-/// first: the copies are only right together once the stream has passed the
-/// fill's end.
+/// Amounts move while the two tables are read, one after the other, then while the changes
+/// since then are applied, and then while the copies are written, which waits for a lock.
 #[test]
 fn an_amount_moved_between_tables_never_goes_missing() {
     const TOTAL: i64 = 2 * 100 * 1000;
@@ -446,10 +445,9 @@ fn an_amount_moved_between_tables_never_goes_missing() {
             )
         })
         .collect();
-    let (during_fill, after) = transfers.split_at(500);
+    let mut transfers = transfers.iter();
 
-    // hold the source, so that the destination's tables can be held before the
-    // fill writes to them
+    // hold the source, so that the destination's tables can be held before they are written
     let mut held = HeldReads::of(pipe.server, &format!("public.{name}"));
     let running = pipe.f.spawn();
     held.wait_for_the_fill(TIMEOUT);
@@ -470,10 +468,12 @@ fn an_amount_moved_between_tables_never_goes_missing() {
         .unwrap()
         .get::<_, bool>(0)
     {
-        assert!(Instant::now() < deadline, "the fill did not write {first}");
-        thread::sleep(Duration::from_millis(5));
+        assert!(Instant::now() < deadline, "nothing wrote to {first}");
+        if let Some(transfer) = transfers.next() {
+            pipe.sql(transfer);
+        }
     }
-    for transfer in during_fill {
+    for transfer in transfers.by_ref().take(500) {
         pipe.sql(transfer);
     }
     assert!(named(&mut watch, &name, &["a", "b"]).is_empty());
@@ -510,7 +510,7 @@ fn an_amount_moved_between_tables_never_goes_missing() {
             }
         });
         holder.batch_execute("rollback").unwrap();
-        for transfer in after {
+        for transfer in transfers {
             pipe.sql(transfer);
         }
         // wait without panicking: the watcher must be told to end
@@ -548,7 +548,7 @@ fn a_kill_in_the_second_tables_fill_does_not_read_the_first_again() {
         let mut held = HeldReads::of(pipe.server, &format!("public.{}_b", pipe.name));
         let running = pipe.f.spawn();
         held.wait_for_the_fill(TIMEOUT);
-        // The end of the first table was the last flush. After a second, a read
+        // The end of the first table was the last save. After a second, a read
         // is followed by one, so the kill finds the second table's record.
         thread::sleep(Duration::from_secs(1));
         let mut held = held.release_one_read();
@@ -572,21 +572,20 @@ fn a_kill_in_the_second_tables_fill_does_not_read_the_first_again() {
         let name = &pipe.name;
         assert!(
             stderr.contains(&format!(
-                "info: copying the rows of public.{name}_b, table 2 of 2"
+                "info: reading the rows of public.{name}_b, table 2 of 2"
             )),
             "{to:?}: {stderr}"
         );
         assert!(!stderr.contains("table 1 of 2"), "{to:?}: {stderr}");
         // recorded: the first table's 3000 rows and one read of 1024 of the
-        // second's, which leaves 3000 - 1024 to copy
+        // second's, which leaves 3000 - 1024 to read
         assert!(
-            stderr.contains("info: resuming the fill after 4024 rows\n"),
+            stderr.contains("info: resuming the first copy after 4024 rows read\n"),
             "{to:?}: {stderr}"
         );
-        assert!(
-            stderr.contains("info: copied 1976 rows in "),
-            "{to:?}: {stderr}"
-        );
+        for line in ["info: read 1976 rows in ", "info: wrote 6000 rows in "] {
+            assert!(stderr.contains(line), "{to:?}: {stderr}");
+        }
     }
 }
 
@@ -676,9 +675,7 @@ fn a_filter_that_keeps_nothing_still_fills_resumes_and_goes_live() {
     held.wait_for_the_fill(TIMEOUT);
     let stderr = pipe.stop(running);
     assert!(
-        stderr.ends_with(
-            "\ninfo: stopped during the fill after 1024 rows; the next start resumes it\n"
-        ),
+        stderr.ends_with("\ninfo: stopped during the first copy; the next start resumes it\n"),
         "{stderr}"
     );
     assert!(!progress(pipe.server, &pipe.name).unwrap().live);
@@ -692,10 +689,12 @@ fn a_filter_that_keeps_nothing_still_fills_resumes_and_goes_live() {
     assert_eq!(rows.len(), 1);
     let stderr = pipe.stop(running);
     assert!(
-        stderr.contains("\ninfo: resuming the fill after 1024 rows\n"),
+        stderr.contains("\ninfo: resuming the first copy after 1024 rows read\n"),
         "{stderr}"
     );
-    assert!(stderr.contains("\ninfo: copied 3976 rows in "), "{stderr}");
+    assert!(stderr.contains("\ninfo: read 3976 rows in "), "{stderr}");
+    // the ones that no model keeps, too
+    assert!(stderr.contains("\ninfo: wrote 5000 rows in "), "{stderr}");
 }
 
 #[test]
@@ -1298,11 +1297,11 @@ fn a_table_replaced_by_another_while_running_is_r7() {
     }
 }
 
-/// The fill reads by name, for hours at times. What is replaced meanwhile is read
+/// The first copy reads by name, for hours at times. What is replaced meanwhile is read
 /// on without a word, and if no row changes after that, the stream has nothing to
 /// tell either.
 #[test]
-fn what_is_replaced_during_the_fill_stops_it_before_the_copies_go_live() {
+fn what_is_replaced_while_it_is_read_stops_the_run_before_the_copies_are_written() {
     let changes = [
         (
             "mdl_fill_column",
@@ -1348,18 +1347,15 @@ fn what_is_replaced_during_the_fill_stops_it_before_the_copies_go_live() {
             held.wait_for_the_fill(TIMEOUT);
             held.release_to(&change.replace("{t}", &pipe.name));
             assert_eq!(pipe.error(running), error(&pipe), "{to:?} {name}");
-            // filled, and not live
             match to {
                 To::File => {
-                    let last = complete_lines(&pipe.f.changes_path()).pop();
-                    let last = last.unwrap_or_default();
-                    assert!(last.starts_with(r#"{"fill":"done""#), "{name}: {last}");
+                    let lines = complete_lines(&pipe.f.changes_path());
+                    assert_eq!(lines, Vec::<String>::new(), "{name}");
                 }
                 To::Postgres => {
                     let progress = progress(pipe.server, &pipe.name).unwrap();
                     assert!(!progress.live, "{name}");
-                    // the reads were flushed, the table's end, and the fill's
-                    assert!(progress.fill_flush >= 2, "{name}: {progress:?}");
+                    assert_eq!(progress.fill_flush, 0, "{name}");
                 }
             }
             let again = pipe.error(pipe.f.spawn());

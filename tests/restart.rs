@@ -7,21 +7,25 @@ mod support;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
+use std::task::Poll;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use serde_json::{Value, json};
+use slip_stream::engine::Timings;
 use slip_stream::position::Position;
+use slip_stream::run::run_pipeline;
 use slip_stream::source::postgres::lsn;
 use slip_stream::state::redb::RedbStores;
 use slip_stream::state::store::{Stores, Table, Write};
-use slip_stream::state::{Saved, TableFill};
-use support::copy::{Rows, copy_rows, hidden, source_rows, wait_rows};
+use slip_stream::state::{Progress, Saved};
+use support::copy::{Rows, copy_rows, hidden, read_progress, source_rows, wait_rows};
 use support::pg::PgServer;
 use support::stream::{
     HeldReads, Running, Slot, StreamFixture, complete_lines, confirmed_flush_lsn, dest_url,
     open_state, position_in, replay, wait_confirmed, wait_schema_unlocked, wait_slot_inactive,
+    written_at,
 };
 use support::*;
 
@@ -188,9 +192,9 @@ impl<'a> Pipe<'a> {
         error
     }
 
-    /// Runs until the fill has read one more batch of the table, and stops there. Gives
+    /// Runs until one more batch of the table is read into its mirror, and stops there. Gives
     /// what the run wrote to stderr.
-    fn fill_one_read(&self) -> String {
+    fn read_one_batch(&self) -> String {
         let mut held = HeldReads::of(self.server, &format!("public.{}", self.name));
         let running = self.f.spawn();
         held.wait_for_the_fill(TIMEOUT);
@@ -200,6 +204,45 @@ impl<'a> Pipe<'a> {
         // The read that waits still does, and would be taken for the next run's.
         held.release();
         stderr
+    }
+
+    /// Runs in this process until the first copy has flushed the destination for the
+    /// `number`th time, which it does after each page of a mirror, at its end, and once every
+    /// copy is written. Stops there.
+    fn write_until_flush(&self, number: u64) {
+        let pipeline = self.f.load().unwrap();
+        let timings = Timings {
+            fill_flush_every: Duration::ZERO,
+            ..Timings::default()
+        };
+        let mut client = self.server.admin_db(&self.database);
+        let mut flush = || match self.to {
+            To::File => {
+                let lines = complete_lines(&self.f.changes_path());
+                let last = lines.last().map_or("{}", |line| line);
+                let last: Value = serde_json::from_str(last).unwrap();
+                last["flush"].as_u64().unwrap_or(0)
+            }
+            To::Postgres => read_progress(&mut client, &self.name)
+                .map_or(0, |progress| progress.fill_flush.try_into().unwrap()),
+        };
+        // It is asked before each page and before the stream starts, so nothing has to wake it.
+        let stop =
+            std::future::poll_fn(
+                |_| match tokio::task::block_in_place(&mut flush) >= number {
+                    true => Poll::Ready(()),
+                    false => Poll::Pending,
+                },
+            );
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let run = run_pipeline(&pipeline, timings, stop);
+        let limited = async { tokio::time::timeout(TIMEOUT, run).await };
+        let ended = runtime.block_on(limited).expect("the run stops in time");
+        assert!(ended.is_ok(), "{ended:?}");
+        // Ends its sessions.
+        drop(runtime);
+        self.wait_free();
+        assert_eq!(flush(), number);
     }
 
     /// Gives it a database of its own, for `back_up` and `put_back`.
@@ -283,7 +326,9 @@ impl<'a> Pipe<'a> {
             page.map(move |(key, value)| (table, key, value))
         };
         [
-            "meta", "models", "tables", "fill", "source", "mirrors", "missing", "again",
+            "meta", "models", "tables", "read", "written", "source", "mirrors", "missing", "again",
+            // of format 1
+            "fill",
         ]
         .into_iter()
         .flat_map(entries)
@@ -839,26 +884,61 @@ fn a_destination_put_back_after_the_fill_is_t7() {
     }
 }
 
-/// A table that takes a fill several reads, for `Pipe::over`.
+/// The state has the destination without a position only where the copies were written.
+#[test]
+fn a_destination_put_back_after_the_writing_is_t7() {
+    let server = PgServer::shared();
+    for to in BOTH {
+        let pipe = Pipe::new(server, to, "rs_t7_written").in_database("rs_t7_written");
+        let _slot = pipe.slot();
+        // The rows, the table's end, and the end of the copies.
+        pipe.write_until_flush(3);
+        assert_eq!(pipe.position(), None);
+        let written_at = written_at(&pipe.state_dir());
+        assert_eq!(pipe.saved(), written_at);
+        pipe.back_up();
+        pipe.insert(3);
+        pipe.run();
+        let saved = pipe.saved();
+        assert!(written_at < saved, "{written_at:?} is not before {saved:?}");
+        pipe.put_back();
+
+        let error = pipe.refused();
+        assert_eq!(
+            error,
+            format!(
+                "error: {} is behind the state in {}: it has no position, and the state at {}, for example after a restore of the destination. The changes in between are missing from it. Start over.{}",
+                pipe.place(),
+                pipe.state_dir().display(),
+                lsn::show(saved),
+                pipe.steps()
+            )
+        );
+        follow_steps(&pipe, &error);
+        pipe.run();
+        assert_eq!(pipe.rows().len(), 3);
+    }
+}
+
+/// A table that takes the first copy several reads and pages, for `Pipe::over`.
 const MANY_ROWS: &str = "create table {t} (id bigint primary key, note text);
      insert into {t} select g, 'row ' || g from generate_series(1, 4000) g;";
 
-/// Without the flush's number the fill would go on after rows that the copy does not have.
+/// Without the flush's number the writing would go on after rows that the copy does not have.
 #[test]
-fn a_destination_put_back_during_the_fill_is_t7() {
+fn a_destination_put_back_during_the_writing_is_t7() {
     let server = PgServer::shared();
     for to in BOTH {
-        let pipe = Pipe::over(server, to, "rs_t7_fill", MANY_ROWS).in_database("rs_t7_fill");
+        let pipe = Pipe::over(server, to, "rs_t7_writing", MANY_ROWS).in_database("rs_t7_writing");
         let _slot = pipe.slot();
-        pipe.fill_one_read();
-        pipe.back_up();
-        let stderr = pipe.fill_one_read();
-        assert!(
-            stderr.contains("\ninfo: resuming the fill after 1024 rows\n"),
-            "{stderr}"
-        );
-        let saved = pipe.state().unwrap();
-        assert_eq!((saved.flush, saved.fill[0].rows_read), (2, 2048));
+        for flush in [1, 2] {
+            pipe.write_until_flush(flush);
+            let saved = pipe.state().unwrap();
+            assert_eq!((saved.flush, saved.written[0].rows), (flush, flush * 1024));
+            if flush == 1 {
+                pipe.back_up();
+            }
+        }
         pipe.put_back();
 
         let error = pipe.refused();
@@ -951,7 +1031,7 @@ fn a_changed_source_table_is_t10() {
     }
 }
 
-/// The state file has the last key that the fill read, and that is a customer's value.
+/// The state file has the last key that was read, and that is a customer's value.
 #[test]
 fn no_output_has_a_key_value() {
     const SECRET: &str = "s3cret";
@@ -961,30 +1041,30 @@ fn no_output_has_a_key_value() {
              insert into {t} select 's3cret ' || lpad(g::text, 5, '0'), 'n' from generate_series(1, 4000) g;";
         let pipe = Pipe::over(server, to, "rs_secret", table);
         let _slot = pipe.slot();
-        let stopped = pipe.fill_one_read();
-        let resumed = pipe.fill_one_read();
-        let resuming = "\ninfo: resuming the fill after 1024 rows\n";
+        let stopped = pipe.read_one_batch();
+        let resumed = pipe.read_one_batch();
+        let resuming = "\ninfo: resuming the first copy after 1024 rows read\n";
         assert!(resumed.contains(resuming), "{resumed}");
 
-        // a key that is not one of the table
+        // a key that is cut short
         let backup = pipe.f.path("backup.redb");
         fs::copy(pipe.f.state_path(), &backup).unwrap();
         let mut state = open_state(&pipe.state_dir()).unwrap();
-        let (flush, fill) = (state.saved().flush, state.saved().fill[0].clone());
-        let key = fill.after.as_ref().unwrap()["id"].as_str().unwrap();
-        assert_eq!(key, format!("{SECRET} 02048"));
-        let altered = TableFill {
-            after: Some(json!({ "code": key })),
-            ..fill
+        let read = state.saved().read[0].clone();
+        let key = read.after.unwrap();
+        assert!(key.starts_with(format!("{SECRET} 02048").as_bytes()));
+        let altered = Progress {
+            after: Some(key.slice(..key.len() - 1)),
+            ..read
         };
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        runtime.block_on(state.filled(flush, 0, altered)).unwrap();
+        runtime.block_on(state.rows_read(0, altered)).unwrap();
         drop(state);
         let error = pipe.refused();
         assert_eq!(
             error,
             format!(
-                "error: the state file {} is damaged: its entry `fill` cannot be read. If it is this pipeline's, delete it and start slip-stream again: it then gives the steps to start over.\n",
+                "error: the state file {} is damaged: its entry `read` cannot be read. If it is this pipeline's, delete it and start slip-stream again: it then gives the steps to start over.\n",
                 pipe.f.state_path().display()
             )
         );
@@ -992,7 +1072,7 @@ fn no_output_has_a_key_value() {
         fs::copy(&backup, pipe.f.state_path()).unwrap();
         pipe.wait_free();
         let ended = pipe.run();
-        assert!(ended.contains("\ninfo: copied 1952 rows in "), "{ended}");
+        assert!(ended.contains("\ninfo: read 1952 rows in "), "{ended}");
         for output in [stopped, resumed, error, ended] {
             assert!(!output.contains(SECRET), "{to:?}: {output}");
         }

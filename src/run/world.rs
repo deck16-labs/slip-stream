@@ -25,11 +25,12 @@ use crate::change::{
 use crate::config::TableName;
 use crate::dest::{CopyShape, Destination, Found, OpenError, Opening, Reached, Standing};
 use crate::engine::Timings;
-use crate::engine::fake::{Entries, apply, names, number_of, page_of, put_in, values_of};
+use crate::engine::fake::{Entries, apply, names, number_of, page_of, put_in, put_into, values_of};
 use crate::fill::{FillReport, FillStage, KeyValue, RowKey};
 use crate::model::{Plan, plan_over};
 use crate::pairing::PairingId;
 use crate::position::{Position, at};
+use crate::row::RowForm;
 use crate::source::{
     RecordChange, Resume, ResumeError, Source, SourceEvent, StreamNames, TableShape, TransactionId,
 };
@@ -53,17 +54,21 @@ const MODELS: [(&str, &str); 3] = [
 type Rows = &'static [(i64, i64)];
 
 /// What the tables hold when the slot is made, and where that is. No transaction before the
-/// truncate brings the last row of `b`: only its fill does, with the last read.
+/// truncate brings the last row of `b`: only the reads do, with the last one.
 const FIRST_ROWS: [Rows; 2] = [
     &[(1, 10), (2, 20), (3, 30)],
     &[(1, 10), (2, 20), (3, 30), (4, 40), (5, 50), (9, 90)],
 ];
 const FIRST: u64 = 0x100;
 
-/// How many rows a read gives at most, and how long it takes. At that pace a flush comes
+/// How many rows a read gives at most, and how long it takes. At that pace a save comes
 /// after every second read, and the rows of a last one wait for the table's end.
 const READ_ROWS: usize = 2;
 const READ_TAKES: Duration = Duration::from_millis(600);
+
+/// How long the destination takes for the rows of a page of a mirror, which has all rows of
+/// its table. So a flush is due before it is known that the table has no more.
+const WRITE_TAKES: Duration = Duration::from_millis(1200);
 
 struct Transaction {
     /// Its `Begin.commit` and its `Commit.end`.
@@ -81,8 +86,10 @@ struct Transaction {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Commits {
-    /// During the fill, just before the read of this table that goes on after this id.
+    /// Just before the read of this table that goes on after this id.
     BeforeRead(usize, i64),
+    /// Between the end of the first stream and the first rows that are written.
+    BeforeWriting,
     /// While the stream runs.
     InStream,
 }
@@ -142,7 +149,7 @@ const TRANSACTIONS: [Transaction; 6] = [
         commit: 0x300,
         end: 0x380,
         head: 0x380,
-        commits: Commits::InStream,
+        commits: Commits::BeforeWriting,
         pause: Duration::from_millis(300),
         changes: &[Update(B, 3, 3), Insert(A, 10, 100)],
         copies: [
@@ -200,38 +207,64 @@ enum Step {
     MakeCopies,
     /// The state notes that the copies are made.
     NoteCopies,
+    /// The state has more rows of a table in its mirror, and how far the reads are.
+    SaveRead,
+    /// The same once the table is read to its end.
+    SaveTableRead,
+    SaveReadEnd,
+    SaveCaughtUp,
     /// The destination flushes rows of a table that has more, and the state saves that.
     FillFlush,
     SaveFill,
-    /// The same once the table is read to its end.
+    /// The same once every row of the table is written.
     TableEnd,
     SaveTableEnd,
     FillEnd,
     SaveFillEnd,
     /// The flush that gives the copies their names.
     GoLive,
-    /// Any other flush after the fill, and the save and the confirmation of a position.
+    /// Any other flush of the stream after that, and the save and the confirmation of a
+    /// position, before the copies are written and after.
     Flush,
     Save,
     Confirm,
 }
 
-/// Each kind that a run without a death makes, unless the source is quiet.
-const KINDS: [Step; 13] = [
+/// Each kind that a run without a death makes, in this order, unless the source is quiet.
+/// There can be others in between.
+const KINDS: [Step; 19] = [
     Step::MakeState,
     Step::MakeCopies,
     Step::NoteCopies,
+    // the tables are read
+    Step::SaveRead,
+    Step::SaveTableRead,
+    Step::SaveReadEnd,
+    // the mirrors catch up
+    Step::Save,
+    Step::Confirm,
+    Step::SaveCaughtUp,
+    // the copies are written
     Step::FillFlush,
     Step::SaveFill,
     Step::TableEnd,
     Step::SaveTableEnd,
     Step::FillEnd,
     Step::SaveFillEnd,
+    // the stream
     Step::GoLive,
     Step::Flush,
     Step::Save,
     Step::Confirm,
 ];
+
+/// What a run died before, or in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Died {
+    Before(Step),
+    /// A call that leaves nothing behind, but takes a while: `start` or `stop`.
+    In(&'static str),
+}
 
 /// How many steps a run may make. The one after them does not happen, and every call after
 /// that fails: the run is dead.
@@ -308,7 +341,7 @@ struct Copies {
     /// Each copy's rows, in the order of `shapes`.
     rows: Vec<BTreeMap<i64, i64>>,
     position: Option<Position>,
-    /// The last flush of the fill.
+    /// The last flush of their first rows.
     flush: u64,
     live: bool,
 }
@@ -328,17 +361,17 @@ struct Lasting {
     state_is_open: bool,
     /// How many steps the run may still make; `None` for as many as it likes.
     left: Option<usize>,
-    /// The step that the run died before.
-    refused: Option<Step>,
-    /// Whether the last read of the fill found that its table has no more rows.
-    table_is_read: bool,
+    /// Where the run died.
+    died: Option<Died>,
+    /// Whether the last page of a mirror was empty: its table is written then.
+    mirror_is_over: bool,
     /// The steps of each run.
     runs: Vec<Vec<Step>>,
 }
 
 impl Lasting {
     fn alive(&self) -> Result<(), Fault> {
-        match self.refused {
+        match self.died {
             None => Ok(()),
             Some(_) => Err(Fault::Died),
         }
@@ -348,18 +381,30 @@ impl Lasting {
     fn step(&mut self, step: Step, effect: impl FnOnce(&mut Lasting)) -> Result<(), Fault> {
         self.alive()?;
         if self.left == Some(0) {
-            self.refused = Some(step);
+            self.died = Some(Died::Before(step));
             return Err(Fault::Died);
         }
         self.left = self.left.map(|left| left - 1);
         effect(self);
         self.runs.last_mut().expect("a run makes it").push(step);
         self.assert_in_order();
+        self.assert_mirrors();
         Ok(())
     }
 
-    /// The slot is never past the saved position, nor that past the destination's. The
-    /// flushes of the fill keep the same order between the state and the destination.
+    /// Dies in `call` when the run has no step left. What is lasting is as if it died before
+    /// the next step, but the run finds out in another place.
+    fn dies_in(&mut self, call: &'static str) -> Result<(), Fault> {
+        self.alive()?;
+        if self.left == Some(0) {
+            self.died = Some(Died::In(call));
+        }
+        self.alive()
+    }
+
+    /// The slot is never past the saved position, nor that past the destination's once the
+    /// copies are written. Their flushes keep the same order between the state and the
+    /// destination.
     fn assert_in_order(&self) {
         let slot = self.slot;
         let Some(state) = &self.state else {
@@ -369,23 +414,68 @@ impl Lasting {
         let bytes = |key: &'static str| &state[&("meta", key.into())][..];
         let position = |key| Position::from_bytes(bytes(key).try_into().unwrap());
         let saved = position("position");
-        let copies = self.copies.as_ref();
-        // Without a position of its own the destination is where the pipeline began.
-        let destination = copies.and_then(|copies| copies.position);
-        let destination = destination.unwrap_or(position("first"));
         assert!(
-            slot <= saved && saved <= destination,
-            "out of order: the slot at {}, the state at {}, the destination at {}",
+            slot <= saved,
+            "out of order: the slot at {}, the state at {}",
             show(slot),
-            show(saved),
-            show(destination)
+            show(saved)
         );
+        let copies = self.copies.as_ref();
+        if bytes("step") == [4] {
+            // Without a position of its own the destination has the copies as they were written.
+            let destination = copies.and_then(|copies| copies.position);
+            let destination = destination.unwrap_or(position("written_at"));
+            assert!(
+                saved <= destination,
+                "out of order: the state at {}, the destination at {}",
+                show(saved),
+                show(destination)
+            );
+        }
         let saved = u64::from_be_bytes(bytes("flush").try_into().unwrap());
         let flush = copies.map_or(0, |copies| copies.flush);
         assert!(
             saved <= flush,
-            "out of order: the state has flush {saved} of the fill, the destination {flush}"
+            "out of order: the state has flush {saved} of the copies, the destination {flush}"
         );
+    }
+
+    /// While the tables are read, each mirror has the rows that the state says were read. Once
+    /// the mirrors are current, they are the tables as of where that was.
+    fn assert_mirrors(&self) {
+        let Some(state) = &self.state else {
+            return;
+        };
+        let form = RowForm::new(&columns());
+        let mut mirrors = [BTreeMap::new(), BTreeMap::new()];
+        for ((_, key), row) in state.iter().filter(|((table, _), _)| *table == "mirrors") {
+            // The numbers are in the order of the names, as the tables are.
+            let number = u32::from_be_bytes(*key.first_chunk().unwrap());
+            let row = form.read(row).expect("it is a row");
+            let [id, n] = [0, 1].map(|column| number_in(row[column].clone()));
+            mirrors[number as usize].insert(id, n);
+        }
+        let meta = |key: &'static str| &state[&("meta", key.into())][..];
+        let position = match meta("step") {
+            [1] => {
+                for (mirror, table) in mirrors.iter().zip(TABLES) {
+                    let read = &state[&("read", format!("public.{table}").into())];
+                    let rows = u64::from_be_bytes(read[1..9].try_into().unwrap());
+                    assert_eq!(mirror.len() as u64, rows, "the rows read of {table}");
+                }
+                return;
+            }
+            [2] => return,
+            [3] => meta("position"),
+            _ => meta("written_at"),
+        };
+        let position = Position::from_bytes(position.try_into().unwrap());
+        let before = TRANSACTIONS.iter().take_while(|t| at(t.end) <= position);
+        let before = before.count();
+        for (table, mirror) in mirrors.iter().enumerate() {
+            let expected = table_after(table, before);
+            assert_eq!(*mirror, expected, "mirror {table} at {}", show(position));
+        }
     }
 
     /// Live copies have the rows of the models at their position, and nobody sees others.
@@ -426,21 +516,21 @@ impl Lasting {
 
     /// The rows of a source table, as of the transactions committed so far.
     fn table(&self, table: usize) -> BTreeMap<i64, i64> {
-        let mut rows: BTreeMap<i64, i64> = FIRST_ROWS[table].iter().copied().collect();
-        let committed = TRANSACTIONS[..self.committed].iter();
-        for change in committed.flat_map(|transaction| transaction.changes) {
-            match *change {
-                Insert(of, id, n) | Update(of, id, n) if of == table => {
-                    rows.insert(id, n);
-                }
-                Delete(of, id) if of == table => {
-                    rows.remove(&id);
-                }
-                Truncate(of) if of == table => rows.clear(),
-                _ => {}
-            }
+        table_after(table, self.committed)
+    }
+
+    /// Commits the next transaction if it is one that commits now.
+    fn commit_if(&mut self, now: Commits) {
+        let next = TRANSACTIONS.get(self.committed);
+        if next.is_some_and(|next| next.commits == now) {
+            self.committed += 1;
         }
-        rows
+    }
+
+    /// The step of the first copy that the state is in.
+    fn step_of_the_copy(&self) -> u8 {
+        let state = self.state.as_ref().expect("the file is there");
+        state[&("meta", "step".into())][0]
     }
 
     /// The slot may forget everything before `position`. It never goes back for that.
@@ -470,6 +560,25 @@ impl Lasting {
     }
 }
 
+/// The rows of a source table after the first `count` transactions.
+fn table_after(table: usize, count: usize) -> BTreeMap<i64, i64> {
+    let mut rows: BTreeMap<i64, i64> = FIRST_ROWS[table].iter().copied().collect();
+    let committed = TRANSACTIONS[..count].iter();
+    for change in committed.flat_map(|transaction| transaction.changes) {
+        match *change {
+            Insert(of, id, n) | Update(of, id, n) if of == table => {
+                rows.insert(id, n);
+            }
+            Delete(of, id) if of == table => {
+                rows.remove(&id);
+            }
+            Truncate(of) if of == table => rows.clear(),
+            _ => {}
+        }
+    }
+    rows
+}
+
 /// The world as a run's source, destination, and state hold it.
 #[derive(Clone)]
 struct World {
@@ -493,8 +602,8 @@ impl World {
             state: None,
             state_is_open: false,
             left: None,
-            refused: None,
-            table_is_read: false,
+            died: None,
+            mirror_is_over: false,
             runs: Vec::new(),
         };
         World {
@@ -504,7 +613,7 @@ impl World {
     }
 
     /// The same, but everything is committed before the slot is made, and nothing comes
-    /// after. So the fill ends where the slot began, and the stream brings nothing.
+    /// after. So the mirrors are current once they are read, and the stream brings nothing.
     fn quiet() -> World {
         let world = World::new();
         {
@@ -535,18 +644,18 @@ impl World {
         {
             let mut world = self.now();
             world.left = fuse.map(|Fuse(steps)| steps);
-            world.refused = None;
+            world.died = None;
             world.runs.push(Vec::new());
         }
         let ended = self.run_to_its_end().await;
         let world = self.now();
         assert!(!world.state_is_open, "the run holds the state still");
-        match (ended, world.refused) {
+        match (ended, world.died) {
             (Ok(()), None) => true,
             // A confirmation cannot fail, and this one was the last call of a stop.
-            (Ok(()), Some(Step::Confirm)) => false,
+            (Ok(()), Some(Died::Before(Step::Confirm))) => false,
             (Err(error), Some(_)) if error.to_string().contains(DIED) => false,
-            (Ok(()), Some(step)) => panic!("the run went on although {step:?} failed"),
+            (Ok(()), Some(died)) => panic!("the run went on although it died: {died:?}"),
             (Err(error), _) => panic!("the run needs a person: {error}"),
         }
     }
@@ -560,6 +669,7 @@ impl World {
             next: 0,
             next_at: None,
             queue: VecDeque::new(),
+            streams: false,
             given: None,
         };
         let dest = WorldDest {
@@ -589,8 +699,8 @@ impl Drop for ShowRuns<'_> {
             for (run, steps) in (1..).zip(&world.runs) {
                 eprintln!("  run {run}: {steps:?}");
             }
-            if let Some(step) = world.refused {
-                eprintln!("  the last one died before {step:?}");
+            if let Some(died) = world.died {
+                eprintln!("  the last one died: {died:?}");
             }
         }
     }
@@ -607,7 +717,7 @@ fn columns() -> Vec<ColumnSpec> {
     vec![column("id"), column("n")]
 }
 
-fn number(value: ValueRef<'_>) -> i64 {
+fn number_in(value: ValueRef<'_>) -> i64 {
     match value {
         ValueRef::Int(n) => n,
         other => panic!("every value is a number, not {other:?}"),
@@ -623,6 +733,8 @@ struct WorldSource {
     next: usize,
     next_at: Option<Instant>,
     queue: VecDeque<SourceEvent>,
+    /// Whether it was started, and not stopped since.
+    streams: bool,
     /// The last position that this session gave: a transaction's end, or the WAL's.
     given: Option<Position>,
 }
@@ -747,8 +859,13 @@ impl Source for WorldSource {
         None
     }
 
-    async fn begin_fill(&mut self, _rows_read: u64) -> Result<FillReport, Fault> {
-        self.world.now().alive()?;
+    async fn begin_fill(&mut self, stage: FillStage) -> Result<FillReport, Fault> {
+        assert!(!self.streams, "nothing reads the slot in this step");
+        let mut world = self.world.now();
+        world.alive()?;
+        if matches!(stage, FillStage::Writing { .. }) {
+            world.commit_if(Commits::BeforeWriting);
+        }
         Ok(FillReport::default())
     }
 
@@ -765,10 +882,8 @@ impl Source for WorldSource {
         let rows = {
             let mut world = self.world.now();
             world.alive()?;
-            let due = after.map(|after| Commits::BeforeRead(table, after));
-            let next = TRANSACTIONS.get(world.committed);
-            if next.is_some_and(|next| Some(next.commits) == due) {
-                world.committed += 1;
+            if let Some(after) = after {
+                world.commit_if(Commits::BeforeRead(table, after));
             }
             world.table(table)
         };
@@ -777,7 +892,6 @@ impl Source for WorldSource {
             .take(READ_ROWS)
             .map(|(id, n)| (Op::Insert, id, Some(n)))
             .collect();
-        self.world.now().table_is_read = rows.is_empty();
         Ok((!rows.is_empty()).then(|| self.batch(table, &rows)))
     }
 
@@ -803,10 +917,15 @@ impl Source for WorldSource {
     async fn fill_end(&mut self) -> Result<Position, Fault> {
         let world = self.world.now();
         world.alive()?;
+        let reading = world.step_of_the_copy() == 1;
         let mut left = TRANSACTIONS[world.committed..].iter();
         assert!(
-            left.all(|transaction| transaction.commits == Commits::InStream),
-            "a transaction did not commit in the fill"
+            left.all(|transaction| match transaction.commits {
+                Commits::BeforeRead(..) => false,
+                Commits::BeforeWriting => reading,
+                Commits::InStream => true,
+            }),
+            "a transaction did not commit in its step"
         );
         Ok(world.head())
     }
@@ -818,6 +937,8 @@ impl Source for WorldSource {
 
     /// Streams from where the slot is, which can be before `after`, and tells it that one.
     async fn start(&mut self, after: Position) -> Result<(), Fault> {
+        assert!(!self.streams, "it is started already");
+        self.world.now().dies_in("start")?;
         let slot = self.world.now().slot;
         // S20
         if slot > after {
@@ -828,6 +949,7 @@ impl Source for WorldSource {
         }
         let sent = TRANSACTIONS.iter().take_while(|t| at(t.commit) < slot);
         self.next = sent.count();
+        self.streams = true;
         self.tell_the_head();
         let mut world = self.world.now();
         world.alive()?;
@@ -838,13 +960,16 @@ impl Source for WorldSource {
     }
 
     async fn stop(&mut self) -> Result<(), Fault> {
-        self.world.now().alive()?;
+        assert!(self.streams, "there is nothing to stop");
+        self.world.now().dies_in("stop")?;
         self.queue.clear();
         self.next_at = None;
+        self.streams = false;
         Ok(())
     }
 
     async fn next(&mut self) -> Result<Option<SourceEvent>, Fault> {
+        assert!(self.streams, "only a stream has events");
         loop {
             self.world.now().alive()?;
             if let Some(event) = self.queue.pop_front() {
@@ -894,7 +1019,7 @@ struct Writing {
     in_txn: bool,
     /// Whether it ends inside a transaction of the source.
     in_source_txn: bool,
-    /// Once the fill has ended.
+    /// Once every row is written.
     fill_end: Option<Position>,
 }
 
@@ -923,19 +1048,19 @@ impl WorldDest {
         let rows = &mut write.copies.rows[copy];
         assert_eq!(batch.key(), [0], "a copy's key is its id");
         for row in 0..batch.num_rows() {
-            let id = number(batch.value(0, row));
+            let id = number_in(batch.value(0, row));
             match batch.op(row) {
-                Op::Upsert | Op::Insert => rows.insert(id, number(batch.value(1, row))),
+                Op::Upsert | Op::Insert => rows.insert(id, number_in(batch.value(1, row))),
                 Op::Delete => rows.remove(&id),
             };
         }
         Ok(())
     }
 
-    /// A flush of the fill.
+    /// A flush of the copies' first rows.
     fn flush_fill(&mut self, number: u64, step: Step) -> Result<(), Fault> {
         let write = self.write()?;
-        assert_eq!(write.fill_end, None, "the fill has ended");
+        assert_eq!(write.fill_end, None, "every row is written");
         assert!(number > write.copies.flush, "flush {number} again");
         write.copies.flush = number;
         self.commit_open(step)
@@ -1007,7 +1132,8 @@ impl Destination for WorldDest {
     }
 
     async fn fill_rows(&mut self, writes: &[(usize, ChangeBatch)]) -> Result<(), Fault> {
-        assert_eq!(self.write()?.fill_end, None, "the fill has ended");
+        sleep(WRITE_TAKES).await;
+        assert_eq!(self.write()?.fill_end, None, "every row is written");
         for (copy, batch) in writes {
             self.write_rows(*copy, batch)?;
         }
@@ -1015,7 +1141,7 @@ impl Destination for WorldDest {
     }
 
     async fn fill_flush(&mut self, number: u64) -> Result<(), Fault> {
-        let step = match self.world.now().table_is_read {
+        let step = match self.world.now().mirror_is_over {
             true => Step::TableEnd,
             false => Step::FillFlush,
         };
@@ -1042,7 +1168,7 @@ impl Destination for WorldDest {
 
     async fn commit(&mut self, end: Position, _committed_at: SystemTime) -> Result<(), Fault> {
         let write = self.write()?;
-        assert!(write.fill_end.is_some(), "the fill has not ended");
+        assert!(write.fill_end.is_some(), "not every row is written");
         assert!(
             Some(end) > write.copies.position,
             "a transaction it has is written again"
@@ -1146,28 +1272,45 @@ impl Store for WorldStore {
     }
 
     fn page(&self, table: Table, from: &[u8], limit: usize) -> Result<Vec<Entry>, StoreError> {
-        let world = self.0.now();
+        let mut world = self.0.now();
         world.alive()?;
         let entries = world.state.as_ref().expect("the file is there");
-        Ok(page_of(entries, table, from, limit))
+        let page = page_of(entries, table, from, limit);
+        if table == "mirrors" {
+            // After its last row can come those of the next mirror.
+            world.mirror_is_over = !page.iter().any(|(key, _)| key[..4] == from[..4]);
+        }
+        Ok(page)
     }
 
     fn save(&self, writes: &[Write]) -> Result<(), StoreError> {
         let mut world = self.0.now();
-        let has = |key: &str| put_in(writes, "meta", key.as_bytes()).is_some();
-        let step = if has("pairing") {
+        let meta = |key: &str| put_in(writes, "meta", key.as_bytes());
+        // Whether a table is done comes first.
+        let done = |table| put_into(writes, table).map(|progress| progress[0] == 1);
+        let step = if meta("pairing").is_some() {
             Step::MakeStateAgain
-        } else if has("position") {
+        } else if meta("position").is_some() {
             Step::Save
-        } else if has("fill_end") {
-            Step::SaveFillEnd
-        } else if has("flush") {
-            match world.table_is_read {
+        } else if let Some(step) = meta("step") {
+            match step {
+                [2] => Step::SaveReadEnd,
+                [3] => Step::SaveCaughtUp,
+                [4] => Step::SaveFillEnd,
+                other => panic!("there is no step {other:?}"),
+            }
+        } else if let Some(done) = done("read") {
+            match done {
+                true => Step::SaveTableRead,
+                false => Step::SaveRead,
+            }
+        } else if let Some(done) = done("written") {
+            match done {
                 true => Step::SaveTableEnd,
                 false => Step::SaveFill,
             }
         } else {
-            assert!(has("made"), "no state saves this: {writes:?}");
+            assert!(meta("made").is_some(), "no state saves this: {writes:?}");
             Step::NoteCopies
         };
         world.step(step, |world| {
@@ -1178,9 +1321,10 @@ impl Store for WorldStore {
 }
 
 /// Lets the first run of a `new` world die after any number of its steps, and the next one
-/// go on. Gives the steps of a run that did not die.
-async fn die_after_any_step(new: fn() -> World, meanwhile: Meanwhile) -> Vec<Step> {
+/// go on. Gives the steps of a run that did not die, and where the others did.
+async fn die_after_any_step(new: fn() -> World, meanwhile: Meanwhile) -> (Vec<Step>, Vec<Died>) {
     let mut steps = 0;
+    let mut deaths = Vec::new();
     loop {
         let world = new();
         let _show = ShowRuns(&world, meanwhile);
@@ -1190,8 +1334,9 @@ async fn die_after_any_step(new: fn() -> World, meanwhile: Meanwhile) -> Vec<Ste
             let whole = &world.runs[0];
             assert_eq!(whole.len(), steps);
             eprintln!("{steps} steps: {whole:?}");
-            return whole.clone();
+            return (whole.clone(), deaths);
         }
+        deaths.extend(world.now().died);
         world.now().wait_for_the_next_run(meanwhile);
         world.assert_resumes().await;
         steps += 1;
@@ -1225,9 +1370,16 @@ async fn die_twice(new: fn() -> World, meanwhile: Meanwhile) {
 #[tokio::test(start_paused = true)]
 async fn a_run_that_dies_after_any_step_is_resumed() {
     for meanwhile in MEANWHILE {
-        let whole = die_after_any_step(World::new, meanwhile).await;
+        let (whole, deaths) = die_after_any_step(World::new, meanwhile).await;
+        let mut steps = whole.iter();
         for kind in KINDS {
-            assert!(whole.contains(&kind), "no {kind:?}: {whole:?}");
+            assert!(steps.any(|step| *step == kind), "no {kind:?}: {whole:?}");
+        }
+        for call in ["start", "stop"] {
+            assert!(
+                deaths.contains(&Died::In(call)),
+                "none in {call}: {deaths:?}"
+            );
         }
     }
 }
@@ -1243,10 +1395,12 @@ async fn a_run_that_dies_twice_is_resumed() {
 /// position, so it has none to fall back to.
 #[tokio::test(start_paused = true)]
 async fn a_run_on_a_quiet_source_that_dies_after_any_step_is_resumed() {
-    let whole = die_after_any_step(World::quiet, Meanwhile::Nothing).await;
-    // The copies go live at once, where the slot began: no other position is saved after.
+    let (whole, _) = die_after_any_step(World::quiet, Meanwhile::Nothing).await;
+    // The mirrors are current without a stream, and the copies go live at once, where the
+    // slot began: no other position is saved.
     let at_once = [Step::SaveFillEnd, Step::GoLive];
     assert!(whole.ends_with(&at_once), "{whole:?}");
+    assert!(!whole.contains(&Step::Save), "{whole:?}");
 }
 
 #[tokio::test(start_paused = true)]

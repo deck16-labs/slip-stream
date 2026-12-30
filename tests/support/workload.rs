@@ -45,6 +45,8 @@ pub struct Batch {
     /// What each committed transaction that changes a table does, in commit
     /// order, each change with its table's place among the workload's.
     pub changes: Vec<Vec<(usize, Change)>>,
+    /// The place in `sql` of each of these.
+    pub places: Vec<usize>,
 }
 
 impl Batch {
@@ -175,6 +177,7 @@ impl Workload {
         let mut batch = Batch {
             sql: Vec::new(),
             changes: Vec::new(),
+            places: Vec::new(),
         };
         for _ in 0..transactions {
             self.transaction(rng, truncates, &mut batch);
@@ -228,6 +231,7 @@ impl Workload {
             sql.push_str("commit;");
             if !changes.is_empty() {
                 batch.changes.push(changes);
+                batch.places.push(batch.sql.len());
             }
         }
         batch.sql.push(sql);

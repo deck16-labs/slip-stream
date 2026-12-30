@@ -1,8 +1,8 @@
 //! A fake source, destination, and state store for the engine's tests: they play a
 //! script and record every call, with the milliseconds since the test began. After
-//! every call that moves one of the three positions, the order the slice is about is
-//! asserted: the source's, then the saved one, then the destination's. So is the order of
-//! the fill's flushes: the state never has one that the destination has not.
+//! every call that moves one of the three positions, their order is asserted: the source's,
+//! then the saved one, and once the copies are written the destination's. So is the order of
+//! the first copy's flushes: the state never has one that the destination has not.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -29,7 +29,9 @@ use crate::source::{
 };
 use crate::start_over::StartsOver;
 use crate::state::store::{Entry, Store, StoreError, Stores, Table, Write};
-use crate::state::{NewPipeline, Opened, State, StateDir};
+use crate::state::{FirstCopy, NewPipeline, Opened, Progress, State, StateDir};
+
+use super::rows::{Mirrored, Placed, mirrored};
 
 /// What the fakes were asked to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,24 +56,34 @@ pub(crate) enum Call {
     Made,
     /// The source was started after this position.
     Start(u64),
-    /// The start of a fill, with the rows earlier runs read.
-    BeginFill(u64),
+    /// The source's stream was ended.
+    Stop,
+    /// The source was told that this step begins.
+    BeginFill(FillStage),
     /// A read of this table's rows after this id, recorded when it starts.
     Read(usize, Option<i64>),
-    /// This copy was given rows of the fill, the last of which has this id.
+    /// The state was told that this many rows of a table are read.
+    SaveRead(u64),
+    /// The same, and that the table has no more.
+    SaveTableRead(u64),
+    /// The state was told that every table is read, and where the mirrors are right.
+    SaveReadEnd(u64),
+    /// The state was told that the mirrors are right.
+    SaveCaughtUp,
+    /// This copy was given its first rows, the last of which has this id.
     /// `FakeDest::filled` has them all.
     FillRows(usize, i64),
-    /// The destination made the fill's rows durable, with this number.
+    /// The destination made those rows durable, with this number.
     FillFlush(u64),
     /// The state was told that the destination has that flush.
     SaveFill(u64),
-    /// The destination was told that the fill ended, with this number, and where.
+    /// The destination was told that it has every row, with this number, and where the
+    /// copies go live.
     FillEnd(u64, u64),
     /// The state was told the same.
     SaveFillEnd(u64, u64),
-    /// The source was checked: the rows read while copying, `None` while
-    /// catching up.
-    Check(Option<u64>),
+    /// The source was checked in this stage.
+    Check(FillStage),
     /// A batch for this model, whose first row has this id.
     Changes(usize, i64),
     /// A truncate of this model.
@@ -88,6 +100,10 @@ pub(crate) enum Call {
     Save(u64),
     /// The source was told this position is durable.
     Confirm(u64),
+    /// The source's script came to this mark.
+    Note(u64),
+    /// The source was shut down.
+    Shutdown,
 }
 
 /// How long a test in real time waits for something before it fails.
@@ -99,17 +115,18 @@ pub(crate) struct Recorder {
     start: Instant,
     calls: Arc<Mutex<Vec<(u64, Call)>>>,
     positions: Arc<Mutex<Positions>>,
+    files: Arc<Mutex<Vec<Entries>>>,
 }
 
 /// Where each of the three stands, once it has said so.
 #[derive(Debug, Default)]
 struct Positions {
     source: Option<Position>,
-    /// Where the state began.
-    first: Option<Position>,
     saved: Option<Position>,
+    /// Where the copies were written, once they are.
+    written: Option<Position>,
     destination: Option<Position>,
-    /// The last flush of the fill that the state has, and that the destination has.
+    /// The last flush of the first copy that the state has, and that the destination has.
     saved_flush: u64,
     flush: u64,
 }
@@ -120,6 +137,7 @@ impl Recorder {
             start: Instant::now(),
             calls: Arc::default(),
             positions: Arc::default(),
+            files: Arc::default(),
         }
     }
 
@@ -151,7 +169,13 @@ impl Recorder {
         self.calls.lock().unwrap().clear();
     }
 
-    /// The destination has this flush of the fill.
+    /// What the state file had after each save, so that a test can go on from any of them, as
+    /// after a kill.
+    pub(crate) fn files(&self) -> Vec<Entries> {
+        self.files.lock().unwrap().clone()
+    }
+
+    /// The destination has this flush of the first copy.
     pub(crate) fn flushed(&self, number: u64) {
         self.moved(|at| at.flush = number);
     }
@@ -167,15 +191,20 @@ impl Recorder {
         change(&mut positions);
         let Positions {
             source,
-            first,
             saved,
+            written,
             destination,
             saved_flush,
             flush,
         } = *positions;
-        // Before it has a position of its own, a destination is where the state began.
-        let destination = destination.or(first);
-        assert!(source <= saved && saved <= destination, "{positions:?}");
+        assert!(source <= saved, "{positions:?}");
+        // Before it has a position of its own, a destination is where the copies were written.
+        // Before that, there is nothing that it could miss.
+        let destination = destination.or(written);
+        assert!(
+            destination.is_none() || saved <= destination,
+            "{positions:?}"
+        );
         assert!(saved_flush <= flush, "{positions:?}");
     }
 }
@@ -208,10 +237,13 @@ pub(crate) enum Step {
     Wait(Duration),
     /// Nothing arrives until this call was made.
     After(Call),
-    /// Transactions from this position on, each ready at once, until a position was saved
-    /// or `give_up` has come. Then one more, and the end of the stream.
-    ReadyUntilSaved {
+    /// Notes that the script came here.
+    Note(u64),
+    /// Transactions from this position on, each ready at once, until a call `is_there` or
+    /// `give_up` has come. Then one more, and the end of the stream.
+    ReadyUntil {
         from: u64,
+        is_there: fn(&Call) -> bool,
         give_up: Instant,
     },
     /// The stream ends for good.
@@ -223,9 +255,11 @@ pub(crate) enum ReadStep {
     Rows(Vec<i64>),
     /// The read that reaches this takes this much longer.
     Wait(Duration),
+    /// A read fails.
+    Fail,
 }
 
-/// Plays its reads to a fill, then a script of events, then waits forever.
+/// Plays its reads to a first copy, then a script of events, then waits forever.
 pub(crate) struct FakeSource {
     pub(crate) names: StreamNames,
     /// The last position it was told.
@@ -236,6 +270,10 @@ pub(crate) struct FakeSource {
     pub(crate) resume_takes: Duration,
     pub(crate) plan: Arc<Plan>,
     pub(crate) script: VecDeque<Step>,
+    /// The script of the stream that is started after `stop`.
+    pub(crate) second: VecDeque<Step>,
+    /// Whether it was stopped, and not started again.
+    stopped: bool,
     /// Kept across cancelled `next` calls, so a wait is never restarted.
     pub(crate) until: Option<Instant>,
     /// The call that the script waits for, kept in the same way.
@@ -248,6 +286,8 @@ pub(crate) struct FakeSource {
     saving: bool,
     /// How long `begin_fill` takes.
     pub(crate) begin_takes: Duration,
+    /// How long `start` takes.
+    pub(crate) start_takes: Duration,
     /// Each table's reads. Once they are empty, a read finds no rows.
     pub(crate) reads: Vec<VecDeque<ReadStep>>,
     /// What each check gives, in order; once empty, an empty report.
@@ -268,11 +308,14 @@ impl FakeSource {
             resume_takes: Duration::ZERO,
             plan: plan(&["orders"], &[("orders", "select id from orders")]),
             script: VecDeque::new(),
+            second: VecDeque::new(),
+            stopped: false,
             until: None,
             awaited: None,
             waits_for_saves: true,
             saving: false,
             begin_takes: Duration::ZERO,
+            start_takes: Duration::ZERO,
             reads: Vec::new(),
             checks: VecDeque::new(),
             fill_end: at(0),
@@ -327,8 +370,8 @@ impl Source for FakeSource {
         self.estimate
     }
 
-    async fn begin_fill(&mut self, rows_read: u64) -> Result<FillReport, FakeError> {
-        self.recorder.record(Call::BeginFill(rows_read));
+    async fn begin_fill(&mut self, stage: FillStage) -> Result<FillReport, FakeError> {
+        self.recorder.record(Call::BeginFill(stage));
         if !self.begin_takes.is_zero() {
             tokio::time::sleep(self.begin_takes).await;
         }
@@ -348,6 +391,7 @@ impl Source for FakeSource {
                     return Ok(Some(batch(table, Op::Insert, &ids)));
                 }
                 ReadStep::Wait(wait) => tokio::time::sleep(wait).await,
+                ReadStep::Fail => return Err(FAILURE),
             }
         }
         Ok(None)
@@ -366,10 +410,7 @@ impl Source for FakeSource {
     }
 
     async fn check_fill(&mut self, stage: FillStage) -> Result<FillReport, FakeError> {
-        self.recorder.record(Call::Check(match stage {
-            FillStage::Copying { rows_read } => Some(rows_read),
-            FillStage::CatchingUp => None,
-        }));
+        self.recorder.record(Call::Check(stage));
         self.checks
             .pop_front()
             .unwrap_or_else(|| Ok(FillReport::default()))
@@ -378,14 +419,27 @@ impl Source for FakeSource {
     async fn start(&mut self, after: Position) -> Result<(), FakeError> {
         self.recorder.record(Call::Start(number_of(after)));
         self.recorder.moved(|at| at.source = Some(after));
+        if !self.start_takes.is_zero() {
+            tokio::time::sleep(self.start_takes).await;
+        }
+        if self.stopped {
+            self.script = std::mem::take(&mut self.second);
+            self.stopped = false;
+        }
         Ok(())
     }
 
     async fn stop(&mut self) -> Result<(), FakeError> {
-        panic!("the script is for one stream");
+        assert!(!self.stopped, "stopped twice");
+        self.recorder.record(Call::Stop);
+        self.script.clear();
+        (self.until, self.awaited) = (None, None);
+        self.stopped = true;
+        Ok(())
     }
 
     async fn next(&mut self) -> Result<Option<SourceEvent>, FakeError> {
+        assert!(!self.stopped, "a stream that was stopped gives nothing");
         if self.saving && self.waits_for_saves {
             // `confirm` comes between this call and the next one.
             return std::future::pending().await;
@@ -403,13 +457,21 @@ impl Source for FakeSource {
                 Some(Step::Event(event)) => return Ok(Some(event)),
                 Some(Step::Wait(wait)) => self.until = Some(Instant::now() + wait),
                 Some(Step::After(call)) => self.awaited = Some(call),
-                Some(Step::ReadyUntilSaved { from, give_up }) => {
-                    let mut calls = self.recorder.made().into_iter();
-                    let saved = calls.any(|call| matches!(call, Call::Save(_)));
+                Some(Step::Note(note)) => self.recorder.record(Call::Note(note)),
+                Some(Step::ReadyUntil {
+                    from,
+                    is_there,
+                    give_up,
+                }) => {
                     let end = from + 0x10;
-                    let then = match saved || Instant::now() >= give_up {
+                    let there = self.recorder.made().iter().any(is_there);
+                    let then = match there || Instant::now() >= give_up {
                         true => Step::End,
-                        false => Step::ReadyUntilSaved { from: end, give_up },
+                        false => Step::ReadyUntil {
+                            from: end,
+                            is_there,
+                            give_up,
+                        },
                     };
                     self.script.push_front(then);
                     for step in txn(from, 1, end).into_iter().rev() {
@@ -428,7 +490,9 @@ impl Source for FakeSource {
         self.recorder.moved(|at| at.source = Some(position));
     }
 
-    async fn shutdown(self) {}
+    async fn shutdown(self) {
+        self.recorder.record(Call::Shutdown);
+    }
 }
 
 /// The number a test's position was made from.
@@ -448,7 +512,7 @@ fn remembered(saved: Position) -> Vec<RecordChange> {
 pub(crate) enum Fail {
     Commit,
     Flush,
-    /// Every save of a position, or of how far the fill is.
+    /// Every save of a position, or of how far the first copy is.
     Save,
 }
 
@@ -464,6 +528,8 @@ pub(crate) struct FakeDest {
     pub(crate) checked: Result<Reached, OpenError<FakeError>>,
     /// What each `fill_rows` brought: each copy with the ids it was given.
     pub(crate) filled: Vec<Vec<(usize, Vec<i64>)>>,
+    /// How long `fill_rows` takes.
+    pub(crate) fill_takes: Duration,
 }
 
 impl FakeDest {
@@ -480,6 +546,7 @@ impl FakeDest {
                 flush: None,
             }),
             filled: Vec::new(),
+            fill_takes: Duration::ZERO,
         }
     }
 }
@@ -504,6 +571,9 @@ impl Destination for FakeDest {
     }
 
     async fn fill_rows(&mut self, writes: &[(usize, ChangeBatch)]) -> Result<(), FakeError> {
+        if !self.fill_takes.is_zero() {
+            tokio::time::sleep(self.fill_takes).await;
+        }
         let writes: Vec<(usize, Vec<i64>)> = writes
             .iter()
             .map(|(copy, batch)| (*copy, ids(batch)))
@@ -691,13 +761,97 @@ pub(crate) fn older_state(slot: &str, pairing: [u8; 16]) -> Opened {
 
 /// A `state_dir` with a file that has these entries. Nobody else finds what is saved there.
 pub(crate) fn state_dir_with(entries: Entries) -> StateDir {
+    state_dir_from(&Recorder::new(), entries, None)
+}
+
+/// The same with these calls and failures.
+fn state_dir_from(recorder: &Recorder, entries: Entries, fail: Option<Fail>) -> StateDir {
     let stores = FakeStores {
-        recorder: Recorder::new(),
-        fail: None,
+        recorder: recorder.clone(),
+        fail,
         held: None,
         there: Some(entries),
     };
     StateDir::kept_by(Path::new("/srv/slip/state"), Arc::new(stores))
+}
+
+/// The state that a file with these entries holds. The destination has every flush that this
+/// one has.
+pub(crate) fn state_from(recorder: &Recorder, entries: Entries, fail: Option<Fail>) -> State {
+    let opened = State::open(&state_dir_from(recorder, entries, fail)).unwrap();
+    let Some(Opened::State(state)) = opened else {
+        panic!("the file holds a state");
+    };
+    let saved = state.saved();
+    recorder.moved(|at| {
+        at.saved = Some(saved.position);
+        if let FirstCopy::Written { at: written, .. } = saved.first_copy {
+            at.written = Some(written);
+        }
+        at.saved_flush = saved.flush;
+        at.flush = at.flush.max(saved.flush);
+    });
+    state
+}
+
+/// Brings a new pipeline's state to step 4: it has flush `flush`, and the copies, which were
+/// written where it is, go live at `end`. The calls are not recorded.
+pub(crate) async fn write_copies(state: &mut State, source: &FakeSource, flush: u64, end: u64) {
+    let saved = state.saved().position;
+    state.read_ended(saved).await.unwrap();
+    state.caught_up().await.unwrap();
+    source.recorder.flushed(flush);
+    state.copies_written(flush, at(end)).await.unwrap();
+    source.recorder.clear();
+}
+
+/// The state of a pipeline of `source` in step 3. It is saved at `saved`, and each of the
+/// plan's tables has the rows with these ids in its mirror. The calls are not recorded.
+pub(crate) async fn mirrored_state_at(source: &FakeSource, saved: u64, ids: &[&[i64]]) -> State {
+    let mut state = read_state_at(source, saved, ids, saved).await;
+    state.caught_up().await.unwrap();
+    source.recorder.clear();
+    state
+}
+
+/// The same in step 2, where the mirrors are right at `end`.
+pub(crate) async fn read_state_at(
+    source: &FakeSource,
+    saved: u64,
+    ids: &[&[i64]],
+    end: u64,
+) -> State {
+    let mut state = state_at(source, saved, None).await;
+    let tables = mirrored(&source.plan, state.saved());
+    assert_eq!(ids.len(), tables.len(), "rows for each table");
+    for (table, ids) in tables.iter().zip(ids) {
+        read_rows(
+            &mut state,
+            table,
+            batch(&table.shape.table, Op::Insert, ids),
+        )
+        .await;
+    }
+    state.read_ended(at(end)).await.unwrap();
+    source.recorder.clear();
+    state
+}
+
+/// Saves these rows of `table` as all that it has.
+pub(super) async fn read_rows(state: &mut State, table: &Mirrored, rows: ChangeBatch) {
+    let progress = Progress {
+        after: RowKey::last_of(&rows).map(|key| key.to_bytes().into()),
+        rows: rows.num_rows() as u64,
+        done: true,
+    };
+    Placed::whole(table, rows, state.mirrors()).apply(state.mirrors_mut());
+    state.rows_read(table.place, progress).await.unwrap();
+}
+
+/// Every row in the mirror of `table`, once everything is saved.
+pub(super) async fn mirror_of(state: &State, table: &Mirrored) -> ChangeBatch {
+    let page = state.mirrors().page(table.place, None, usize::MAX).await;
+    table.rows(&page.unwrap()).expect("they are its rows")
 }
 
 /// The state of a pipeline of `source` that is saved at `saved`, and whose destination
@@ -768,17 +922,18 @@ impl FakeStores {
 
 impl FakeStore {
     fn write(&self, writes: &[Write]) {
-        apply(writes, &mut self.entries.lock().unwrap());
+        let mut entries = self.entries.lock().unwrap();
+        apply(writes, &mut entries);
+        self.recorder.files.lock().unwrap().push(entries.clone());
         let saved = put_in(writes, "meta", b"position").map(position);
         if saved.is_some() {
             // What the source remembers of it goes with it.
             assert_eq!(put_in(writes, "source", b"saved").map(position), saved);
-            // Only the write that makes the state has this one.
-            let first = put_in(writes, "meta", b"first").map(position);
-            self.recorder.moved(|at| {
-                at.first = first.or(at.first);
-                at.saved = saved;
-            });
+            self.recorder.moved(|at| at.saved = saved);
+        }
+        let written = put_in(writes, "meta", b"written_at").map(position);
+        if written.is_some() {
+            self.recorder.moved(|at| at.written = written);
         }
         if let Some(flush) = put_in(writes, "meta", b"flush").map(number) {
             self.recorder.moved(|at| at.saved_flush = flush);
@@ -794,6 +949,16 @@ pub(crate) fn put_in<'a>(writes: &'a [Write], table: Table, key: &[u8]) -> Optio
             key: named,
             value,
         } if *of == table && named == key => Some(&value[..]),
+        _ => None,
+    })
+}
+
+/// The first value that `writes` puts into `table`.
+pub(crate) fn put_into(writes: &[Write], table: Table) -> Option<&[u8]> {
+    writes.iter().find_map(|write| match write {
+        Write::Put {
+            table: of, value, ..
+        } if *of == table => Some(&value[..]),
         _ => None,
     })
 }
@@ -816,29 +981,41 @@ impl Store for FakeStore {
     }
 
     fn save(&self, writes: &[Write]) -> Result<(), StoreError> {
-        let made_again = put_in(writes, "meta", b"pairing").is_some();
-        let saved = put_in(writes, "meta", b"position").map(position);
-        let flush = put_in(writes, "meta", b"flush").map(number);
-        let fill_end = put_in(writes, "meta", b"fill_end").map(position);
-        let call = match (saved, flush, fill_end) {
-            _ if made_again => Call::MakeAgain,
-            (None, None, None) => {
-                assert_eq!(put_in(writes, "meta", b"made"), Some(&[1][..]));
-                Call::Made
-            }
-            _ if self.fail == Some(Fail::Save) => {
-                return Err(StoreError::Io(io::Error::other(DISK_FULL)));
-            }
-            (Some(position), None, None) => {
-                let position = number_of(position);
+        let meta = |key: &str| put_in(writes, "meta", key.as_bytes());
+        let position = |key: &str| meta(key).map(|bytes| number_of(position(bytes)));
+        let flush = meta("flush").map(number);
+        if meta("pairing").is_some() {
+            self.recorder.record(Call::MakeAgain);
+            self.write(writes);
+            return Ok(());
+        }
+        if let Some(made) = meta("made") {
+            assert_eq!(made, [1]);
+            self.recorder.record(Call::Made);
+            self.write(writes);
+            return Ok(());
+        }
+        if self.fail == Some(Fail::Save) {
+            return Err(StoreError::Io(io::Error::other(DISK_FULL)));
+        }
+        let read = put_into(writes, "read");
+        let call = match (position("position"), meta("step"), flush, read) {
+            (Some(position), None, None, None) => {
                 if let Some(held) = &self.held {
                     self.recorder.record(Call::BeginSave(position));
                     wait_at(held)?;
                 }
                 Call::Save(position)
             }
-            (None, Some(flush), None) => Call::SaveFill(flush),
-            (None, Some(flush), Some(end)) => Call::SaveFillEnd(flush, number_of(end)),
+            // Whether the table is done comes first, and then its rows.
+            (None, None, None, Some([0, rest @ ..])) => Call::SaveRead(number(&rest[..8])),
+            (None, None, None, Some([1, rest @ ..])) => Call::SaveTableRead(number(&rest[..8])),
+            (None, Some([2]), None, None) => Call::SaveReadEnd(position("mirror_end").unwrap()),
+            (None, Some([3]), None, None) => Call::SaveCaughtUp,
+            (None, None, Some(flush), None) => Call::SaveFill(flush),
+            (None, Some([4]), Some(flush), None) => {
+                Call::SaveFillEnd(flush, position("fill_end").unwrap())
+            }
             other => panic!("no state saves these together: {other:?}"),
         };
         self.recorder.record(call);
@@ -882,7 +1059,7 @@ fn columns() -> Vec<ColumnSpec> {
 }
 
 /// `op` for each row of `table` with one of these ids.
-fn batch(table: &TableName, op: Op, ids: &[i64]) -> ChangeBatch {
+pub(crate) fn batch(table: &TableName, op: Op, ids: &[i64]) -> ChangeBatch {
     let mut builder = ChangeBatchBuilder::new(&columns(), &[0]);
     for id in ids {
         builder.push(op, &[ValueRef::Int(*id)]);
@@ -890,8 +1067,8 @@ fn batch(table: &TableName, op: Op, ids: &[i64]) -> ChangeBatch {
     builder.finish(table)
 }
 
-/// The ids in a model's batch, whose first column has them.
-fn ids(batch: &ChangeBatch) -> Vec<i64> {
+/// The ids in a batch, whose first column has them.
+pub(crate) fn ids(batch: &ChangeBatch) -> Vec<i64> {
     let id = |row| match batch.value(0, row) {
         ValueRef::Int(id) => id,
         other => panic!("the fake models give an id first, not {other:?}"),

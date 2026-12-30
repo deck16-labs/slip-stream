@@ -1,4 +1,4 @@
-//! The initial fill's vocabulary, neutral between sources.
+//! The first copy's vocabulary, neutral between sources.
 
 use crate::change::{ChangeBatch, ValueKind, ValueRef};
 use crate::written;
@@ -91,39 +91,6 @@ impl RowKey {
             .collect::<Option<Vec<_>>>()?;
         rest.is_empty().then_some(RowKey(values))
     }
-
-    /// A JSON object with one member per key column: numbers, booleans, strings.
-    pub fn to_json(&self, names: &[String]) -> serde_json::Value {
-        let members = names.iter().zip(&self.0).map(|(name, value)| {
-            let value = match value {
-                KeyValue::Int(n) => serde_json::Value::from(*n),
-                KeyValue::Bool(b) => serde_json::Value::from(*b),
-                KeyValue::Text(t) => serde_json::Value::from(t.as_str()),
-            };
-            (name.clone(), value)
-        });
-        serde_json::Value::Object(members.collect())
-    }
-
-    /// Reads `to_json`'s form by name, so member order does not matter
-    /// (serde_json and jsonb both reorder). `None` when a name is missing, the
-    /// object has other members, or a value is not an i64, a boolean, or a string.
-    pub fn from_json(value: &serde_json::Value, names: &[String]) -> Option<RowKey> {
-        let object = value.as_object()?;
-        if object.len() != names.len() {
-            return None;
-        }
-        let values = names
-            .iter()
-            .map(|name| match object.get(name)? {
-                serde_json::Value::Bool(b) => Some(KeyValue::Bool(*b)),
-                serde_json::Value::String(t) => Some(KeyValue::Text(t.clone())),
-                serde_json::Value::Number(n) => n.as_i64().map(KeyValue::Int),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()?;
-        Some(RowKey(values))
-    }
 }
 
 /// Takes one text of `RowKey::to_bytes` off the front of `rest`.
@@ -142,22 +109,26 @@ fn text_from(rest: &mut &[u8]) -> Option<String> {
     }
 }
 
-/// What a source says at the start of a fill and at each progress line,
-/// already worded. `status` may be empty.
+/// What a source says before it is read or the copies are written, and at each progress
+/// line, already worded. `status` may be empty.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FillReport {
     pub status: String,
     pub warnings: Vec<String>,
 }
 
-/// Where a fill stands, for a progress line.
+/// Which step of the first copy a run is in, and how far. The rows are those of every table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FillStage {
-    /// `rows_read` counts the rows of every table.
-    Copying {
-        rows_read: u64,
-    },
-    CatchingUp,
+    /// The source's rows are read into the mirrors.
+    Reading { rows_read: u64 },
+    /// The changes made meanwhile are applied to them.
+    MirrorsCatchUp,
+    /// The copies are written from the mirrors. `of` is how many rows were read, which is
+    /// about how many there are.
+    Writing { rows_written: u64, of: u64 },
+    /// The changes since then go to the copies.
+    CopiesCatchUp,
 }
 
 #[cfg(test)]
@@ -165,7 +136,6 @@ mod tests {
     use super::*;
     use crate::change::{ChangeBatchBuilder, ColumnSpec, DecimalSize, Op, ValueKind};
     use crate::config::TableName;
-    use serde_json::json;
 
     fn spec(name: &str, kind: ValueKind) -> ColumnSpec {
         ColumnSpec {
@@ -216,28 +186,6 @@ mod tests {
                 RowKey(vec![KeyValue::Bool(flag), KeyValue::Text(name.into())])
             );
         }
-    }
-
-    #[test]
-    fn a_key_round_trips_through_json_whatever_the_member_order() {
-        let names: Vec<String> = ["id", "name", "flag"].map(String::from).to_vec();
-        let key = RowKey(vec![
-            KeyValue::Int(i64::MAX),
-            KeyValue::Text("O'Brien \\ é".into()),
-            KeyValue::Bool(true),
-        ]);
-        let value = key.to_json(&names);
-        assert_eq!(RowKey::from_json(&value, &names), Some(key.clone()));
-
-        let reordered = json!({"flag": true, "name": "O'Brien \\ é", "id": i64::MAX});
-        assert_eq!(RowKey::from_json(&reordered, &names), Some(key));
-
-        let one = ["id".to_string()];
-        assert_eq!(RowKey::from_json(&json!({"id": 1}), &names), None);
-        assert_eq!(RowKey::from_json(&json!({"id": 1, "extra": 2}), &one), None);
-        assert_eq!(RowKey::from_json(&json!({"id": 1.5}), &one), None);
-        assert_eq!(RowKey::from_json(&json!({"id": null}), &one), None);
-        assert_eq!(RowKey::from_json(&json!([1]), &one), None);
     }
 
     /// The key of a row that has `values` in key columns of these kinds.

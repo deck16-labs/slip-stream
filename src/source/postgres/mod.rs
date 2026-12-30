@@ -92,13 +92,15 @@ pub struct PostgresSource {
     /// Whether `start` sent START_REPLICATION in the client's session, which then takes no
     /// other command.
     started: bool,
+    /// Whether that session streams: from the end of `start` until `stop`.
+    streams: bool,
     watch: Watch,
 }
 
-/// What the fill has seen of the slot's room.
+/// What the first copy has seen of the slot's room.
 #[derive(Default)]
 struct Watch {
-    /// The slot's room when the fill started, or when catching up after a
+    /// The slot's room when `begin_fill` last looked, or when catching up after a
     /// restart first saw it; `None` without a limit.
     start_room: Option<i64>,
     /// The room level W1 last warned about: 0 for none, then 1, then 2.
@@ -228,6 +230,7 @@ impl PostgresSource {
             told: None,
             seen: vec![confirmed],
             started: false,
+            streams: false,
             watch: Watch::default(),
         })
     }
@@ -293,11 +296,10 @@ impl PostgresSource {
         self.reader.fill_end().await
     }
 
-    /// Reads the slot when the fill starts, or resumes after `rows_read`
-    /// rows: the WAL it holds and its room, W2 when an idle-slot timeout is
-    /// set, and W1 when it is already past its limit. A lost slot is S21.
-    pub async fn begin_fill(&mut self, rows_read: u64) -> Result<FillReport, StreamError> {
-        let stage = FillStage::Copying { rows_read };
+    /// Reads the slot before a time in which nothing reads from it: the WAL it holds and
+    /// its room, W2 when an idle-slot timeout is set, and W1 when it is already past its
+    /// limit. A lost slot is S21.
+    pub async fn begin_fill(&mut self, stage: FillStage) -> Result<FillReport, StreamError> {
         let state = self.watched_slot(stage).await?;
         let estimate = all_rows(&self.tables);
         self.watch = Watch {
@@ -325,7 +327,7 @@ impl PostgresSource {
         })
     }
 
-    /// Reads the slot at a progress line of the fill or the catch-up: W1 once
+    /// Reads the slot at a progress line of the first copy: W1 once
     /// its room falls below a quarter of what it had at the start, and again
     /// below a tenth. A lost slot is S21.
     pub async fn check_fill(&mut self, stage: FillStage) -> Result<FillReport, StreamError> {
@@ -728,8 +730,8 @@ impl Source for PostgresSource {
         PostgresSource::estimated_rows(self, table)
     }
 
-    async fn begin_fill(&mut self, rows_read: u64) -> Result<FillReport, StreamError> {
-        PostgresSource::begin_fill(self, rows_read).await
+    async fn begin_fill(&mut self, stage: FillStage) -> Result<FillReport, StreamError> {
+        PostgresSource::begin_fill(self, stage).await
     }
 
     async fn read_rows(
@@ -791,6 +793,7 @@ impl Source for PostgresSource {
         // slot is there, or still where it was.
         self.tell(after);
         self.seen.push(after);
+        self.streams = true;
         Ok(())
     }
 
@@ -805,6 +808,7 @@ impl Source for PostgresSource {
         {
             self.client.abort();
         }
+        self.streams = false;
         self.queue.clear();
         self.mapper = new_mapper(&self.plan, &self.tables, &self.config.slot);
         self.reader.stream_ended();
@@ -859,9 +863,10 @@ impl Source for PostgresSource {
     }
 
     async fn shutdown(mut self) {
-        if !self.started {
-            // A session that never started waits for commands, not for a
-            // stop: dropping the client ends it.
+        if !self.streams {
+            // A session that never started waits for commands, not for a stop. One whose
+            // start was cut short may wait for its server. `stop` has closed one that
+            // streamed. Dropping the client ends each of them.
             return;
         }
         self.close().await;

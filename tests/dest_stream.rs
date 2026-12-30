@@ -540,14 +540,17 @@ fn rows_the_table_already_holds_are_copied_first() {
         let found = lines.iter().position(|line| line.starts_with(text));
         found.unwrap_or_else(|| panic!("no line {text:?} in {stderr}"))
     };
-    assert!(line(&created) < line("info: copied 3 rows in "), "{stderr}");
-    assert!(
-        line("info: copied 3 rows in ") < line("info: the copy held.held is live"),
-        "{stderr}"
-    );
+    let order = [
+        line(&created),
+        line("info: read 3 rows in "),
+        line("info: the mirrors are current at "),
+        line("info: wrote 3 rows in "),
+        line("info: the copy held.held is live"),
+    ];
+    assert!(order.is_sorted(), "{order:?}: {stderr}");
 }
 
-/// A truncate empties the copy, which would hide a gap in the fill, so one of
+/// A truncate empties the mirror or the copy, which would hide a gap in it, so one of
 /// the two tables is never truncated.
 #[test]
 fn a_table_written_to_during_the_start_ends_equal_to_its_copy() {
@@ -629,7 +632,7 @@ fn an_empty_table_goes_live_at_once() {
     let server = PgServer::shared();
     let (_slot, f) = simple(server, "empty");
     let run = f.spawn();
-    // the end of the table, and the end of the fill
+    // the end of the table, and the end of the copies
     assert_eq!(wait_live(server, "empty", TIMEOUT).fill_flush, 2);
     assert!(wait_equal(server, "empty", "id, note").is_empty());
     sql(server, "insert into empty values (1, 'a')");
@@ -646,8 +649,7 @@ fn a_stop_during_the_fill_exits_0_and_resumes() {
     held.wait_for_the_fill(TIMEOUT);
     let stderr = clean_exit(&run.stop());
     assert!(
-        stderr
-            .ends_with("\ninfo: stopped during the fill after 0 rows; the next start resumes it\n"),
+        stderr.ends_with("\ninfo: stopped during the first copy; the next start resumes it\n"),
         "{stderr}"
     );
     assert!(!progress(server, "stop_fill").unwrap().live);

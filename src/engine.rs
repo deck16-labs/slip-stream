@@ -1,19 +1,22 @@
-//! The engine: runs the models over a source's rows to fill a new destination,
-//! then over the source's events. A position goes from one side to the next in this
-//! order: the destination makes it durable, the state file saves it, and only then the
-//! source is told. So what the source was told is never past the saved position, and that
-//! never past the destination's, whenever slip-stream dies. While the fill has no position
-//! yet, the numbers of its flushes keep the same order between the destination and the
-//! state. A save can take a while, so the stream goes on meanwhile.
+//! The engine: brings the source's tables into the mirrors, writes the copies from them, and
+//! then streams the source's changes through the models. A position goes from one side to the
+//! next in this order: the destination makes it durable, the state file saves it, and only
+//! then the source is told. So what the source was told is never past the saved position, and
+//! that never past the destination's, whenever slip-stream dies. Until the copies are written
+//! the destination has no position, and the numbers of its flushes keep the same order between
+//! it and the state. A save can take a while, so the stream goes on meanwhile.
 
 // An error ends the run, once, so its size costs nothing.
 #![expect(clippy::result_large_err)]
 
+mod catch_up;
 #[cfg(test)]
 pub(crate) mod fake;
-mod fill;
+mod first_copy;
 mod models;
+mod read;
 mod rows;
+mod write;
 
 use std::future::Future;
 use std::time::Duration;
@@ -28,12 +31,12 @@ use crate::state::{State, StateError};
 
 use models::Models;
 
-pub use fill::fill;
+pub use first_copy::first_copy;
 pub use models::{ModelError, RowAt};
 pub use rows::RowUnknown;
 
-/// When the engine flushes, saves, records a quiet stream's progress, and reports on a
-/// fill.
+/// When the engine flushes, saves, records a quiet stream's progress, and reports on the
+/// first copy.
 #[derive(Debug, Clone, Copy)]
 pub struct Timings {
     /// The longest a marker waits for the flush that makes it durable. A flush
@@ -45,11 +48,16 @@ pub struct Timings {
     /// The least time from the beginning of one save of the position to that of the
     /// next. Each position is confirmed to the source once it is saved.
     pub confirm_every: Duration,
-    /// During the fill, the least time between two flushes.
+    /// The least time between two saves while the tables are read, and between two flushes
+    /// while the copies are written.
     pub fill_flush_every: Duration,
-    /// How often the fill and the catch-up check the source and log how far
-    /// they have come.
+    /// How often the steps of the first copy check the source and log how far they have
+    /// come.
     pub report_every: Duration,
+    /// How much of the mirrors may wait to be saved, in bytes as `Mirrors::waiting` counts
+    /// them, before reading waits for the save. A transaction can go past it, because it is
+    /// saved only once it has ended.
+    pub most_waiting: usize,
     /// How long the source goes on asking for what it must know before it gives
     /// another event. Its own to keep: the engine drops what it asks whenever
     /// another of these comes due.
@@ -64,12 +72,13 @@ impl Default for Timings {
             confirm_every: Duration::from_secs(1),
             fill_flush_every: Duration::from_secs(1),
             report_every: Duration::from_secs(10),
+            most_waiting: 128 << 20,
             answer_limit: ANSWER_LIMIT,
         }
     }
 }
 
-/// What stopped the fill or the stream: the source's error, the destination's, a row
+/// What stopped the first copy or the stream: the source's error, the destination's, a row
 /// that a model cannot compute, one that the state should have, or a save that failed.
 #[derive(Debug)]
 pub enum EngineError<S, D> {
@@ -80,14 +89,10 @@ pub enum EngineError<S, D> {
     State(StateError),
 }
 
-/// How far the engine and the destination are, and when that may be saved.
+/// When a stream's position is saved, beside the stream. `position` below is always one that
+/// may be saved: the engine has gone through everything before it, and the destination, once
+/// the copies are written, has it all durably.
 struct Saves {
-    /// The end of the last transaction the engine went through, or a later position
-    /// between two that the source reported. It starts at the saved position, also when
-    /// the destination is ahead of that.
-    processed: Position,
-    /// The last position the destination reported durable.
-    durable: Position,
     /// When the next save is due: from the stream's start on, then `every` after the last
     /// one began. It stays while the loop goes round. One that moved on with the clock would
     /// never come while the source always has its next event ready.
@@ -96,19 +101,44 @@ struct Saves {
 }
 
 impl Saves {
-    /// The position that may be saved: the engine has gone through everything before it,
-    /// and the destination has it all durably. `None` when the state is there already.
-    fn position(&self, state: &State) -> Option<Position> {
-        let position = self.processed.min(self.durable);
-        (position > state.saved().position).then_some(position)
+    fn new(every: Duration) -> Saves {
+        Saves {
+            due_at: Instant::now(),
+            every,
+        }
     }
 
-    /// When to begin a save, if there is something to save and no other save runs.
-    fn at(&self, state: &State) -> Option<Instant> {
-        if state.is_saving() {
-            return None;
+    /// When to begin a save. `None` when the state is at `position` already, and while
+    /// another save runs.
+    fn at(&self, state: &State, position: Position) -> Option<Instant> {
+        let is_new = position > state.saved().position;
+        (is_new && !state.is_saving()).then_some(self.due_at)
+    }
+
+    /// Begins to save `position`, with what the source remembers of it, unless the state is
+    /// there already. Only between transactions, and while no save runs.
+    fn begin<S: Source>(&mut self, source: &mut S, state: &mut State, position: Position) {
+        if position > state.saved().position {
+            state.begin_save(position, source.remember(position));
+            self.due_at = Instant::now() + self.every;
         }
-        self.position(state).map(|_| self.due_at)
+    }
+}
+
+/// How far the engine and the destination are in the stream.
+struct Reached {
+    /// The end of the last transaction the engine went through, or a later position
+    /// between two that the source reported. It starts at the saved position, also when
+    /// the destination is ahead of that.
+    processed: Position,
+    /// The last position the destination reported durable.
+    durable: Position,
+}
+
+impl Reached {
+    /// The position that may be saved.
+    fn by_both(&self) -> Position {
+        self.processed.min(self.durable)
     }
 
     async fn flush<S, D: Destination>(
@@ -121,37 +151,45 @@ impl Saves {
         Ok(())
     }
 
-    /// Begins to save what may be saved, with what the source remembers of it. Only
-    /// between transactions, with everything flushed and no save running.
-    fn begin<S: Source>(&mut self, source: &mut S, state: &mut State) {
-        if let Some(position) = self.position(state) {
-            state.begin_save(position, source.remember(position));
-            self.due_at = Instant::now() + self.every;
-        }
-    }
-
     /// A flush that is due, and the beginning of a save if that is due too.
     async fn flush_due<S: Source, D: Destination>(
         &mut self,
+        saves: &mut Saves,
         source: &mut S,
         dest: &mut D,
         state: &mut State,
     ) -> Result<(), EngineError<S::Error, D::Error>> {
         self.flush(dest).await?;
-        if self.at(state).is_some_and(|at| at <= Instant::now()) {
-            self.begin(source, state);
+        let position = self.by_both();
+        let due_at = saves.at(state, position);
+        if due_at.is_some_and(|at| at <= Instant::now()) {
+            saves.begin(source, state, position);
         }
         Ok(())
     }
 }
 
-/// Tells the source what `State::save_done` gave. Nothing else does.
+/// Tells the source which position was saved. Nothing else does.
 fn confirm<S: Source, D>(
     source: &mut S,
     saved: Result<Option<Position>, StateError>,
 ) -> Result<(), EngineError<S::Error, D>> {
     if let Some(position) = saved.map_err(EngineError::State)? {
         source.confirm(position);
+    }
+    Ok(())
+}
+
+/// Saves `position`, if the state is not there yet, waits for that, and confirms it. For the
+/// end of a stream between two transactions, once no save runs any more.
+async fn save_rest<S: Source, D>(
+    source: &mut S,
+    state: &mut State,
+    position: Position,
+) -> Result<(), EngineError<S::Error, D>> {
+    if position > state.saved().position {
+        let saved = state.save(position, source.remember(position)).await;
+        confirm(source, saved.map(|()| Some(position)))?;
     }
     Ok(())
 }
@@ -168,8 +206,8 @@ enum Txn {
 }
 
 /// Streams `source` through its plan's models into `dest` until `stop` resolves
-/// or the source ends. `held` is the destination's position, or the saved one while it
-/// has none.
+/// or the source ends. `held` is the destination's position, or while it has none the one
+/// that the copies were written at.
 ///
 /// Transactions whose `Begin.commit` is below the saved position are skipped. Those
 /// below `held` are replayed for the state alone, and nothing of them is written. After
@@ -191,9 +229,9 @@ enum Txn {
 ///
 /// However it ends, no save runs when this returns. So it must be awaited to its end.
 ///
-/// `fill_end` is where the fill ended, unless the destination is already past it.
-/// Until that position is durable the destination is catching up: the source is
-/// checked and the way left logged every `report_every`, and a position the source
+/// `fill_end` is where the source was once the copies were written, unless the destination is
+/// already past it. Until that position is durable the destination is catching up: the source
+/// is checked and the way left logged every `report_every`, and a position the source
 /// reports at or past the fill end is written and flushed at once.
 pub async fn stream<S: Source, D: Destination>(
     source: &mut S,
@@ -224,11 +262,10 @@ async fn run_stream<S: Source, D: Destination>(
     tokio::pin!(stop);
     let mut models = Models::new(source.plan().clone());
     let saved = state.saved().position;
-    let mut saves = Saves {
+    let mut saves = Saves::new(timings.confirm_every);
+    let mut reached = Reached {
         processed: saved,
         durable: held,
-        due_at: Instant::now(),
-        every: timings.confirm_every,
     };
     let mut last_marker = held;
     // The open transaction, if there is one.
@@ -246,11 +283,11 @@ async fn run_stream<S: Source, D: Destination>(
         dest.progress(held)
             .await
             .map_err(EngineError::Destination)?;
-        saves.flush(dest).await?;
+        reached.flush(dest).await?;
     }
     loop {
         // The fill end, until it is durable.
-        let catching_up_to = fill_end.filter(|end| saves.durable < *end);
+        let catching_up_to = fill_end.filter(|end| reached.durable < *end);
         let flush_at = first_unflushed.map(|at| at + timings.flush_delay);
         let quiet_at = last_marker_at + timings.quiet;
         // Never inside a transaction: recovery could cut the file there.
@@ -260,33 +297,33 @@ async fn run_stream<S: Source, D: Destination>(
         let save_at = if txn.is_some() || flush_at.is_some() {
             None
         } else {
-            saves.at(state)
+            saves.at(state, reached.by_both())
         };
         tokio::select! {
             biased;
-            () = &mut stop => return finish(source, dest, state, saves, txn).await,
+            () = &mut stop => return finish(source, dest, state, reached, txn).await,
             saved = state.save_done(), if state.is_saving() => confirm(source, saved)?,
             () = sleep_until(flush_at.unwrap_or(quiet_at)), if flush_at.is_some() && txn.is_none() => {
-                saves.flush_due(source, dest, state).await?;
+                reached.flush_due(&mut saves, source, dest, state).await?;
                 first_unflushed = None;
             }
             () = sleep_until(quiet_at), if progress_due => {
                 if let Some(position) = pending_progress.take() {
                     dest.progress(position).await.map_err(EngineError::Destination)?;
-                    saves.processed = saves.processed.max(position);
+                    reached.processed = reached.processed.max(position);
                     last_marker = position;
                     last_marker_at = Instant::now();
-                    saves.flush_due(source, dest, state).await?;
+                    reached.flush_due(&mut saves, source, dest, state).await?;
                     first_unflushed = None;
                 }
             }
             () = sleep_until(save_at.unwrap_or(quiet_at)), if save_at.is_some() => {
-                saves.begin(source, state);
+                saves.begin(source, state, reached.by_both());
             }
             () = sleep_until(report_at), if catching_up_to.is_some() => {
                 if let Some(end) = catching_up_to {
                     let report = source
-                        .check_fill(FillStage::CatchingUp)
+                        .check_fill(FillStage::CopiesCatchUp)
                         .await
                         .map_err(EngineError::Source)?;
                     let (at, end) = (source.show(last_marker), source.show(end));
@@ -297,7 +334,7 @@ async fn run_stream<S: Source, D: Destination>(
             }
             event = source.next() => {
                 let Some(event) = event.map_err(EngineError::Source)? else {
-                    return finish(source, dest, state, saves, txn).await;
+                    return finish(source, dest, state, reached, txn).await;
                 };
                 match event {
                     SourceEvent::Begin { commit, .. } => {
@@ -352,12 +389,12 @@ async fn run_stream<S: Source, D: Destination>(
                                 pending_progress = None;
                             }
                         }
-                        saves.processed = saves.processed.max(end);
+                        reached.processed = reached.processed.max(end);
                         txn = None;
                     }
                     SourceEvent::Progress { position } => {
                         if txn.is_none() {
-                            saves.processed = saves.processed.max(position);
+                            reached.processed = reached.processed.max(position);
                         }
                         if position <= last_marker {
                             // The last marker already says as much.
@@ -367,7 +404,7 @@ async fn run_stream<S: Source, D: Destination>(
                             last_marker_at = Instant::now();
                             // One still waiting is before the fill end.
                             pending_progress = None;
-                            saves.flush_due(source, dest, state).await?;
+                            reached.flush_due(&mut saves, source, dest, state).await?;
                             first_unflushed = None;
                         } else {
                             pending_progress = pending_progress.max(Some(position));
@@ -409,18 +446,17 @@ async fn finish<S: Source, D: Destination>(
     source: &mut S,
     dest: &mut D,
     state: &mut State,
-    mut saves: Saves,
+    mut reached: Reached,
     txn: Option<Txn>,
 ) -> Result<Position, EngineError<S::Error, D::Error>> {
     confirm(source, state.save_done().await)?;
     if txn.is_some() {
         dest.discard().await.map_err(EngineError::Destination)?;
     } else {
-        saves.flush(dest).await?;
-        saves.begin(source, state);
-        confirm(source, state.save_done().await)?;
+        reached.flush(dest).await?;
+        save_rest(source, state, reached.by_both()).await?;
     }
-    Ok(saves.durable)
+    Ok(reached.durable)
 }
 
 #[cfg(test)]
@@ -513,6 +549,8 @@ mod tests {
     }
 
     use Call::*;
+
+    const CATCHING_UP: FillStage = FillStage::CopiesCatchUp;
 
     #[tokio::test(start_paused = true)]
     async fn transactions_at_or_before_resume_are_skipped() {
@@ -1114,8 +1152,9 @@ mod tests {
         let mut source = FakeSource::new(&recorder, 0x100);
         source.waits_for_saves = false;
         let give_up = Instant::now() + LIMIT;
-        source.script = [Step::ReadyUntilSaved {
+        source.script = [Step::ReadyUntil {
             from: 0x100,
+            is_there: |call| matches!(call, Save(_)),
             give_up,
         }]
         .into();
@@ -1204,6 +1243,7 @@ mod tests {
         confirm_every: Duration::from_millis(1),
         fill_flush_every: Duration::from_secs(3600),
         report_every: Duration::from_secs(3600),
+        most_waiting: usize::MAX,
         answer_limit: ANSWER_LIMIT,
     };
 
@@ -1449,7 +1489,7 @@ mod tests {
         assert_eq!(
             calls,
             [
-                (10_000, Check(None)),
+                (10_000, Check(CATCHING_UP)),
                 (15_000, Changes(0, 1)),
                 (15_000, Commit(0x310)),
                 (15_100, Flush(Some(0x310))),
@@ -1468,7 +1508,10 @@ mod tests {
             matches!(result, Err(EngineError::Source(FAILURE))),
             "{result:?}"
         );
-        assert_eq!(calls, [(10_000, Check(None)), (20_000, Check(None))]);
+        assert_eq!(
+            calls,
+            [(10_000, Check(CATCHING_UP)), (20_000, Check(CATCHING_UP))]
+        );
     }
 
     #[test]

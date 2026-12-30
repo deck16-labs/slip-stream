@@ -498,7 +498,7 @@ fn random_values_are_written_as_postgres_writes_them() {
     );
     let fixture = StreamFixture::new(server, t, t, t);
     let running = fixture.spawn();
-    running.wait_stderr(|text| text.contains("the fill ended at"), TIMEOUT);
+    running.wait_stderr(|text| text.contains("info: wrote "), TIMEOUT);
     running.stop();
     let (rows, _) = replay(&fixture.changes_path(), t);
     assert_eq!(rows.len(), ROWS);
@@ -560,7 +560,7 @@ fn a_value_that_arrow_cannot_hold_is_refused() {
         std::fs::remove_file(fixture.state_path()).unwrap();
         fixture.with_models(&[(t, &format!("select id, n from {t}"))]);
         let running = fixture.spawn();
-        running.wait_stderr(|text| text.contains("the fill ended at"), TIMEOUT);
+        running.wait_stderr(|text| text.contains("info: wrote "), TIMEOUT);
         running.stop();
 
         server
@@ -574,7 +574,7 @@ fn a_value_that_arrow_cannot_hold_is_refused() {
         };
         let fixture = StreamFixture::new(server, t, t, &slot);
         let running = fixture.spawn();
-        running.wait_stderr(|text| text.contains("the fill ended at"), TIMEOUT);
+        running.wait_stderr(|text| text.contains("info: wrote "), TIMEOUT);
         server
             .admin()
             .batch_execute(&format!("insert into {t} values (2, '{value}', 2)"))

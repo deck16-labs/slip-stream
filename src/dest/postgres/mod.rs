@@ -41,7 +41,7 @@ const CONNECT_LIMIT: Duration = Duration::from_secs(30);
 /// What a failed query was for.
 const DURING: &str = "while checking it";
 
-/// What the destination's schema holds when slip-stream connects.
+/// What the destination's schema holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SchemaState {
     /// There is no such schema.
@@ -1019,6 +1019,8 @@ impl Destination for PostgresDest {
         let live = row.as_ref().is_some_and(|row| row.live);
         if row.is_none() {
             self.create(opening, &types, &copies).await?;
+            // For `look`, which may be asked again.
+            self.state = SchemaState::Ours;
             // For the steps to start over, which drop what was made.
             self.found.extend(OWN_TABLES.map(String::from));
             self.held = Held {

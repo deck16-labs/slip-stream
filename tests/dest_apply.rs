@@ -376,6 +376,36 @@ async fn a_new_copy_and_its_bookkeeping_are_created_together() {
     });
 }
 
+/// The first copy asks it for hours before the first row is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_destination_can_still_be_asked() {
+    let server = shared();
+    let schema = "apply_asked";
+    let mut dest = connect(server, schema).await;
+    assert!(dest.look().await.unwrap().is_none());
+    open_for(&mut dest, &copies(), Standing::New).await.unwrap();
+    let found = dest.look().await.unwrap().expect("it has made its copies");
+    assert_eq!(found.pairing.unwrap(), pairing());
+    assert_eq!(names().difference(&found.names), None);
+
+    let pid: i32 = dest
+        .client()
+        .query_one("select pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let end = "select pg_terminate_backend($1, 10000)";
+    let ended: bool = blocking(|| server.admin().query_one(end, &[&pid]).unwrap().get(0));
+    assert!(ended);
+    let error = dest.look().await.unwrap_err().to_string();
+    // why it failed depends on whether the server's last message has arrived
+    let place = format!(
+        "the destination {} failed while reading the copy's progress: ",
+        dest.endpoint()
+    );
+    assert!(error.starts_with(&place), "{error}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_off_synchronous_commit_is_turned_back_on_and_any_other_is_kept() {
     let server = shared();

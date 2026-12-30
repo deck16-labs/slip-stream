@@ -17,7 +17,7 @@ use crate::pairing::PairingId;
 use crate::run::{Failed, RunError};
 use crate::source::{Resume, ResumeError, Source, StreamNames};
 use crate::start_over::{StartOver, StartsOver};
-use crate::state::{self, NewPipeline, Opened, Saved, State, StateDir, StateError};
+use crate::state::{self, FirstCopy, NewPipeline, Opened, Saved, State, StateDir, StateError};
 
 /// A pipeline that is ready to go on.
 pub struct Started {
@@ -173,11 +173,14 @@ fn compare(plan: &Plan, saved: &Saved, place: String) -> Result<(), StartError> 
 /// Where the state stands, for the destination.
 fn standing(saved: &Saved) -> Standing {
     let flush = saved.flush;
-    match saved.fill_end {
-        None => Standing::Filling { flush },
-        Some(fill_end) => Standing::Filled {
+    match saved.first_copy {
+        // Before the copies are written it has none of their rows, at flush 0.
+        FirstCopy::Read | FirstCopy::CatchUp { .. } | FirstCopy::Write => {
+            Standing::Filling { flush }
+        }
+        FirstCopy::Written { end, .. } => Standing::Filled {
             flush,
-            fill_end,
+            fill_end: end,
             saved: saved.position,
         },
     }
@@ -200,8 +203,12 @@ fn compare_reached(
             saved: saved.flush,
         });
     }
-    // Without a position the copies are where the pipeline began.
-    if reached.position.unwrap_or(saved.first) < saved.position {
+    // Until the copies are written, the saved position is only the mirrors'.
+    let FirstCopy::Written { at, .. } = saved.first_copy else {
+        return Ok(());
+    };
+    // Without a position the copies are as they were written.
+    if reached.position.unwrap_or(at) < saved.position {
         return Err(StartError::Behind {
             place,
             folder,
@@ -534,8 +541,8 @@ mod tests {
         })
     }
 
-    /// The state of such copies, saved at `saved`. The first copy ended at 0x180, with
-    /// flush 2.
+    /// The state of such copies, which were written where it is saved, at `saved`, with flush
+    /// 2. They go live at 0x180.
     async fn state_of(source: &FakeSource, saved: u64) -> State {
         filled(state_at(source, saved, None).await, source).await
     }
@@ -546,9 +553,7 @@ mod tests {
     }
 
     async fn filled(mut state: State, source: &FakeSource) -> State {
-        source.recorder.flushed(2);
-        state.fill_ended(2, at(0x180)).await.unwrap();
-        source.recorder.clear();
+        write_copies(&mut state, source, 2, 0x180).await;
         state
     }
 
@@ -609,7 +614,8 @@ mod tests {
         let saved = state.saved();
         assert_eq!(saved.names, names("slot_a"));
         assert_eq!((&saved.tables, &saved.models), (&tables, &models));
-        assert_eq!((saved.first, saved.position), (at(0x100), at(0x100)));
+        assert_eq!(saved.first_copy, FirstCopy::Read);
+        assert_eq!(saved.position, at(0x100));
         assert!(saved.destination_made);
 
         // none, and copies: T4
@@ -668,7 +674,7 @@ mod tests {
         let state = started.unwrap().state;
         assert_eq!(calls, [Look, Begin, CHECK_NEW, MakeAgain, Open(true), Made]);
         assert_ne!(state.saved().pairing, PairingId::from_bytes(PAIRING));
-        assert_eq!(state.saved().first, at(0x100));
+        assert_eq!(state.saved().position, at(0x100));
         assert!(state.saved().destination_made);
     }
 
@@ -971,40 +977,104 @@ mod tests {
         }
     }
 
+    /// Where the state is when a start finds it, for T7.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum In {
+        Reading,
+        CatchingUp,
+        Writing,
+        /// The copies are written, and nothing is saved since.
+        Written,
+        /// They were written before the saved position.
+        Streaming,
+    }
+
+    const EVERY_STEP: [In; 5] = [
+        In::Reading,
+        In::CatchingUp,
+        In::Writing,
+        In::Written,
+        In::Streaming,
+    ];
+
+    /// A state in this step, saved at 0x200, with `flush` flushes. The pipeline began at
+    /// 0x100, and in the last step the copies were written there too.
+    async fn state_in(step: In, source: &mut FakeSource, flush: u64) -> State {
+        let mut state = state_at(source, 0x100, None).await;
+        // The destination had everything then. What it has now, `dest.checked` says.
+        source.recorder.reached(at(0x200));
+        source.recorder.flushed(flush);
+        let records = source.remember(at(0x200));
+        if step == In::Streaming {
+            write_copies(&mut state, source, flush, 0x180).await;
+        }
+        if step != In::Reading {
+            // Reading does not move the saved position.
+            state.save(at(0x200), records).await.unwrap();
+        }
+        match step {
+            In::Reading | In::Streaming => {}
+            In::CatchingUp => state.read_ended(at(0x300)).await.unwrap(),
+            In::Writing => {
+                state.read_ended(at(0x200)).await.unwrap();
+                state.caught_up().await.unwrap();
+                let written = state.saved().written[0].clone();
+                state.rows_written(flush, 0, written).await.unwrap();
+            }
+            In::Written => write_copies(&mut state, source, flush, 0x180).await,
+        }
+        source.recorder.clear();
+        state
+    }
+
+    /// The check that a start with such a state asks for, and where that is saved.
+    fn check_in(step: In, flush: u64) -> (Call, u64) {
+        let saved = if step == In::Reading { 0x100 } else { 0x200 };
+        let standing = match step {
+            In::Reading | In::CatchingUp => Standing::Filling { flush: 0 },
+            In::Writing => Standing::Filling { flush },
+            In::Written | In::Streaming => Standing::Filled {
+                flush,
+                fill_end: at(0x180),
+                saved: at(saved),
+            },
+        };
+        (CheckCopies(standing), saved)
+    }
+
     #[tokio::test]
-    async fn a_destination_without_a_position_is_behind_a_state_that_moved() {
+    async fn a_destination_behind_the_saved_position_is_t7_once_the_copies_are_written() {
         let behind = |it: &str| {
             format!(
                 "schema search is behind the state in /srv/slip/state: it {it}, and the state at at 0x200, for example after a restore of the destination. The changes in between are missing from it. Start over.{STEPS}"
             )
         };
-        for (first, position, expected) in [
-            (0x100, None, Some(behind("has no position"))),
-            (0x100, Some(0x1FF), Some(behind("is at at 0x1FF"))),
-            (0x100, Some(0x200), None),
-            // The state is still where the pipeline began.
-            (0x200, None, None),
-        ] {
-            let (mut source, mut dest) = sides_at(0x200);
-            let mut state = state_of(&source, first).await;
-            if first < 0x200 {
-                // The destination had it then. What it has now comes below.
-                source.recorder.reached(at(0x200));
-                let records = source.remember(at(0x200));
-                state.save(at(0x200), records).await.unwrap();
-            }
-            source.recorder.clear();
-            dest.checked = reached(position, Some(2));
-            let (started, calls) = run((source, dest), Some(state)).await;
-            match expected {
-                Some(expected) => {
-                    assert_eq!(refused(started), expected);
-                    assert_eq!(calls, [Look, check_filled(0x200)]);
-                }
-                None => {
-                    assert!(started.is_ok(), "{first:x}");
-                    let resumed = CheckResume(0x200, position);
-                    assert_eq!(calls, [Look, check_filled(0x200), resumed, Open(false)]);
+        for step in EVERY_STEP {
+            let written = [In::Written, In::Streaming].contains(&step);
+            for (position, expected) in [
+                // It has the copies as they were written.
+                (
+                    None,
+                    (step == In::Streaming).then(|| behind("has no position")),
+                ),
+                (Some(0x1FF), written.then(|| behind("is at at 0x1FF"))),
+                (Some(0x200), None),
+            ] {
+                let (mut source, mut dest) = sides_at(0x200);
+                let state = state_in(step, &mut source, 2).await;
+                dest.checked = reached(position, Some(2));
+                let (started, calls) = run((source, dest), Some(state)).await;
+                let (check, saved) = check_in(step, 2);
+                match expected {
+                    Some(expected) => {
+                        assert_eq!(refused(started), expected, "{step:?}");
+                        assert_eq!(calls, [Look, check]);
+                    }
+                    None => {
+                        assert!(started.is_ok(), "{step:?} {position:x?}");
+                        let resumed = CheckResume(saved, position);
+                        assert_eq!(calls, [Look, check, resumed, Open(false)]);
+                    }
                 }
             }
         }
@@ -1017,51 +1087,39 @@ mod tests {
                 "schema search is behind the state in /srv/slip/state: it has flush {flush} of the first copy, and the state flush 2, for example after a restore of the destination. Rows are missing from it. Start over.{STEPS}"
             )
         };
-        // During the fill, and after it: then before its position is told, which it has
-        // lost too.
-        for after_fill in [false, true] {
+        for step in EVERY_STEP {
+            // The state has none until rows are written, so none can be missing.
+            let has_some = !matches!(step, In::Reading | In::CatchingUp);
             for (flush, expected) in [
-                (Some(0), Some(behind(0))),
-                (Some(1), Some(behind(1))),
+                (Some(0), has_some.then(|| behind(0))),
+                // Before its position is told, which it has lost too.
+                (Some(1), has_some.then(|| behind(1))),
                 (Some(2), None),
                 // A run died before the state had its last one.
                 (Some(3), None),
                 // It has them all, and cannot say their number.
                 (None, None),
             ] {
-                let (source, mut dest) = sides_at(0x200);
-                let (state, check) = match after_fill {
-                    true => (state_of(&source, 0x200).await, check_filled(0x200)),
-                    false => {
-                        let mut state = state_at(&source, 0x200, None).await;
-                        source.recorder.flushed(2);
-                        let begun = state.saved().fill[0].clone();
-                        state.filled(2, 0, begun).await.unwrap();
-                        source.recorder.clear();
-                        (state, CheckCopies(Standing::Filling { flush: 2 }))
-                    }
-                };
-                dest.checked = reached(None, flush);
+                let (mut source, mut dest) = sides_at(0x200);
+                let state = state_in(step, &mut source, 2).await;
+                // Only the last step needs more than the copies as they were written.
+                let position = (step == In::Streaming && expected.is_none()).then_some(0x200);
+                dest.checked = reached(position, flush);
                 let (started, calls) = run((source, dest), Some(state)).await;
+                let (check, saved) = check_in(step, 2);
                 match expected {
                     Some(expected) => {
-                        assert_eq!(refused(started), expected);
+                        assert_eq!(refused(started), expected, "{step:?}");
                         assert_eq!(calls, [Look, check]);
                     }
                     None => {
-                        assert_eq!(started.unwrap().reached.flush, flush);
-                        assert_eq!(calls, [Look, check, CheckResume(0x200, None), Open(false)]);
+                        assert_eq!(started.unwrap().reached.flush, flush, "{step:?}");
+                        let resumed = CheckResume(saved, position);
+                        assert_eq!(calls, [Look, check, resumed, Open(false)]);
                     }
                 }
             }
         }
-
-        // Rows are missing too when the position tells already that changes are.
-        let (source, mut dest) = sides_at(0x100);
-        dest.checked = reached(Some(0x100), Some(1));
-        let state = state_of(&source, 0x200).await;
-        let (started, _) = run((source, dest), Some(state)).await;
-        assert_eq!(refused(started), behind(1));
     }
 
     /// Copies of an earlier format never had a state, so this one is of others: which of
