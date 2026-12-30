@@ -781,6 +781,25 @@ impl Source for WorldSource {
         Ok((!rows.is_empty()).then(|| self.batch(table, &rows)))
     }
 
+    async fn read_again(
+        &mut self,
+        table: usize,
+        rows: &[(RowKey, TransactionId)],
+    ) -> Result<Option<ChangeBatch>, Fault> {
+        let found = {
+            let world = self.world.now();
+            world.alive()?;
+            world.table(table)
+        };
+        let asked = |id: i64| rows.iter().any(|(key, _)| key.0 == [KeyValue::Int(id)]);
+        let rows: Vec<(Op, i64, Option<i64>)> = found
+            .into_iter()
+            .filter(|(id, _)| asked(*id))
+            .map(|(id, n)| (Op::Insert, id, Some(n)))
+            .collect();
+        Ok((!rows.is_empty()).then(|| self.batch(table, &rows)))
+    }
+
     async fn fill_end(&mut self) -> Result<Position, Fault> {
         let world = self.world.now();
         world.alive()?;
@@ -816,6 +835,13 @@ impl Source for WorldSource {
             true => world.tell(after),
             false => Ok(()),
         }
+    }
+
+    async fn stop(&mut self) -> Result<(), Fault> {
+        self.world.now().alive()?;
+        self.queue.clear();
+        self.next_at = None;
+        Ok(())
     }
 
     async fn next(&mut self) -> Result<Option<SourceEvent>, Fault> {

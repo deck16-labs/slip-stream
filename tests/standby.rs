@@ -1,17 +1,19 @@
 //! A source that is a physical standby, which holds the logical slot: a fill from it
-//! while a writer changes the table on its primary, and a resume while it is behind.
+//! while a writer changes the table on its primary, a resume while it is behind, and rows
+//! that are read again.
 
 mod support;
 
 use std::thread;
 use std::time::{Duration, Instant};
 
+use slip_stream::fill::{KeyValue, RowKey};
 use slip_stream::position::Position;
 use slip_stream::source::postgres::PostgresSource;
 use slip_stream::source::postgres::error::StreamError;
 use slip_stream::source::postgres::lsn;
 use slip_stream::source::postgres::resume::ResumeFault;
-use slip_stream::source::{Resume, ResumeError, Source};
+use slip_stream::source::{Resume, ResumeError, Source, SourceEvent};
 use support::copy::{copy_rows, source_rows, wait_live, wait_rows};
 use support::pg::PgServer;
 use support::stream::{Slot, StreamFixture, Writer, dest_url, new_state};
@@ -275,4 +277,120 @@ fn a_standby_that_is_promoted_while_waited_for_is_told_of_its_timeline() {
     let expected = Duration::from_secs(1)..TIMEOUT;
     assert!(expected.contains(&took), "took {took:?}");
     runtime.block_on(source.shutdown());
+}
+
+/// The pipeline of table, publication, and slot `name` on `standby`, connected and checked.
+async fn connect(standby: &PgServer, name: &str) -> PostgresSource {
+    let pipeline = StreamFixture::new(standby, name, name, name)
+        .load()
+        .unwrap();
+    let SourceKind::Postgres(config) = &pipeline.source.kind;
+    let source = PostgresSource::connect(config, &pipeline.models).await;
+    source.unwrap()
+}
+
+/// A standby streams a transaction only once it has replayed the commit, and then everyone
+/// there sees what it did, also while the commit still waits on the primary.
+#[test]
+fn rows_are_read_again_from_a_standby() {
+    let primary = PgServer::start(&[], &[]);
+    if primary.version_num < 160_000 {
+        eprintln!("skipped: logical slots on a standby need Postgres 16");
+        return;
+    }
+    primary
+        .admin()
+        .batch_execute(
+            "create table again (id bigint primary key, note text);
+             alter table again replica identity full;
+             create publication again for table again;
+             insert into again values (1, 'first'), (2, 'gone'), (3, 'third');",
+        )
+        .unwrap();
+    let standby = primary.standby_of("standby_phys");
+    let _slot = slot_on(&standby, &primary, "again");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut source = runtime.block_on(connect(&standby, "again"));
+    let after = source.startup().confirmed;
+    runtime.block_on(source.start(after)).unwrap();
+
+    primary.commits_wait_for("nobody");
+    let read = thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let change =
+                "delete from again where id = 2; update again set note = 'second' where id = 1";
+            primary.admin().batch_execute(change).unwrap();
+        });
+        let read = runtime.block_on(async {
+            let id = loop {
+                let event = tokio::time::timeout(TIMEOUT, source.next()).await;
+                match event.expect("the change came").unwrap().unwrap() {
+                    SourceEvent::Begin { id, .. } => break id,
+                    SourceEvent::Progress { .. } => {}
+                    other => panic!("expected a transaction to begin, got {other:?}"),
+                }
+            };
+            let rows = [1, 2, 3].map(|id| RowKey(vec![KeyValue::Int(id)]));
+            let rows = rows.map(|key| (key, id.clone()));
+            tokio::time::timeout(TIMEOUT, source.read_again(0, &rows)).await
+        });
+        let waits = !writer.is_finished();
+        primary.commits_wait_no_more();
+        read.map(|read| (read, waits))
+    });
+    let (read, waits) = read.expect("it did not wait for the primary");
+    let batch = read.unwrap().unwrap();
+    runtime.block_on(source.shutdown());
+    assert!(waits, "the commit did not wait on the primary");
+    let mut rows: Vec<String> = (0..batch.num_rows())
+        .map(|row| format!("{:?} {:?}", batch.value(0, row), batch.value(1, row)))
+        .collect();
+    rows.sort();
+    assert_eq!(
+        rows,
+        [r#"Int(1) Text("second")"#, r#"Int(3) Text("third")"#]
+    );
+}
+
+/// The next run judges the new timeline against the state. A second stream cannot.
+#[test]
+fn a_standby_promoted_between_two_streams_ends_the_run() {
+    let primary = PgServer::start(&[], &[]);
+    if primary.version_num < 160_000 {
+        eprintln!("skipped: logical slots on a standby need Postgres 16");
+        return;
+    }
+    primary
+        .admin()
+        .batch_execute(
+            "create table raised (id bigint primary key);
+             create publication raised for table raised;",
+        )
+        .unwrap();
+    let standby = primary.standby_of("standby_phys");
+    let _slot = slot_on(&standby, &primary, "raised");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut source = runtime.block_on(connect(&standby, "raised"));
+    let after = source.startup().confirmed;
+    let mut again = || {
+        let streamed = runtime.block_on(async {
+            source.start(after).await?;
+            source.stop().await
+        });
+        streamed.map_err(Box::new)
+    };
+    again().unwrap();
+    again().unwrap();
+    let promote = "select pg_promote()";
+    let promoted: bool = standby.admin().query_one(promote, &[]).unwrap().get(0);
+    assert!(promoted, "the standby was not promoted in time");
+    let error = again().unwrap_err();
+    runtime.block_on(source.shutdown());
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "lost the replication stream from postgres@127.0.0.1:{}/slip: it is not the server, or not on the timeline, that it was when slip-stream started",
+            standby.port
+        )
+    );
 }

@@ -2,6 +2,8 @@
 
 mod support;
 
+use std::collections::HashSet;
+use std::pin::pin;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,7 +18,9 @@ use slip_stream::source::postgres::error::StreamError;
 use slip_stream::source::postgres::lsn;
 use slip_stream::source::postgres::resume::ResumeFault;
 use slip_stream::source::postgres::slot::SlotLoss;
-use slip_stream::source::{RecordChange, Resume, ResumeError, Source, SourceEvent};
+use slip_stream::source::{
+    READ_AGAIN, RecordChange, Resume, ResumeError, Source, SourceEvent, TransactionId,
+};
 use slip_stream::state::State;
 use slip_stream::written;
 use support::pg::{PG_PASSWORD, PgServer};
@@ -1749,4 +1753,676 @@ async fn asking_what_the_models_mean_leaves_the_sessions_settings_as_they_were()
     let refused = refused.unwrap_err().to_string();
     assert!(refused.contains("\"nothing\" does not exist"), "{refused}");
     assert_eq!(settings().await, before);
+}
+
+/// Where a table is in the source's plan.
+fn table_at(source: &PostgresSource, name: &str) -> usize {
+    let mut tables = source.plan().tables.iter();
+    tables.position(|shape| shape.table.name == name).unwrap()
+}
+
+/// The transaction id 3, which no server gives to a transaction of its own.
+fn long_over() -> TransactionId {
+    TransactionId(3u32.to_be_bytes().to_vec())
+}
+
+/// Reads the rows with these keys again, last changed by a transaction long over, each as
+/// `show_rows` has it, in the order of their texts.
+async fn read_again(source: &mut PostgresSource, table: usize, keys: &[RowKey]) -> Vec<String> {
+    let asked: Vec<_> = keys.iter().map(|key| (key.clone(), long_over())).collect();
+    let read = source.read_again(table, &asked).await.unwrap();
+    if let Some(batch) = &read {
+        assert_eq!(batch.key(), source.plan().tables[table].key);
+    }
+    let mut rows = read.as_ref().map(show_rows).unwrap_or_default();
+    rows.sort();
+    rows
+}
+
+/// Of three rows one is gone, and the other two come as the first read gave them, whatever
+/// type the key has. (Not a domain over an enum: for that, Postgres finds no operator, here
+/// or in the reads in key order.)
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_are_read_again_by_their_keys() {
+    let server = blocking(PgServer::shared);
+    sql(
+        server,
+        "create schema src_ext; create extension hstore schema src_ext;
+         create type src_ext.phase as enum ('new', 'it''s \\ paid', 'late');
+         create domain src_ext.code as varchar(9) check (value <> 'bad');
+         create domain src_ext.pair as int[];",
+    );
+    // the key's columns, and three keys
+    let cases = [
+        ("k bigint", ["-9223372036854775808", "7", "1024"]),
+        ("k smallint", ["-1", "0", "1"]),
+        (
+            "k uuid",
+            [
+                "'00000000-0000-0000-0000-000000000000'",
+                "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'",
+                "'ffffffff-ffff-ffff-ffff-ffffffffffff'",
+            ],
+        ),
+        (
+            "k timestamptz",
+            [
+                "'-infinity'",
+                "'0044-03-15 12:00:00+00 BC'",
+                "'2024-02-29 23:59:59.123456+05:30'",
+            ],
+        ),
+        (
+            "k timestamp",
+            ["'0001-01-01'", "'2024-02-29 01:02:03.4'", "'infinity'"],
+        ),
+        ("k date", ["'0044-03-15 BC'", "'2024-02-29'", "'infinity'"]),
+        ("k time", ["'00:00'", "'12:34:56.789'", "'24:00'"]),
+        (
+            "k timetz",
+            ["'00:00+14'", "'12:34:56.789-03:30'", "'24:00+00'"],
+        ),
+        (
+            "k interval",
+            ["'-1 year'", "'1 day 00:00:01'", "'2 mons -3 days'"],
+        ),
+        (
+            "k numeric",
+            ["-1.50", "'NaN'", "123456789012345678901234567890.123"],
+        ),
+        ("k numeric(10,2)", ["-1.50", "0", "99999999.99"]),
+        ("k real", ["-0.1", "'NaN'", "'Infinity'"]),
+        ("k double precision", ["1e-300", "0.1", "'-Infinity'"]),
+        ("k boolean, l int", ["true, 1", "true, 2", "false, 1"]),
+        ("k text", ["''", r"'O''Brien \ é'", "' a'"]),
+        ("k varchar(9)", ["'a'", "'A'", "'a '"]),
+        ("k char(5)", ["'a'", "'ab'", "''"]),
+        ("k bytea", [r"'\x'", r"'\x00ff'", r"'\x5c'"]),
+        ("k inet", ["'10.0.0.1'", "'10.0.0.1/8'", "'::1'"]),
+        ("k int[]", ["'{}'", "'{1,NULL}'", "'[5:6]={1,2}'"]),
+        ("k int4range", ["'empty'", "'[1,5)'", "'(,)'"]),
+        ("k src_ext.phase", ["'new'", r"'it''s \ paid'", "'late'"]),
+        ("k src_ext.code", ["'a'", "'b'", "''"]),
+        ("k src_ext.pair", ["'{}'", "'{1,2}'", "'{2,1}'"]),
+        ("k src_ext.hstore", ["'a=>1'", "'a=>NULL'", "''"]),
+        ("k int, l text", ["1, 'a'", "1, 'b'", "2, 'a'"]),
+        (
+            "k text, l uuid, m date",
+            [
+                "'a', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '2024-02-29'",
+                "'a', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '2024-03-01'",
+                "'b', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '2024-02-29'",
+            ],
+        ),
+    ];
+    let mut models = Vec::new();
+    for (i, (columns, keys)) in cases.iter().enumerate() {
+        let t = format!("src_again_{i}");
+        let names: Vec<&str> = columns
+            .split(", ")
+            .map(|column| column.split(' ').next().unwrap())
+            .collect();
+        let [a, b, c] = keys;
+        sql(
+            server,
+            &format!(
+                "create table {t} ({columns}, note text, n int, primary key ({}));
+                 alter table {t} replica identity full;
+                 insert into {t} values ({a}, null, 1), ({b}, 'two', 2), ({c}, 'three', 3);",
+                names.join(", ")
+            ),
+        );
+        models.push((t.clone(), format!("select * from {t}")));
+    }
+    sql(
+        server,
+        "create table src_again_many (n int, region text, primary key (region, n));
+         alter table src_again_many replica identity full;
+         insert into src_again_many select g, 'r' || g % 3 from generate_series(1, 150) g;",
+    );
+    models.push(("many".into(), "select * from src_again_many".into()));
+    sql(
+        server,
+        "do $$ begin execute (
+           select 'create publication src_again for table ' || string_agg(relname, ', ')
+           from pg_class where relname ~ '^src_again_([0-9]+|many)$' and relkind = 'r'
+         ); end $$",
+    );
+    let _slot = Slot::logical(server, "src_again");
+    let mut f = StreamFixture::new(server, "src_again_0", "src_again", "src_again");
+    let models: Vec<(&str, &str)> = models.iter().map(|(n, m)| (&n[..], &m[..])).collect();
+    f.with_models(&models);
+    let mut source = connect_to(&f).await;
+
+    for (i, (columns, _)) in cases.iter().enumerate() {
+        let t = format!("src_again_{i}");
+        let table = table_at(&source, &t);
+        let all = source.read_rows_up_to(table, None, 3).await.unwrap();
+        let all = all.unwrap();
+        let shape = &source.plan().tables[table];
+        let keys: Vec<RowKey> = (0..3)
+            .map(|row| RowKey::of(&all, &shape.key, row))
+            .collect();
+        assert_eq!(keys.iter().collect::<HashSet<_>>().len(), 3, "{columns}");
+        let mut rows = show_rows(&all);
+        rows.sort();
+        assert_eq!(
+            read_again(&mut source, table, &keys).await,
+            rows,
+            "{columns}"
+        );
+
+        sql(server, &format!("delete from {t} where n = 2"));
+        rows.retain(|row| !row.ends_with(" 2"));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            read_again(&mut source, table, &keys).await,
+            rows,
+            "{columns}"
+        );
+        sql(server, &format!("delete from {t}"));
+        assert_eq!(
+            read_again(&mut source, table, &keys).await,
+            [""; 0],
+            "{columns}"
+        );
+    }
+
+    // as many as one call may ask for, and nothing besides them
+    let table = table_at(&source, "src_again_many");
+    let all = source.read_rows_up_to(table, None, READ_AGAIN).await;
+    let all = all.unwrap().unwrap();
+    assert_eq!(all.num_rows(), READ_AGAIN);
+    let key = &source.plan().tables[table].key;
+    let keys: Vec<RowKey> = (0..READ_AGAIN)
+        .map(|row| RowKey::of(&all, key, row))
+        .collect();
+    let mut rows = show_rows(&all);
+    rows.sort();
+    assert_eq!(read_again(&mut source, table, &keys).await, rows);
+    assert_eq!(read_again(&mut source, table, &[]).await, [""; 0]);
+}
+
+/// The key's type can take two texts for equal that slip-stream tells apart, as the state
+/// and the copies do.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_under_another_spelling_is_not_the_one_asked_for() {
+    let server = blocking(PgServer::shared);
+    sql(
+        server,
+        "create schema src_spelled; create extension citext schema src_spelled;
+         create table src_spelled_n (k numeric primary key, n int);
+         create table src_spelled_c (k src_spelled.citext primary key, n int);
+         alter table src_spelled_n replica identity full;
+         alter table src_spelled_c replica identity full;
+         insert into src_spelled_n values (1.0, 1);
+         insert into src_spelled_c values ('A', 1);
+         create publication src_spelled for table src_spelled_n, src_spelled_c;",
+    );
+    let _slot = Slot::logical(server, "src_spelled");
+    let mut f = StreamFixture::new(server, "src_spelled_n", "src_spelled", "src_spelled");
+    f.with_models(&[
+        ("n", "select * from src_spelled_n"),
+        ("c", "select * from src_spelled_c"),
+    ]);
+    let mut source = connect_to(&f).await;
+    for (name, has, other) in [
+        ("src_spelled_n", "1.0", "1.00"),
+        ("src_spelled_c", "A", "a"),
+    ] {
+        let table = table_at(&source, name);
+        let key = |text: &str| RowKey(vec![KeyValue::Text(text.into())]);
+        let (has, other) = (key(has), key(other));
+        let row = read_again(&mut source, table, std::slice::from_ref(&has)).await;
+        assert_eq!(row.len(), 1, "{name}");
+        let asked = [(other.clone(), long_over())];
+        let read = source.read_again(table, &asked).await.unwrap();
+        assert!(read.is_none(), "{name}");
+        // Both find the row, which has one of the two keys.
+        let both = read_again(&mut source, table, &[other, has]).await;
+        assert_eq!(both, row, "{name}");
+    }
+}
+
+/// Postgres streams a transaction whose commit waits for a synchronous standby, and nobody
+/// sees yet what it did.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_is_read_only_once_its_transaction_is_over() {
+    let server = blocking(|| PgServer::start(&[], &[]));
+    let t = "src_again_unseen";
+    sql(
+        &server,
+        &format!(
+            "create table {t} (id bigint primary key, note text);
+             alter table {t} replica identity full;
+             create publication {t} for table {t};
+             insert into {t} values (1, 'first'), (2, 'other');"
+        ),
+    );
+    sql(
+        &server,
+        &format!("select pg_create_logical_replication_slot('{t}', 'pgoutput')"),
+    );
+    let mut source = connect(&server, t).await;
+    start(&mut source).await.unwrap();
+    let update = |note: &str| {
+        let mut session = blocking(|| server.admin());
+        let update = format!("update {t} set note = '{note}' where id = 1");
+        thread::spawn(move || session.batch_execute(&update).unwrap())
+    };
+    let key = |id| RowKey(vec![KeyValue::Int(id)]);
+    let seen = || query::<String>(&server, &format!("select note from {t} where id = 1"));
+
+    blocking(|| server.commits_wait_for("nobody"));
+    let writer = update("second");
+    let id = transaction_id(&mut source).await;
+    let before = seen();
+    let asked = [(key(1), id.clone()), (key(2), long_over())];
+    let (early, late) = {
+        let mut reading = pin!(source.read_again(0, &asked));
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut reading).await;
+        blocking(|| server.commits_wait_no_more());
+        let late = match early {
+            Ok(_) => None,
+            Err(_) => Some(tokio::time::timeout(TIMEOUT, reading).await),
+        };
+        (early.is_ok(), late)
+    };
+    blocking(|| writer.join().unwrap());
+
+    // It does not wait forever, and not for a transaction that nobody asked about.
+    blocking(|| server.commits_wait_for("nobody"));
+    let writer = update("third");
+    let unfinished = transaction_id(&mut source).await;
+    let limit = Duration::from_secs(1);
+    let mut source = source.answer_within(limit);
+    let started = Instant::now();
+    let asked = [(key(2), id), (key(1), unfinished.clone())];
+    let given_up = tokio::time::timeout(TIMEOUT, source.read_again(0, &asked)).await;
+    let took = started.elapsed();
+    let other = tokio::time::timeout(limit, source.read_again(0, &asked[..1])).await;
+    let still = seen();
+    blocking(|| server.commits_wait_no_more());
+    blocking(|| writer.join().unwrap());
+    source.shutdown().await;
+    let at = format!("postgres@127.0.0.1:{}/slip", server.port);
+    blocking(|| drop(server));
+
+    assert_eq!(before, "first", "the commit showed at once");
+    assert!(!early, "it did not wait");
+    let late = late.unwrap().expect("it read the rows").unwrap().unwrap();
+    let mut late = show_rows(&late);
+    late.sort();
+    assert_eq!(late, [r#"insert 1 "second""#, r#"insert 2 "other""#]);
+    assert_eq!(still, "second", "the commit showed at once");
+    let error = given_up.expect("it gave up").unwrap_err();
+    let StreamError::RowsUnfinished {
+        table,
+        at: place,
+        application_name,
+        xid,
+        limit: waited,
+    } = &error
+    else {
+        panic!("{error:?}");
+    };
+    assert_eq!(table.to_string(), format!("public.{t}"));
+    assert_eq!(
+        (&place[..], &application_name[..]),
+        (&at[..], "slip-stream")
+    );
+    assert_eq!(xid.to_be_bytes().to_vec(), unfinished.0);
+    assert_eq!(*waited, limit);
+    assert!((limit..limit * 3).contains(&took), "took {took:?}");
+    let other = other.expect("it did not wait").unwrap().unwrap();
+    assert_eq!(show_rows(&other), [r#"insert 2 "other""#]);
+}
+
+/// The id of the next transaction, which is read to its end.
+async fn transaction_id(source: &mut PostgresSource) -> TransactionId {
+    let mut found = None;
+    loop {
+        match next(source).await {
+            SourceEvent::Begin { id, .. } => found = Some(id),
+            SourceEvent::Commit { .. } => return found.expect("a transaction begins first"),
+            _ => {}
+        }
+    }
+}
+
+/// The next event that is no progress.
+async fn next_change(source: &mut PostgresSource) -> SourceEvent {
+    loop {
+        match next(source).await {
+            SourceEvent::Progress { .. } => {}
+            event => return event,
+        }
+    }
+}
+
+/// The next transaction that the engine does not skip, with `saved` as its saved position.
+async fn transaction_from(
+    source: &mut PostgresSource,
+    saved: Position,
+) -> (Vec<SourceChanges>, Position) {
+    loop {
+        let (commit, changes, end) = transaction_changes(source).await;
+        if commit >= saved {
+            return (changes, end);
+        }
+    }
+}
+
+/// Wherever the first stream ends, also inside a transaction, the second gives everything
+/// after the saved position again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_can_be_stopped_and_started_again() {
+    const TIMES: usize = 20;
+    let server = blocking(PgServer::shared);
+    let t = "src_twice";
+    sql(
+        server,
+        &format!(
+            "create table {t} (id int primary key, big text, n int);
+             alter table {t} alter column big set storage external;
+             alter table {t} replica identity full;
+             create publication {t} for table {t};"
+        ),
+    );
+    let slot = Slot::logical(server, t);
+    let mut source = connect(server, t).await;
+    // The startup checks refuse a large value without FULL.
+    sql(server, &format!("alter table {t} replica identity default"));
+    // There is nothing to stop yet, and the session can still start.
+    source.stop().await.unwrap();
+    start(&mut source).await.unwrap();
+
+    let big = "x".repeat(5000);
+    let mut told = 0;
+    for i in 1..=TIMES {
+        let (a, b) = (1000 + i, 2000 + i);
+        let changes = [
+            format!("insert into {t} values ({i}, '{big}', 1)"),
+            // with values left out, and a row that moves
+            format!(
+                "insert into {t} values ({a}, '{big}', 1); update {t} set n = 2 where id = {a};
+                 update {t} set id = {b} where id = {a}; update {t} set n = 3 where id = {i};"
+            ),
+            format!("delete from {t} where id = {i}"),
+        ];
+        sql(server, &changes[0]);
+        sql(server, &changes[1]);
+        let (_, first, saved) = transaction_changes(&mut source).await;
+        assert_eq!(
+            show_rows(&first[0].batch),
+            [format!("insert {i} {big:?} 1")]
+        );
+        source.confirm(saved);
+        // of the second: nothing, its begin, its rows too, or all of it
+        for _ in 0..i % 4 {
+            next_change(&mut source).await;
+        }
+        source.stop().await.unwrap();
+        told += usize::from(slot.confirmed_flush_lsn() == saved);
+        source.start(saved).await.unwrap();
+
+        let (second, end) = transaction_from(&mut source, saved).await;
+        assert_eq!(second.len(), 1, "round {i}");
+        assert_eq!(
+            show_rows(&second[0].batch),
+            [
+                format!("insert {a} {big:?} 1"),
+                format!("upsert {a} null 2"),
+                format!("delete {a} null null"),
+                format!("insert {b} null 2"),
+                format!("upsert {i} null 3"),
+            ],
+            "round {i}"
+        );
+        assert_eq!(second[0].omitted, [(1, 1), (3, 1), (4, 1)], "round {i}");
+        sql(server, &changes[2]);
+        let (_, third, last) = transaction_changes(&mut source).await;
+        assert_eq!(
+            show_rows(&third[0].batch),
+            [format!("delete {i} null null")]
+        );
+        assert!(saved < end && end < last);
+        source.confirm(last);
+    }
+    // A server that is just writing when the session closes may not read it.
+    assert!(told > TIMES / 2, "{told} of {TIMES} confirmations went out");
+
+    source.stop().await.unwrap();
+    let closing = tokio::time::timeout(Duration::from_secs(1), source.shutdown());
+    closing.await.expect("nothing is left to wait for");
+}
+
+/// Another consumer, played by an admin, moves the slot between two streams.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slot_that_moved_between_two_streams_is_s20() {
+    let server = blocking(PgServer::shared);
+    let t = "src_moved_later";
+    sql(
+        server,
+        &format!("create table {t} (id bigint primary key); create publication {t} for table {t};"),
+    );
+    let slot = Slot::logical(server, t);
+    let mut source = connect(server, t).await;
+    let found = source.startup().confirmed;
+    start(&mut source).await.unwrap();
+    let advance = |to: Position| {
+        let to = lsn::show(to);
+        sql(
+            server,
+            &format!("select pg_replication_slot_advance('{t}', '{to}')"),
+        );
+    };
+
+    // past where the startup found it, and where it was told
+    sql(server, &format!("insert into {t} values (1)"));
+    let (_, _, told) = transaction_changes(&mut source).await;
+    source.confirm(told);
+    source.stop().await.unwrap();
+    assert!(found < told);
+    if slot.confirmed_flush_lsn() < told {
+        advance(told);
+    }
+    assert_eq!(slot.confirmed_flush_lsn(), told);
+    source.start(told).await.unwrap();
+    source.stop().await.unwrap();
+
+    // behind what was told: the confirmation did not get there
+    sql(server, &format!("insert into {t} values (2)"));
+    let ahead = wal_lsn(server, "flush");
+    source.confirm(ahead);
+    assert!(slot.confirmed_flush_lsn() < ahead);
+    source.start(ahead).await.unwrap();
+    source.stop().await.unwrap();
+
+    sql(server, &format!("insert into {t} values (3)"));
+    let past = wal_lsn(server, "flush");
+    advance(past);
+    let now = slot.confirmed_flush_lsn();
+    let error = source.start(ahead).await.unwrap_err();
+    source.shutdown().await;
+    assert!(ahead < now);
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "replication slot {t} moved from {} to {} while slip-stream was copying the tables: another program is reading from it. A slot cannot be shared, and the changes in between are lost to slip-stream.",
+            lsn::show(ahead),
+            lsn::show(now)
+        )
+    );
+}
+
+/// The second start compares the tables with what the startup found, as the first does. Only
+/// the order of a key does not matter any more: the reads that need it came before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_altered_between_two_streams_is_noticed() {
+    let server = blocking(PgServer::shared);
+    for (t, alter, noticed) in [
+        ("src_between_more", "add more int", None),
+        (
+            "src_between_order",
+            "alter code type text collate \"C\"",
+            None,
+        ),
+        (
+            "src_between_renamed",
+            "rename note to remark",
+            Some("column note, which a model reads, was added, dropped, renamed"),
+        ),
+        (
+            "src_between_key",
+            "drop constraint src_between_key_pkey, add primary key (code, note)",
+            Some("its key was (code) and is now (code, note)"),
+        ),
+    ] {
+        sql(
+            server,
+            &format!(
+                "create table {t} (code text collate \"en-x-icu\" primary key, note text);
+                 alter table {t} replica identity full;
+                 create publication {t} for table {t};"
+            ),
+        );
+        let _slot = Slot::logical(server, t);
+        let mut source = connect(server, t).await;
+        start(&mut source).await.unwrap();
+        sql(server, &format!("insert into {t} values ('a', 'one')"));
+        let (_, _, saved) = transaction_changes(&mut source).await;
+        source.confirm(saved);
+        source.stop().await.unwrap();
+        sql(server, &format!("alter table {t} {alter}"));
+        let started = source.start(saved).await;
+        let Some(noticed) = noticed else {
+            started.unwrap();
+            sql(server, &format!("insert into {t} values ('b', 'two')"));
+            let (changes, _) = transaction_from(&mut source, saved).await;
+            assert_eq!(show_rows(&changes[0].batch), [r#"insert "b" "two""#]);
+            source.shutdown().await;
+            continue;
+        };
+        let error = started.unwrap_err().to_string();
+        assert!(error.contains(noticed), "{error}");
+        source.shutdown().await;
+    }
+}
+
+/// How long the source waits for an answer about a table counts for one stream only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_stream_asks_afresh_about_a_table() {
+    let server = blocking(|| PgServer::start(&[], &[]));
+    let t = "src_asked_afresh";
+    sql(
+        &server,
+        &format!("create table {t} (id bigint primary key); create publication {t} for table {t};"),
+    );
+    sql(
+        &server,
+        &format!("select pg_create_logical_replication_slot('{t}', 'pgoutput')"),
+    );
+    let limit = Duration::from_secs(3);
+    let mut source = connect(&server, t).await.answer_within(limit);
+    let first = source.startup().confirmed;
+    start(&mut source).await.unwrap();
+    blocking(|| server.commits_wait_for("nobody"));
+    let mut session = blocking(|| server.admin());
+    let writer = thread::spawn(move || {
+        let altered = format!("alter table {t} add more int; insert into {t} values (1, 1)");
+        session.batch_execute(&altered).unwrap();
+    });
+    // Longer than the limit together, and each shorter.
+    let part = limit * 2 / 3;
+    let before = error_between_timers(&mut source, part).await;
+    let stopped = source.stop().await;
+    let started = source.start(first).await;
+    let after = error_between_timers(&mut source, part).await;
+    blocking(|| server.commits_wait_no_more());
+    let row = tokio::time::timeout(TIMEOUT, transaction_changes(&mut source)).await;
+    blocking(|| writer.join().unwrap());
+    source.shutdown().await;
+    blocking(|| drop(server));
+
+    assert!(before.is_none(), "{before:?}");
+    stopped.unwrap();
+    started.unwrap();
+    assert!(after.is_none(), "{after:?}");
+    let (_, changes, _) = row.expect("the row came");
+    assert_eq!(show_rows(&changes[0].batch), ["insert 1"]);
+}
+
+/// The process that streams hangs, first for a moment and then for longer, and later the
+/// one that takes new sessions does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_that_cannot_stop_or_start_again_ends_the_run_at_the_limit() {
+    let server = blocking(|| PgServer::start(&[], &[]));
+    let t = "src_stuck";
+    sql(
+        &server,
+        &format!("create table {t} (id bigint primary key); create publication {t} for table {t};"),
+    );
+    sql(
+        &server,
+        &format!("select pg_create_logical_replication_slot('{t}', 'pgoutput')"),
+    );
+    let limit = Duration::from_secs(1);
+    let mut source = connect(&server, t).await.answer_within(limit);
+    let first = source.startup().confirmed;
+    start(&mut source).await.unwrap();
+    let sender = "select active_pid from pg_replication_slots";
+    let slow: i32 = query(&server, sender);
+    // so that what the start told the slot has gone out, and only the slot is waited for
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    signal(slow, "-STOP");
+    let goes_on = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(500));
+        signal(slow, "-CONT");
+    });
+    let waited = tokio::time::timeout(TIMEOUT, source.stop()).await;
+    let in_time = source.start(first).await;
+    blocking(|| goes_on.join().unwrap());
+    waited.expect("`stop` gave up").unwrap();
+    in_time.expect("the slot was free");
+
+    let sender: i32 = query(&server, sender);
+    signal(sender, "-STOP");
+    let began = Instant::now();
+    let stopped = tokio::time::timeout(TIMEOUT, source.stop()).await;
+    let stop_took = began.elapsed();
+    signal(sender, "-CONT");
+    // It may be asked again, now that the slot gets free.
+    let stopped_again = tokio::time::timeout(TIMEOUT, source.stop()).await;
+
+    let parent = std::fs::read_to_string(server.dir.join("data/postmaster.pid")).unwrap();
+    let parent: i32 = parent.lines().next().unwrap().trim().parse().unwrap();
+    signal(parent, "-STOP");
+    let began = Instant::now();
+    let started = tokio::time::timeout(TIMEOUT, source.start(first)).await;
+    let start_took = began.elapsed();
+    signal(parent, "-CONT");
+    source.shutdown().await;
+    let at = format!("postgres@127.0.0.1:{}/slip", server.port);
+    blocking(|| drop(server));
+
+    let stopped = stopped.expect("`stop` gave up").unwrap_err();
+    assert_eq!(
+        stopped.to_string(),
+        format!("replication slot {t} is in use by process {sender}")
+    );
+    // the last confirmation has its own time
+    assert!(
+        (limit..limit * 5).contains(&stop_took),
+        "took {stop_took:?}"
+    );
+    stopped_again.expect("`stop` gave up").unwrap();
+    let started = started.expect("`start` gave up").unwrap_err();
+    assert_eq!(
+        started.to_string(),
+        format!(
+            "cannot check slot {t} and the tables on {at} before the stream starts: no answer within 1 s. A firewall may have dropped the session, which sits idle while the tables are copied. The next start resumes the copy."
+        )
+    );
+    assert!(start_took < limit * 3, "took {start_took:?}");
 }

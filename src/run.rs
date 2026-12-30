@@ -450,7 +450,9 @@ mod tests {
     use crate::fill::{FillReport, FillStage, RowKey};
     use crate::model::{Plan, plan_over};
     use crate::position::at;
-    use crate::source::{RecordChange, Resume, ResumeError, SourceEvent, TableShape};
+    use crate::source::{
+        RecordChange, Resume, ResumeError, SourceEvent, TableShape, TransactionId,
+    };
 
     impl StartsOver for io::Error {
         fn starts_over(&self) -> bool {
@@ -542,6 +544,14 @@ mod tests {
             Ok(self.rows.take())
         }
 
+        async fn read_again(
+            &mut self,
+            _table: usize,
+            _rows: &[(RowKey, TransactionId)],
+        ) -> Result<Option<ChangeBatch>, io::Error> {
+            panic!("read rows again before streaming");
+        }
+
         async fn fill_end(&mut self) -> Result<Position, io::Error> {
             Ok(at(0x20))
         }
@@ -552,6 +562,10 @@ mod tests {
 
         async fn start(&mut self, _after: Position) -> Result<(), io::Error> {
             std::future::pending().await
+        }
+
+        async fn stop(&mut self) -> Result<(), io::Error> {
+            panic!("stopped before streaming");
         }
 
         async fn next(&mut self) -> Result<Option<SourceEvent>, io::Error> {

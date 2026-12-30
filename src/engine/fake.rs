@@ -353,6 +353,14 @@ impl Source for FakeSource {
         Ok(None)
     }
 
+    async fn read_again(
+        &mut self,
+        _table: usize,
+        _rows: &[(RowKey, TransactionId)],
+    ) -> Result<Option<ChangeBatch>, FakeError> {
+        panic!("the script has no rows to read again");
+    }
+
     async fn fill_end(&mut self) -> Result<Position, FakeError> {
         Ok(self.fill_end)
     }
@@ -371,6 +379,10 @@ impl Source for FakeSource {
         self.recorder.record(Call::Start(number_of(after)));
         self.recorder.moved(|at| at.source = Some(after));
         Ok(())
+    }
+
+    async fn stop(&mut self) -> Result<(), FakeError> {
+        panic!("the script is for one stream");
     }
 
     async fn next(&mut self) -> Result<Option<SourceEvent>, FakeError> {

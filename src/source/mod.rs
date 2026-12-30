@@ -20,6 +20,9 @@ const NO_VALUE: &str = "(none)";
 /// event, unless it is told otherwise. Then its stream ends with an error.
 pub const ANSWER_LIMIT: Duration = Duration::from_secs(30);
 
+/// The most keys that `Source::read_again` takes.
+pub const READ_AGAIN: usize = 100;
+
 /// What a stream is called. For Postgres: `system_id`, `database`, and `slot`, in that
 /// order. The state and the copies keep it, so that neither is ever used for another
 /// stream. The tables are the models' matter, and recorded with them.
@@ -179,6 +182,14 @@ pub trait Source {
         table: usize,
         after: Option<&RowKey>,
     ) -> impl Future<Output = Result<Option<ChangeBatch>, Self::Error>> + Send;
+    /// The rows with these keys, each as it is once the transaction beside it is over: one
+    /// batch of inserts, without the keys that have no row, or `None` when none has. At most
+    /// `READ_AGAIN` keys. The engine drops it only to stop.
+    fn read_again(
+        &mut self,
+        table: usize,
+        rows: &[(RowKey, TransactionId)],
+    ) -> impl Future<Output = Result<Option<ChangeBatch>, Self::Error>> + Send;
     /// At or past the commit of every change an earlier read could have seen.
     fn fill_end(&mut self) -> impl Future<Output = Result<Position, Self::Error>> + Send;
     /// At each progress line of the fill and the catch-up; an error stops the run.
@@ -190,6 +201,9 @@ pub trait Source {
     /// transactions at or before it; the engine skips them. Fails if the source can no
     /// longer stream from there, as when another consumer has read past it.
     fn start(&mut self, after: Position) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    /// Ends the stream that `start` began, once the last confirmation has gone out. What it had
+    /// not given yet comes again: `start` may then be called again.
+    fn stop(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send;
     /// The next event, or `None` when the stream has ended for good. Must be
     /// cancel-safe: the engine polls it in `select!` and drops it when a timer fires.
     fn next(&mut self) -> impl Future<Output = Result<Option<SourceEvent>, Self::Error>> + Send;

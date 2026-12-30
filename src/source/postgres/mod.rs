@@ -37,7 +37,7 @@ use slot::{
 };
 use types::read_types;
 
-use super::{RecordChange, Resume, ResumeError, Source, SourceEvent, StreamNames};
+use super::{RecordChange, Resume, ResumeError, Source, SourceEvent, StreamNames, TransactionId};
 use crate::change::{BATCH_ROWS, ChangeBatch};
 use crate::config::{PostgresSourceConfig, TableName};
 use crate::fill::{FillReport, FillStage, RowKey};
@@ -53,6 +53,9 @@ const CONFIRM_POLL: Duration = Duration::from_millis(50);
 /// How long connecting and the startup checks may take together.
 const CONNECT_LIMIT: Duration = Duration::from_secs(30);
 
+/// How often to look whether the slot is free.
+const SLOT_POLL: Duration = Duration::from_millis(50);
+
 /// How often to ask a standby that is behind how far it is.
 const STANDBY_POLL: Duration = Duration::from_millis(500);
 
@@ -64,6 +67,8 @@ const WAL_END: &str = "where the source's WAL ends";
 /// password, so it has no `Debug`.
 pub struct PostgresSource {
     client: ReplicationClient,
+    /// To open another session for another stream. It holds the password.
+    config: PostgresSourceConfig,
     reader: Reader,
     names: StreamNames,
     /// The slot and its server as startup found them.
@@ -76,9 +81,6 @@ pub struct PostgresSource {
     /// `server_version_num`, which picks the catalog queries.
     version_num: u32,
     instance: ServerInstance,
-    database: String,
-    slot: String,
-    publication: String,
     mapper: ChangeMapper,
     /// Events mapped but not yet returned by `next`.
     queue: VecDeque<SourceEvent>,
@@ -87,7 +89,8 @@ pub struct PostgresSource {
     /// Where the slot may be: where startup found it and what `start` told it, or what
     /// `confirm` told it since. The next save remembers it.
     seen: Vec<Position>,
-    /// Whether `start` sent START_REPLICATION.
+    /// Whether `start` sent START_REPLICATION in the client's session, which then takes no
+    /// other command.
     started: bool,
     watch: Watch,
 }
@@ -139,12 +142,7 @@ impl PostgresSource {
             error: Box::new(classify_connect(error, &at)),
             names: None,
         };
-        let mut client = ReplicationClient::connect_gated(replication_config(config))
-            .await
-            .map_err(fail)?;
-        // A gated client connects in the background; its first command
-        // reports a failure to connect, log in, or open the session.
-        let system = client.identify_system().await.map_err(fail)?;
+        let (client, system) = open_replication(config).await.map_err(fail)?;
         let name = |name: &str, value: &str| (name.to_string(), value.to_string());
         let names = StreamNames(vec![
             name("system_id", &system.system_id),
@@ -213,23 +211,19 @@ impl PostgresSource {
             confirmed,
             head: lsn::position(system.xlogpos.0),
         };
-        let shapes = plan.tables.iter().cloned();
-        let followed = tables.iter().cloned().zip(shapes).collect();
         Ok(PostgresSource {
             client,
+            config: config.clone(),
             reader,
             names,
             startup,
-            mapper: ChangeMapper::new(followed, config.slot.clone()),
+            mapper: new_mapper(&plan, &tables, &config.slot),
             plan: Arc::new(plan),
             tables,
             endpoint: at,
             server_version,
             version_num,
             instance,
-            database: database.clone(),
-            slot: config.slot.clone(),
-            publication: config.publication.clone(),
             queue: VecDeque::new(),
             told: None,
             seen: vec![confirmed],
@@ -277,18 +271,21 @@ impl PostgresSource {
         limit: usize,
     ) -> Result<Option<ChangeBatch>, StreamError> {
         let shape = &self.plan.tables[table];
-        let columns = &self.tables[table].columns;
-        let operators: Vec<KeyOperators> = shape
-            .key
-            .iter()
-            .map(|&i| {
-                let name = &shape.columns[i].name;
-                let column = columns.iter().find(|column| column.name == *name);
-                let column = column.expect("a key column is among its table's columns");
-                column.operators.clone()
-            })
-            .collect();
+        let operators = self.key_operators(table);
         self.reader.read(shape, &operators, after, limit).await
+    }
+
+    /// What compares each column of the key of one of the plan's tables.
+    fn key_operators(&self, table: usize) -> Vec<KeyOperators> {
+        let shape = &self.plan.tables[table];
+        let columns = &self.tables[table].columns;
+        let operators = shape.key.iter().map(|&i| {
+            let name = &shape.columns[i].name;
+            let column = columns.iter().find(|column| column.name == *name);
+            let column = column.expect("a key column is among its table's columns");
+            column.operators.clone()
+        });
+        operators.collect()
     }
 
     /// Where the fill ends: at or past the commit of every row read so far.
@@ -310,11 +307,11 @@ impl PostgresSource {
         };
         let mut warnings = Vec::new();
         if let Some(timeout) = &state.idle_timeout {
-            warnings.push(idle_timeout_warning(&self.slot, timeout, estimate));
+            warnings.push(idle_timeout_warning(&self.config.slot, timeout, estimate));
         }
         if state.unreserved() {
             warnings.push(low_room_warning(
-                &self.slot,
+                &self.config.slot,
                 &state,
                 self.watch.start_room,
                 stage,
@@ -342,7 +339,7 @@ impl PostgresSource {
         let level = room_level(watch.start_room, &state);
         if level > watch.warned {
             warnings.push(low_room_warning(
-                &self.slot,
+                &self.config.slot,
                 &state,
                 watch.start_room,
                 stage,
@@ -365,17 +362,17 @@ impl PostgresSource {
     async fn watched_slot(&self, stage: FillStage) -> Result<SlotState, StreamError> {
         let state = self
             .reader
-            .slot_state(&self.slot, self.version_num)
+            .slot_state(&self.config.slot, self.version_num)
             .await?
             .ok_or_else(|| {
                 StreamError::Check(CheckError::NoSlot {
-                    slot: self.slot.clone(),
+                    slot: self.config.slot.clone(),
                 })
             })?;
         if state.lost() {
             let estimate = all_rows(&self.tables);
             return Err(StreamError::SlotLost {
-                slot: self.slot.clone(),
+                slot: self.config.slot.clone(),
                 loss: loss(&state, self.watch.last_held, share(stage, estimate)),
                 progress: progress_text(stage, estimate, true),
             });
@@ -394,21 +391,38 @@ impl PostgresSource {
         &self.instance
     }
 
-    /// S20: a slot that moved since startup has another consumer, and the changes
-    /// it took are gone. The fill can take hours, so this checks again.
+    /// Opens another session for another stream, if it is on the same server, which still
+    /// has the same history. It is never idle, so it needs nothing set against a timeout.
+    async fn connect_again(&mut self) -> Result<(), StreamError> {
+        let (client, system) = open_replication(&self.config)
+            .await
+            .map_err(|error| StreamError::Check(classify_connect(error, &self.endpoint)))?;
+        if system.system_id != self.instance.system_id || system.timeline != self.startup.timeline {
+            return Err(StreamError::Lost {
+                at: self.endpoint.to_string(),
+                reason: "it is not the server, or not on the timeline, that it was when slip-stream started".to_string(),
+            });
+        }
+        self.client = client;
+        self.started = false;
+        Ok(())
+    }
+
+    /// S20: a slot past the last position that slip-stream told it, or else past where the
+    /// startup found it, has another consumer, and the changes it took are gone. The fill
+    /// can take hours, so this checks again. A slot that is behind is fine: the server had
+    /// not taken in what it was told.
     async fn check_slot_again(&mut self) -> Result<(), StreamError> {
-        let now = check_slot(
-            &mut self.client,
-            &self.slot,
-            &self.database,
-            self.version_num,
-        )
-        .await
-        .map_err(StreamError::Check)?;
-        if now > self.startup.confirmed {
+        let slot = &self.config.slot;
+        let database = &self.config.conn.database;
+        let now = check_slot(&mut self.client, slot, database, self.version_num)
+            .await
+            .map_err(StreamError::Check)?;
+        let known = self.told.unwrap_or(self.startup.confirmed);
+        if now > known {
             return Err(StreamError::SlotMoved {
-                slot: self.slot.clone(),
-                startup: self.startup.confirmed,
+                slot: slot.clone(),
+                startup: known,
                 now,
             });
         }
@@ -419,14 +433,16 @@ impl PostgresSource {
     /// name, for hours at times, so it read on when a table, a column, or the key
     /// was replaced meanwhile. The stream tells of that only when a row of the
     /// table changes later, and none may. It never tells of a key in another
-    /// order, in which the fill skipped rows.
-    async fn check_tables(&mut self) -> Result<(), StreamError> {
+    /// order, in which the fill skipped rows. Only the fill needs that order, so with
+    /// `streamed`, when the stream has run since, it does not matter any more.
+    async fn check_tables(&mut self, streamed: bool) -> Result<(), StreamError> {
         let now = read_tables_again(&mut self.client, &self.tables)
             .await
             .map_err(StreamError::Check)?;
         for (info, now) in self.tables.iter().zip(&now) {
             self.mapper.check(info.oid, now.as_ref())?;
-            if let Some(column) = now.as_ref().and_then(|now| recollated(info, now)) {
+            let now = now.as_ref().filter(|_| !streamed);
+            if let Some(column) = now.and_then(|now| recollated(info, now)) {
                 return Err(StreamError::KeyRecollated {
                     table: info.table.clone(),
                     column: column.clone(),
@@ -476,8 +492,47 @@ impl PostgresSource {
     }
 
     fn stream_error(&self, error: PgWireError) -> StreamError {
-        stream_error(error, &self.endpoint, &self.slot, &self.publication)
+        let PostgresSourceConfig {
+            slot, publication, ..
+        } = &self.config;
+        stream_error(error, &self.endpoint, slot, publication)
     }
+
+    /// Ends the session that streams, once the last confirmation has gone out. Its errors
+    /// are dropped: whoever confirmed something holds it already.
+    async fn close(&mut self) {
+        // The client's stop sends no confirmation of its own, so wait until
+        // a status update has carried the last one.
+        if let Some(told) = self.told.map(lsn::lsn) {
+            let metrics = self.client.metrics();
+            let deadline = Instant::now() + CONFIRM_WAIT;
+            while metrics.last_applied_lsn().0 < told
+                && self.client.is_running()
+                && Instant::now() < deadline
+            {
+                tokio::time::sleep(CONFIRM_POLL).await;
+            }
+        }
+        let _ = self.client.shutdown().await;
+    }
+}
+
+/// Opens a replication session that waits for commands, and asks which server it is on.
+async fn open_replication(
+    config: &PostgresSourceConfig,
+) -> Result<(ReplicationClient, IdentifySystem), PgWireError> {
+    let mut client = ReplicationClient::connect_gated(replication_config(config)).await?;
+    // A gated client connects in the background; its first command
+    // reports a failure to connect, log in, or open the session.
+    let system = client.identify_system().await?;
+    Ok((client, system))
+}
+
+/// A mapper for a stream of the plan's tables that has not begun.
+fn new_mapper(plan: &Plan, tables: &[TableInfo], slot: &str) -> ChangeMapper {
+    let shapes = plan.tables.iter().cloned();
+    let followed = tables.iter().cloned().zip(shapes).collect();
+    ChangeMapper::new(followed, slot.to_string())
 }
 
 /// The tables the models read, the publication, and the models themselves
@@ -610,7 +665,7 @@ impl Source for PostgresSource {
     type Error = StreamError;
 
     fn start_over(&self) -> String {
-        recreate_steps(&self.slot)
+        recreate_steps(&self.config.slot)
     }
 
     fn names(&self) -> &StreamNames {
@@ -685,6 +740,16 @@ impl Source for PostgresSource {
         PostgresSource::read_rows(self, table, after).await
     }
 
+    async fn read_again(
+        &mut self,
+        table: usize,
+        rows: &[(RowKey, TransactionId)],
+    ) -> Result<Option<ChangeBatch>, StreamError> {
+        let shape = &self.plan.tables[table];
+        let operators = self.key_operators(table);
+        self.reader.read_again(shape, &operators, rows).await
+    }
+
     async fn fill_end(&mut self) -> Result<Position, StreamError> {
         PostgresSource::fill_end(self).await
     }
@@ -694,18 +759,22 @@ impl Source for PostgresSource {
     }
 
     async fn start(&mut self, after: Position) -> Result<(), StreamError> {
-        // This session was idle through the whole fill. A firewall that forgot it
-        // lets no answer through, and nothing else would end the wait.
+        // The first stream's session was idle through the whole fill. A firewall that
+        // forgot it lets no answer through, and nothing else would end the wait.
         let limit = self.reader.limit;
+        let streamed = self.started;
         let checks = async {
+            if streamed {
+                self.connect_again().await?;
+            }
             self.check_slot_again().await?;
-            self.check_tables().await
+            self.check_tables(streamed).await
         };
         match tokio::time::timeout(limit, checks).await {
             Ok(checked) => checked?,
             Err(_) => {
                 return Err(StreamError::StartUnanswered {
-                    slot: self.slot.clone(),
+                    slot: self.config.slot.clone(),
                     at: self.endpoint.to_string(),
                     limit,
                 });
@@ -719,9 +788,38 @@ impl Source for PostgresSource {
             .await
             .map_err(|error| self.stream_error(error))?;
         // The run that saved it may have ended before it told the slot. From now on the
-        // slot is there, or still where startup found it.
+        // slot is there, or still where it was.
         self.tell(after);
         self.seen.push(after);
+        Ok(())
+    }
+
+    async fn stop(&mut self) -> Result<(), StreamError> {
+        if !self.started {
+            return Ok(());
+        }
+        // A server that hangs in the middle of a message would hold it.
+        if tokio::time::timeout(self.reader.limit, self.close())
+            .await
+            .is_err()
+        {
+            self.client.abort();
+        }
+        self.queue.clear();
+        self.mapper = new_mapper(&self.plan, &self.tables, &self.config.slot);
+        self.reader.stream_ended();
+        // The server notices only a moment later that the session is gone, and until then
+        // no other one can have the slot (S16).
+        let since = Instant::now();
+        while let Some(pid) = self.reader.slot_user(&self.config.slot).await? {
+            if since.elapsed() >= self.reader.limit {
+                return Err(StreamError::Check(CheckError::SlotInUse {
+                    slot: self.config.slot.clone(),
+                    pid,
+                }));
+            }
+            tokio::time::sleep(SLOT_POLL).await;
+        }
         Ok(())
     }
 
@@ -766,19 +864,7 @@ impl Source for PostgresSource {
             // stop: dropping the client ends it.
             return;
         }
-        // The client's stop sends no confirmation of its own, so wait until
-        // a status update has carried the last one.
-        if let Some(told) = self.told.map(lsn::lsn) {
-            let metrics = self.client.metrics();
-            let deadline = Instant::now() + CONFIRM_WAIT;
-            while metrics.last_applied_lsn().0 < told
-                && self.client.is_running()
-                && Instant::now() < deadline
-            {
-                tokio::time::sleep(CONFIRM_POLL).await;
-            }
-        }
-        let _ = self.client.shutdown().await;
+        self.close().await;
     }
 }
 

@@ -25,7 +25,9 @@ use slip_stream::model::Plan;
 use slip_stream::position::Position;
 use slip_stream::run::run_with;
 use slip_stream::source::postgres::PostgresSource;
-use slip_stream::source::{RecordChange, Resume, ResumeError, Source, SourceEvent, StreamNames};
+use slip_stream::source::{
+    RecordChange, Resume, ResumeError, Source, SourceEvent, StreamNames, TransactionId,
+};
 use slip_stream::start_over::StartsOver;
 use slip_stream::state::{State, StateDir};
 use support::copy::{Rows, copy_rows, progress, source_rows, wait_rows};
@@ -308,6 +310,15 @@ impl<S: Source + Send> Source for Dying<S> {
         rows.map_err(Broken::Real)
     }
 
+    async fn read_again(
+        &mut self,
+        table: usize,
+        rows: &[(RowKey, TransactionId)],
+    ) -> Result<Option<ChangeBatch>, Self::Error> {
+        let rows = self.side.read_again(table, rows).await;
+        rows.map_err(Broken::Real)
+    }
+
     async fn fill_end(&mut self) -> Result<Position, Self::Error> {
         let end = Source::fill_end(&mut self.side).await;
         end.map_err(Broken::Real)
@@ -320,6 +331,10 @@ impl<S: Source + Send> Source for Dying<S> {
 
     async fn start(&mut self, after: Position) -> Result<(), Self::Error> {
         self.side.start(after).await.map_err(Broken::Real)
+    }
+
+    async fn stop(&mut self) -> Result<(), Self::Error> {
+        self.side.stop().await.map_err(Broken::Real)
     }
 
     /// Dead once a confirmation was dropped.

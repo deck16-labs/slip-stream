@@ -94,6 +94,16 @@ pub enum StreamError {
         /// How long it was waited for.
         limit: Duration,
     },
+    /// The transaction that last changed a row which has to be read again is not over, so
+    /// the row cannot be seen yet as that one left it.
+    RowsUnfinished {
+        table: TableName,
+        at: String,
+        application_name: String,
+        xid: u32,
+        /// How long it was waited for.
+        limit: Duration,
+    },
     /// A read of a table failed.
     Read {
         table: TableName,
@@ -117,10 +127,11 @@ pub enum StreamError {
         at: String,
         tries: usize,
     },
-    /// S20: the slot's confirmed position moved past the one read at
-    /// startup, so another program reads from it.
+    /// S20: the slot's confirmed position moved past the last one that slip-stream
+    /// knows of, so another program reads from it.
     SlotMoved {
         slot: String,
+        /// Where the startup found it, or where slip-stream told it to be since.
         startup: Position,
         now: Position,
     },
@@ -251,6 +262,17 @@ impl fmt::Display for StreamError {
                 "{table}: transaction {xid} on the source {at} locked this table, as ALTER TABLE and TRUNCATE do, and wrote rows to it. The stream has them, but after {} s the transaction is still not finished there. Until it is, slip-stream cannot tell whether the table's columns and key are the same ones, and it does not go on without knowing. A commit waits like this for a synchronous standby. If synchronous_standby_names covers slip-stream's own connection (application_name {application_name}), as '*' does, the commit waits for slip-stream while slip-stream waits for the commit. Leave slip-stream out of that setting on the source:\n  SHOW synchronous_standby_names;\n  ALTER SYSTEM SET synchronous_standby_names = '<the standbys, without slip-stream>';\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings.",
                 limit.as_secs()
             ),
+            StreamError::RowsUnfinished {
+                table,
+                at,
+                xid,
+                limit,
+                ..
+            } => write!(
+                f,
+                "{table}: transaction {xid} on the source {at} moved a row to another key, and Postgres left a large value of it out of the stream. So slip-stream has to read the row, but after {} s the transaction is still not finished there, and nobody can see yet what it did. A commit waits like this for a synchronous standby that does not answer. To see what it waits for, on the source:\n  SELECT pid, application_name, state, wait_event FROM pg_catalog.pg_stat_activity WHERE backend_xid::text = '{xid}';\n  SHOW synchronous_standby_names;\nStart slip-stream again once it is finished: it goes on where it was.",
+                limit.as_secs()
+            ),
             StreamError::Read { table, at, reason } => {
                 write!(f, "a read of {table} from {at} failed: {reason}")
             }
@@ -324,6 +346,7 @@ impl StartsOver for StreamError {
             | StreamError::StartUnanswered { .. }
             | StreamError::ColumnsUnchecked { .. }
             | StreamError::TransactionUnfinished { .. }
+            | StreamError::RowsUnfinished { .. }
             | StreamError::Read { .. }
             | StreamError::FillEnd { .. }
             | StreamError::RecoveryConflicts { .. } => false,
@@ -444,6 +467,16 @@ mod tests {
                     limit: Duration::from_secs(30),
                 },
                 "public.orders: transaction 742 on the source rep@db:5432/app locked this table, as ALTER TABLE and TRUNCATE do, and wrote rows to it. The stream has them, but after 30 s the transaction is still not finished there. Until it is, slip-stream cannot tell whether the table's columns and key are the same ones, and it does not go on without knowing. A commit waits like this for a synchronous standby. If synchronous_standby_names covers slip-stream's own connection (application_name slip-stream), as '*' does, the commit waits for slip-stream while slip-stream waits for the commit. Leave slip-stream out of that setting on the source:\n  SHOW synchronous_standby_names;\n  ALTER SYSTEM SET synchronous_standby_names = '<the standbys, without slip-stream>';\n  SELECT pg_reload_conf();\n  Managed Postgres services set it in their parameter settings.",
+            ),
+            (
+                StreamError::RowsUnfinished {
+                    table: orders(),
+                    at: "rep@db:5432/app".into(),
+                    application_name: "slip-stream".into(),
+                    xid: 742,
+                    limit: Duration::from_secs(30),
+                },
+                "public.orders: transaction 742 on the source rep@db:5432/app moved a row to another key, and Postgres left a large value of it out of the stream. So slip-stream has to read the row, but after 30 s the transaction is still not finished there, and nobody can see yet what it did. A commit waits like this for a synchronous standby that does not answer. To see what it waits for, on the source:\n  SELECT pid, application_name, state, wait_event FROM pg_catalog.pg_stat_activity WHERE backend_xid::text = '742';\n  SHOW synchronous_standby_names;\nStart slip-stream again once it is finished: it goes on where it was.",
             ),
             (
                 StreamError::Read {

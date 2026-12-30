@@ -281,7 +281,8 @@ impl ChangeMapper {
                 // An insert that leaves a value out was an update. With a row filter in the
                 // publication, Postgres sends an update as an insert when it brings a row
                 // into the filter. The startup checks refuse a filter, but one can be added
-                // later. The row is not new, so it is no `Insert`, whose values are all there.
+                // later. The row is not new, so it is no `Insert`: one without a `Delete` right
+                // before it has all its values.
                 let op = match row.omitted[..] {
                     [] => Op::Insert,
                     _ => Op::Upsert,
@@ -564,10 +565,20 @@ fn begin(
         out.push_back(SourceEvent::Begin {
             commit: txn.commit,
             committed_at: txn.committed_at,
-            id: TransactionId(txn.xid.to_be_bytes().to_vec()),
+            id: transaction_id(txn.xid),
         });
     }
     Ok(())
+}
+
+/// What the source calls the transaction `xid`.
+fn transaction_id(xid: u32) -> TransactionId {
+    TransactionId(xid.to_be_bytes().to_vec())
+}
+
+/// The transaction that `transaction_id` gave this name. `None` for a name of another form.
+pub(super) fn xid(id: &TransactionId) -> Option<u32> {
+    Some(u32::from_be_bytes(id.0[..].try_into().ok()?))
 }
 
 fn decode(position: Position, detail: impl Into<String>) -> StreamError {
@@ -1004,6 +1015,40 @@ mod tests {
         );
     }
 
+    /// An old row that leaves a value out itself has nothing to give for it.
+    #[test]
+    fn a_value_that_the_full_old_row_leaves_out_too_stays_omitted() {
+        let old: &[Option<&str>] = &[Some("1"), Some(UNCHANGED), Some("5")];
+        let events = map(
+            table(),
+            vec![
+                begin(0x10),
+                relation(),
+                xlog(enc::update(
+                    OID,
+                    Some((b'O', old)),
+                    &[Some("1"), Some(UNCHANGED), Some(UNCHANGED)],
+                )),
+                // with a key change too
+                xlog(enc::update(
+                    OID,
+                    Some((b'O', old)),
+                    &[Some("2"), Some(UNCHANGED), Some("6")],
+                )),
+                commit(0x10, 0x20),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            show(&events),
+            [
+                "begin 0/10",
+                "changes: upsert 1 null 5; delete 1 null null; insert 2 null 6 omitting [(0, 1), (2, 1)]",
+                "commit 0/20"
+            ]
+        );
+    }
+
     #[test]
     fn an_omitted_value_is_named_by_row_and_column() {
         let old_key: &[Option<&str>] = &[Some("1"), None, None];
@@ -1190,7 +1235,14 @@ mod tests {
             enc::update(OID, None, new),
             // an old one that leaves it out too
             enc::update(OID, Some((b'K', &[Some(UNCHANGED), None])), new),
+            // which leaves open whether the new key is another one
+            enc::update(
+                OID,
+                Some((b'K', &[Some(UNCHANGED), None])),
+                &[Some("a"), Some("6")],
+            ),
             enc::insert(OID, new),
+            enc::delete(OID, b'K', &[Some(UNCHANGED), None]),
         ] {
             let columns = &[("code", 25), ("n", 23)];
             let error = map(
@@ -1260,6 +1312,8 @@ mod tests {
             panic!("{:?}", show(&events));
         };
         assert_eq!(*id, TransactionId(vec![1, 2, 3, 0xF4]));
+        assert_eq!(xid(id), Some(0x0102_03F4));
+        assert_eq!(xid(&TransactionId(vec![1, 2, 3])), None);
     }
 
     #[test]

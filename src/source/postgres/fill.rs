@@ -1,8 +1,9 @@
 //! The reader: the source's second session, which reads each table in key
-//! order for the fill, says where the fill ends, and reads the catalog while
-//! the stream runs. Error text never holds a value read from a table, a key's
-//! included, because values are customer data.
+//! order for the fill, says where the fill ends, reads given rows again, and
+//! reads the catalog while the stream runs. Error text never holds a value read
+//! from a table, a key's included, because values are customer data.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ use tokio_postgres::{Client, SimpleQueryMessage};
 
 use super::checks::{CheckError, SLOT, TableInfo, TableNow, tables_now, tables_now_sql};
 use super::error::StreamError;
-use super::mapper::Unchecked;
+use super::mapper::{self, Unchecked};
 use super::slot::SlotState;
 use crate::change::{ChangeBatch, ChangeBatchBuilder, ColumnSpec, Op, ValueRef};
 use crate::config::names::quote_ident;
@@ -24,7 +25,7 @@ use crate::pg::{
 };
 use crate::position::Position;
 use crate::source::postgres::lsn;
-use crate::source::{ANSWER_LIMIT, TableShape};
+use crate::source::{ANSWER_LIMIT, READ_AGAIN, TableShape, TransactionId};
 use crate::written::{self, Unreadable};
 
 /// What the reader's session adds to the settings both sides pin. With row
@@ -143,7 +144,7 @@ fn slot_state_sql(version_num: u32) -> String {
     )
 }
 
-/// What a key column is compared with after a row: "equal" and "greater than"
+/// What a key column is compared with: "equal" and "greater than"
 /// of its type's default btree operator class, whose order `ORDER BY` follows.
 /// Each names the operator's schema, since the role's `search_path` need not
 /// find the operators of a key's type, and would find others in their place,
@@ -189,6 +190,12 @@ fn after_conditions(keys: &[&str], operators: &[KeyOperators], values: &[String]
     (0..keys.len()).rev().map(range).collect()
 }
 
+/// The columns' names as SQL has them.
+fn quoted(columns: &[ColumnSpec]) -> Vec<String> {
+    let names = columns.iter().map(|column| quote_ident(&column.name));
+    names.collect()
+}
+
 /// The next read of `table`: at most `limit` rows after `after` in key
 /// order, or from the start. `columns` are in table order, `key` holds column
 /// indices in key order, and `operators` what compares each of those. `ONLY`
@@ -202,10 +209,7 @@ pub fn keyset_sql(
     after: Option<&RowKey>,
     limit: usize,
 ) -> String {
-    let names: Vec<String> = columns
-        .iter()
-        .map(|column| quote_ident(&column.name))
-        .collect();
+    let names = quoted(columns);
     let keys: Vec<&str> = key.iter().map(|&i| names[i].as_str()).collect();
     let names = names.join(", ");
     let select = format!("SELECT {names} FROM ONLY {}", table.sql());
@@ -226,6 +230,33 @@ pub fn keyset_sql(
             reads.join(") UNION ALL (")
         ),
     }
+}
+
+/// The rows of `table` that have one of the keys `rows`, by the "equal" of the key's
+/// types: a read for each key. `columns`, `key`, and `operators` are as `keyset_sql` has
+/// them.
+pub fn rows_sql(
+    table: &TableName,
+    columns: &[ColumnSpec],
+    key: &[usize],
+    operators: &[KeyOperators],
+    rows: &[RowKey],
+) -> String {
+    let names = quoted(columns);
+    let select = format!("SELECT {} FROM ONLY {}", names.join(", "), table.sql());
+    let read = |row: &RowKey| {
+        let terms: Vec<String> = key
+            .iter()
+            .zip(operators)
+            .zip(&row.0)
+            .map(|((&i, KeyOperators { equal, .. }), value)| {
+                format!("{} {equal} {}", names[i], literal(value))
+            })
+            .collect();
+        format!("{select} WHERE {}", terms.join(" AND "))
+    };
+    let reads: Vec<String> = rows.iter().map(read).collect();
+    reads.join(" UNION ALL ")
 }
 
 /// A key value as a quoted literal, which Postgres resolves to the type of
@@ -303,10 +334,7 @@ impl Reader {
 
     /// The next rows of a table in key order after `after`, or from the start,
     /// at most `limit` of them, as one batch of inserts in the shape's columns.
-    /// `None` when there are no more. A read that a standby's replay cancels
-    /// is tried again, up to five tries in all (S22). An error of class 22 (data exception)
-    /// means the server refused a key value as the key's type, and its
-    /// message would quote the value, so it is `KeyRejected` without it.
+    /// `None` when there are no more.
     pub async fn read(
         &self,
         shape: &TableShape,
@@ -314,47 +342,150 @@ impl Reader {
         after: Option<&RowKey>,
         limit: usize,
     ) -> Result<Option<ChangeBatch>, StreamError> {
-        let table = &shape.table;
-        let failed = |reason: String| StreamError::Read {
+        let TableShape {
+            table,
+            columns,
+            key,
+        } = shape;
+        let sql = keyset_sql(table, columns, key, operators, after, limit);
+        self.rows(shape, &sql).await
+    }
+
+    /// The rows with these keys, once the transactions beside them are over, as `read` gives
+    /// them. `None` when there are none.
+    pub async fn read_again(
+        &self,
+        shape: &TableShape,
+        operators: &[KeyOperators],
+        rows: &[(RowKey, TransactionId)],
+    ) -> Result<Option<ChangeBatch>, StreamError> {
+        debug_assert!(rows.len() <= READ_AGAIN, "{} keys at once", rows.len());
+        let TableShape {
+            table,
+            columns,
+            key,
+        } = shape;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let xids: Option<Vec<u32>> = rows.iter().map(|(_, id)| mapper::xid(id)).collect();
+        let xids = xids.ok_or_else(|| {
+            self.read_failed(
+                table,
+                "the id of a transaction is not one of Postgres's".to_string(),
+            )
+        })?;
+        self.wait_until_over(table, &xids).await?;
+        let keys: Vec<RowKey> = rows.iter().map(|(key, _)| key.clone()).collect();
+        let sql = rows_sql(table, columns, key, operators, &keys);
+        let Some(found) = self.rows(shape, &sql).await? else {
+            return Ok(None);
+        };
+        // Its type can take a row's key for equal to one that is written another way, such
+        // as 1.0 and 1.00. That row has the other key. Each key is taken away with its row:
+        // when both were asked for, both found it.
+        let mut asked: HashSet<RowKey> = keys.into_iter().collect();
+        let mut batch = ChangeBatchBuilder::new(columns, key);
+        for row in 0..found.num_rows() {
+            if asked.remove(&RowKey::of(&found, key, row)) {
+                let values = (0..columns.len()).map(|column| found.value(column, row));
+                batch.push(Op::Insert, &values.collect::<Vec<_>>());
+            }
+        }
+        Ok((!batch.is_empty()).then(|| batch.finish(table)))
+    }
+
+    /// Waits until others see what each of these transactions did, or until the limit.
+    async fn wait_until_over(&self, table: &TableName, xids: &[u32]) -> Result<(), StreamError> {
+        let names: Vec<String> = xids.iter().map(u32::to_string).collect();
+        let since = Instant::now();
+        loop {
+            let unfinished = tokio::time::timeout(self.limit, self.unfinished(&names))
+                .await
+                .map_err(|_| self.read_failed(table, no_answer(self.limit)))?
+                .map_err(|error| self.read_failed(table, reason(&error)))?;
+            let mut asked = xids.iter().zip(&names);
+            let Some((&xid, _)) = asked.find(|(_, name)| unfinished.contains(name)) else {
+                return Ok(());
+            };
+            if since.elapsed() >= self.limit {
+                return Err(StreamError::RowsUnfinished {
+                    table: table.clone(),
+                    at: self.at.to_string(),
+                    application_name: self.application_name(),
+                    xid,
+                    limit: self.limit,
+                });
+            }
+            tokio::time::sleep(FINISHED_POLL).await;
+        }
+    }
+
+    /// Those of the transactions `xids` that are not over.
+    async fn unfinished(&self, xids: &[String]) -> Result<Vec<String>, tokio_postgres::Error> {
+        let rows = self.client.query(UNFINISHED_SQL, &[&xids]).await?;
+        rows.iter().map(|row| row.try_get(0)).collect()
+    }
+
+    /// What the session calls itself.
+    fn application_name(&self) -> String {
+        let name = self.conn.application_name.as_deref();
+        name.unwrap_or(APPLICATION_NAME).to_string()
+    }
+
+    fn read_failed(&self, table: &TableName, reason: String) -> StreamError {
+        StreamError::Read {
             table: table.clone(),
             at: self.at.to_string(),
             reason,
-        };
-        let sql = keyset_sql(table, &shape.columns, &shape.key, operators, after, limit);
+        }
+    }
+
+    /// The rows of a table that `sql` reads, as one batch of inserts in the shape's
+    /// columns; `None` when there are none. A read that a standby's replay cancels
+    /// is tried again, up to five tries in all (S22). An error of class 22 (data exception)
+    /// means the server refused a key value as the key's type, and its
+    /// message would quote the value, so it is `KeyRejected` without it.
+    async fn rows(
+        &self,
+        shape: &TableShape,
+        sql: &str,
+    ) -> Result<Option<ChangeBatch>, StreamError> {
+        let table = &shape.table;
+        let failed = |reason: String| self.read_failed(table, reason);
         let conflict = |error: &tokio_postgres::Error| {
             error
                 .as_db_error()
                 .is_some_and(|e| is_recovery_conflict(e.code().code(), e.message()))
         };
-        let messages =
-            retry_conflicts(&CONFLICT_WAITS, conflict, || self.client.simple_query(&sql))
-                .await
-                .map_err(|retried| match retried {
-                    Retried::Conflicts(tries) => StreamError::RecoveryConflicts {
-                        table: table.clone(),
-                        at: self.at.to_string(),
-                        tries,
-                    },
-                    Retried::Failed(error) => {
-                        let message = error.as_db_error().map(|e| e.message());
-                        match (error.code().map(|code| code.code()), message) {
-                            (Some(code), _) if code.starts_with("22") => StreamError::KeyRejected {
+        let messages = retry_conflicts(&CONFLICT_WAITS, conflict, || self.client.simple_query(sql))
+            .await
+            .map_err(|retried| match retried {
+                Retried::Conflicts(tries) => StreamError::RecoveryConflicts {
+                    table: table.clone(),
+                    at: self.at.to_string(),
+                    tries,
+                },
+                Retried::Failed(error) => {
+                    let message = error.as_db_error().map(|e| e.message());
+                    match (error.code().map(|code| code.code()), message) {
+                        (Some(code), _) if code.starts_with("22") => StreamError::KeyRejected {
+                            table: table.clone(),
+                            at: self.at.to_string(),
+                            code: code.to_string(),
+                        },
+                        (Some("42501"), Some(message))
+                            if message.contains("row-level security") =>
+                        {
+                            StreamError::Check(CheckError::RowSecurity {
                                 table: table.clone(),
-                                at: self.at.to_string(),
-                                code: code.to_string(),
-                            },
-                            (Some("42501"), Some(message))
-                                if message.contains("row-level security") =>
-                            {
-                                StreamError::Check(CheckError::RowSecurity {
-                                    table: table.clone(),
-                                    user: self.at.user.clone(),
-                                })
-                            }
-                            _ => failed(reason(&error)),
+                                user: self.at.user.clone(),
+                            })
                         }
+                        _ => failed(reason(&error)),
                     }
-                })?;
+                }
+            })?;
         let mut builder = ChangeBatchBuilder::new(&shape.columns, &shape.key);
         let mut texts = Vec::with_capacity(shape.columns.len());
         for message in &messages {
@@ -453,6 +584,28 @@ impl Reader {
         }))
     }
 
+    /// The process that uses the slot; `None` when none does, or the slot is gone.
+    pub async fn slot_user(&self, slot: &str) -> Result<Option<i32>, StreamError> {
+        const SQL: &str =
+            "select active_pid from pg_catalog.pg_replication_slots where slot_name = $1";
+        let gave_up = |reason: String| {
+            StreamError::Check(CheckError::Query {
+                purpose: SLOT,
+                reason,
+            })
+        };
+        let row = tokio::time::timeout(self.limit, self.client.query_opt(SQL, &[&slot]))
+            .await
+            .map_err(|_| gave_up(no_answer(self.limit)))?;
+        row.and_then(|row| row.map_or(Ok(None), |row| row.try_get(0)))
+            .map_err(|error| gave_up(reason(&error)))
+    }
+
+    /// Forgets what `table_now` was asked for a stream that has ended, and since when.
+    pub fn stream_ended(&mut self) {
+        self.asked = None;
+    }
+
     /// What the catalog has for a table now, as `tables_now` gives it. Postgres
     /// can stream a transaction before others see what it did, and for as long as
     /// its commit waits for a synchronous standby. If it may have altered the
@@ -473,11 +626,10 @@ impl Reader {
                     tokio::time::sleep(FINISHED_POLL).await;
                 }
                 Ok(Answer::Unfinished(xid)) => {
-                    let name = &self.conn.application_name;
                     break Err(StreamError::TransactionUnfinished {
                         table: table.table.clone(),
                         at: self.at.to_string(),
-                        application_name: name.as_deref().unwrap_or(APPLICATION_NAME).to_string(),
+                        application_name: self.application_name(),
                         xid,
                         limit: self.limit,
                     });
@@ -566,6 +718,12 @@ const ALTERING_SQL: &str = "select exists (select 1 from pg_catalog.pg_locks \
      where granted and (locktype = 'relation' and relation = $1 and mode = 'AccessExclusiveLock' \
      or locktype = 'transactionid' and transactionid::text = $2 and mode = 'ExclusiveLock') \
      group by virtualtransaction having count(distinct locktype) = 2)";
+
+/// Which of the transactions `$1` are not over. Each holds a lock on its own id, and
+/// Postgres lets go of it only once others see what the transaction did.
+const UNFINISHED_SQL: &str = "select transactionid::text from pg_catalog.pg_locks \
+     where locktype = 'transactionid' and granted and mode = 'ExclusiveLock' \
+     and transactionid::text = any ($1)";
 
 /// What the catalog has for a table, as the transaction `xid` left it. The order
 /// matters. Had the catalog come first, the transaction could end between the
@@ -744,6 +902,64 @@ mod tests {
                 9
             ),
             "SELECT a, b, c FROM ((SELECT a, b, c FROM ONLY public.orders WHERE a OPERATOR(x.=) 'a' AND b OPERATOR(pg_catalog.=) '2' AND c OPERATOR(pg_catalog.>) '3' ORDER BY a, b, c LIMIT 9) UNION ALL (SELECT a, b, c FROM ONLY public.orders WHERE a OPERATOR(x.=) 'a' AND b OPERATOR(pg_catalog.>) '2' ORDER BY a, b, c LIMIT 9) UNION ALL (SELECT a, b, c FROM ONLY public.orders WHERE a OPERATOR(x.>) 'a' ORDER BY a, b, c LIMIT 9)) AS rest ORDER BY a, b, c LIMIT 9"
+        );
+    }
+
+    #[test]
+    fn rows_are_asked_for_by_key() {
+        let orders = TableName::parse("public.orders").unwrap();
+        let int = |n| RowKey(vec![KeyValue::Int(n)]);
+        assert_eq!(
+            rows_sql(
+                &orders,
+                &cols(&["id", "note"]),
+                &[0],
+                &catalog(1),
+                &[int(42)]
+            ),
+            "SELECT id, note FROM ONLY public.orders WHERE id OPERATOR(pg_catalog.=) '42'"
+        );
+        assert_eq!(
+            rows_sql(
+                &orders,
+                &cols(&["id", "note"]),
+                &[0],
+                &catalog(1),
+                &[int(42), int(-7)]
+            ),
+            "SELECT id, note FROM ONLY public.orders WHERE id OPERATOR(pg_catalog.=) '42' UNION ALL SELECT id, note FROM ONLY public.orders WHERE id OPERATOR(pg_catalog.=) '-7'"
+        );
+
+        // in key order, which is not the table's, and quoted as the reads in key order are
+        let lines = TableName {
+            schema: "app".into(),
+            name: "Order Lines".into(),
+        };
+        let key = |id, region: &str| RowKey(vec![KeyValue::Int(id), KeyValue::Text(region.into())]);
+        assert_eq!(
+            rows_sql(
+                &lines,
+                &cols(&["Region", "select", "note"]),
+                &[1, 0],
+                &catalog(2),
+                &[key(7, "O'Brien\\x"), key(8, "")]
+            ),
+            "SELECT \"Region\", \"select\", note FROM ONLY app.\"Order Lines\" WHERE \"select\" OPERATOR(pg_catalog.=) '7' AND \"Region\" OPERATOR(pg_catalog.=) E'O''Brien\\\\x' UNION ALL SELECT \"Region\", \"select\", note FROM ONLY app.\"Order Lines\" WHERE \"select\" OPERATOR(pg_catalog.=) '8' AND \"Region\" OPERATOR(pg_catalog.=) ''"
+        );
+
+        // each column by its own type's operator
+        assert_eq!(
+            rows_sql(
+                &orders,
+                &cols(&["a", "b"]),
+                &[0, 1],
+                &[operators_in("x"), operators_in("pg_catalog")],
+                &[RowKey(vec![
+                    KeyValue::Text("a".into()),
+                    KeyValue::Bool(true)
+                ])]
+            ),
+            "SELECT a, b FROM ONLY public.orders WHERE a OPERATOR(x.=) 'a' AND b OPERATOR(pg_catalog.=) 'true'"
         );
     }
 
