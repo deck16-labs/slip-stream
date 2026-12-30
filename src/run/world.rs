@@ -19,7 +19,9 @@ use bytes::Bytes;
 use tokio::time::{Instant, sleep, sleep_until};
 
 use super::{RunError, run_with};
-use crate::change::{ChangeBatch, ChangeBatchBuilder, ColumnSpec, Op, ValueKind, ValueRef};
+use crate::change::{
+    ChangeBatch, ChangeBatchBuilder, ColumnSpec, Op, SourceChanges, ValueKind, ValueRef,
+};
 use crate::config::TableName;
 use crate::dest::{CopyShape, Destination, Found, OpenError, Opening, Reached, Standing};
 use crate::engine::Timings;
@@ -29,7 +31,7 @@ use crate::model::{Plan, plan_over};
 use crate::pairing::PairingId;
 use crate::position::{Position, at};
 use crate::source::{
-    RecordChange, Resume, ResumeError, Source, SourceEvent, StreamNames, TableShape,
+    RecordChange, Resume, ResumeError, Source, SourceEvent, StreamNames, TableShape, TransactionId,
 };
 use crate::start_over::StartsOver;
 use crate::state::store::{Entry, Store, StoreError, Stores, Table, Write};
@@ -642,6 +644,7 @@ impl WorldSource {
         self.queue.push_back(SourceEvent::Begin {
             commit: at(transaction.commit),
             committed_at: UNIX_EPOCH,
+            id: TransactionId(transaction.commit.to_be_bytes().to_vec()),
         });
         for change in transaction.changes {
             let (table, row) = match *change {
@@ -651,7 +654,10 @@ impl WorldSource {
                 Truncate(table) => (table, None),
             };
             self.queue.push_back(match row {
-                Some(row) => SourceEvent::Changes(self.batch(table, &[row])),
+                Some(row) => SourceEvent::Changes(SourceChanges {
+                    batch: self.batch(table, &[row]),
+                    omitted: Vec::new(),
+                }),
                 None => SourceEvent::Truncate {
                     table: self.world.plan.tables[table].table.clone(),
                 },

@@ -6,7 +6,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use slip_stream::change::{ChangeBatch, Op, ValueRef};
+use slip_stream::change::{ChangeBatch, Op, SourceChanges, ValueRef};
 use slip_stream::fill::{FillStage, KeyValue, RowKey};
 use slip_stream::pg::open_session;
 use slip_stream::position::Position;
@@ -153,11 +153,23 @@ async fn transaction(source: &mut PostgresSource) -> Transaction {
     Transaction { commit, rows, end }
 }
 
-/// The next transaction's `Begin.commit`, its batches, and `Commit.end`,
-/// skipping progress between transactions.
+/// `transaction_changes` for a transaction that leaves no value out: its batches.
 async fn transaction_batches(
     source: &mut PostgresSource,
 ) -> (Position, Vec<ChangeBatch>, Position) {
+    let (commit, changes, end) = transaction_changes(source).await;
+    let whole = changes.into_iter().map(|changes| {
+        assert_eq!(changes.omitted, []);
+        changes.batch
+    });
+    (commit, whole.collect(), end)
+}
+
+/// The next transaction's `Begin.commit`, its changes, and `Commit.end`,
+/// skipping progress between transactions.
+async fn transaction_changes(
+    source: &mut PostgresSource,
+) -> (Position, Vec<SourceChanges>, Position) {
     let commit = loop {
         match next(source).await {
             SourceEvent::Progress { .. } => continue,
@@ -165,11 +177,11 @@ async fn transaction_batches(
             other => panic!("expected a transaction to begin, got {other:?}"),
         }
     };
-    let mut batches = Vec::new();
+    let mut sent = Vec::new();
     loop {
         match next(source).await {
-            SourceEvent::Changes(batch) => batches.push(batch),
-            SourceEvent::Commit { end, .. } => return (commit, batches, end),
+            SourceEvent::Changes(changes) => sent.push(changes),
+            SourceEvent::Commit { end, .. } => return (commit, sent, end),
             other => panic!("expected changes or a commit, got {other:?}"),
         }
     }
@@ -330,6 +342,110 @@ async fn inserts_updates_and_deletes_arrive_as_whole_transactions() {
         thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(slot.confirmed_flush_lsn(), last);
+}
+
+/// The size of a table's large values, which Postgres keeps apart from its rows.
+fn kept_apart(server: &PgServer, table: &str) -> i64 {
+    let size =
+        "select pg_relation_size(reltoastrelid) from pg_class where oid = $1::text::regclass";
+    blocking(|| {
+        let mut admin = server.admin();
+        admin.query_one(size, &[&table]).unwrap().get(0)
+    })
+}
+
+/// An update leaves out a large value that did not change, also one of the key. Then the
+/// old key comes with it, since Postgres's releases of February 2022.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unchanged_large_key_is_not_a_new_key() {
+    let server = blocking(PgServer::shared);
+    let t = "src_large_key";
+    sql(
+        server,
+        &format!(
+            "create table {t} (code text primary key, n int);
+             alter table {t} alter column code set storage external;
+             alter table {t} replica identity full;
+             create publication {t} for table {t};
+             insert into {t} values (repeat('k', 2500), 1);"
+        ),
+    );
+    assert!(kept_apart(server, t) > 0);
+    let _slot = Slot::logical(server, t);
+    let mut source = connect(server, t).await;
+    // The startup checks refuse a large key without FULL.
+    sql(server, &format!("alter table {t} replica identity default"));
+    start(&mut source).await.unwrap();
+
+    sql(server, &format!("update {t} set n = 2"));
+    let (_, batches, _) = transaction_batches(&mut source).await;
+    let rows: Vec<String> = batches.iter().flat_map(show_rows).collect();
+    assert_eq!(rows, [format!("upsert \"{}\" 2", "k".repeat(2500))]);
+    source.shutdown().await;
+}
+
+/// Without an old row, the source names a large value that an update leaves out. With
+/// `FULL` it takes the value from that row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_value_that_did_not_change_is_named() {
+    let server = blocking(PgServer::shared);
+    let t = "src_left_out";
+    sql(
+        server,
+        &format!(
+            "create table {t} (id int primary key, big text, n int);
+             alter table {t} alter column big set storage external;
+             alter table {t} replica identity full;
+             create publication {t} for table {t};
+             insert into {t} values (1, repeat('x', 5000), 1);"
+        ),
+    );
+    assert!(kept_apart(server, t) > 0);
+    let _slot = Slot::logical(server, t);
+    let mut source = connect(server, t).await;
+    // The startup checks refuse a large value without FULL.
+    sql(server, &format!("alter table {t} replica identity default"));
+    start(&mut source).await.unwrap();
+
+    let big = "x".repeat(5000);
+    let update = |change: &str| format!("update {t} set {change}");
+    for (change, rows, omitted) in [
+        (
+            update("n = 2"),
+            vec!["upsert 1 null 2".to_string()],
+            vec![(0, 1)],
+        ),
+        // with another key
+        (
+            update("id = 7"),
+            vec!["delete 1 null null".into(), "insert 7 null 2".into()],
+            vec![(1, 1)],
+        ),
+        // a real NULL beside it
+        (
+            update("n = null"),
+            vec!["upsert 7 null null".into()],
+            vec![(0, 1)],
+        ),
+        // set to the text that it has
+        (
+            update(&format!("big = '{big}'")),
+            vec![format!("upsert 7 \"{big}\" null")],
+            vec![],
+        ),
+        (
+            format!("alter table {t} replica identity full; {}", update("n = 3")),
+            vec![format!("upsert 7 \"{big}\" 3")],
+            vec![],
+        ),
+    ] {
+        sql(server, &change);
+        let (_, sent, _) = transaction_changes(&mut source).await;
+        assert_eq!(sent.len(), 1, "{change}");
+        assert_eq!(show_rows(&sent[0].batch), rows, "{change}");
+        assert_eq!(sent[0].omitted, omitted, "{change}");
+    }
+    source.shutdown().await;
 }
 
 /// A source that never started closes without waiting for a stream.
@@ -1480,7 +1596,7 @@ async fn a_replica_identity_that_changes_while_it_is_read_is_no_other_key() {
     let mut rows = 0;
     let stopped = loop {
         match tokio::time::timeout(TIMEOUT, source.next()).await {
-            Ok(Ok(Some(SourceEvent::Changes(batch)))) => rows += batch.num_rows(),
+            Ok(Ok(Some(SourceEvent::Changes(changes)))) => rows += changes.batch.num_rows(),
             Ok(Ok(Some(_))) => {}
             Ok(ended) => break Some(format!("after {rows} rows: {ended:?}")),
             Err(_) => break Some(format!("no event after {rows} rows")),

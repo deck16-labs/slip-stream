@@ -13,6 +13,7 @@
 pub(crate) mod fake;
 mod fill;
 mod models;
+mod rows;
 
 use std::future::Future;
 use std::time::Duration;
@@ -29,6 +30,7 @@ use models::Models;
 
 pub use fill::fill;
 pub use models::{ModelError, RowAt};
+pub use rows::RowUnknown;
 
 /// When the engine flushes, saves, records a quiet stream's progress, and reports on a
 /// fill.
@@ -68,12 +70,13 @@ impl Default for Timings {
 }
 
 /// What stopped the fill or the stream: the source's error, the destination's, a row
-/// that a model cannot compute, or a save that failed.
+/// that a model cannot compute, one that the state should have, or a save that failed.
 #[derive(Debug)]
 pub enum EngineError<S, D> {
     Source(S),
     Destination(D),
     Model(ModelError),
+    Row(RowUnknown),
     State(StateError),
 }
 
@@ -183,7 +186,8 @@ enum Txn {
 /// A row that a model cannot compute stops the stream at its transaction's
 /// commit, before anything of that transaction is committed. Like any error, it
 /// leaves what was already sent unfinished, for the destination to undo. A save that
-/// fails stops it too. After an error nothing more is confirmed.
+/// fails stops it too, and so does a change that leaves a value out, before a model has it.
+/// After an error nothing more is confirmed.
 ///
 /// However it ends, no save runs when this returns. So it must be awaited to its end.
 ///
@@ -229,6 +233,8 @@ async fn run_stream<S: Source, D: Destination>(
     let mut last_marker = held;
     // The open transaction, if there is one.
     let mut txn: Option<Txn> = None;
+    // Where the last one that began is placed.
+    let mut began_at = saved;
     let mut first_unflushed: Option<Instant> = None;
     let mut last_marker_at = Instant::now();
     // The furthest position the source reported between transactions, past
@@ -295,6 +301,7 @@ async fn run_stream<S: Source, D: Destination>(
                 };
                 match event {
                     SourceEvent::Begin { commit, .. } => {
+                        began_at = commit;
                         // The saved position and the destination's are each a
                         // `Commit.end` or a `Progress` position, so by the rules on
                         // `SourceEvent` whoever is past `commit` has all of this
@@ -307,8 +314,10 @@ async fn run_stream<S: Source, D: Destination>(
                             Txn::Written
                         });
                     }
-                    SourceEvent::Changes(batch) => {
+                    SourceEvent::Changes(changes) => {
                         if txn != Some(Txn::Skipped) {
+                            let batch = rows::complete(changes, || source.show(began_at))
+                                .map_err(EngineError::Row)?;
                             for (model, writes) in models.changes(&batch) {
                                 if txn == Some(Txn::Written) {
                                     dest.changes(model, &writes)
@@ -418,7 +427,11 @@ async fn finish<S: Source, D: Destination>(
 mod tests {
     use super::fake::*;
     use super::*;
+    use crate::change::{ChangeBatchBuilder, ColumnSpec, Op, SourceChanges, ValueKind, ValueRef};
+    use crate::config::TableName;
+    use crate::model::plan_over;
     use crate::position::at;
+    use crate::source::TableShape;
 
     type Outcome = (
         Result<Position, EngineError<FakeError, FakeError>>,
@@ -743,6 +756,54 @@ mod tests {
         let model = ("m", "select id, 10 / id as x from orders");
         let (result, _) = run_models(&[model], script).await;
         assert_eq!(position(result), 0x110);
+    }
+
+    /// The run ends before a model can take the NULL in its place for a value. A
+    /// transaction that the state has already is not looked at.
+    #[tokio::test(start_paused = true)]
+    async fn a_value_left_out_ends_the_run_before_a_model_has_the_batch() {
+        let column = |name: &str| ColumnSpec {
+            name: name.to_string(),
+            kind: ValueKind::Int64,
+            size: None,
+            source_type: None,
+        };
+        let shape = TableShape {
+            table: TableName::parse("public.orders").unwrap(),
+            columns: vec![column("id"), column("n")],
+            key: vec![0],
+        };
+        let mut batch = ChangeBatchBuilder::new(&shape.columns, &shape.key);
+        batch.push(Op::Upsert, &[ValueRef::Int(1), ValueRef::Int(10)]);
+        batch.push(Op::Upsert, &[ValueRef::Int(2), ValueRef::Null]);
+        let changes = SourceChanges {
+            batch: batch.finish(&shape.table),
+            omitted: vec![(1, 1)],
+        };
+        let plan = plan_over(vec![shape], &[("orders", "select id, n from orders")]);
+        // The transaction is new, or only the state does not have it, or both have it.
+        for (saved, held, refused) in [
+            (0x100, 0x100, true),
+            (0x100, 0x300, true),
+            (0x300, 0x300, false),
+        ] {
+            let recorder = Recorder::new();
+            let mut source = FakeSource::new(&recorder, saved);
+            source.plan = plan.clone();
+            let changes = Step::Event(SourceEvent::Changes(changes.clone()));
+            source.script = [begin(0x1F0), changes, commit(0x200)].into();
+            let (result, calls) = play(source, held, None, 1000, None).await;
+            if refused {
+                let Err(EngineError::Row(error)) = result else {
+                    panic!("{result:?}");
+                };
+                assert_eq!(error.table.to_string(), "public.orders");
+                assert_eq!(error.at, "at 0x1F0");
+                assert_eq!(calls, []);
+            } else {
+                assert_eq!(position(result), held);
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

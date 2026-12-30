@@ -843,12 +843,12 @@ fn a_large_value_left_out_once_full_is_gone_is_r2() {
     let stderr = failed(&running.wait(TIMEOUT));
 
     assert!(
-        stderr.contains("\nerror: public.e2e_r2: a change at "),
+        stderr.contains("\nerror: public.e2e_r2: a change in the transaction at 0/"),
         "{stderr}"
     );
     assert!(
         stderr.ends_with(&format!(
-            " left out the value of big, and slip-stream has no copy of it, so this change cannot be recovered. Set REPLICA IDENTITY FULL on public.e2e_r2, then start over.{}\n",
+            " leaves out a value that did not change, and the state has no such row. So the state does not match the source, for example because the publication left out the table's inserts for a while. See that it sends every change of the table, then start over.{}\n",
             f.start_over(&f.move_aside(), "e2e_r2")
         )),
         "{stderr}"

@@ -10,11 +10,13 @@ use pgwire_replication::ReplicationEvent;
 use super::checks::{CatalogColumn, KeyNow, TableInfo, TableNow};
 use super::error::{NewKey, StreamError};
 use super::pgoutput::{self, Datum, Message, OldTuple, Relation};
-use crate::change::{BATCH_ROWS, ChangeBatchBuilder, ColumnSpec, Op, ValueKind, ValueRef};
+use crate::change::{
+    BATCH_ROWS, ChangeBatchBuilder, ColumnSpec, Op, SourceChanges, ValueKind, ValueRef,
+};
 use crate::config::TableName;
 use crate::position::Position;
 use crate::source::postgres::lsn;
-use crate::source::{SourceEvent, TableShape};
+use crate::source::{SourceEvent, TableShape, TransactionId};
 use crate::written::{self, Unreadable};
 
 /// Microseconds from 1970-01-01 to 2000-01-01, where Postgres counts from.
@@ -32,6 +34,8 @@ struct Tracked {
     check: Check,
     /// Rows not yet sent as `Changes`.
     builder: ChangeBatchBuilder,
+    /// The values that Postgres left out of them, as `SourceChanges` has them.
+    omitted: Vec<(usize, usize)>,
 }
 
 /// Where the comparison of a table with the catalog stands.
@@ -50,6 +54,14 @@ struct Form {
     width: usize,
     /// Where each of the shape's columns stands among them.
     places: Vec<usize>,
+}
+
+/// A row as a batch takes it.
+struct Row<'a> {
+    /// One for each of the shape's columns.
+    values: Vec<ValueRef<'a>>,
+    /// The columns whose values Postgres left out, in order. These are `Null` in `values`.
+    omitted: Vec<usize>,
 }
 
 /// The transaction being read.
@@ -88,6 +100,7 @@ impl ChangeMapper {
             .into_iter()
             .map(|(table, shape)| Tracked {
                 builder: ChangeBatchBuilder::new(&shape.columns, &shape.key),
+                omitted: Vec::new(),
                 table,
                 shape,
                 form: None,
@@ -264,6 +277,14 @@ impl ChangeMapper {
                     return Ok(());
                 };
                 let new = table.pick(&new, at)?;
+                // It has no row before it, so nothing says what the value is.
+                if let Some(left_out) = new.iter().position(|value| **value == Datum::Unchanged) {
+                    let TableShape { table, columns, .. } = &table.shape;
+                    let column = &columns[left_out].name;
+                    let detail =
+                        format!("an insert into {table} leaves out the value of column {column}");
+                    return Err(decode(at, detail));
+                }
                 let row = table.row(&new, false, at)?;
                 begin(&mut self.txn, at, out)?;
                 table.push(Op::Insert, &row, out);
@@ -274,20 +295,21 @@ impl ChangeMapper {
                     return Ok(());
                 };
                 let mut new = table.pick(&new, at)?;
-                let old = match &old {
-                    Some(OldTuple::Full(old)) => {
-                        let old = table.pick(old, at)?;
-                        // a value left out of the new row is taken from the old row
-                        for (value, old) in new.iter_mut().zip(&old) {
-                            if **value == Datum::Unchanged {
-                                *value = old;
-                            }
-                        }
-                        Some(old)
-                    }
-                    Some(OldTuple::Key(old)) => Some(table.pick(old, at)?),
-                    None => None,
+                let (old, whole) = match &old {
+                    Some(OldTuple::Full(old)) => (Some(table.pick(old, at)?), true),
+                    Some(OldTuple::Key(old)) => (Some(table.pick(old, at)?), false),
+                    None => (None, false),
                 };
+                // A value left out of the new row is taken from the old one. An old key has
+                // NULLs for the other columns, whatever their values are.
+                if let Some(old) = &old {
+                    for (column, value) in new.iter_mut().enumerate() {
+                        let known = whole || table.shape.key.contains(&column);
+                        if known && **value == Datum::Unchanged {
+                            *value = old[column];
+                        }
+                    }
+                }
                 // the old row, when the update moved it to another key
                 let moved = old.filter(|old| table.shape.key.iter().any(|&k| old[k] != new[k]));
                 let deleted = match &moved {
@@ -297,10 +319,7 @@ impl ChangeMapper {
                 let row = table.row(&new, false, at)?;
                 begin(&mut self.txn, at, out)?;
                 match deleted {
-                    Some(deleted) => {
-                        table.push(Op::Delete, &deleted, out);
-                        table.push(Op::Insert, &row, out);
-                    }
+                    Some(deleted) => table.push_moved(&deleted, &row, out),
                     None => table.push(Op::Upsert, &row, out),
                 }
                 Ok(())
@@ -454,56 +473,79 @@ impl Tracked {
         datums: &[&'a Datum],
         key_only: bool,
         at: Position,
-    ) -> Result<Vec<ValueRef<'a>>, StreamError> {
+    ) -> Result<Row<'a>, StreamError> {
         let table = &self.shape.table;
-        self.shape
+        let mut omitted = Vec::new();
+        let values = self
+            .shape
             .columns
             .iter()
             .zip(datums)
             .enumerate()
             .map(|(index, (column, &datum))| {
-                if key_only && !self.shape.key.contains(&index) {
+                let in_key = self.shape.key.contains(&index);
+                if key_only && !in_key {
                     return Ok(ValueRef::Null);
                 }
-                value(datum, column).map_err(|bad| match bad {
-                    Bad::Missing => StreamError::MissingValue {
+                value(datum, column).or_else(|bad| match bad {
+                    Bad::Missing if !in_key => {
+                        omitted.push(index);
+                        Ok(ValueRef::Null)
+                    }
+                    Bad::Missing => Err(StreamError::KeyLeftOut {
                         table: table.clone(),
                         column: column.name.clone(),
                         position: at,
-                    },
-                    Bad::Text(Unreadable::NoPlace(what)) => StreamError::NoPlace {
+                    }),
+                    Bad::Text(Unreadable::NoPlace(what)) => Err(StreamError::NoPlace {
                         table: Box::new(table.clone()),
                         column: column.name.clone(),
                         what,
                         position: Some(at),
-                    },
-                    Bad::Text(Unreadable::Not(what)) => decode(
+                    }),
+                    Bad::Text(Unreadable::Not(what)) => Err(decode(
                         at,
                         format!(
                             "the value of column {} of {table} is not {what}",
                             column.name
                         ),
-                    ),
+                    )),
                 })
             })
-            .collect()
+            .collect::<Result<_, _>>()?;
+        Ok(Row { values, omitted })
     }
 
     /// Adds a row. A full batch goes out as `Changes`.
-    fn push(&mut self, op: Op, row: &[ValueRef], out: &mut VecDeque<SourceEvent>) {
+    fn push(&mut self, op: Op, row: &Row, out: &mut VecDeque<SourceEvent>) {
         if self.check == Check::AtItsNextRow {
             self.check = Check::Now;
         }
-        self.builder.push(op, row);
+        let place = self.builder.len();
+        self.omitted
+            .extend(row.omitted.iter().map(|&column| (place, column)));
+        self.builder.push(op, &row.values);
         if self.builder.len() >= BATCH_ROWS {
             self.flush(out);
         }
     }
 
+    /// Adds the two changes of a row that has another key now, both in one batch.
+    fn push_moved(&mut self, deleted: &Row, row: &Row, out: &mut VecDeque<SourceEvent>) {
+        if self.builder.len() + 2 > BATCH_ROWS {
+            self.flush(out);
+        }
+        self.push(Op::Delete, deleted, out);
+        self.push(Op::Insert, row, out);
+    }
+
     /// Sends the rows not yet sent.
     fn flush(&mut self, out: &mut VecDeque<SourceEvent>) {
         if !self.builder.is_empty() {
-            out.push_back(SourceEvent::Changes(self.builder.finish(&self.shape.table)));
+            out.push_back(SourceEvent::Changes(SourceChanges {
+                batch: self.builder.finish(&self.shape.table),
+                omitted: std::mem::take(&mut self.omitted),
+            }));
         }
     }
 }
@@ -522,6 +564,7 @@ fn begin(
         out.push_back(SourceEvent::Begin {
             commit: txn.commit,
             committed_at: txn.committed_at,
+            id: TransactionId(txn.xid.to_be_bytes().to_vec()),
         });
     }
     Ok(())
@@ -598,7 +641,7 @@ mod tests {
     use pgwire_replication::Lsn;
 
     use super::*;
-    use crate::change::{Op, ValueRef};
+    use crate::change::{ChangeBatch, Op, ValueRef};
     use crate::source::postgres::checks::{ColumnId, Generated};
     use crate::source::postgres::pgoutput::RelColumn;
     use crate::source::postgres::pgoutput::test_encode::{self as enc, UNCHANGED};
@@ -778,13 +821,14 @@ mod tests {
     }
 
     /// Each event as a line: `begin 0/10`, `changes: upsert 1 "a" null;
-    /// delete 2 null null`, `truncate public.t`, `commit 0/20`, `progress 0/30`.
+    /// delete 2 null null`, `truncate public.t`, `commit 0/20`, `progress 0/30`. Changes
+    /// that leave values out end with these: ` omitting [(0, 2)]`.
     fn show(events: &[SourceEvent]) -> Vec<String> {
         events
             .iter()
             .map(|event| match event {
                 SourceEvent::Begin { commit, .. } => format!("begin {}", lsn::show(*commit)),
-                SourceEvent::Changes(batch) => {
+                SourceEvent::Changes(SourceChanges { batch, omitted }) => {
                     let rows: Vec<String> = (0..batch.num_rows())
                         .map(|row| {
                             let op = match batch.op(row) {
@@ -801,7 +845,11 @@ mod tests {
                             format!("{op} {}", values.join(" "))
                         })
                         .collect();
-                    format!("changes: {}", rows.join("; "))
+                    let omitting = match &omitted[..] {
+                        [] => String::new(),
+                        omitted => format!(" omitting {omitted:?}"),
+                    };
+                    format!("changes: {}{omitting}", rows.join("; "))
                 }
                 SourceEvent::Truncate { table } => format!("truncate {table}"),
                 SourceEvent::Commit { end, .. } => format!("commit {}", lsn::show(*end)),
@@ -810,14 +858,18 @@ mod tests {
             .collect()
     }
 
-    fn batch(event: &SourceEvent) -> &crate::change::ChangeBatch {
+    fn changes(event: &SourceEvent) -> &SourceChanges {
         match event {
-            SourceEvent::Changes(batch) => batch,
+            SourceEvent::Changes(changes) => changes,
             other => panic!(
                 "expected changes, got {:?}",
                 show(std::slice::from_ref(other))
             ),
         }
+    }
+
+    fn batch(event: &SourceEvent) -> &ChangeBatch {
+        &changes(event).batch
     }
 
     #[test]
@@ -921,7 +973,7 @@ mod tests {
     }
 
     #[test]
-    fn unchanged_values_are_taken_from_the_full_old_row() {
+    fn a_full_old_row_leaves_nothing_omitted() {
         let events = map(
             table(),
             vec![
@@ -953,29 +1005,234 @@ mod tests {
     }
 
     #[test]
-    fn an_unchanged_value_without_an_old_row_is_r2() {
-        let expected = "public.t: a change at 0/16B3748 left out the value of name, and slip-stream has no copy of it, so this change cannot be recovered. Set REPLICA IDENTITY FULL on public.t, then start over.";
-        // no old row, and an old key only
-        for old in [None, Some((b'K', &[Some("1"), None, None][..]))] {
+    fn an_omitted_value_is_named_by_row_and_column() {
+        let old_key: &[Option<&str>] = &[Some("1"), None, None];
+        let events = map(
+            table(),
+            vec![
+                begin(0x10),
+                relation(),
+                insert(&[Some("1"), Some("a"), Some("5")]),
+                // no old row
+                xlog(enc::update(
+                    OID,
+                    None,
+                    &[Some("1"), Some(UNCHANGED), Some("6")],
+                )),
+                // an old key: its other values are NULLs that say nothing
+                xlog(enc::update(
+                    OID,
+                    Some((b'K', old_key)),
+                    &[Some("1"), Some(UNCHANGED), Some("7")],
+                )),
+                // with another key, and two values left out
+                xlog(enc::update(
+                    OID,
+                    Some((b'K', old_key)),
+                    &[Some("2"), Some(UNCHANGED), Some(UNCHANGED)],
+                )),
+                // a real NULL
+                xlog(enc::update(OID, None, &[Some("3"), None, Some("6")])),
+                commit(0x10, 0x20),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            show(&events),
+            [
+                "begin 0/10",
+                r#"changes: insert 1 "a" 5; upsert 1 null 6; upsert 1 null 7; delete 1 null null; insert 2 null null; upsert 3 null 6 omitting [(1, 1), (2, 1), (4, 1), (4, 2)]"#,
+                "commit 0/20"
+            ]
+        );
+    }
+
+    /// Whatever ends a batch ends its list too: a truncate, a commit, or the limit. A new
+    /// Relation message ends neither.
+    #[test]
+    fn omitted_values_are_numbered_within_their_own_batch() {
+        let update = |oid, id: &str| {
+            let new = [Some(id), Some(UNCHANGED), Some("6")];
+            xlog(enc::update(oid, None, &new))
+        };
+        let (t, u) = (table(), second_table());
+        let tables = vec![(t.clone(), shape_of(&t)), (u.clone(), shape_of(&u))];
+        let events = map_tables(
+            tables,
+            vec![
+                begin(0x10),
+                relation(),
+                relation_for(OTHER, COLUMNS),
+                insert(&[Some("1"), Some("a"), Some("5")]),
+                update(OID, "1"),
+                update(OTHER, "7"),
+                xlog(enc::truncate(&[OID])),
+                update(OID, "2"),
+                // a column that no model reads came first
+                relation_for(OID, &[("x", 25), ("id", 20), ("name", 25), ("n", 23)]),
+                xlog(enc::update(
+                    OID,
+                    None,
+                    &[Some(UNCHANGED), Some("3"), Some(UNCHANGED), Some("6")],
+                )),
+                commit(0x10, 0x20),
+                begin(0x30),
+                xlog(enc::update(
+                    OID,
+                    None,
+                    &[Some("x"), Some("4"), Some("d"), Some(UNCHANGED)],
+                )),
+                commit(0x30, 0x40),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            show(&events),
+            [
+                "begin 0/10",
+                r#"changes: insert 1 "a" 5; upsert 1 null 6 omitting [(1, 1)]"#,
+                "truncate public.t",
+                "changes: upsert 2 null 6; upsert 3 null 6 omitting [(0, 1), (1, 1)]",
+                "changes: upsert 7 null 6 omitting [(0, 1)]",
+                "commit 0/20",
+                "begin 0/30",
+                r#"changes: upsert 4 "d" null omitting [(0, 2)]"#,
+                "commit 0/40"
+            ]
+        );
+
+        let mut events = vec![begin(0x10), relation()];
+        events.extend((0..1500).map(|id| update(OID, &id.to_string())));
+        events.push(commit(0x10, 0x20));
+        let events = map(table(), events).unwrap();
+        assert_eq!(events.len(), 4);
+        for (event, rows) in [(&events[1], 1024), (&events[2], 476)] {
+            assert_eq!(batch(event).num_rows(), rows);
+            let omitted: Vec<_> = (0..rows).map(|row| (row, 1)).collect();
+            assert_eq!(changes(event).omitted, omitted);
+        }
+    }
+
+    /// Postgres sends the old key with an update that leaves a large key value out. Only
+    /// a key that differs from it is another one.
+    #[test]
+    fn an_unchanged_key_is_taken_from_the_old_one_and_does_not_move_the_row() {
+        let columns = &[("code", 25), ("region", 23), ("n", 23), ("note", 25)];
+        let relation = || relation_keyed(OID, columns, &["code", "region"]);
+        let map = |events: Vec<ReplicationEvent>| {
+            let events = [
+                vec![begin(0x10), relation()],
+                events,
+                vec![commit(0x10, 0x20)],
+            ]
+            .concat();
+            let events = map(table_with(columns, &["region", "code"]), events).unwrap();
+            show(&events[1..events.len() - 1])
+        };
+        let update = |tag, new: &[Option<&str>]| {
+            let note = (tag == b'O').then_some("note");
+            let n = (tag == b'O').then_some("5");
+            let old = [Some("large"), Some("1"), n, note];
+            xlog(enc::update(OID, Some((tag, &old)), new))
+        };
+        for tag in *b"KO" {
+            let events = map(vec![
+                update(tag, &[Some(UNCHANGED), Some("1"), Some("6"), Some("a")]),
+                // the other column of the key changed
+                update(tag, &[Some(UNCHANGED), Some("2"), Some("7"), Some("b")]),
+            ]);
+            assert_eq!(
+                events,
+                [
+                    r#"changes: upsert "large" 1 6 "a"; delete "large" 1 null null; insert "large" 2 7 "b""#
+                ],
+                "old tuple {}",
+                char::from(tag)
+            );
+        }
+        // another value left out beside it is not in the old key
+        let events = map(vec![update(
+            b'K',
+            &[Some(UNCHANGED), Some("1"), Some("6"), Some(UNCHANGED)],
+        )]);
+        assert_eq!(
+            events,
+            [r#"changes: upsert "large" 1 6 null omitting [(0, 3)]"#]
+        );
+    }
+
+    #[test]
+    fn a_key_left_out_without_the_old_one_is_r2() {
+        // no old row, and an old one that leaves it out too
+        for old in [None, Some((b'K', &[Some(UNCHANGED), None][..]))] {
+            let columns = &[("code", 25), ("n", 23)];
             let error = map(
-                table(),
+                table_with(columns, &["code"]),
                 vec![
                     begin(0x16B3748),
-                    relation(),
-                    xlog(enc::update(
-                        OID,
-                        old,
-                        &[Some("2"), Some(UNCHANGED), Some("6")],
-                    )),
+                    relation_keyed(OID, columns, &["code"]),
+                    xlog(enc::update(OID, old, &[Some(UNCHANGED), Some("6")])),
                 ],
             )
             .unwrap_err();
-            assert!(
-                matches!(error, StreamError::MissingValue { .. }),
-                "{error:?}"
-            );
-            assert_eq!(error.to_string(), expected);
+            let StreamError::KeyLeftOut {
+                table,
+                column,
+                position,
+            } = &error
+            else {
+                panic!("{error:?}");
+            };
+            assert_eq!(table.to_string(), "public.t");
+            assert_eq!(column, "code");
+            assert_eq!(*position, lsn::position(0x16B3748));
         }
+    }
+
+    /// The `Delete` of a moved row says which one its `Insert` was, so they stay together.
+    #[test]
+    fn a_moved_row_is_never_split_between_batches() {
+        for (before, sizes) in [(1023, &[1023, 2][..]), (1022, &[1024]), (1024, &[1024, 2])] {
+            let mut events = vec![begin(0x10), relation()];
+            for id in 0..before {
+                let id = id.to_string();
+                events.push(insert(&[Some(id.as_str()), None, None]));
+            }
+            events.push(xlog(enc::update(
+                OID,
+                Some((b'K', &[Some("1"), None, None])),
+                &[Some("5000"), Some(UNCHANGED), Some("6")],
+            )));
+            events.push(commit(0x10, 0x20));
+            let events = map(table(), events).unwrap();
+            let sent: Vec<&SourceChanges> =
+                events[1..events.len() - 1].iter().map(changes).collect();
+            let rows: Vec<usize> = sent.iter().map(|sent| sent.batch.num_rows()).collect();
+            assert_eq!(rows, sizes, "after {before} rows");
+            let (last, others) = sent.split_last().unwrap();
+            let end = last.batch.num_rows();
+            assert_eq!(last.batch.op(end - 2), Op::Delete);
+            assert_eq!(last.batch.value(0, end - 2), ValueRef::Int(1));
+            assert_eq!(last.batch.op(end - 1), Op::Insert);
+            assert_eq!(last.batch.value(0, end - 1), ValueRef::Int(5000));
+            assert_eq!(last.omitted, [(end - 1, 1)]);
+            assert!(others.iter().all(|sent| sent.omitted.is_empty()));
+        }
+    }
+
+    #[test]
+    fn a_transaction_carries_its_xid() {
+        let begin = ReplicationEvent::Begin {
+            final_lsn: Lsn(0x10),
+            xid: 0x0102_03F4,
+            commit_time_micros: COMMIT_TIME,
+        };
+        let row = insert(&[Some("1"), None, None]);
+        let events = map(table(), vec![begin, relation(), row, commit(0x10, 0x20)]).unwrap();
+        let SourceEvent::Begin { id, .. } = &events[0] else {
+            panic!("{:?}", show(&events));
+        };
+        assert_eq!(*id, TransactionId(vec![1, 2, 3, 0xF4]));
     }
 
     #[test]
@@ -1937,6 +2194,11 @@ mod tests {
         data[at + 6] = 0xff;
         let text = decode(vec![begin(0x10), relation(), xlog(Bytes::from(data))]);
         assert!(text.starts_with(prefix), "{text}");
+
+        // an insert has no row before it that a value could be unchanged from
+        let text = decode(change(&[Some("1"), Some(UNCHANGED), Some("5")]));
+        let expected = "an insert into public.t leaves out the value of column name";
+        assert_eq!(text, format!("{prefix}{expected}"));
 
         // a row with the wrong number of values
         let text = decode(change(&[Some("1"), Some("secret")]));

@@ -15,7 +15,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use tokio::time::Instant;
 
-use crate::change::{ChangeBatch, ChangeBatchBuilder, ColumnSpec, Op, ValueKind, ValueRef};
+use crate::change::{
+    ChangeBatch, ChangeBatchBuilder, ColumnSpec, Op, SourceChanges, ValueKind, ValueRef,
+};
 use crate::config::TableName;
 use crate::dest::{Destination, Found, OpenError, Opening, Reached, Standing};
 use crate::fill::{FillReport, FillStage, KeyValue, RowKey};
@@ -23,7 +25,7 @@ use crate::model::{Plan, plan_over};
 use crate::pairing::PairingId;
 use crate::position::{Position, at};
 use crate::source::{
-    RecordChange, Resume, ResumeError, Source, SourceEvent, StreamNames, TableShape,
+    RecordChange, Resume, ResumeError, Source, SourceEvent, StreamNames, TableShape, TransactionId,
 };
 use crate::start_over::StartsOver;
 use crate::state::store::{Entry, Store, StoreError, Stores, Table, Write};
@@ -862,16 +864,24 @@ pub(crate) fn begin(commit: u64) -> Step {
     Step::Event(SourceEvent::Begin {
         commit: at(commit),
         committed_at: UNIX_EPOCH,
+        id: TransactionId(commit.to_be_bytes().to_vec()),
     })
 }
 
 /// An update of the row with this id.
 pub(crate) fn row(id: i64) -> Step {
-    Step::Event(SourceEvent::Changes(batch(&table(), Op::Upsert, &[id])))
+    changed(Op::Upsert, id)
 }
 
 pub(crate) fn inserted(id: i64) -> Step {
-    Step::Event(SourceEvent::Changes(batch(&table(), Op::Insert, &[id])))
+    changed(Op::Insert, id)
+}
+
+fn changed(op: Op, id: i64) -> Step {
+    Step::Event(SourceEvent::Changes(SourceChanges {
+        batch: batch(&table(), op, &[id]),
+        omitted: Vec::new(),
+    }))
 }
 
 pub(crate) fn truncate() -> Step {

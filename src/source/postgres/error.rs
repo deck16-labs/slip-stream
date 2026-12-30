@@ -20,8 +20,8 @@ use crate::start_over::StartsOver;
 pub enum StreamError {
     /// R1
     Lost { at: String, reason: String },
-    /// R2
-    MissingValue {
+    /// R2: a change leaves a value of the key out, and the old key did not come with it.
+    KeyLeftOut {
         table: TableName,
         column: String,
         position: Position,
@@ -163,14 +163,15 @@ impl fmt::Display for StreamError {
             StreamError::Lost { at, reason } => {
                 write!(f, "lost the replication stream from {at}: {reason}")
             }
-            StreamError::MissingValue {
+            StreamError::KeyLeftOut {
                 table,
                 column,
                 position,
             } => write!(
                 f,
-                "{table}: a change at {} left out the value of {column}, and slip-stream has no copy of it, so this change cannot be recovered. Set REPLICA IDENTITY FULL on {table}, then start over.",
-                lsn::show(*position)
+                "{table}: the change at {} leaves out key column {column}, and does not say which row it is for. Postgres has sent the old key with such a change since its releases of February 2022. Update the source to the latest minor release of its version, or have it send whole old rows, which needs a primary key:\n  ALTER TABLE {} REPLICA IDENTITY FULL;\n  Then start over.",
+                lsn::show(*position),
+                table.sql()
             ),
             StreamError::Decode { position, detail } => write!(
                 f,
@@ -305,7 +306,7 @@ impl std::error::Error for StreamError {}
 impl StartsOver for StreamError {
     fn starts_over(&self) -> bool {
         match self {
-            StreamError::MissingValue { .. }
+            StreamError::KeyLeftOut { .. }
             | StreamError::NoPlace { .. }
             | StreamError::KeyChanged { .. }
             | StreamError::KeyReplaced { .. }
@@ -349,12 +350,12 @@ mod tests {
                 "lost the replication stream from rep@db:5432/app: the stream ended",
             ),
             (
-                StreamError::MissingValue {
-                    table: orders(),
-                    column: "note".into(),
+                StreamError::KeyLeftOut {
+                    table: TableName::parse("Sales.Order Lines").unwrap(),
+                    column: "code".into(),
                     position: lsn::position(0x16B3748),
                 },
-                "public.orders: a change at 0/16B3748 left out the value of note, and slip-stream has no copy of it, so this change cannot be recovered. Set REPLICA IDENTITY FULL on public.orders, then start over.",
+                "Sales.Order Lines: the change at 0/16B3748 leaves out key column code, and does not say which row it is for. Postgres has sent the old key with such a change since its releases of February 2022. Update the source to the latest minor release of its version, or have it send whole old rows, which needs a primary key:\n  ALTER TABLE \"Sales\".\"Order Lines\" REPLICA IDENTITY FULL;\n  Then start over.",
             ),
             (
                 StreamError::Decode {
@@ -477,7 +478,7 @@ mod tests {
         assert_eq!(
             starting_over,
             [
-                "MissingValue",
+                "KeyLeftOut",
                 "NoPlace",
                 "KeyChanged",
                 "KeyReplaced",

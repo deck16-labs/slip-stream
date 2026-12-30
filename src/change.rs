@@ -413,6 +413,18 @@ impl ChangeBatchBuilder {
     }
 }
 
+/// Changes to one table, as a source sends them.
+#[derive(Debug, Clone)]
+pub struct SourceChanges {
+    /// An omitted value is a NULL here.
+    pub batch: ChangeBatch,
+    /// The values that the source left out because they did not change, each by its row and
+    /// its column, as `ChangeBatch::value` counts them, in that order. Never one of the key.
+    /// An `Insert` has some only when its row had another key before: the `Delete` right
+    /// before it, in this batch, names that.
+    pub omitted: Vec<(usize, usize)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ChangeBatch {
     pub table: TableName,

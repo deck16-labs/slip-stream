@@ -5,7 +5,7 @@ pub mod postgres;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use crate::change::{ChangeBatch, ColumnSpec};
+use crate::change::{ChangeBatch, ColumnSpec, SourceChanges};
 use crate::config::TableName;
 use crate::fill::{FillReport, FillStage, RowKey};
 use crate::model::Plan;
@@ -102,6 +102,10 @@ impl TableShape {
     }
 }
 
+/// What a source calls one of its transactions. Only the source reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransactionId(pub Vec<u8>);
+
 /// One step of a source's stream. Transactions arrive whole and in commit order:
 /// `Begin`, then any number of `Changes` and `Truncate`, then `Commit`.
 #[derive(Debug, Clone)]
@@ -115,10 +119,11 @@ pub enum SourceEvent {
     Begin {
         commit: Position,
         committed_at: SystemTime,
+        id: TransactionId,
     },
     /// Rows of one of the plan's tables, at most `BATCH_ROWS`, in the columns the plan
     /// has for it. Changes to one table keep their order.
-    Changes(ChangeBatch),
+    Changes(SourceChanges),
     /// One of the plan's tables was emptied. Its rows sent earlier in the transaction
     /// come first.
     Truncate { table: TableName },

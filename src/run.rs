@@ -13,7 +13,7 @@ use crate::dest::Destination;
 use crate::dest::jsonl::JsonlFile;
 use crate::dest::postgres::PostgresDest;
 use crate::dest::postgres::checks::{DestError, compare_servers};
-use crate::engine::{self, EngineError, ModelError, Timings};
+use crate::engine::{self, EngineError, ModelError, RowUnknown, Timings};
 use crate::position::Position;
 use crate::source::postgres::PostgresSource;
 use crate::source::postgres::checks::CheckError;
@@ -40,6 +40,8 @@ pub enum Failed {
     Destination(Box<dyn std::error::Error + Send + Sync>),
     /// A row that a model cannot compute.
     Model(ModelError),
+    /// A row that the state should have, and does not.
+    Row(RowUnknown),
     /// The state file.
     State(StateError),
     /// The state and the copies do not go on together.
@@ -61,6 +63,7 @@ impl fmt::Display for RunError {
         match &self.what {
             Failed::Source(error) | Failed::Destination(error) => error.fmt(f)?,
             Failed::Model(error) => error.fmt(f)?,
+            Failed::Row(error) => error.fmt(f)?,
             Failed::State(error) => error.fmt(f)?,
             Failed::Start(error) => error.fmt(f)?,
         }
@@ -232,7 +235,7 @@ fn is_handover(error: &RunError) -> bool {
             error.downcast_ref::<CheckError>(),
             Some(CheckError::SlotInUse { .. })
         ),
-        Failed::Model(_) | Failed::State(_) | Failed::Start(_) => false,
+        Failed::Model(_) | Failed::Row(_) | Failed::State(_) | Failed::Start(_) => false,
     }
 }
 
@@ -418,6 +421,7 @@ fn run_error<S: Source, D: Destination>(
         EngineError::Source(error) => RunError::new(error, Failed::source, steps),
         EngineError::Destination(error) => RunError::new(error, Failed::destination, steps),
         EngineError::Model(error) => RunError::new(error, Failed::Model, steps),
+        EngineError::Row(error) => RunError::new(error, Failed::Row, steps),
         EngineError::State(error) => RunError::from(error),
     }
 }
