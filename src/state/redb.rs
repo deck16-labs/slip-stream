@@ -343,7 +343,6 @@ fn apply(write: &Write, table: &mut redb::Table<Slice, Slice>) -> Result<(), Sto
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::process::ExitStatusExt;
     use std::process::Command;
     use std::sync::Barrier;
     use std::sync::atomic::AtomicUsize;
@@ -862,6 +861,10 @@ mod tests {
             *counts.entry(found).or_insert(0) += 1;
         }
         eprintln!("100 altered copies: {counts:?}");
+        // Otherwise the copies no longer show what this is about.
+        for found in ["wrong", "told as damaged"] {
+            assert!(counts.contains_key(found), "none was {found}: {counts:?}");
+        }
     }
 
     /// How a file with these bytes is told to be damaged, when it is opened or read.
@@ -964,7 +967,7 @@ mod tests {
     fn a_panic_of_redb_is_printed_without_its_text() {
         const AGAIN: &str = "SLIP_STREAM_TEST_PANICS";
         if std::env::var_os(AGAIN).is_some() {
-            panic_in_every_way();
+            return panic_in_every_way();
         }
         let again = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "--nocapture"])
@@ -984,7 +987,7 @@ mod tests {
             }
         });
         let printed: Vec<String> = printed.collect();
-        // In the order of `panic_in_every_way`. Rust's own come after it.
+        // In the order of `panic_in_every_way`.
         let expected = [
             "redb at src/state/redb.rs",
             "the hook before: on another thread",
@@ -993,12 +996,11 @@ mod tests {
             "redb at src/state/redb.rs",
             "redb at src/state/redb.rs",
         ];
-        assert!(printed.starts_with(&expected.map(String::from)), "{stderr}");
-        assert_eq!(again.status.signal(), Some(6), "it was no abort: {stderr}");
+        assert_eq!(printed, expected, "{stderr}");
+        assert!(again.status.success(), "{stderr}");
     }
 
-    /// Ends the process.
-    fn panic_in_every_way() -> ! {
+    fn panic_in_every_way() {
         std::panic::set_hook(Box::new(|panic| {
             let text = panic.payload_as_str().unwrap_or_default();
             eprintln!("the hook before: {text}");
@@ -1018,17 +1020,18 @@ mod tests {
         assert!(done.is_err());
         assert!(catch_unwind(|| panic!("after it")).is_err());
 
+        // One while another unwinds. redb's would end the process here.
         struct PanicsToo;
         impl Drop for PanicsToo {
             fn drop(&mut self) {
-                panic!("secret {}", 4);
+                let _ = catch_unwind(|| panic!("secret {}", 4));
             }
         }
-        let _ = caught(|| {
+        let done = caught(|| {
             let _panics_too = PanicsToo;
-            panic!("secret {}", 3);
+            panic!("secret {}", 3)
         });
-        unreachable!("nobody can catch both");
+        assert!(done.is_err());
     }
 
     #[test]
