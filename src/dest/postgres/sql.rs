@@ -260,7 +260,23 @@ pub fn upsert_sql(schema: &str, copy: &str, columns: &[CopyColumn], key: &[usize
 }
 
 /// One `$n::text[]` per key column, in key order.
+///
+/// The keys are not simply joined with the copy, because then Postgres can choose to read
+/// the whole copy for every batch. It does when the catalog says that the copy has pages but
+/// no rows. A vacuum writes that there when it looks before the first rows are committed, and
+/// until the next one Postgres takes the copy for empty, however large it is. Here a subquery
+/// finds the row of one key, and `OFFSET 0` keeps Postgres from making a join of it. That
+/// leaves the primary key's index, or reading the table once for each key, which Postgres
+/// only chooses while the table has a few pages: it sees how many there are, whatever the
+/// catalog says.
+///
+/// The rows are then deleted by their place (`ctid`). It stays theirs meanwhile, because
+/// nobody else writes to a copy.
+///
+/// Postgres must plan it anew each time. A plan from when the copy had a few pages would go
+/// on reading the table for each key.
 pub fn delete_sql(schema: &str, copy: &str, columns: &[CopyColumn], key: &[usize]) -> String {
+    let table = qualified(schema, copy);
     let params: Vec<String> = (1..=key.len()).map(|i| format!("${i}::text[]")).collect();
     let aliases: Vec<String> = (1..=key.len()).map(|i| format!("v{i}")).collect();
     let conds: Vec<String> = key
@@ -277,8 +293,9 @@ pub fn delete_sql(schema: &str, copy: &str, columns: &[CopyColumn], key: &[usize
         })
         .collect();
     format!(
-        "DELETE FROM {} AS t USING unnest({}) AS u({}) WHERE {}",
-        qualified(schema, copy),
+        "DELETE FROM {table} WHERE ctid = ANY (ARRAY(\
+         SELECT f.ctid FROM unnest({}) AS u({}) CROSS JOIN LATERAL \
+         (SELECT t.ctid FROM {table} AS t WHERE {} OFFSET 0) AS f))",
         params.join(", "),
         aliases.join(", "),
         conds.join(" AND ")
@@ -422,7 +439,9 @@ mod tests {
         );
         assert_eq!(
             delete_sql("search", "Order Lines", &cols(), &[0]),
-            "DELETE FROM search.\"Order Lines\" AS t USING unnest($1::text[]) AS u(v1) WHERE t.id = u.v1::bigint"
+            "DELETE FROM search.\"Order Lines\" WHERE ctid = ANY (ARRAY(\
+             SELECT f.ctid FROM unnest($1::text[]) AS u(v1) CROSS JOIN LATERAL \
+             (SELECT t.ctid FROM search.\"Order Lines\" AS t WHERE t.id = u.v1::bigint OFFSET 0) AS f))"
         );
         // every column in the key: nothing to update
         assert!(
@@ -443,8 +462,9 @@ mod tests {
             .collect();
         assert_eq!(
             delete_sql("s", "t", &c, &[1, 0]),
-            "DELETE FROM s.t AS t USING unnest($1::text[], $2::text[]) AS u(v1, v2) \
-             WHERE t.b = u.v1::text AND t.\"select\" = u.v2::integer"
+            "DELETE FROM s.t WHERE ctid = ANY (ARRAY(\
+             SELECT f.ctid FROM unnest($1::text[], $2::text[]) AS u(v1, v2) CROSS JOIN LATERAL \
+             (SELECT t.ctid FROM s.t AS t WHERE t.b = u.v1::text AND t.\"select\" = u.v2::integer OFFSET 0) AS f))"
         );
         assert!(
             upsert_sql("s", "t", &c, &[0])
