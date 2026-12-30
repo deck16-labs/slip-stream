@@ -211,10 +211,11 @@ write, go live.
   a limit by size: 100 rows of 10 MB are 1 GB in memory, and 1024 are 10 GB (slice 4.3).
 - A lookup waits for the disk when the row is not in memory. On a slow disk, a busy table
   whose updates omit values can lag. `REPLICA IDENTITY FULL` avoids those lookups.
-- A damaged state file is not always noticed at the start. Some damage is never noticed,
-  and can give a wrong value. In rare cases, a damaged file ends the process without
-  slip-stream's own error, because redb panics twice (3 of 12,000 runs over damaged
-  files).
+- A damaged state file is not always noticed at the start. A damaged row is refused when it
+  is read. A row that is missing, or is as it was before an earlier save, is not noticed: a
+  copy can then lack it, or have the old one. In rare cases, a damaged file ends the
+  process without slip-stream's own error, because redb panics twice (3 of 12,000 runs over
+  damaged files).
 - A model that cannot compute an old version of a row still stops all models when that
   version is replayed in step 4.
 - A delete can still name a row the copy never had, when the model cannot compute the row

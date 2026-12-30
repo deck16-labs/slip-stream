@@ -940,8 +940,9 @@ What to know about this file:
   `docs/postgres-destination-setup.md` says how to make sure whose it is, and how to
   move it aside.
 
-  Some damage goes unnoticed, and can put a wrong value into a copy. So start over
-  after a disk has failed, also without this message.
+  A damaged row is never used. But some damage goes unnoticed: a row can be missing
+  from the file, or be there as it once was, and then a copy can lack the row or have
+  the old one. So start over after a disk has failed, also without this message.
 
 ### What slip-stream asks the source at startup
 
