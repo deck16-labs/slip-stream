@@ -399,11 +399,12 @@ fn the_fill_ends_where_a_standby_has_received() {
         runtime.block_on(async {
             let mut source = connect_to(&f).await;
             let started = Instant::now();
+            let shown = source.shown().await.unwrap().expect("it can fall back");
             let end = source.fill_end().await.unwrap();
             let took = started.elapsed();
             // a silent primary still writes something of its own now and then
             let after = tokio::task::block_in_place(|| wal_position(&mut primary.admin()));
-            let positions = [written, end, after];
+            let positions = [written, shown, end, after];
             assert!(positions.is_sorted(), "{:?}", positions.map(lsn::show));
             assert!(took < Duration::from_secs(4), "took {took:?} after {last}");
 
@@ -501,6 +502,14 @@ fn the_fill_ends_past_every_commit_that_a_standby_without_a_stream_shows() {
         );
         assert!(
             later >= end && took < Duration::from_secs(10),
+            "took {took:?}"
+        );
+        // This does not wait for it.
+        let started = Instant::now();
+        let shown = source.shown().await.unwrap();
+        let took = started.elapsed();
+        assert!(
+            shown >= Some(later) && took < Duration::from_secs(4),
             "took {took:?}"
         );
         source.shutdown().await;

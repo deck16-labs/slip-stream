@@ -131,6 +131,10 @@ pub struct Saved {
     pub first_copy: FirstCopy,
     /// What was read into the mirror of each of `tables`.
     pub read: Vec<Progress>,
+    /// Every change that those reads could have seen is before this, as the source said.
+    /// `None` before the first of them is saved, and for a source that never shows less than
+    /// it did before.
+    pub seen: Option<Position>,
     /// What was written from it to the copies.
     pub written: Vec<Progress>,
     /// The number of the last flush of the copies' first rows.
@@ -286,13 +290,23 @@ impl State {
         Ok(())
     }
 
-    /// Step 1: the mirror of the table at `place` has the rows that `progress` counts. Saves
-    /// both together. `place` is an index into `Saved::tables`, here and below.
-    pub async fn rows_read(&mut self, place: usize, progress: Progress) -> Result<(), StateError> {
+    /// Step 1: the mirror of the table at `place` has the rows that `progress` counts, and
+    /// the source had shown nothing past `seen` when they were read. Saves all of it together.
+    /// The source can be behind what it showed an earlier run, whose rows are still here: so
+    /// `Saved::seen` never goes back. `place` is an index into `Saved::tables`, here and below.
+    pub async fn rows_read(
+        &mut self,
+        place: usize,
+        progress: Progress,
+        seen: Option<Position>,
+    ) -> Result<(), StateError> {
+        let seen = seen.max(self.saved.seen);
         let name = &self.saved.tables[place].table;
-        let writes = vec![put(READ, name, progress.to_bytes())];
+        let mut writes = vec![put(READ, name, progress.to_bytes())];
+        writes.extend(seen.map(|seen| put(META, "seen", seen.to_bytes())));
         self.write_with_mirrors(writes).await?;
         self.saved.read[place] = progress;
+        self.saved.seen = seen;
         Ok(())
     }
 
@@ -559,6 +573,7 @@ fn begin(new: NewPipeline) -> (Saved, Vec<u32>, Vec<Write>) {
         tables,
         first_copy: FirstCopy::Read,
         read: progress.clone(),
+        seen: None,
         written: progress,
         flush: 0,
         position,
@@ -642,6 +657,9 @@ impl Reader<'_> {
             progress.collect::<Result<Vec<Progress>, StateError>>()
         };
         let (read, written) = (progress(READ)?, progress(WRITTEN)?);
+        // Not every file has it.
+        let seen = self.get(META, "seen")?;
+        let seen = seen.map(|seen| position(&seen).ok_or_else(|| self.unreadable("seen")));
         let saved = Saved {
             pairing: self.pairing()?,
             destination_made: self.meta("made", |value| match value {
@@ -654,6 +672,7 @@ impl Reader<'_> {
             tables,
             first_copy: self.first_copy()?,
             read,
+            seen: seen.transpose()?,
             written,
             flush: self.meta("flush", |value| {
                 Some(u64::from_be_bytes(value.try_into().ok()?))
@@ -1072,6 +1091,7 @@ mod tests {
             tables: vec![new.tables[1].clone(), new.tables[0].clone()],
             first_copy: FirstCopy::Read,
             read: vec![Progress::default(); 2],
+            seen: None,
             written: vec![Progress::default(); 2],
             flush: 0,
             position: at(0x10),
@@ -1091,7 +1111,7 @@ mod tests {
         let line_row = state.mirrors().key(0, &line);
         state.mirrors_mut().put(line_row.clone(), "a line".into());
         let some = progress(Some(&line), 5, false);
-        state.rows_read(0, some.clone()).await.unwrap();
+        state.rows_read(0, some.clone(), None).await.unwrap();
         expected.read[0] = some.clone();
         assert_eq!(*state.saved(), expected);
         assert_eq!(state.mirrors().waiting(), 0);
@@ -1102,8 +1122,10 @@ mod tests {
             .mirrors_mut()
             .put(order_row.clone(), "an order".into());
         let all = progress(Some(&order), u64::MAX, true);
-        state.rows_read(1, all.clone()).await.unwrap();
+        let seen = Some(at(0x1f));
+        state.rows_read(1, all.clone(), seen).await.unwrap();
         expected.read[1] = all.clone();
+        expected.seen = seen;
         assert_eq!(*state.saved(), expected);
         let mut state = reopen(state, &dir);
         let found = state.mirrors().rows(&[line_row.clone(), order_row]).await;
@@ -1361,7 +1383,7 @@ mod tests {
         state.destination_made().await.unwrap();
         let three = RowKey(vec![KeyValue::Int(3)]);
         let read = progress(Some(&three), 0x105, true);
-        state.rows_read(1, read).await.unwrap();
+        state.rows_read(1, read, Some(at(0x28))).await.unwrap();
         state.read_ended(at(0x30)).await.unwrap();
         change_mirrors(&mut state);
         state.save(at(0x30), Vec::new()).await.unwrap();
@@ -1380,8 +1402,9 @@ mod tests {
             (MISSING, bytes(line), bytes(two)),
             (MISSING, bytes(order), bytes(one)),
         ];
+        let seen = ("seen", position(0x28).to_vec());
         let mut expected = contents_of(Now {
-            meta: vec![end.clone(), round.clone()],
+            meta: vec![end.clone(), round.clone(), seen.clone()],
             made: 1,
             flush: 0,
             position: 0x30,
@@ -1404,7 +1427,7 @@ mod tests {
         let round = ("round", vec![0, 0, 0, 2]);
         let mirrors = &mirrors[..2];
         let mut expected = contents_of(Now {
-            meta: vec![end.clone(), round.clone()],
+            meta: vec![end.clone(), round.clone(), seen.clone()],
             made: 1,
             flush: 0,
             position: 0x30,
@@ -1440,7 +1463,7 @@ mod tests {
             }
             drop(state);
             let mut expected = contents_of(Now {
-                meta: [vec![end.clone(), round.clone()], more].concat(),
+                meta: [vec![end.clone(), round.clone(), seen.clone()], more].concat(),
                 made: 1,
                 flush: if step == 3 { 0x1234 } else { 0x1235 },
                 position: 0x30,
@@ -1492,6 +1515,29 @@ mod tests {
         assert_eq!(state.saved(), fresh.saved());
         drop((state, fresh));
         assert_eq!(contents(&dir), contents(&fresh_dir));
+    }
+
+    /// A source that has fallen back shows less than an earlier run saw, whose rows are still
+    /// here.
+    #[tokio::test]
+    async fn what_was_seen_never_goes_back() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = StateDir::new(folder.path());
+        let mut state = State::make(&dir, pipeline()).await.unwrap();
+        for (now, seen) in [
+            // One that never falls back says nothing, and nothing is saved then.
+            (None, None),
+            (Some(0x30), Some(0x30)),
+            (Some(0x20), Some(0x30)),
+            (None, Some(0x30)),
+            (Some(0x31), Some(0x31)),
+        ] {
+            let read = state.rows_read(0, Progress::default(), now.map(at));
+            read.await.unwrap();
+            assert_eq!(state.saved().seen, seen.map(at));
+            state = reopen(state, &dir);
+            assert_eq!(state.saved().seen, seen.map(at));
+        }
     }
 
     /// Redb files whose reads or saves fail, or whose saves panic, while they are told to.
@@ -1583,7 +1629,7 @@ mod tests {
         for call in 0..3 {
             state.mirrors_mut().put(key.clone(), "row".into());
             let failed = match call {
-                0 => state.rows_read(0, some.clone()).await,
+                0 => state.rows_read(0, some.clone(), Some(at(0x18))).await,
                 1 => state.read_ended(at(0x20)).await,
                 _ => state.save(at(0x30), vec![put("t", "2")]).await,
             };
@@ -1680,7 +1726,7 @@ mod tests {
                 match call {
                     0 => state.save(at(0x20), Vec::new()).await,
                     1 => state.destination_made().await,
-                    2 => state.rows_read(0, Progress::default()).await,
+                    2 => state.rows_read(0, Progress::default(), None).await,
                     3 => state.read_ended(at(0x20)).await,
                     4 => state.caught_up().await,
                     5 => state.rows_written(1, 0, Progress::default()).await,
@@ -1851,7 +1897,7 @@ mod tests {
             })
         };
         for key in [
-            "version", "flush", "pairing", "position", "step", "made", "names",
+            "version", "flush", "pairing", "position", "step", "made", "names", "seen",
         ] {
             assert_eq!(altered(META, key, "secret"), damaged(key));
         }

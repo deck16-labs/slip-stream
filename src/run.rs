@@ -570,6 +570,10 @@ mod tests {
             panic!("read rows again before streaming");
         }
 
+        async fn shown(&mut self) -> Result<Option<Position>, io::Error> {
+            Ok(None)
+        }
+
         /// Where the pipeline began, so that no stream is needed before the copies are
         /// written, and then past it.
         async fn fill_end(&mut self) -> Result<Position, io::Error> {

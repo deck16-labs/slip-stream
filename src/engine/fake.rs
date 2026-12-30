@@ -68,6 +68,9 @@ pub(crate) enum Call {
     SaveRead(u64),
     /// The same, and that the table has no more.
     SaveTableRead(u64),
+    /// The source was asked how far it has shown itself. Only one that can fall back records
+    /// this.
+    Shown,
     /// The state was told that every table is read, and where the mirrors are right.
     SaveReadEnd(u64),
     /// The source was asked for this many rows of a table again. Each of them comes next.
@@ -329,6 +332,9 @@ pub(crate) struct FakeSource {
     pub(crate) start_takes: Duration,
     /// How long `fill_end` takes.
     pub(crate) end_takes: Duration,
+    /// How far it says it has shown itself, if it can fall back, and how long it takes to.
+    pub(crate) shown: Option<Position>,
+    pub(crate) shown_takes: Duration,
     /// Each table's reads. Once they are empty, a read finds no rows.
     pub(crate) reads: Vec<VecDeque<ReadStep>>,
     /// What each check gives, in order; once empty, an empty report.
@@ -362,6 +368,8 @@ impl FakeSource {
             begin_takes: Duration::ZERO,
             start_takes: Duration::ZERO,
             end_takes: Duration::ZERO,
+            shown: None,
+            shown_takes: Duration::ZERO,
             reads: Vec::new(),
             checks: VecDeque::new(),
             fill_end: at(0),
@@ -488,6 +496,16 @@ impl Source for FakeSource {
             }
         }
         Ok((!found.is_empty()).then(|| found.finish(&there.table)))
+    }
+
+    async fn shown(&mut self) -> Result<Option<Position>, FakeError> {
+        if self.shown.is_some() {
+            self.recorder.record(Call::Shown);
+        }
+        if !self.shown_takes.is_zero() {
+            tokio::time::sleep(self.shown_takes).await;
+        }
+        Ok(self.shown)
     }
 
     async fn fill_end(&mut self) -> Result<Position, FakeError> {
@@ -944,7 +962,7 @@ pub(super) async fn read_rows(state: &mut State, table: &Mirrored, rows: ChangeB
         done: true,
     };
     Placed::whole(table, rows, state.mirrors()).apply(state.mirrors_mut());
-    state.rows_read(table.place, progress).await.unwrap();
+    state.rows_read(table.place, progress, None).await.unwrap();
 }
 
 /// Saves everything that waits, at the next position.

@@ -14,6 +14,8 @@ use serde_json::Value;
 use slip_stream::engine::Timings;
 use slip_stream::run::Failed;
 use slip_stream::source::postgres::error::StreamError;
+use slip_stream::source::postgres::lsn;
+use slip_stream::state::FirstCopy;
 use support::clean_exit;
 use support::compare::{Differences, Table, compare, read};
 use support::harness::mirrored_tables;
@@ -21,7 +23,8 @@ use support::mirror::read_mirror;
 use support::pg::{COMMIT_WAITS, PgServer, committing, wait_until};
 use support::stream::{
     HeldReads, Running, Slot, StreamFixture, error_within, is_read_after, is_read_again,
-    make_many_tables, replay, run_sql, wait_for, wait_replayed, wait_slot_inactive,
+    make_many_tables, replay, run_sql, state_left, wait_for, wait_replayed, wait_slot_inactive,
+    wal_position,
 };
 
 /// The most any wait takes; a passing test is done long before.
@@ -85,6 +88,15 @@ impl<'a> Pipe<'a> {
             None => HeldReads::of(self.primary, &self.name),
             Some(standby) => HeldReads::on_standby(self.primary, standby, &self.name),
         }
+    }
+
+    /// Waits until `running` has written the copies, and has streamed every commit up to now.
+    fn streams_past_now(&self, running: &Running) {
+        running.wait_stderr(|stderr| stderr.contains("\ninfo: wrote "), TIMEOUT);
+        let last = format!("insert into {} values (9999, 0, 'last')", self.name);
+        sql(self.primary, &last);
+        let is_last = |line: &Value| line["key"]["id"] == 9999;
+        wait_for(&self.f, |lines| lines.iter().any(is_last), TIMEOUT);
     }
 
     /// Waits until `running` has written the copies, and stops it. Then the copy and the mirror
@@ -250,26 +262,23 @@ fn a_commit_that_is_seen_before_its_replay_ends_is_before_the_rounds_end() {
         big("new")
     ));
     held.release();
-    running.wait_stderr(|stderr| stderr.contains("\ninfo: wrote "), TIMEOUT);
-    // The stream is past that commit once the file has this row.
-    sql(
-        &primary,
-        &format!("insert into {name} values (9999, 0, 'last')"),
-    );
-    let is_last = |line: &Value| line["key"]["id"] == 9999;
-    wait_for(&pipe.f, |lines| lines.iter().any(is_last), TIMEOUT);
+    pipe.streams_past_now(&running);
     let stderr = pipe.ends_right(running);
     assert_eq!(read_again(&stderr), ["1 row", "1 row"], "{stderr}");
 }
 
-/// A pipeline on `server`, which no other test uses, with a second table that is read last:
-/// while that is held, the first step cannot end. Only a session that asks for it waits for a
-/// synchronous standby.
-fn with_a_gate<'a>(server: &'a PgServer, name: &str) -> (Pipe<'a>, String) {
-    let mut pipe = Pipe::new(server, None, name);
+/// A pipeline on `primary`, or on its standby, which no other test uses, with a second table
+/// that is read last: while that is held, the first step cannot end. Only a session that asks
+/// for it waits for a synchronous standby.
+fn with_a_gate<'a>(
+    primary: &'a PgServer,
+    standby: Option<&'a PgServer>,
+    name: &str,
+) -> (Pipe<'a>, String) {
+    let mut pipe = Pipe::new(primary, standby, name);
     let gate = format!("{name}_z");
     sql(
-        server,
+        primary,
         &format!(
             "create table {gate} (id bigint primary key);
              alter publication {name} add table {gate};
@@ -307,7 +316,7 @@ fn move_and_wait(pipe: &Pipe<'_>, mut gate: HeldReads<'_>) -> Receiver<()> {
 #[test]
 fn slip_stream_as_the_only_synchronous_standby_gets_past_step_2() {
     let server = PgServer::start(&[], &[]);
-    let (pipe, gate) = with_a_gate(&server, "miss_sync");
+    let (pipe, gate) = with_a_gate(&server, None, "miss_sync");
     let _waits = server.while_commits_wait_for("*");
     let held = HeldReads::of(&server, &gate);
     let running = pipe.f.spawn();
@@ -322,7 +331,7 @@ fn slip_stream_as_the_only_synchronous_standby_gets_past_step_2() {
 #[test]
 fn another_standby_that_does_not_answer_ends_the_run_and_the_next_goes_on() {
     let server = PgServer::start(&[], &[]);
-    let (pipe, gate) = with_a_gate(&server, "miss_nobody");
+    let (pipe, gate) = with_a_gate(&server, None, "miss_nobody");
     let waits = server.while_commits_wait_for("nobody");
     let held = HeldReads::of(&server, &gate);
     let answer_limit = Duration::from_secs(2);
@@ -354,4 +363,70 @@ fn another_standby_that_does_not_answer_ends_the_run_and_the_next_goes_on() {
     let resuming = "\ninfo: resuming the first copy at ";
     assert!(stderr.contains(resuming), "{stderr}");
     assert_eq!(read_again(&stderr), ["1 row"], "{stderr}");
+}
+
+/// A standby that has crashed starts again from before what it showed, here from before a commit
+/// that the first run has read. The next run reads the rest while the standby stays there, so
+/// where that one is then says nothing of the rows that are saved. A step 2 that ended there
+/// would take the new value under the row's old key for its own. It has to go on until the
+/// standby is past that commit, and a stop ends it meanwhile.
+#[test]
+fn a_standby_that_crashed_is_waited_for_until_it_is_where_an_earlier_run_saw_it() {
+    // Otherwise a page that is written out can tell the standby to start from later.
+    let primary = PgServer::start(&[], &[("bgwriter_lru_maxpages", "0")]);
+    if primary.version_num < 160_000 {
+        eprintln!("skipped: logical slots on a standby need Postgres 16");
+        return;
+    }
+    let standby = primary.standby_of("standby_phys");
+    let (pipe, gate) = with_a_gate(&primary, Some(&standby), "miss_crash");
+    let name = &pipe.name;
+    for server in [&primary, &standby] {
+        sql(server, "checkpoint");
+        wait_replayed(&standby, &primary);
+    }
+    // The WAL of this transaction begins here.
+    let before = wal_position(&mut primary.admin());
+    sql(
+        &primary,
+        &format!(
+            "begin;
+             update {name} set id = 0 where id = {ROWS};
+             insert into {name} values ({ROWS}, 0, {});
+             commit",
+            big("new")
+        ),
+    );
+    wait_replayed(&standby, &primary);
+    let mut held = HeldReads::on_standby(&primary, &standby, &gate);
+    let running = pipe.f.spawn();
+    held.wait_for_the_fill(TIMEOUT);
+    clean_exit(&running.stop());
+    held.release();
+    wait_slot_inactive(&standby, name);
+    let saved = state_left(&pipe.f);
+    assert_eq!(saved.first_copy, FirstCopy::Read);
+    assert!(saved.seen > Some(before), "{:?}", saved.seen);
+
+    // From now on it waits before it replays a commit, once it takes connections.
+    sql(&standby, "alter system set recovery_min_apply_delay = '1h'");
+    standby.restart_immediately();
+    let shows = format!("select exists (select 1 from {name} where id = 0)");
+    let shows: bool = standby.admin().query_one(&shows, &[]).unwrap().get(0);
+    assert!(!shows, "the standby is past the commit");
+    let running = pipe.f.spawn();
+    let streams = format!("select active from pg_replication_slots where slot_name = '{name}'");
+    wait_until(&standby, &streams, "step 2 did not begin");
+    let waited = clean_exit(&running.stop());
+    wait_slot_inactive(&standby, name);
+
+    sql(&standby, "alter system reset recovery_min_apply_delay");
+    sql(&standby, "select pg_reload_conf()");
+    let running = pipe.f.spawn();
+    pipe.streams_past_now(&running);
+    let stderr = pipe.ends_right(running);
+    assert_eq!(read_again(&stderr), ["1 row"], "{stderr}");
+    let there = lsn::show(saved.seen.unwrap());
+    let waits = format!("; catching up to {there}\ninfo: stopped during the first copy;");
+    assert!(waited.contains(&waits), "{waited}");
 }

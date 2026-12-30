@@ -762,6 +762,8 @@ async fn the_fill_end_is_at_or_past_every_commit_a_read_saw() {
         lsn::show(before),
         lsn::show(after)
     );
+    // It keeps what it has shown, so the state needs no such position.
+    assert_eq!(source.shown().await.unwrap(), None);
 }
 
 /// The insert position skips the next page's header when the last record ends

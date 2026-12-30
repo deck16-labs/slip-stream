@@ -1134,7 +1134,7 @@ fn no_output_has_a_key_value() {
             ..read
         };
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        runtime.block_on(state.rows_read(0, altered)).unwrap();
+        runtime.block_on(state.rows_read(0, altered, None)).unwrap();
         drop(state);
         let error = pipe.refused();
         assert_eq!(

@@ -6,8 +6,9 @@
 //! None of the three is kinder than a real one, but for what is named below. The destination
 //! loses what it had not made durable. The source goes on committing, sends everything after its
 //! slot's position again, and its slot can fall back, or miss the last confirmation of a stream.
-//! Its reads can see a transaction later than its stream has it. A save of a position takes a
-//! while, in which the run goes on, and can die. Each refuses what the real one would. After
+//! Its reads can see a transaction later than its stream has it, and after a death it can show
+//! less than before, as a standby does that crashed. A save of a position takes a while, in
+//! which the run goes on, and can die. Each refuses what the real one would. After
 //! every step the order that the engine promises is asserted, after every save the mirrors, and
 //! after every transaction at the destination the copies.
 //!
@@ -198,13 +199,17 @@ enum Meanwhile {
     /// is back at the one it was told before the last.
     SlotBackByOne,
     SlotBackToFirst,
+    /// It is a standby, which crashes and starts again from long before: at first it shows no
+    /// transaction at all, and then one more with each call.
+    FallsBack,
 }
 
-const MEANWHILE: [Meanwhile; 4] = [
+const MEANWHILE: [Meanwhile; 5] = [
     Meanwhile::Nothing,
     Meanwhile::Commits,
     Meanwhile::SlotBackByOne,
     Meanwhile::SlotBackToFirst,
+    Meanwhile::FallsBack,
 ];
 
 fn show(position: Position) -> String {
@@ -302,6 +307,8 @@ struct Lasting {
     history: Arc<History>,
     /// How many of its transactions are committed.
     committed: usize,
+    /// How many of these, the last ones, the source does not show yet after it fell back.
+    behind: usize,
     /// How many calls the source had since the last of them.
     calls_since: usize,
     /// Those that no read sees yet, by their index, and when one will. `None` until their
@@ -509,7 +516,7 @@ impl Lasting {
 
     /// The last run ended by itself: everything has come all the way, and the source knows.
     fn assert_current(&self) {
-        assert_eq!(self.committed, self.history.transactions.len());
+        assert_eq!(self.shown(), self.history.transactions.len());
         let copies = self.copies.as_ref().expect("the copies are made");
         assert!(copies.live, "the copies are hidden");
         self.assert_rows(copies);
@@ -525,9 +532,14 @@ impl Lasting {
         assert_eq!(meta(state, "made"), [1], "the copies are noted");
     }
 
+    /// How many transactions the source shows, unless somebody waits for one of them.
+    fn shown(&self) -> usize {
+        self.committed - self.behind
+    }
+
     /// Where the source's WAL ends.
     fn head(&self) -> Position {
-        let last = self.committed.checked_sub(1);
+        let last = self.shown().checked_sub(1);
         at(last.map_or(FIRST, |last| self.history.transactions[last].head))
     }
 
@@ -541,7 +553,7 @@ impl Lasting {
     /// The rows of a source table that a read finds now.
     fn table(&self, table: usize) -> Rows {
         let is_seen = |transaction| self.is_seen(transaction);
-        self.history.table_seen(table, self.committed, is_seen)
+        self.history.table_seen(table, self.shown(), is_seen)
     }
 
     /// An earlier transaction that the next one has to wait for, by its index. Postgres lets
@@ -588,6 +600,7 @@ impl Lasting {
 
     /// The source has a call, and goes on by itself meanwhile.
     fn goes_on(&mut self) {
+        self.behind = self.behind.saturating_sub(1);
         let now = self.step_of_the_copy();
         while let Some(Commits::InStep(step, calls)) = self.next_commits() {
             let is_due = now > step || (now == step && self.calls_since >= calls);
@@ -668,6 +681,7 @@ impl Lasting {
             Meanwhile::Commits => _ = self.commit(),
             Meanwhile::SlotBackByOne => self.slot_back_by_one(),
             Meanwhile::SlotBackToFirst => self.slot = self.told[0],
+            Meanwhile::FallsBack => self.behind = self.committed,
         }
     }
 
@@ -716,6 +730,7 @@ impl World {
         World::with(Lasting {
             history: history.clone(),
             committed: 0,
+            behind: 0,
             calls_since: 0,
             unseen: BTreeMap::new(),
             slot: at(FIRST),
@@ -1096,7 +1111,7 @@ impl WorldSource {
     /// Queues where the WAL ends, if everything before that is sent.
     fn tell_the_head(&mut self) {
         let world = self.world.now();
-        if self.next == world.committed {
+        if self.next == world.shown() {
             let progress = SourceEvent::Progress {
                 position: world.head(),
             };
@@ -1188,16 +1203,20 @@ impl Source for WorldSource {
 
     /// S28 to S30.
     async fn check_resume(&mut self, resume: &Resume<'_>) -> Result<(), ResumeError<Fault>> {
-        let (slot, head) = {
-            let world = self.world.now();
-            world.alive().map_err(ResumeError::Source)?;
-            (world.slot, world.head())
-        };
         let Resume {
             saved,
             destination,
             records,
         } = *resume;
+        let (slot, head) = {
+            let mut world = self.world.now();
+            world.alive().map_err(ResumeError::Source)?;
+            // A standby is waited for.
+            while world.behind > 0 && world.head() < destination.unwrap_or(saved) {
+                world.behind -= 1;
+            }
+            (world.slot, world.head())
+        };
         let known = records.get(&slot.to_bytes()).map_err(ResumeError::State)?;
         let why = if head < destination.unwrap_or(saved) {
             format!("the source ends at {}, before the copies", show(head))
@@ -1292,6 +1311,12 @@ impl Source for WorldSource {
         Ok(self.found(table, &found))
     }
 
+    async fn shown(&mut self) -> Result<Option<Position>, Fault> {
+        let world = self.world.now();
+        world.alive()?;
+        Ok(Some(world.head()))
+    }
+
     async fn fill_end(&mut self) -> Result<Position, Fault> {
         let mut world = self.world.now();
         world.alive()?;
@@ -1306,6 +1331,10 @@ impl Source for WorldSource {
             }),
             "a transaction did not commit in its step"
         );
+        let seen = world.state.as_ref().unwrap().get(&("meta", "seen".into()));
+        if reading && seen.is_some_and(|seen| world.head().to_bytes()[..] < seen[..]) {
+            world.met.insert(Met::EndBeforeWhatWasSeen);
+        }
         world.written_until = world.head();
         Ok(world.head())
     }
@@ -1372,7 +1401,10 @@ impl Source for WorldSource {
             }
             let seen_at = {
                 let mut world = self.world.now();
-                if self.next < world.committed {
+                if self.next < world.shown() {
+                    None
+                } else if world.behind > 0 {
+                    world.behind -= 1;
                     None
                 } else if world.step_of_the_copy() < 4 {
                     // Nothing more comes in this step while the engine only waits.

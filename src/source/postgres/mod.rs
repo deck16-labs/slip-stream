@@ -89,6 +89,8 @@ pub struct PostgresSource {
     /// Where the slot may be: where startup found it and what `start` told it, or what
     /// `confirm` told it since. The next save remembers it.
     seen: Vec<Position>,
+    /// Whether the server is a standby, once `shown` has asked.
+    on_standby: Option<bool>,
     /// Whether `start` sent START_REPLICATION in the client's session, which then takes no
     /// other command.
     started: bool,
@@ -231,6 +233,7 @@ impl PostgresSource {
             queue: VecDeque::new(),
             told: None,
             seen: vec![confirmed],
+            on_standby: None,
             started: false,
             streams: false,
             read_in_key_order: false,
@@ -744,6 +747,25 @@ impl Source for PostgresSource {
         let shape = &self.plan.tables[table];
         let operators = self.key_operators(table);
         self.reader.read_again(shape, &operators, rows).await
+    }
+
+    /// How far a standby has received or replayed the WAL, whichever is further. That misses a
+    /// commit that it still replays without a stream from its primary, for which `fill_end`
+    /// waits. A primary has none: after a crash it still has every commit that was on its disk,
+    /// and its last record can have been past that.
+    ///
+    /// Asked in the session that will stream, because a read can wait in the other one.
+    async fn shown(&mut self) -> Result<Option<Position>, StreamError> {
+        let on_standby = match self.on_standby {
+            Some(on_standby) => on_standby,
+            None => self.is_standby().await?,
+        };
+        self.on_standby = Some(on_standby);
+        if !on_standby {
+            return Ok(None);
+        }
+        let (_, end) = self.wal_end().await?;
+        Ok(Some(end))
     }
 
     async fn fill_end(&mut self) -> Result<Position, StreamError> {

@@ -333,6 +333,10 @@ impl<S: Source + Send> Source for Dying<S> {
         rows.map_err(Broken::Real)
     }
 
+    async fn shown(&mut self) -> Result<Option<Position>, Self::Error> {
+        self.side.shown().await.map_err(Broken::Real)
+    }
+
     async fn fill_end(&mut self) -> Result<Position, Self::Error> {
         let end = Source::fill_end(&mut self.side).await;
         end.map_err(Broken::Real)

@@ -377,6 +377,8 @@ pub(super) enum Met {
     MoveThroughAReadKey,
     /// Rows that were read again only once a transaction was over.
     ReadThatWaits,
+    /// Reads that ended while the source was behind what an earlier run had seen.
+    EndBeforeWhatWasSeen,
     /// A run that died while a save was open.
     SaveOpenOverADeath,
     /// A flush of the destination while one was open.
@@ -395,12 +397,13 @@ pub(super) enum Met {
 }
 
 impl Met {
-    const EVERY: [Met; 12] = [
+    const EVERY: [Met; 13] = [
         Met::Mark,
         Met::SecondRound,
         Met::RoundCutShort,
         Met::MoveThroughAReadKey,
         Met::ReadThatWaits,
+        Met::EndBeforeWhatWasSeen,
         Met::SaveOpenOverADeath,
         Met::FlushInASave,
         Met::TransactionInASave,

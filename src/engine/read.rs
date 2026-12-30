@@ -1,10 +1,11 @@
 //! Step 1 of the first copy: reads the rows that the source's tables hold into the mirrors,
 //! one table after another.
 
-use std::future::Future;
-use std::pin::Pin;
+use std::future::{Future, ready};
+use std::pin::{Pin, pin};
+use std::time::Duration;
 
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout};
 
 use super::first_copy::{Pace, ask_both, label, log_begun, resume_after};
 use super::rows::{Mirrored, Placed};
@@ -12,12 +13,16 @@ use super::{EngineError, Timings, log_warnings};
 use crate::dest::Destination;
 use crate::fill::{FillStage, RowKey};
 use crate::source::Source;
-use crate::state::State;
+use crate::state::{Progress, State};
+
+/// How long a stop waits for the source to say how far it has shown itself, without which the
+/// last rows cannot be saved. The next run reads them again.
+const STOP_WAIT: Duration = Duration::from_secs(2);
 
 /// Reads each of `tables` until a read finds no more rows, from where the state says on. The
-/// rows are saved together with how far the table is. Then saves where the source is, which
-/// is where the mirrors are right. False when `stop` came first, with everything saved that
-/// was read.
+/// rows are saved together with how far the table is, and with how far the source had shown
+/// itself by then. Then saves where the mirrors are right. False when `stop` came first, with
+/// everything saved that was read, if the source still answers.
 pub(super) async fn read<S: Source, D: Destination>(
     source: &mut S,
     dest: &mut D,
@@ -71,8 +76,7 @@ pub(super) async fn read<S: Source, D: Destination>(
                 biased;
                 () = &mut stop => {
                     if progress != state.saved().read[table.place] {
-                        let saved = state.rows_read(table.place, progress).await;
-                        saved.map_err(EngineError::State)?;
+                        save(source, state, table.place, progress, ready(())).await?;
                     }
                     return Ok(false);
                 }
@@ -93,8 +97,10 @@ pub(super) async fn read<S: Source, D: Destination>(
             progress.after = Some(last.to_bytes().into());
             after = Some(last);
             if saved_at.elapsed() >= timings.fill_flush_every || timings.is_full(state.mirrors()) {
-                let saved = state.rows_read(table.place, progress.clone()).await;
-                saved.map_err(EngineError::State)?;
+                let read = progress.clone();
+                if !save(source, state, table.place, read, &mut stop).await? {
+                    return Ok(false);
+                }
                 saved_at = Instant::now();
             }
             if reported_at.elapsed() >= timings.report_every {
@@ -113,8 +119,9 @@ pub(super) async fn read<S: Source, D: Destination>(
             }
         }
         progress.done = true;
-        let saved = state.rows_read(table.place, progress).await;
-        saved.map_err(EngineError::State)?;
+        if !save(source, state, table.place, progress, &mut stop).await? {
+            return Ok(false);
+        }
         saved_at = Instant::now();
         after = None;
         announce(index + 1);
@@ -124,6 +131,9 @@ pub(super) async fn read<S: Source, D: Destination>(
         () = &mut stop => return Ok(false),
         end = source.fill_end() => end.map_err(EngineError::Source)?,
     };
+    // Rows that an earlier run read can be from after what the source shows now: a standby that
+    // has crashed starts again from before. It comes there while step 2 streams.
+    let end = state.saved().seen.map_or(end, |seen| seen.max(end));
     state.read_ended(end).await.map_err(EngineError::State)?;
     // What this run read, since the time is this run's too.
     eprintln!(
@@ -133,6 +143,33 @@ pub(super) async fn read<S: Source, D: Destination>(
         source.show(end)
     );
     Ok(true)
+}
+
+/// Saves what was read of the table at `place`, with how far the source has shown itself.
+/// That is asked only now, so that every change that a read could have seen is before it. False
+/// when `stop` came first. Then the source has a moment left to answer: without that, nothing
+/// is saved.
+async fn save<S: Source, D>(
+    source: &mut S,
+    state: &mut State,
+    place: usize,
+    progress: Progress,
+    stop: impl Future<Output = ()>,
+) -> Result<bool, EngineError<S::Error, D>> {
+    let mut shown = pin!(source.shown());
+    let (seen, goes_on) = tokio::select! {
+        biased;
+        () = stop => (timeout(STOP_WAIT, shown).await, false),
+        seen = &mut shown => (Ok(seen), true),
+    };
+    let seen = match seen {
+        Ok(Ok(seen)) => seen,
+        Ok(Err(error)) if goes_on => return Err(EngineError::Source(error)),
+        _ => return Ok(false),
+    };
+    let saved = state.rows_read(place, progress, seen).await;
+    saved.map_err(EngineError::State)?;
+    Ok(goes_on)
 }
 
 fn start_line(label: &str, estimate: Option<u64>) -> String {
@@ -200,7 +237,7 @@ mod tests {
         let tables = mirrored(&source.plan, state.saved());
         for (table, progress) in tables.iter().zip(read) {
             state
-                .rows_read(table.place, progress.clone())
+                .rows_read(table.place, progress.clone(), None)
                 .await
                 .unwrap();
         }
@@ -571,6 +608,100 @@ mod tests {
         source.recorder.clear();
         assert!(is_over(run(&mut source, &mut state, 60_000).await.0));
         assert_eq!(source.recorder.made(), [begins(1), SaveReadEnd(0x500)]);
+    }
+
+    /// Such a source is asked after the last read of the rows that a save has, and before it.
+    #[tokio::test(start_paused = true)]
+    async fn how_far_a_source_was_that_can_fall_back_is_saved_with_the_rows() {
+        let mut source = source_of(vec![rows(&[1]), pause(1500), rows(&[2]), rows(&[3])]);
+        source.shown = Some(at(0x300));
+        let mut state = state_with(&source, &[], None).await;
+        assert!(is_over(run(&mut source, &mut state, 60_000).await.0));
+        assert_eq!(
+            source.recorder.made(),
+            [
+                begins(0),
+                Read(0, None),
+                Read(0, Some(1)),
+                Shown,
+                SaveRead(2),
+                Read(0, Some(2)),
+                Read(0, Some(3)),
+                Shown,
+                SaveTableRead(3),
+                SaveReadEnd(0x500),
+            ]
+        );
+        assert_eq!(state.saved().seen, Some(at(0x300)));
+    }
+
+    /// A standby that crashes starts again from before what it showed the last run.
+    #[tokio::test(start_paused = true)]
+    async fn the_mirrors_are_right_only_past_what_an_earlier_run_saw() {
+        for (now, end, ends_at) in [(0x300, 0x400, 0x700), (0x800, 0x900, 0x900)] {
+            let mut source = source_of(vec![rows(&[1]), pause(5000)]);
+            source.shown = Some(at(0x700));
+            let mut state = state_with(&source, &[], None).await;
+            assert!(!is_over(run(&mut source, &mut state, 300).await.0));
+            assert_eq!(state.saved().seen, Some(at(0x700)));
+
+            // This run saves rows too, while the source may still be behind.
+            let file = source.recorder.files().pop().unwrap();
+            let mut source = source_of(vec![rows(&[2]), pause(1500), rows(&[3])]);
+            source.shown = Some(at(now));
+            source.fill_end = at(end);
+            let mut state = state_from(&source.recorder, file, None);
+            assert!(is_over(run(&mut source, &mut state, 60_000).await.0));
+            let made = source.recorder.made();
+            assert!(made.contains(&SaveRead(3)), "{made:?}");
+            assert_eq!(made.last(), Some(&SaveReadEnd(ends_at)));
+            assert_eq!(state.saved().seen, Some(at(now.max(0x700))));
+            let end = at(ends_at);
+            assert_eq!(
+                state.saved().first_copy,
+                FirstCopy::CatchUp { end, round: 1 }
+            );
+        }
+    }
+
+    /// The rows of a save need the source's answer. A stop waits a moment for it, and then goes
+    /// without them.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_does_not_wait_long_for_how_far_the_source_was() {
+        let far = Some(at(0x300));
+        // The stop comes while rows are read, while the source is asked about once a second,
+        // and while it is asked at a table's end.
+        let while_reading: fn() -> Vec<ReadStep> = || vec![rows(&[8]), pause(5000)];
+        let after_a_second = || vec![rows(&[8]), pause(1000), rows(&[9]), pause(5000)];
+        let at_the_end = || vec![rows(&[8])];
+        for (reads, stop_ms, asked_at, then) in [
+            (while_reading, 1100, 1100, SaveRead(6)),
+            (after_a_second, 1100, 1000, SaveRead(7)),
+            (at_the_end, 100, 0, SaveTableRead(6)),
+        ] {
+            for (takes, ended_at, saved) in [
+                (1500, asked_at + 1500, Some(then)),
+                (3_600_000, stop_ms + 2000, None),
+            ] {
+                let mut source = source_of(reads());
+                source.shown = far;
+                source.shown_takes = Duration::from_millis(takes);
+                let mut state = state_with(&source, &[part(5, 7)], None).await;
+                let started = Instant::now();
+                let (result, calls) = run(&mut source, &mut state, stop_ms).await;
+                assert!(!is_over(result));
+                assert_eq!(started.elapsed().as_millis() as u64, ended_at);
+                let mut last = calls.into_iter().rev();
+                if let Some(saved) = saved {
+                    assert_eq!(last.next(), Some((ended_at, saved)));
+                    assert_eq!(state.saved().seen, far);
+                } else {
+                    assert_eq!(state.saved().read, [part(5, 7)]);
+                    assert_eq!(state.saved().seen, None);
+                }
+                assert_eq!(last.next(), Some((asked_at, Shown)));
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

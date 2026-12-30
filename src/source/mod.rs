@@ -192,8 +192,15 @@ pub trait Source {
         table: usize,
         rows: &[(RowKey, TransactionId)],
     ) -> impl Future<Output = Result<Option<ChangeBatch>, Self::Error>> + Send;
-    /// Where the source is now: at or past the commit of every change that an earlier read
-    /// could have seen. It may take some seconds to know that. The engine drops it only to stop.
+    /// Where the source is now, if it can later show less than it does now, as a standby does
+    /// that has crashed: at or past the commit of every change that an earlier read could have
+    /// seen. `None` for a source that keeps all that it has shown. Unlike `fill_end` it waits
+    /// for nothing, so it can miss a change that such a source shows before it is past it. Only
+    /// before `start`, and also after a read that was dropped. The engine drops it only to stop.
+    fn shown(&mut self) -> impl Future<Output = Result<Option<Position>, Self::Error>> + Send;
+    /// Where the source is now: at or past the commit of every change that an earlier read of
+    /// this run could have seen. It may take some seconds to know that. The engine drops it
+    /// only to stop.
     fn fill_end(&mut self) -> impl Future<Output = Result<Position, Self::Error>> + Send;
     /// At each progress line of the first copy; an error stops the run.
     fn check_fill(
