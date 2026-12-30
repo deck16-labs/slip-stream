@@ -17,7 +17,8 @@ use crate::state::StateError;
 const NO_VALUE: &str = "(none)";
 
 /// How long a source goes on asking for what it must know before it gives another
-/// event, unless it is told otherwise. Then its stream ends with an error.
+/// event, unless it is told otherwise. Then its stream ends with an error. A destination
+/// that is asked whether it is still there has as long.
 pub const ANSWER_LIMIT: Duration = Duration::from_secs(30);
 
 /// The most keys that `Source::read_again` takes.
@@ -209,12 +210,12 @@ pub trait Source {
     /// The next event, or `None` when the stream has ended for good. Must be
     /// cancel-safe: the engine polls it in `select!` and drops it when a timer fires.
     fn next(&mut self) -> impl Future<Output = Result<Option<SourceEvent>, Self::Error>> + Send;
-    /// The destination holds everything up to `position`, and the state is saved there
-    /// with what `remember` gave for it. The source treats nothing after it as consumed.
-    /// It may send the confirmation later.
+    /// The state is saved at `position`, with what `remember` gave for it, and has everything
+    /// up to there: in its mirrors, and once the copies are written, the destination holds it
+    /// too. The source treats nothing after it as consumed. It may send the confirmation later.
     fn confirm(&mut self, position: Position);
     /// Delivers the last confirmation, if it has not gone out yet, then closes. Errors
-    /// are dropped: the destination already holds everything that was confirmed.
+    /// are dropped: what was confirmed is saved, and the next `start` tells the source again.
     fn shutdown(self) -> impl Future<Output = ()> + Send;
 }
 

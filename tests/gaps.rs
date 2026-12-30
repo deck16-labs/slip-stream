@@ -636,6 +636,7 @@ impl Pipe {
         let copied = copied_before(&self.made, at, found.len()) as i64;
         let made = self.made.len() as i64;
         let expected: Vec<_> = (copied + 1..=made).map(|n| self.lines_of(n)).collect();
+        assert!(!expected.is_empty(), "every transaction is in the copies");
         assert_eq!(found, expected);
 
         let [(a, _), (b, _)] = models(&self.name);
@@ -682,6 +683,8 @@ fn dies_and_goes_on(to: To, gap: Gap) {
     pipe.write(5);
     if to == To::File {
         pipe.wait_for_the_copies();
+        // These the copies cannot have, whatever they have of the others.
+        pipe.write(5);
     }
     for (model, sql) in models(&pipe.name) {
         let expected = source_rows(pipe.server, &format!("({sql}) q"), COLUMNS);

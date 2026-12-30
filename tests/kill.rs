@@ -74,7 +74,7 @@ enum Kill {
     /// This long after the run has started on the second table. No later run
     /// may read the first.
     ReadingSecond(Duration),
-    /// This long after every table is read, while the mirrors catch up, or just after.
+    /// This long after every table is read, while the mirrors catch up.
     CatchingUp(Duration),
     /// This long after the run has started to write the copies.
     Writing(Duration),
@@ -399,12 +399,13 @@ fn kill_and_restart(
                 written = rows;
                 rows > 0
             }
+            (Kill::CatchingUp(_), Phase::Mirrors) => true,
             // Each logs its end once that is saved.
             (Kill::CatchingUp(_), Phase::Reading { .. }) => false,
             (Kill::Written, phase) => matches!(phase, Phase::CatchingUp | Phase::Current),
-            (Kill::CatchingUp(_) | Kill::AfterMove | Kill::After(_), _) => true,
+            (Kill::AfterMove | Kill::After(_), _) => true,
             _ => panic!(
-                "seed {seed}: the step was over before run {i}, for {kill:?}, was ended, at {phase:?}: raise SEED_ROWS"
+                "seed {seed}: the step was over before run {i}, for {kill:?}, was ended, at {phase:?}: raise SEED_ROWS, or shorten the delay"
             ),
         };
         assert!(
@@ -416,6 +417,7 @@ fn kill_and_restart(
     assert!(
         ended.first_table > 0
             && ended.second_table > 0
+            && ended.mirrors > 0
             && ended.writing > 0
             && ended.moved_while_writing > 0,
         "seed {seed}: {ended}"
@@ -455,6 +457,27 @@ fn writes(workload: &mut Workload, rng: &mut Rng, truncates: bool) -> Batch {
     batch.sql.extend(rest.sql);
     batch.changes.extend(rest.changes);
     batch
+}
+
+/// The ids of the table at `table` after `changes`, which began with its `SEED_ROWS` rows.
+fn ids_after(changes: &[Vec<(usize, Change)>], table: usize) -> BTreeSet<i64> {
+    let mut ids: BTreeSet<i64> = (1..=SEED_ROWS).collect();
+    for (_, change) in changes.iter().flatten().filter(|(of, _)| *of == table) {
+        match *change {
+            Change::Insert(id) | Change::Update(id) => {
+                ids.insert(id);
+            }
+            Change::Delete(id) => {
+                ids.remove(&id);
+            }
+            Change::Rekey { from, to } => {
+                ids.remove(&from);
+                ids.insert(to);
+            }
+            Change::Truncate => ids.clear(),
+        }
+    }
+    ids
 }
 
 /// Whether `lines`, each `upsert 5`, `delete 5`, or `truncate`, are what a
@@ -557,9 +580,10 @@ fn kills_leave_a_complete_file(name: &str, truncates: bool) {
         );
     }
     let found = transactions(&path);
-    let earlier = copied_before(&notes, written_at(&f.path("state")), found.len());
+    let at = written_at(&f.path("state"));
+    let earlier = copied_before(&notes, at, found.len());
     assert!(earlier > 0, "seed {seed}: the copies had no transaction");
-    let changes = &changes[earlier..];
+    let (before, changes) = changes.split_at(earlier);
     assert_eq!(models.len(), SHAPES.len());
     let (mut rows_held, mut rows_copied, mut commits) = (0, 0, 0);
     for (Side { model, sql, key }, (table, filtered)) in models.iter().zip(SHAPES) {
@@ -582,11 +606,28 @@ fn kills_leave_a_complete_file(name: &str, truncates: bool) {
                 lsn::show(pair[0])
             );
         }
+        // The notes leave this open for a transaction that others wrote WAL after.
+        assert!(
+            positions[0] > at,
+            "seed {seed}: the first transaction ends at {}, and the copies had everything up to {}",
+            lsn::show(positions[0]),
+            lsn::show(at)
+        );
         // the writing resumed exactly after the last row it recorded, each time
         let copied = filled_ids(&path, model, &key[0]);
         assert!(
             !copied.is_empty() && copied.is_sorted_by(|a, b| a < b),
             "seed {seed}: the copied rows of model {model} are not each there once, in key order"
+        );
+        // A row that is missing or too many would not show in the replay if a later
+        // transaction writes or deletes it.
+        let copied: BTreeSet<i64> = copied.into_iter().collect();
+        let held = ids_after(before, table);
+        let lacking: Vec<&i64> = held.difference(&copied).filter(|_| !filtered).collect();
+        let extra: Vec<&i64> = copied.difference(&held).collect();
+        assert!(
+            lacking.is_empty() && extra.is_empty(),
+            "seed {seed}: the copied rows of model {model} are not those after {earlier} transactions: {lacking:?} are missing, and {extra:?} are too many"
         );
 
         // every transaction has its marker, and the model's lines in it are

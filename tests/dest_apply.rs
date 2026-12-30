@@ -406,6 +406,53 @@ async fn an_open_destination_can_still_be_asked() {
     assert!(error.starts_with(&place), "{error}");
 }
 
+/// It hangs, here for a lock. The engine does nothing else while it asks, so that must end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_destination_that_gives_no_answer_is_given_up() {
+    let server = shared();
+    let schema = "apply_silent";
+    let limit = Duration::from_secs(1);
+    let mut dest = connect(server, schema).await.answer_within(limit);
+    open_for(&mut dest, &copies(), Standing::New).await.unwrap();
+    let table = format!("{schema}._slip_stream_progress");
+    let mut holder = blocking(|| server.admin_db("slip_dest"));
+    let lock = format!("begin; lock table {table} in access exclusive mode");
+    blocking(|| holder.batch_execute(&lock).unwrap());
+
+    let started = Instant::now();
+    let looked = tokio::time::timeout(Duration::from_secs(20), dest.look()).await;
+    let took = started.elapsed();
+    let error = looked.map(|found| found.err());
+    let text = match &error {
+        Ok(Some(error)) => error.to_string(),
+        _ => String::new(),
+    };
+    // Lets go of the session before anything can fail: it must not end in async code.
+    let (holding, found) = blocking(move || {
+        let row = holder.query_one("select pg_backend_pid()", &[]).unwrap();
+        let query = text.lines().nth(1).unwrap_or_default();
+        let found = server.admin_db("slip_dest").query(query, &[]).unwrap();
+        let granted = found.iter().filter(|row| row.get("granted"));
+        let granted: Vec<i32> = granted.map(|row| row.get("pid")).collect();
+        holder.batch_execute("commit").unwrap();
+        (row.get::<_, i32>(0), granted)
+    });
+
+    let error = error.expect("`look` gave up").expect("it had no answer");
+    assert!(took >= limit, "took {took:?}");
+    assert!(!error.starts_over());
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "the destination {} gave no answer within 1 s. Its server hangs or cannot be reached, or another session holds a lock on {table}, as VACUUM FULL and LOCK TABLE do. See that the server takes a connection from this machine. To see which session has a lock and what it runs, in the destination:\n  SELECT a.pid, a.application_name, a.state, a.wait_event, l.mode, l.granted, a.query FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_stat_activity a USING (pid) WHERE l.relation = '{table}'::regclass;\nStart slip-stream again once that is over: it goes on where it was.",
+            dest.endpoint()
+        )
+    );
+    // the query names the session that has the lock
+    assert_eq!(found, [holding]);
+    assert!(dest.look().await.unwrap().is_some());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_off_synchronous_commit_is_turned_back_on_and_any_other_is_kept() {
     let server = shared();

@@ -187,7 +187,8 @@ async fn run_to_postgres(
         biased;
         () = &mut stop => return stopped_before_streaming(),
         connected = PostgresDest::connect(config, &copies) => connected.map_err(unusable)?,
-    };
+    }
+    .answer_within(timings.answer_limit);
     eprintln!(
         "info: connected to the destination {} (Postgres {})",
         dest.endpoint(),

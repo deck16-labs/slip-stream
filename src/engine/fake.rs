@@ -262,7 +262,7 @@ pub(crate) enum ReadStep {
 /// Plays its reads to a first copy, then a script of events, then waits forever.
 pub(crate) struct FakeSource {
     pub(crate) names: StreamNames,
-    /// The last position it was told.
+    /// The last position it was told. The real one's slot never goes back from there.
     pub(crate) confirmed: Position,
     /// What `check_resume` fails with, if it does.
     pub(crate) refuses: Option<FakeError>,
@@ -272,7 +272,9 @@ pub(crate) struct FakeSource {
     pub(crate) script: VecDeque<Step>,
     /// The script of the stream that is started after `stop`.
     pub(crate) second: VecDeque<Step>,
-    /// Whether it was stopped, and not started again.
+    /// Whether it streams: from `start` until `stop`.
+    streams: bool,
+    /// Whether it was stopped.
     stopped: bool,
     /// Kept across cancelled `next` calls, so a wait is never restarted.
     pub(crate) until: Option<Instant>,
@@ -309,6 +311,7 @@ impl FakeSource {
             plan: plan(&["orders"], &[("orders", "select id from orders")]),
             script: VecDeque::new(),
             second: VecDeque::new(),
+            streams: false,
             stopped: false,
             until: None,
             awaited: None,
@@ -322,6 +325,13 @@ impl FakeSource {
             estimate: None,
             recorder: recorder.clone(),
         }
+    }
+
+    /// Starts its stream where it is confirmed, without a call of `start`, for a test of the
+    /// stream alone. The state has to be made by then.
+    pub(crate) fn is_started(&mut self) {
+        self.streams = true;
+        self.recorder.moved(|at| at.source = Some(self.confirmed));
     }
 }
 
@@ -417,6 +427,8 @@ impl Source for FakeSource {
     }
 
     async fn start(&mut self, after: Position) -> Result<(), FakeError> {
+        assert!(!self.streams, "it streams already");
+        assert!(after >= self.confirmed, "the changes before that are gone");
         self.recorder.record(Call::Start(number_of(after)));
         self.recorder.moved(|at| at.source = Some(after));
         if !self.start_takes.is_zero() {
@@ -424,22 +436,23 @@ impl Source for FakeSource {
         }
         if self.stopped {
             self.script = std::mem::take(&mut self.second);
-            self.stopped = false;
         }
+        self.confirmed = after;
+        self.streams = true;
         Ok(())
     }
 
     async fn stop(&mut self) -> Result<(), FakeError> {
-        assert!(!self.stopped, "stopped twice");
+        assert!(self.streams, "there is nothing to stop");
         self.recorder.record(Call::Stop);
         self.script.clear();
         (self.until, self.awaited) = (None, None);
-        self.stopped = true;
+        (self.streams, self.stopped) = (false, true);
         Ok(())
     }
 
     async fn next(&mut self) -> Result<Option<SourceEvent>, FakeError> {
-        assert!(!self.stopped, "a stream that was stopped gives nothing");
+        assert!(self.streams, "only a stream has events");
         if self.saving && self.waits_for_saves {
             // `confirm` comes between this call and the next one.
             return std::future::pending().await;
@@ -485,6 +498,9 @@ impl Source for FakeSource {
     }
 
     fn confirm(&mut self, position: Position) {
+        assert!(self.streams, "nothing sends it any more");
+        assert!(position >= self.confirmed, "it goes back");
+        self.confirmed = position;
         self.saving = false;
         self.recorder.record(Call::Confirm(number_of(position)));
         self.recorder.moved(|at| at.source = Some(position));

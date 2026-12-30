@@ -121,7 +121,8 @@ pub struct ColumnRefused {
 pub trait Destination {
     type Error: StartsOver + std::error::Error + Send + Sync + 'static;
     /// Whose copies are here; `None` when there are none. Changes nothing. An error says
-    /// that this cannot be told.
+    /// that this cannot be told, also when nothing answers for long: the engine waits for
+    /// this, and does nothing else meanwhile.
     fn look(
         &mut self,
     ) -> impl Future<Output = Result<Option<Found<Self::Error>>, Self::Error>> + Send;

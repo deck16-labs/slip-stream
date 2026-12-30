@@ -1605,12 +1605,21 @@ async fn a_key_whose_collation_changed_during_the_fill_stops_before_the_stream()
     let t = "src_collation_other";
     let _slot = table(t);
     let mut source = connect(server, t).await;
+    source.read_rows(0, None).await.unwrap();
     recollate(t, "note");
     start(&mut source).await.unwrap();
     recollate(t, "code");
     sql(server, &format!("insert into {t} (code) values ('c')"));
     let (_, batches, _) = transaction_batches(&mut source).await;
     assert_eq!(show_rows(&batches[0]), [r#"insert "c" null"#]);
+    source.shutdown().await;
+
+    // Nor in a run that goes on after an earlier one has read every row.
+    let t = "src_collation_read";
+    let _slot = table(t);
+    let mut source = connect(server, t).await;
+    recollate(t, "code");
+    start(&mut source).await.unwrap();
     source.shutdown().await;
 }
 
@@ -2295,6 +2304,7 @@ async fn a_table_altered_between_two_streams_is_noticed() {
         );
         let _slot = Slot::logical(server, t);
         let mut source = connect(server, t).await;
+        source.read_rows(0, None).await.unwrap();
         start(&mut source).await.unwrap();
         sql(server, &format!("insert into {t} values ('a', 'one')"));
         let (_, _, saved) = transaction_changes(&mut source).await;

@@ -94,6 +94,8 @@ pub struct PostgresSource {
     started: bool,
     /// Whether that session streams: from the end of `start` until `stop`.
     streams: bool,
+    /// Whether this process has called `read_rows`, and has not streamed since.
+    read_in_key_order: bool,
     watch: Watch,
 }
 
@@ -231,6 +233,7 @@ impl PostgresSource {
             seen: vec![confirmed],
             started: false,
             streams: false,
+            read_in_key_order: false,
             watch: Watch::default(),
         })
     }
@@ -273,6 +276,7 @@ impl PostgresSource {
         after: Option<&RowKey>,
         limit: usize,
     ) -> Result<Option<ChangeBatch>, StreamError> {
+        self.read_in_key_order = true;
         let shape = &self.plan.tables[table];
         let operators = self.key_operators(table);
         self.reader.read(shape, &operators, after, limit).await
@@ -435,15 +439,16 @@ impl PostgresSource {
     /// name, for hours at times, so it read on when a table, a column, or the key
     /// was replaced meanwhile. The stream tells of that only when a row of the
     /// table changes later, and none may. It never tells of a key in another
-    /// order, in which the fill skipped rows. Only the fill needs that order, so with
-    /// `streamed`, when the stream has run since, it does not matter any more.
-    async fn check_tables(&mut self, streamed: bool) -> Result<(), StreamError> {
+    /// order, in which `read_rows` skipped rows. Only that needs the order: without a call
+    /// of it since the last stream, or in a run that went on after the reads, it does not
+    /// matter.
+    async fn check_tables(&mut self) -> Result<(), StreamError> {
         let now = read_tables_again(&mut self.client, &self.tables)
             .await
             .map_err(StreamError::Check)?;
         for (info, now) in self.tables.iter().zip(&now) {
             self.mapper.check(info.oid, now.as_ref())?;
-            let now = now.as_ref().filter(|_| !streamed);
+            let now = now.as_ref().filter(|_| self.read_in_key_order);
             if let Some(column) = now.and_then(|now| recollated(info, now)) {
                 return Err(StreamError::KeyRecollated {
                     table: info.table.clone(),
@@ -764,13 +769,12 @@ impl Source for PostgresSource {
         // The first stream's session was idle through the whole fill. A firewall that
         // forgot it lets no answer through, and nothing else would end the wait.
         let limit = self.reader.limit;
-        let streamed = self.started;
         let checks = async {
-            if streamed {
+            if self.started {
                 self.connect_again().await?;
             }
             self.check_slot_again().await?;
-            self.check_tables(streamed).await
+            self.check_tables().await
         };
         match tokio::time::timeout(limit, checks).await {
             Ok(checked) => checked?,
@@ -794,6 +798,7 @@ impl Source for PostgresSource {
         self.tell(after);
         self.seen.push(after);
         self.streams = true;
+        self.read_in_key_order = false;
         Ok(())
     }
 

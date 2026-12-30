@@ -27,6 +27,7 @@ use crate::dest::{
 };
 use crate::pg::{Endpoint, ServerInstance, no_answer, reason};
 use crate::position::Position;
+use crate::source::ANSWER_LIMIT;
 use crate::types::TypeTree;
 use progress::{Held, ProgressRow, VERSION, held};
 use sql::{
@@ -71,6 +72,8 @@ pub struct PostgresDest {
     held: Held,
     checked: Option<Checked>,
     write: Option<Write>,
+    /// How long `look` waits for an answer.
+    limit: Duration,
 }
 
 /// What `check` learned, for `open`.
@@ -239,6 +242,7 @@ impl PostgresDest {
                 },
                 checked: None,
                 write: None,
+                limit: ANSWER_LIMIT,
             });
         }
 
@@ -323,7 +327,14 @@ impl PostgresDest {
             held,
             checked: None,
             write: None,
+            limit: ANSWER_LIMIT,
         })
+    }
+
+    /// Sets how long `look` waits for an answer, in place of `ANSWER_LIMIT`.
+    pub fn answer_within(mut self, limit: Duration) -> PostgresDest {
+        self.limit = limit;
+        self
     }
 
     pub fn endpoint(&self) -> &Endpoint {
@@ -969,10 +980,18 @@ impl PostgresDest {
 impl Destination for PostgresDest {
     type Error = DestError;
 
+    /// Nothing about the session itself ends the wait for a server that says nothing.
     async fn look(&mut self) -> Result<Option<Found<DestError>>, DestError> {
-        match self.state {
-            SchemaState::Missing | SchemaState::Empty => Ok(None),
-            SchemaState::Ours => self.whose().await.map(Some),
+        if self.state != SchemaState::Ours {
+            return Ok(None);
+        }
+        match tokio::time::timeout(self.limit, self.whose()).await {
+            Ok(found) => found.map(Some),
+            Err(_) => Err(DestError::Unanswered {
+                at: Box::new(self.endpoint.clone()),
+                schema: self.schema.clone(),
+                limit: self.limit,
+            }),
         }
     }
 

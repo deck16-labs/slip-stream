@@ -2,10 +2,11 @@
 //! need no server.
 
 use std::fmt;
+use std::time::Duration;
 
 use super::sql::{CopyColumn, PROGRESS, hidden_name};
 use crate::config::names::quote_ident;
-use crate::pg::{Endpoint, ServerInstance};
+use crate::pg::{Endpoint, ServerInstance, no_answer, sql_literal};
 use crate::start_over::StartsOver;
 
 /// The destination's part of the steps to start over: what to drop in it.
@@ -134,6 +135,12 @@ pub enum DestError {
         /// Connecting again adds the labels that an enum has got, and finds any other
         /// change.
         may_be_outdated: bool,
+    },
+    /// It was asked whose copies it has, and said nothing for so long.
+    Unanswered {
+        at: Box<Endpoint>,
+        schema: String,
+        limit: Duration,
     },
     Failed {
         at: Box<Endpoint>,
@@ -273,6 +280,12 @@ impl fmt::Display for DestError {
                 f,
                 "the destination {at} failed {during}: it refuses a value of the source as one of its column's type (SQLSTATE {code})"
             ),
+            DestError::Unanswered { at, schema, limit } => write!(
+                f,
+                "the destination {at} gave {}. Its server hangs or cannot be reached, or another session holds a lock on {schema}.{PROGRESS}, as VACUUM FULL and LOCK TABLE do. See that the server takes a connection from this machine. To see which session has a lock and what it runs, in the destination:\n  SELECT a.pid, a.application_name, a.state, a.wait_event, l.mode, l.granted, a.query FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_stat_activity a USING (pid) WHERE l.relation = {}::regclass;\nStart slip-stream again once that is over: it goes on where it was.",
+                no_answer(*limit),
+                sql_literal(&format!("{}.{PROGRESS}", quote_ident(schema)))
+            ),
             DestError::Failed { at, during, reason } => {
                 write!(f, "the destination {at} failed {during}: {reason}")
             }
@@ -301,6 +314,7 @@ impl StartsOver for DestError {
             | DestError::SameDatabase { .. }
             | DestError::Encoding { .. }
             | DestError::ValueRefused { .. }
+            | DestError::Unanswered { .. }
             | DestError::Failed { .. } => false,
         }
     }
@@ -615,6 +629,14 @@ mod tests {
                 difference: s("it lost a label"),
             }),
             "the type public.order_status changed on the source since the copies in schema search were made: it lost a label. The copies may hold values that no longer match."
+        );
+        assert_eq!(
+            going_on(DestError::Unanswered {
+                at: at().into(),
+                schema: s("Shop"),
+                limit: Duration::from_secs(30),
+            }),
+            "the destination postgres@db:5432/search gave no answer within 30 s. Its server hangs or cannot be reached, or another session holds a lock on Shop._slip_stream_progress, as VACUUM FULL and LOCK TABLE do. See that the server takes a connection from this machine. To see which session has a lock and what it runs, in the destination:\n  SELECT a.pid, a.application_name, a.state, a.wait_event, l.mode, l.granted, a.query FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_stat_activity a USING (pid) WHERE l.relation = '\"Shop\"._slip_stream_progress'::regclass;\nStart slip-stream again once that is over: it goes on where it was."
         );
         assert_eq!(
             going_on(DestError::Failed {

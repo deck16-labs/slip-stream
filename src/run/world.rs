@@ -262,14 +262,35 @@ const KINDS: [Step; 19] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Died {
     Before(Step),
-    /// A call that leaves nothing behind, but takes a while: `start` or `stop`.
-    In(&'static str),
+    /// This call, which leaves nothing behind, but takes a while, and how many of its kind
+    /// went well before it.
+    In(&'static str, usize),
 }
 
-/// How many steps a run may make. The one after them does not happen, and every call after
-/// that fails: the run is dead.
+/// The calls that a run can die in.
+const CALLS: [&str; 2] = ["start", "stop"];
+
+/// When a run dies. Every call after that fails.
 #[derive(Debug, Clone, Copy)]
-struct Fuse(usize);
+enum Fuse {
+    /// After so many steps: the next one does not happen.
+    Steps(usize),
+    /// In one of `CALLS`, after so many of its kind.
+    Call(usize, usize),
+}
+
+impl Fuse {
+    /// Every fuse in turn, from `Steps(0)` on: the next one of its kind, or the first one of
+    /// the next kind once a run `survived` this one.
+    fn next(self, survived: bool) -> Option<Fuse> {
+        match self {
+            Fuse::Steps(steps) if !survived => Some(Fuse::Steps(steps + 1)),
+            Fuse::Call(call, before) if !survived => Some(Fuse::Call(call, before + 1)),
+            Fuse::Steps(_) => Some(Fuse::Call(0, 0)),
+            Fuse::Call(call, _) => (call + 1 < CALLS.len()).then_some(Fuse::Call(call + 1, 0)),
+        }
+    }
+}
 
 /// What happens on the source between a death and the next run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -359,10 +380,12 @@ struct Lasting {
     /// The state file's entries. `None` when there is no file.
     state: Option<Entries>,
     state_is_open: bool,
-    /// How many steps the run may still make; `None` for as many as it likes.
-    left: Option<usize>,
+    /// When the run dies; `None` for never. Each step takes one off `Fuse::Steps`.
+    fuse: Option<Fuse>,
     /// Where the run died.
     died: Option<Died>,
+    /// How many of each of `CALLS` it made.
+    calls: BTreeMap<&'static str, usize>,
     /// Whether the last page of a mirror was empty: its table is written then.
     mirror_is_over: bool,
     /// The steps of each run.
@@ -380,11 +403,13 @@ impl Lasting {
     /// Lets `effect` happen for good if the fuse does.
     fn step(&mut self, step: Step, effect: impl FnOnce(&mut Lasting)) -> Result<(), Fault> {
         self.alive()?;
-        if self.left == Some(0) {
-            self.died = Some(Died::Before(step));
-            return Err(Fault::Died);
+        if let Some(Fuse::Steps(left)) = &mut self.fuse {
+            let Some(rest) = left.checked_sub(1) else {
+                self.died = Some(Died::Before(step));
+                return Err(Fault::Died);
+            };
+            *left = rest;
         }
-        self.left = self.left.map(|left| left - 1);
         effect(self);
         self.runs.last_mut().expect("a run makes it").push(step);
         self.assert_in_order();
@@ -392,13 +417,17 @@ impl Lasting {
         Ok(())
     }
 
-    /// Dies in `call` when the run has no step left. What is lasting is as if it died before
-    /// the next step, but the run finds out in another place.
-    fn dies_in(&mut self, call: &'static str) -> Result<(), Fault> {
+    /// One of `CALLS`, which the run may die in. What is lasting is as if it died before the
+    /// next step, but the run finds out in another place.
+    fn call(&mut self, call: &'static str) -> Result<(), Fault> {
         self.alive()?;
-        if self.left == Some(0) {
-            self.died = Some(Died::In(call));
+        let calls = self.calls.entry(call).or_default();
+        if let Some(Fuse::Call(of, before)) = self.fuse
+            && (CALLS[of], before) == (call, *calls)
+        {
+            self.died = Some(Died::In(call, before));
         }
+        *calls += 1;
         self.alive()
     }
 
@@ -601,8 +630,9 @@ impl World {
             copies: None,
             state: None,
             state_is_open: false,
-            left: None,
+            fuse: None,
             died: None,
+            calls: BTreeMap::new(),
             mirror_is_over: false,
             runs: Vec::new(),
         };
@@ -643,8 +673,9 @@ impl World {
     async fn run(&self, fuse: Option<Fuse>) -> bool {
         {
             let mut world = self.now();
-            world.left = fuse.map(|Fuse(steps)| steps);
+            world.fuse = fuse;
             world.died = None;
+            world.calls.clear();
             world.runs.push(Vec::new());
         }
         let ended = self.run_to_its_end().await;
@@ -938,7 +969,7 @@ impl Source for WorldSource {
     /// Streams from where the slot is, which can be before `after`, and tells it that one.
     async fn start(&mut self, after: Position) -> Result<(), Fault> {
         assert!(!self.streams, "it is started already");
-        self.world.now().dies_in("start")?;
+        self.world.now().call("start")?;
         let slot = self.world.now().slot;
         // S20
         if slot > after {
@@ -961,7 +992,7 @@ impl Source for WorldSource {
 
     async fn stop(&mut self) -> Result<(), Fault> {
         assert!(self.streams, "there is nothing to stop");
-        self.world.now().dies_in("stop")?;
+        self.world.now().call("stop")?;
         self.queue.clear();
         self.next_at = None;
         self.streams = false;
@@ -997,6 +1028,7 @@ impl Source for WorldSource {
     }
 
     fn confirm(&mut self, position: Position) {
+        assert!(self.streams, "nothing sends it to the slot any more");
         // It cannot fail. A dead run does not get to its next event.
         let _ = self.world.now().tell(position);
     }
@@ -1320,67 +1352,83 @@ impl Store for WorldStore {
     }
 }
 
-/// Lets the first run of a `new` world die after any number of its steps, and the next one
-/// go on. Gives the steps of a run that did not die, and where the others did.
-async fn die_after_any_step(new: fn() -> World, meanwhile: Meanwhile) -> (Vec<Step>, Vec<Died>) {
-    let mut steps = 0;
+/// Lets the first run of a `new` world die before any of its steps and in any of its
+/// `CALLS`, and the next one go on. Gives the steps of a run that did not die, and the calls
+/// that the others died in.
+async fn die_at_any_point(new: fn() -> World, meanwhile: Meanwhile) -> (Vec<Step>, Vec<Died>) {
+    let mut whole = Vec::new();
     let mut deaths = Vec::new();
-    loop {
+    let mut fuse = Some(Fuse::Steps(0));
+    while let Some(this) = fuse {
         let world = new();
         let _show = ShowRuns(&world, meanwhile);
-        if world.run(Some(Fuse(steps))).await {
+        let survived = world.run(Some(this)).await;
+        if survived {
             let world = world.now();
             world.assert_current();
-            let whole = &world.runs[0];
-            assert_eq!(whole.len(), steps);
-            eprintln!("{steps} steps: {whole:?}");
-            return (whole.clone(), deaths);
-        }
-        deaths.extend(world.now().died);
-        world.now().wait_for_the_next_run(meanwhile);
-        world.assert_resumes().await;
-        steps += 1;
-    }
-}
-
-/// The same with a second run that dies too, after any number of its own steps.
-async fn die_twice(new: fn() -> World, meanwhile: Meanwhile) {
-    let mut pairs = 0;
-    for first in 0.. {
-        let once = new();
-        if once.run(Some(Fuse(first))).await {
-            break;
-        }
-        once.now().wait_for_the_next_run(meanwhile);
-        for second in 0.. {
-            let world = once.copy();
-            let _show = ShowRuns(&world, meanwhile);
-            if world.run(Some(Fuse(second))).await {
-                world.now().assert_current();
-                break;
-            }
+            whole.clone_from(&world.runs[0]);
+        } else {
+            deaths.extend(world.now().died);
             world.now().wait_for_the_next_run(meanwhile);
             world.assert_resumes().await;
-            pairs += 1;
+        }
+        fuse = this.next(survived);
+    }
+    let (steps, calls): (Vec<Died>, Vec<Died>) = deaths
+        .into_iter()
+        .partition(|died| matches!(died, Died::Before(_)));
+    // Not one is left out.
+    let every: Vec<Died> = whole.iter().copied().map(Died::Before).collect();
+    assert_eq!(steps, every);
+    eprintln!("{} steps: {whole:?}; also died {calls:?}", whole.len());
+    (whole, calls)
+}
+
+/// The same with a second run that dies too, at any point of its own.
+async fn die_twice(new: fn() -> World, meanwhile: Meanwhile) {
+    let mut pairs = 0;
+    let mut first = Some(Fuse::Steps(0));
+    while let Some(this) = first {
+        let once = new();
+        let survived = once.run(Some(this)).await;
+        first = this.next(survived);
+        if survived {
+            continue;
+        }
+        once.now().wait_for_the_next_run(meanwhile);
+        let mut second = Some(Fuse::Steps(0));
+        while let Some(this) = second {
+            let world = once.copy();
+            let _show = ShowRuns(&world, meanwhile);
+            let survived = world.run(Some(this)).await;
+            if survived {
+                world.now().assert_current();
+            } else {
+                world.now().wait_for_the_next_run(meanwhile);
+                world.assert_resumes().await;
+                pairs += 1;
+            }
+            second = this.next(survived);
         }
     }
     eprintln!("on the source between two runs: {meanwhile:?}; {pairs} pairs of deaths");
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_run_that_dies_after_any_step_is_resumed() {
+async fn a_run_that_dies_at_any_point_is_resumed() {
     for meanwhile in MEANWHILE {
-        let (whole, deaths) = die_after_any_step(World::new, meanwhile).await;
+        let (whole, calls) = die_at_any_point(World::new, meanwhile).await;
         let mut steps = whole.iter();
         for kind in KINDS {
             assert!(steps.any(|step| *step == kind), "no {kind:?}: {whole:?}");
         }
-        for call in ["start", "stop"] {
-            assert!(
-                deaths.contains(&Died::In(call)),
-                "none in {call}: {deaths:?}"
-            );
-        }
+        // The start for the mirrors, the one for the copies, and the stop between them.
+        let every = [
+            Died::In("start", 0),
+            Died::In("start", 1),
+            Died::In("stop", 0),
+        ];
+        assert_eq!(calls, every);
     }
 }
 
@@ -1394,13 +1442,14 @@ async fn a_run_that_dies_twice_is_resumed() {
 /// Nothing happens on a quiet source between two runs either: its slot was told only one
 /// position, so it has none to fall back to.
 #[tokio::test(start_paused = true)]
-async fn a_run_on_a_quiet_source_that_dies_after_any_step_is_resumed() {
-    let (whole, _) = die_after_any_step(World::quiet, Meanwhile::Nothing).await;
+async fn a_run_on_a_quiet_source_that_dies_at_any_point_is_resumed() {
+    let (whole, calls) = die_at_any_point(World::quiet, Meanwhile::Nothing).await;
     // The mirrors are current without a stream, and the copies go live at once, where the
     // slot began: no other position is saved.
     let at_once = [Step::SaveFillEnd, Step::GoLive];
     assert!(whole.ends_with(&at_once), "{whole:?}");
     assert!(!whole.contains(&Step::Save), "{whole:?}");
+    assert_eq!(calls, [Died::In("start", 0)]);
 }
 
 #[tokio::test(start_paused = true)]

@@ -60,7 +60,8 @@ pub struct Timings {
     pub most_waiting: usize,
     /// How long the source goes on asking for what it must know before it gives
     /// another event. Its own to keep: the engine drops what it asks whenever
-    /// another of these comes due.
+    /// another of these comes due. Also how long the destination may take to say that
+    /// it is still there.
     pub answer_limit: Duration,
 }
 
@@ -528,6 +529,7 @@ mod tests {
         let mut dest = FakeDest::new(&recorder, Some(held));
         dest.fail = fail;
         let stop = tokio::time::sleep(Duration::from_millis(stop_ms));
+        source.is_started();
         let result = stream(
             &mut source,
             &mut dest,
@@ -1164,6 +1166,7 @@ mod tests {
         let mut dest = FakeDest::new(&recorder, Some(held));
         let stop = std::future::pending();
         let timings = Timings::default();
+        source.is_started();
         let streamed = stream(
             &mut source,
             &mut dest,
@@ -1208,6 +1211,7 @@ mod tests {
         let held = at(held);
         let mut dest = FakeDest::new(&recorder, Some(held));
         dest.fail = fail;
+        source.is_started();
         let streamed = stream(
             &mut source,
             &mut dest,
