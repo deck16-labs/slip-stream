@@ -32,15 +32,6 @@ how we know it is done. How it is built is decided in that slice's brainstorm.
 | 1.8 | Restart and crash recovery | A local state file (redb behind the storage interface) with everything the engine needs to resume, saved together with the source position. It is saved after the destination has the changes and before they are confirmed to the source, so it never gets ahead of the destination. It also makes positions opaque to everything but the source, takes the Postgres timeline out of the shared stream identity, and moves the resume checks (the file's F4 and F7, and the destination's D12 to D15) from the destinations to the source side, before mirrors save positions too. D15 replaces the file's F6. A destination is told only its copies' names, columns, and keys, and no longer the models or the source tables. A state folder that is lost is refused with the steps to start over. One that belongs to other copies is refused without them, because it may be another pipeline's. | The harness passes with the process killed at random points and restarted, with checkpoints between the kills. |
 | 1.9 | Lag measurement | Dropped on 2026-12-29. The benchmark (4.1) measures lag from outside, and the metrics endpoint (4.8) reports it per model. | Nothing to do. |
 
-Known limit until slice 2.1: Postgres leaves unchanged large values out of
-update messages, and the engine has no local copy to fill them in yet. Tables
-with columns that can hold large values (text, jsonb, bytea, and similar) must
-be `REPLICA IDENTITY FULL` until table mirrors exist. From slice 1.6 this
-applies only when a model reads such a column. slip-stream refuses other
-tables at startup. Stopping in the middle of the stream instead would leave it
-stuck on the same change after every restart. `FULL` needs a primary key, so
-until 2.1 these tables need one. A replica identity index alone is not enough.
-
 Known limits with no slice yet:
 
 - Tables with neither a primary key nor a replica identity index are not
@@ -100,9 +91,10 @@ Known limits from slice 1.3, the Postgres destination:
 
 Known limits from slice 1.4, the initial snapshot:
 
-- The slot holds the source's WAL from before the fill until the replay
-  passes the fill's end. On a busy server with `max_slot_wal_keep_size` set, a
-  long fill can lose the slot. The fix is to raise the limit and start over.
+- The slot holds the source's WAL while the tables are read, and from slice 2.1
+  again while the copies are written. On a busy server with
+  `max_slot_wal_keep_size` set, a long fill can lose the slot. The fix is to raise
+  the limit and start over.
 - The fill reads in key order and is not tuned for speed (slices 2.7 and 4.1).
 - A copy appears only once it is current. Until then, readers' queries find no
   table.
@@ -119,13 +111,13 @@ Known limits from slice 1.6, SQL models:
 - Adding, editing, or removing a model means starting every model over until
   item 3. slip-stream detects it at startup and refuses to continue.
 - A row that a model cannot compute, such as a division by zero, stops all
-  models. During the catch-up, so does an old version of a row that has been
-  fixed since. The fix is a model that guards against it, and starting over.
+  models. During the first copy, so does an old version of a row that has been fixed
+  since, but from slice 2.1 only one that is replayed after the copies are written
+  (step 4). The fix is a model that guards against it, and starting over.
 - On the first start all models wait for the largest table, and the slot holds
   the WAL of all the fills together.
 - With `SELECT *`, a column added to the source makes the next start refuse the
   copy. Naming the columns avoids it.
-- A delete can name a row the copy never had, until slice 2.1.
 - A table that other tables inherit from is not supported.
 - A table with a deferrable primary key is not supported.
 - A few filters that Postgres runs, because it skips a part that would fail,
@@ -198,6 +190,45 @@ own parser. See `docs/specs/2026-12-09-slice-1-2-live-changes-design.md`.
 | 2.5 | Joins across three or more tables | Chains and stars of inner and left joins in one model. The working assumption is that no intermediate join results are stored. | The harness passes for three-table and four-table models with changes on every table. |
 | 2.6 | Models sharing mirrors | Several models over the same tables share one mirror per table and one index per join key. One source change updates every affected model. | Several overlapping models all pass the harness, and the state holds one mirror per table. |
 | 2.7 | Scale check | A run with tables of several million rows, a configurable memory budget, and fixes for whatever the run exposes in snapshot loading and index building. | Joined models over tables of several million rows fill and then run within the memory budget. Fill rate and cost per change are recorded. |
+
+Known limits from slice 2.1, table mirrors:
+
+- The first copy takes longer, because the destination is written after the source is
+  read.
+- A change file does not have the single transactions made while the mirrors were filled.
+- While a source transaction that moved a row with a large value waits for a synchronous
+  standby that does not answer, the first copy cannot get past step 2.
+- `state_dir` needs room for the columns that the models read of every row: about twice
+  their size, more while the file grows, and up to five times for rows of a few bytes.
+- The mirrors' changes of one source transaction are in memory until it ends. A
+  transaction of millions of rows can take gigabytes (slice 4.4).
+- One read of the source takes up to 1024 rows, or 100 when rows are read again, without
+  a limit by size: 100 rows of 10 MB are 1 GB in memory (slice 4.3).
+- A lookup waits for the disk when the row is not in memory. On a slow disk, a busy table
+  whose updates omit values can lag. `REPLICA IDENTITY FULL` avoids those lookups.
+- A damaged state file is not always noticed at the start. Some damage is never noticed,
+  and can give a wrong value. In rare cases, a damaged file ends the process without
+  slip-stream's own error, because redb panics twice (3 of 12,000 runs over damaged
+  files).
+- A model that cannot compute an old version of a row still stops all models when that
+  version is replayed in step 4.
+- A delete can still name a row the copy never had, when the model's `WHERE` cannot be
+  computed for the row as it was before. That takes a version that an earlier change in
+  the same transaction made.
+- A row filter that is added to the publication while slip-stream runs can put an old value
+  into the copy, until slice 4.7.
+- Each time the first copy catches up from a standby, it waits until that has replayed what
+  it had received: with `recovery_min_apply_delay` for the delay, and while replay is paused
+  until it is resumed.
+- From a standby without a stream from its primary, because it has just restarted or reads
+  from an archive, the first copy can miss a commit whose dropped files take more than 5 s
+  to remove.
+- A commit made with `synchronous_commit = off` can be lost in a crash of the source. If
+  slip-stream had read its rows during the first copy, they stay in the copy. The fix is to
+  start over.
+- An index that takes the place of the key's, and tells values apart that the column's type
+  calls equal, is noticed only at the next start (S31). Until then, the copy can miss rows.
+- State files made by earlier slices, and with them their copies, must start over.
 
 ## 3. Backfill and model changes
 

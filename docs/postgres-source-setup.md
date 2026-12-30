@@ -190,6 +190,12 @@ The index's columns are then the key. Dropping that index later leaves the
 table with no replica identity, and updates and deletes on it fail. A table
 with no key at all is not supported yet.
 
+Make such an index without an operator class or a collation of its own. One that
+has them can tell values apart that Postgres otherwise calls equal, such as an
+index with `text_ops` on a `citext` column. The copy could then miss rows, so
+slip-stream refuses the table. From Postgres 18, it also refuses a key that is
+`WITHOUT OVERLAPS` and has a `citext` column. The message gives the steps.
+
 ### A deferrable primary key
 
 If `indimmediate` is false, the primary key is deferrable, and slip-stream
@@ -218,81 +224,61 @@ check that nobody relies on that:
 ALTER TABLE public.old_orders NO INHERIT public.orders;
 ```
 
-## 4. Set `REPLICA IDENTITY FULL` where a model reads large values
+## 4. The replica identity
 
-Postgres leaves a large, unchanged value (a TOASTed value) out of the update
-messages it sends. slip-stream does not yet keep a copy of the table to fill it
-in. So until slice 2.1, a table must be `REPLICA IDENTITY FULL` when a model
-reads a column of it that can hold a large value. With `FULL`, Postgres sends
-the whole old row, and slip-stream takes the missing value from it.
+There is nothing to set. The default is enough, and so is an index's (step 3).
 
-A column can hold a large value when its type has variable length and its
-storage is not `plain`. That covers `text`, `varchar`, `jsonb`, `bytea`,
-arrays, and `numeric`. Only the columns your models read count, in the select
-list or in `WHERE`, and the key's columns. A table whose models read only
-integers and dates, for example, needs nothing here.
+Postgres leaves a large value (a TOASTed value) out of an update that does not
+change it. slip-stream takes it from its own copy of the table, which it keeps in
+its state folder.
 
-On Postgres 15 and later, first check whether a publication has a column list
-for the table. Once the table is `FULL`, such a publication makes Postgres
-reject every `UPDATE` and `DELETE` on it, including the application's own, even
-when the list names every column. This finds them. No rows is fine, and any row
-is a publication that does this:
+A table that is `REPLICA IDENTITY FULL` works too. Postgres then sends the whole
+old row with every update and delete, so slip-stream does not have to look up
+large values in its state file. That can help a busy table when the file is on a
+slow disk. Before you set it, know that
 
-```sql
-SELECT p.pubname, r.prrelid::regclass AS table_name
-FROM pg_publication_rel r JOIN pg_publication p ON p.oid = r.prpubid
-WHERE r.prattrs IS NOT NULL AND (p.pubupdate OR p.pubdelete)
-  AND r.prrelid IN ('public.customers'::regclass, 'public.orders'::regclass);
-```
+- the table needs a primary key, because slip-stream takes the key from it,
+- Postgres writes more WAL for updates and deletes, and
+- some publications make Postgres reject every `UPDATE` and `DELETE` on such a
+  table, including the application's own: one with a column list for it (Postgres
+  15 and later), and one that leaves out one of its generated columns (18 and
+  later, see step 5). Check every publication that has the table.
 
-From Postgres 18, a publication does the same when it leaves out one of the
-table's generated columns (see step 5), also a publication of all tables or of a
-schema. This finds those columns, and no rows is fine again:
+### Going back from `FULL` to the default
 
-```sql
-SELECT t.pubname, t.tablename, a.attname
-FROM pg_publication_tables t
-JOIN pg_publication p ON p.pubname = t.pubname
-JOIN pg_attribute a ON a.attrelid = format('%I.%I', t.schemaname, t.tablename)::regclass
-WHERE t.schemaname = 'public' AND t.tablename IN ('customers', 'orders')
-  AND (p.pubupdate OR p.pubdelete)
-  AND a.attgenerated <> '' AND a.attname <> ALL (t.attnames);
-```
+Earlier versions of slip-stream asked for `FULL` on tables with large values. If
+you set it only for that, you can take it back. When you upgrade, finish that
+first ("After an upgrade" in `docs/postgres-destination-setup.md`), because the
+earlier version refuses to run without it.
 
-Before 18, a generated column can be left out without harm, and you do not need
-the second query. A row filter does no harm to a `FULL` table, and neither does a
-publication that sends no updates and no deletes: both queries leave these out.
-When slip-stream asks for `FULL` at startup, it looks for all this and says what
-to do.
+Then check who else needs the whole old rows:
 
-Both tables of the example need it: `customers` for `name` and `email`, and
-`orders` for `total`:
+- **Other programs that read the table's changes.** A Postgres subscription, for
+  example, then needs a primary key or a replica identity on its own table, with the
+  same columns or fewer.
+- **Publications with a row filter** (Postgres 15 and later). Without `FULL`, a
+  filter may use only the primary key's columns. With any other column, Postgres
+  rejects every `UPDATE` and `DELETE` on the table, including the application's
+  own. A publication that sends no updates and no deletes does no harm. This lists
+  the filters, and no rows is fine:
+
+  ```sql
+  SELECT pubname, tablename, rowfilter
+  FROM pg_publication_tables
+  WHERE rowfilter IS NOT NULL
+    AND schemaname = 'public' AND tablename IN ('customers', 'orders');
+  ```
+
+If nobody does, set the default:
 
 ```sql
-ALTER TABLE public.customers REPLICA IDENTITY FULL;
-ALTER TABLE public.orders REPLICA IDENTITY FULL;
+ALTER TABLE public.customers REPLICA IDENTITY DEFAULT;
+ALTER TABLE public.orders REPLICA IDENTITY DEFAULT;
 ```
 
-`FULL` needs a primary key in slip-stream, because it takes the key from it. If
-your table uses `REPLICA IDENTITY USING INDEX`, give it a primary key first. An
-index made by `CREATE UNIQUE INDEX`, in the default sort order, can become the
-primary key, and is not built again:
-
-```sql
-ALTER TABLE public.orders ADD PRIMARY KEY USING INDEX orders_id_idx;
-ALTER TABLE public.orders REPLICA IDENTITY FULL;
-```
-
-An index that belongs to a `UNIQUE` constraint cannot. Postgres says that it
-`is already associated with a constraint`. Then add a primary key on the same
-columns. That builds an index of its own, and locks the table meanwhile:
-
-```sql
-ALTER TABLE public.orders ADD PRIMARY KEY (id);
-ALTER TABLE public.orders REPLICA IDENTITY FULL;
-```
-
-`FULL` makes Postgres write more WAL for updates and deletes.
+Each statement locks its table for a moment. It waits for the transactions that
+use the table, and later ones wait for it. slip-stream can run meanwhile, and does
+not have to start over.
 
 ## 5. Create the publication
 
@@ -369,9 +355,9 @@ CREATE PUBLICATION slip_stream FOR TABLE public.customers, public.orders
 If the publication exists already, set it with the `ALTER PUBLICATION` above
 before you add the table.
 
-A virtual column cannot be in a key, but no setting publishes it. Do not publish
-a table that has one while it is `FULL`. slip-stream can then follow the table
-only if its key and the columns its models read cannot hold large values.
+A virtual column cannot be in a key, but no setting publishes it. So do not
+publish a table that has one while it is `FULL`. Set it back to the default first
+(step 4).
 
 ## 6. Create the slot, last
 
@@ -387,15 +373,11 @@ first start, slip-stream copies the rows, then applies the changes the slot
 has kept since it was made.
 
 A slot holds history from the moment it is created, and only from then. That
-is why it comes last:
-
-- A slot made before the publication cannot stream the changes made in
-  between. On Postgres 14 to 17, slip-stream stops with an error at the first
-  of them, saying the publication does not exist for that change, and cannot
-  get past it. Postgres 18 and later skip those changes, with a warning in the
-  server log, and stream the ones after.
-- Changes made before `REPLICA IDENTITY FULL` was set are not streamed
-  correctly either: the slot holds updates without their old rows.
+is why it comes last: a slot made before the publication cannot stream the
+changes made in between. On Postgres 14 to 17, slip-stream stops with an error at
+the first of them, saying the publication does not exist for that change, and
+cannot get past it. Postgres 18 and later skip those changes, with a warning in
+the server log, and stream the ones after.
 
 If you created things out of order, drop the slot and create it again:
 
@@ -411,8 +393,8 @@ written from the old slot does not match the new one.
 A slot keeps WAL until slip-stream confirms it. If slip-stream is stopped for
 a long time, the WAL piles up on the source's disk (see steps 7 and 8).
 
-Make the slot while no migration runs. Postgres can make a slot that misses a table
-created at that very moment, if a long transaction is open too. slip-stream then stops,
+Make the slot while no migration runs. When a table is created or altered at that very
+moment, Postgres can make a slot that misses it. This is rare. slip-stream then stops,
 at once or later, and at every start, with this error from the source:
 
 ```
@@ -446,19 +428,32 @@ longest time slip-stream might be stopped.
 
 ### While the first copy runs
 
-slip-stream copies the tables one after another, and confirms nothing to the
-slot until the last one is copied. So the slot keeps all the WAL written since
-it was made, by every table on the server, for the copies of all your tables
-together. Then slip-stream catches up on the changes, and confirms them about
-once a second, so that the slot can let go of WAL again. The cap has to cover
-the copies and the catch-up, or Postgres invalidates the slot and the copy must
-start over. Create the slot shortly before you start slip-stream.
+The first copy has four steps:
+
+1. **Read.** slip-stream reads the tables, one after another, into its state folder.
+2. **Catch up.** It applies the changes made in the meantime to what it has read.
+3. **Write.** It runs the models over those rows, and writes the results to the
+   destination.
+4. **Go live.** It applies the changes made since step 2 to the copies. Then they
+   are current.
+
+Nothing reads the slot in steps 1 and 3, so the slot keeps all the WAL that every
+table on the server writes meanwhile. In step 1 that is the WAL since the slot was
+made, for all your tables together. In step 3 it is the WAL since step 2 ended. In
+steps 2 and 4, slip-stream confirms the changes about once a second, so that the
+slot can let go of WAL again. The cap has to cover the larger of the two, and what
+is written while slip-stream catches up. Otherwise Postgres invalidates the slot,
+and the copy must start over. Create the slot shortly before you start slip-stream.
 
 You do not have to guess the size. While it copies and catches up, slip-stream
 logs every 10 seconds how much WAL the slot holds, and with a cap how much more
 it can hold. It warns when less than a quarter of the room is left, and again
 below a tenth, with the SQL to raise the cap to a size it suggests. Raising it
 takes a reload, and slip-stream keeps going.
+
+On a quiet source, step 2 can wait for WAL that the server has not written out yet:
+up to a second, or up to some 20 seconds while a transaction is open that has written
+something.
 
 ### `idle_replication_slot_timeout`
 
@@ -470,18 +465,19 @@ SHOW idle_replication_slot_timeout;
 ```
 
 `0`, the default, means never. A value without a unit is in seconds. Any other
-setting is a risk to the first copy: nothing reads the slot until the rows are
-copied, and Postgres counts the idle time from when the slot was made or last
-read. The first checkpoint after the timeout invalidates the slot. Turn the
-timeout off, or raise it to cover the copy too:
+setting is a risk to the first copy: nothing reads the slot while slip-stream
+reads the tables, nor while it writes the copies. Postgres counts the idle time
+from when the slot was made or last read, and the first checkpoint after the
+timeout invalidates the slot. Turn the timeout off, or raise it to cover the
+longer of the two:
 
 ```sql
 ALTER SYSTEM SET idle_replication_slot_timeout = 0;
 SELECT pg_reload_conf();
 ```
 
-slip-stream warns about it when the copy starts. Later, the timeout also limits
-how long slip-stream can be stopped.
+slip-stream warns about it when it begins to read, and when it begins to write.
+Later, the timeout also limits how long slip-stream can be stopped.
 
 ## 8. See how much WAL a slot is holding
 
@@ -548,6 +544,19 @@ removing old rows. The primary keeps those rows longer, so its tables can grow.
 It does not prevent conflicts over locks, such as the one an `ALTER TABLE` on
 the primary takes. For those, raise `max_standby_streaming_delay` on the
 standby, which takes a reload.
+
+Whenever the first copy catches up, it waits until the standby has replayed the WAL
+that it had received by then. Usually that takes no time you would notice.
+slip-stream logs how far it is meanwhile. It takes longer
+
+- with `recovery_min_apply_delay`: the first copy waits for that delay before it
+  writes the copies, and again before they go live. Each time it has to read rows
+  again whose key changed, it waits once more. If these rows get another key within
+  every such wait, the first copy does not end.
+- while replay is paused, until you resume it with `SELECT pg_wal_replay_resume();`
+  on the standby.
+- after a crash of the standby: before the next run writes the copies, it waits until
+  the standby has replayed as much as it had when slip-stream read the tables.
 
 If the standby is promoted, slip-stream does not resume from it. The startup
 message gives the steps to start over.
@@ -709,13 +718,13 @@ error: model per_item cannot compute `x` for a row of public.orders: division by
 ```
 
 The message names the model, the output column or `WHERE`, and the transaction's
-place in the WAL, or says that the table was being copied. It never holds a
-value from the row. The steps to start over follow it, and are left out here. A
-change file can end with lines of that transaction, without a `commit` line
-after them ("The change file" below says what to do with such lines).
+place in the WAL. For a row of the first copy it says `while copying the table`
+instead. It never holds a value from the row. The steps to start over follow it, and
+are left out here. A change file can end with lines of that transaction, without a
+`commit` line after them ("The change file" below says what to do with such lines).
 
-There are two ways on. Both end with starting over, because the slot still holds
-the change that failed:
+There are two ways on. Both end with starting over, because the slot or the state
+file still holds the row that failed:
 
 - Guard the model, so that it can compute every row.
 - Fix the row on the source.
@@ -729,9 +738,12 @@ select id, 100 / nullif(quantity, 0) as x from orders
 ```
 
 A row that is wrong only for a moment, and fixed in the same source
-transaction, does not stop slip-stream. A row fixed in a later transaction
-does, also during the first copy, when the slot still holds the version before
-the fix.
+transaction, does not stop slip-stream. A row fixed in a later transaction does.
+
+The first copy runs no model until it has read all tables and caught up ("While the
+first copy runs" above). So a row that is fixed by then does no harm. A row that goes
+wrong while slip-stream writes the copies stops it afterwards, also when it has been
+fixed since, because the slot still holds the version before the fix.
 
 The conditions that `AND` joins in a `WHERE` may be in any order. A row is left
 out when any of them is false or `NULL`, even if another one cannot be
@@ -841,26 +853,39 @@ Each is a slip-stream process with a config file of its own, and in it:
 - its own `schema` in a Postgres destination, or its own change file
 
 They can share the role and the publication, which must hold the tables of them
-all. Each slot keeps WAL for itself, and Postgres reads the WAL once for each.
-Only the copies of one pipeline show a source transaction at the same moment.
+all. Each slot keeps WAL for itself, and Postgres reads the WAL once for each. Each
+state folder holds the rows of its pipeline's tables for itself. Only the copies of
+one pipeline show a source transaction at the same moment.
 
 ### The state folder
 
 slip-stream keeps a file of its own, `state.redb`, in the folder that `state_dir`
-names, and makes the folder if there is none. The file holds what slip-stream
-needs to resume: how far the first copy has come, up to where the destination
-has the source's changes, and the models and tables that the copies were made
-from. slip-stream saves it after the destination has the changes, and before it
-confirms them to the source. So the next start also resumes after a crash or a
-`kill -9`, and no change is lost.
+names, and makes the folder if there is none. The file holds
 
-Nothing else holds what this file does:
+- a mirror of each source table that a model reads: every row, with the key and the
+  columns that the models read. From there slip-stream takes the large values that
+  Postgres leaves out of an update, and what a row was before a change.
+- what slip-stream needs to resume: how far the first copy has come, up to where the
+  destination has the source's changes, and the models and tables that the copies
+  were made from.
 
-- **Losing it means starting over.** slip-stream refuses copies that it has no
-  state for. Starting over copies the tables of every model again, and readers
-  have no copies until all of them are current. So put `state_dir` on a disk that
-  outlasts the process. In a container, that is a volume: the container's own
-  files go when it does.
+slip-stream saves it after the destination has the changes, and before it confirms
+them to the source. So the next start also resumes after a crash or a `kill -9`, and
+no change is lost.
+
+What to know about this file:
+
+- **Losing it means starting over.** Nothing else holds what it does, and slip-stream
+  refuses copies that it has no state for. Starting over copies the tables of every
+  model again, and readers have no copies until all of them are current. So put
+  `state_dir` on a disk that outlasts the process. In a container, that is a volume:
+  the container's own files go when it does.
+- **It needs room on the disk.** Plan for three times the size of the rows, counted
+  in the key and the columns that the models read. The file is about twice as large
+  as they are, and larger while it grows. Rows of only a few bytes take more, up to
+  about five times their size. The file does not shrink when rows are deleted, but
+  uses the room again. When the disk is full, slip-stream stops with an error. Make
+  room and start it again, and it resumes.
 - **It belongs on a disk of one machine,** not on a network share such as NFS.
   slip-stream locks the file, so that no second process uses it, and relies on
   what it has flushed being on disk. Not every share keeps to both.
@@ -869,9 +894,18 @@ Nothing else holds what this file does:
   changes since, so after restoring one of them, or both, you have to start over.
   slip-stream refuses to go on when it sees that they do not fit together, but it
   cannot see every case.
-- **It holds key values of your rows,** such as the last key copied of each
-  table. Only the user slip-stream runs as can read it (mode 0600). Take the same
-  care of any copy of it. It holds no password.
+- **It holds rows of your tables.** Only the user slip-stream runs as can read it
+  (mode 0600). Take the same care of any copy of it. It holds no password.
+- **A faulty disk can damage it,** and so can another program that writes to it. A
+  crash, a `kill -9`, or a power cut does not. slip-stream sees the damage when it
+  reads that part of the file, at a start or later, and stops:
+
+  ```
+  error: the state file /srv/slip/state/state.redb is damaged: redb found it corrupted. If it is this pipeline's, delete it and start slip-stream again: it then gives the steps to start over.
+  ```
+
+  Some damage goes unnoticed, and can put a wrong value into a copy. So start over
+  after a disk has failed, also without this message.
 
 ### What slip-stream asks the source at startup
 
@@ -918,9 +952,11 @@ Use `verify-full` for anything that crosses a network you do not control.
 
 ## The change file
 
-With `kind = "jsonl"`, slip-stream writes one JSON object a line. A file gets
-the copied rows first, and then the changes made since the slot was made, some
-of which are in the copied rows already.
+With `kind = "jsonl"`, slip-stream writes one JSON object a line. A file gets the
+copied rows first. They are all as of one position in the source's changes: the one
+that slip-stream had caught up to when it began to write them. Every source
+transaction after that position follows. What was changed before it is in the copied
+rows, and has no lines of its own.
 
 The first line, the header, says whose file it is and what is in it: an ID that
 the state file has too, the server, the database, the slot, and for each model
@@ -941,9 +977,9 @@ Every change names its model:
 Integers and booleans are JSON's own. Every other value is a string, as
 Postgres writes it, and `NULL` is `null`.
 
-The other lines are markers. They say that a part of the first copy is written,
-that all of it is, where a source transaction ended, and how far a quiet source
-has come:
+The other lines are markers. They say that a part of the copied rows is written, that
+all of them are, where a source transaction ended, and how far a quiet source has
+come:
 
 ```json
 {"fill":"rows","flush":4}
@@ -958,20 +994,22 @@ The numbers in `flush` are for slip-stream itself. They grow, and can skip some.
 
 Replay the file for each model by itself. Take the lines with the model's name,
 in order, and keep its rows by their key: an `upsert` puts its row in place, a
-`delete` takes one out, and a `truncate` takes all of them out. The rows are
-those of the model's SQL on the source once a `commit` or `progress` line has
+`delete` takes one out, and a `truncate` takes all of them out. At the
+`"fill":"done"` line, they are what the model's SQL gave on the source at the position
+of the copied rows. At each `commit` line after it, they are what it gave once that
+transaction had committed. The first copy is over when a `commit` or `progress` line has
 reached the `end` of the `"fill":"done"` line.
 
-- A `delete` can name a row the file never had. slip-stream writes one for every
-  deleted row, and for every updated row that does not pass the model's
-  `WHERE`, without looking whether the file has the row. Ignore a `delete` with
-  nothing to take out.
-- After the first copy, a source transaction's changes, of all models, come
+- A `delete` names a row that the file has, with one exception. When the model's
+  `WHERE` cannot be computed for the row as it was before, slip-stream cannot tell
+  whether the file has it, and writes the `delete`. That takes a row that was wrong for
+  a moment within one source transaction. Ignore a `delete` with nothing to take out.
+- After the copied rows, a source transaction's changes, of all models, come
   before its one `commit` line. Do not use changes that have no `commit` line
   after them yet. If slip-stream ended in the middle, its next start cuts them
   off and reads them again.
 - Until the first `commit` or `progress` line, a start can cut off more, `"fill"`
-  lines too, and read those rows again. A program that follows the file as it
+  lines too, and write those rows again. A program that follows the file as it
   grows should begin only once that line is there.
 
 ## Changing the source's tables
@@ -985,23 +1023,19 @@ wrong:
   order, or it is dropped or made deferrable. The key is the one from step 3,
   also when the table is `REPLICA IDENTITY FULL`. A `REINDEX`, a new name for
   the index, or a new index on the same columns is no change.
-- The table's replica identity no longer holds the key, or is no longer `FULL`
-  where step 4 needs it.
+- The table's replica identity no longer holds the key.
 - The table is renamed or dropped, or another table takes its name. A migration
   that builds `orders_new` and renames it to `orders` does that.
 
 If slip-stream was stopped, it sees this when it starts. While it follows the
-source, it sees this when the next change to the table arrives, with these
-exceptions:
-
-- That a table is no longer `FULL` shows at the first update that leaves a large
-  value out, or at the next start.
-- That a table was dropped, or replaced by one that the publication does not
-  hold, shows only at the next start.
+source, it sees this when the next change to the table arrives. Only that a table
+was dropped, or replaced by one that the publication does not hold, shows no
+earlier than the next start.
 
 During the first copy, slip-stream compares the columns, the keys, and the names
-of the tables only once every table is copied. If one has changed by then, the
-whole copy is lost. So do not alter these tables until the copies are current.
+of the tables only when it begins to catch up: once every table is read, and once
+the copies are written. If one has changed by then, the whole copy is lost. So do
+not alter these tables until the copies are current.
 
 The way on is to start over, with models that fit the new table: see "Starting
 over" in `docs/postgres-destination-setup.md`.
@@ -1028,9 +1062,6 @@ type at any time. A model with `*` reads every column.
   during both changes, it finds the same key as before, although two rows may
   have had the same value there in between. The copy can then miss a row. Start
   over after that.
-- **A key column's collation must not change while the first copy is stopped.**
-  slip-stream reads the rows in the key's order and refuses a new `COLLATE` only
-  while it runs, so a copy that it resumes after such a change can miss rows.
 - **New values under the same type are never noticed.** This statement gives
   every row a new `quantity`, and Postgres does not send any of them. The column
   looks the same afterwards, so no check can see it. Start over after a
@@ -1040,19 +1071,35 @@ type at any time. A model with `*` reads every column.
   ALTER TABLE public.orders ALTER COLUMN quantity TYPE integer USING -quantity;
   ```
 
-- **A replica identity index must compare values as the column's type does.**
-  An index can tell values apart that the type calls equal, such as one with
-  `text_ops` on a `citext` column, or one with another collation than the
-  column's own, nondeterministic one. The first copy can then miss rows. Most of
-  these tables are refused anyway, because step 4 asks them for a primary key.
-  One whose key column has `plain` storage is not.
 - **The publication is checked only at startup.** If it leaves out a table, a
   kind of change, or, with a row filter, some rows, the destination misses those
-  changes without an error. It does not matter whether slip-stream runs or is
-  stopped at that time. A start refuses a publication that is still wrong, and
-  notices nothing once it is put right. A column list can leave out a column that a
-  model reads: slip-stream then stops at the first change made with it. Start over
-  after any of these.
+  changes without an error, or slip-stream stops later, at a change to a row that it
+  never got. It does not matter whether slip-stream runs or is stopped at that time.
+  A start refuses a publication that is still wrong, and notices nothing once it is
+  put right. A column list can leave out a column that a model reads: slip-stream
+  then stops at the first change made with it. Start over after any of these.
+- **Very large transactions and rows take memory.** slip-stream keeps the changes of a
+  source transaction in memory until it ends, so one that changes millions of rows can
+  take gigabytes. It also reads up to 1024 rows at once, whatever their size.
+
+### Rare cases
+
+- **A synchronous standby of the source that does not answer** can hold up step 2 of the
+  first copy: a transaction that gave a row with a large value another key waits for
+  it. slip-stream stops after 30 seconds, with a query that shows the transaction. Start
+  it again once the standby answers.
+- **A commit made with `synchronous_commit = off`** can be lost when the source crashes.
+  If slip-stream had read its rows, they stay in the copy. Start over after a crash of
+  the source during the first copy, if applications use that setting.
+- **A standby that does not stream from its primary,** because it has just restarted or
+  reads from an archive, can leave wrong rows in the copy. That takes a commit during the
+  first copy that also drops tables, and more than 5 seconds to remove their files. Start
+  the first copy while the standby streams.
+- **A new collation of a key column** goes unnoticed if you set it while slip-stream is
+  stopped in step 1 of the first copy. The copy can then miss rows. Start over after it.
+- **An index that tells equal values apart** (step 3) is noticed only at a start. If it
+  takes the place of the key's index while slip-stream runs, the copy can miss rows until
+  then. The message at the next start has the steps.
 
 ## Retiring a pipeline
 
@@ -1068,5 +1115,5 @@ DROP PUBLICATION slip_stream;
 Dropping a slot that slip-stream is still connected to fails. Stop slip-stream
 first.
 
-Delete `state.redb` in the pipeline's `state_dir` too. It holds key values of
-your rows, and no other pipeline can use it.
+Delete `state.redb` in the pipeline's `state_dir` too. It holds rows of your
+tables, and no other pipeline can use it.

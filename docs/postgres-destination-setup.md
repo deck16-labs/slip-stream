@@ -65,14 +65,15 @@ source table's key. Its columns have the types they have on the source; "Types o
 your own" below says how.
 
 None of these tables exists until all of them are current. On its first start,
-slip-stream copies the source's rows into hidden tables in the same schema,
-whose names start with `_slip_stream_fill_`, and applies the changes made in
-the meantime. Then it gives every table its real name, in one commit. So
-readers never see part of a copy, and all copies appear at once. A small one
-waits for the largest. Until then a query on `search.orders` fails, because
-there is no such table. The hidden tables are slip-stream's own: do not read
-them, change them, or build anything on them. Step 7 says how to see that the
-copies are there.
+slip-stream makes hidden tables in the same schema, whose names start with
+`_slip_stream_fill_`. They stay empty until it has read all the source's tables
+into its state folder. Then it writes the copies into them, and applies the
+changes made in the meantime. Then it gives every table its real name, in one
+commit. So readers never see part of a copy, and all copies appear at once. A
+small one waits for the largest. Until then a query on `search.orders` fails,
+because there is no such table. The hidden tables are slip-stream's own: do not
+read them, change them, or build anything on them. Step 7 says how to see how far
+the first copy is, and that the copies are there.
 
 From then on, one source transaction reaches all copies in one transaction. A
 query that joins two copies sees all of it or nothing of it.
@@ -208,20 +209,33 @@ This gives the table's name when the copies are live, and `NULL` before that.
 Until then, slip-stream's output says how far it is, about every 10 seconds:
 
 ```
-info: copied 576512 of about 2000000 rows of public.orders, table 2 of 2, 40759 rows a second; the slot holds 42 MB of WAL
-info: copied 2050000 rows in 58.1 s; the fill ended at 0/1E46E000
-info: catching up: at 0/1C2A6D10 of the fill end 0/1E46E000; the slot holds 34 MB of WAL
+info: reading the rows of public.orders, table 2 of 2: about 2000010 rows
+info: read 377856 of about 2000010 rows of public.orders, table 2 of 2, 44571 rows a second; the slot holds 29 MB of WAL
+info: read 2060010 rows in 52.9 s; catching up to 0/5AC4C698
+info: catching up: at 0/5A048560 of the fill end 0/5AC4C698; the slot holds 344 MB of WAL
+info: reading 86 rows again whose key changed meanwhile
+info: the mirrors are current at 0/5EA023C8; writing the copies
+info: wrote 941056 of about 2000010 rows of public.orders, table 2 of 2, 101887 rows a second; the slot holds 77 MB of WAL
+info: wrote 2060010 rows in 20.5 s; catching up to 0/64167320
+info: catching up: at 0/626C6C00 of the fill end 0/64167320; the slot holds 132 MB of WAL
 info: the copy search.customers is live
 info: the copy search.orders is live
 ```
 
-slip-stream copies one source table after another. The rows it counts are those
-of the source's tables. A copy can have fewer, because the model's `WHERE`
-leaves rows out. Then slip-stream catches up on the changes made in the
-meantime, and the copies go live.
+These are the four steps of the first copy ("While the first copy runs" in the source
+guide). slip-stream reads the source's tables, one after another, into its state
+folder. The log calls what is there the mirrors. It catches up on the changes made in
+the meantime, and reads a few rows again, because their key changed and Postgres left
+a large value out. Then it writes the copies from the mirrors, and catches up once
+more. So the copies go live only after all tables have been read and all copies
+written.
 
-If slip-stream stops before that, its next start resumes where it was. It does
-not read a table again that is already copied.
+The rows it counts are those of the source's tables, also while it writes. A copy can
+have fewer, because the model's `WHERE` leaves rows out.
+
+If slip-stream stops before the copies are live, its next start goes on in the same
+step. Tables that it has read are not read again, and copies that it has written are
+not written again.
 
 Once the copies are live, see how fresh they are:
 
@@ -389,9 +403,9 @@ If they are this pipeline's, slip-stream has found
 Some problems cannot be repaired in place: a model or a source table changed, a
 model could not compute a row, the source failed over or was restored, the slot
 was replaced or invalidated, a copy was dropped or changed, the state file was
-lost, the destination was restored, or the copies were made by an earlier
-slip-stream. The error message says so, and prints the steps. **If it prints none,
-delete nothing,** and read "When the message has no steps" below first.
+lost, the destination was restored, or the state file or the copies were made by
+an earlier slip-stream. The error message says so, and prints the steps. **If it
+prints none, delete nothing,** and read "When the message has no steps" below first.
 
 1. Make your changes first, while readers still have the old copies. Edit the
    models. If they now read another table or column, do steps 2 to 5 of the
@@ -517,8 +531,9 @@ file and the copies" above.) How to go on depends on the message.
 
 **It says that something is in use,** or that another slip-stream process writes
 there: the state file, the change file, the schema, or the slot. If this pipeline
-still runs, stop it. Otherwise that is another pipeline's, and is needed: correct
-the mount or the setting. This is never a reason to delete anything.
+still runs, stop it. If it has just crashed or was killed, start it again: its last
+session can hold these for a moment longer. Otherwise that is another pipeline's, and
+is needed: correct the mount or the setting. This is never a reason to delete anything.
 
 **It says what the state or the copies are of:**
 
@@ -574,8 +589,8 @@ mv -i /srv/slip/state/state.redb.aside /srv/slip/state/state.redb
 
 If you started over, keep the file that you moved aside until all your other
 pipelines have started again. One that now finds copies and no state file misses
-it: move it back for that one. After that, delete the file, because it holds key
-values of your rows.
+it: move it back for that one. After that, delete the file, because it holds rows of
+your tables.
 
 **It says that `_slip_stream_progress` does not hold the one row slip-stream wrote,**
 or has `(none)` where it says what the copies are of:
@@ -598,7 +613,7 @@ Then start over by hand: do steps 3 to 6 above with the names of this pipeline.
 Otherwise delete nothing, and correct the setting or the mount.
 
 **It says anything else.** Then it says what is wrong: a setting or a grant, a server
-that does not answer, a full disk, or a state file from another version of
+that does not answer, a full disk, or a state file from a newer version of
 slip-stream. Put that right and start slip-stream again. That is no reason to start
 over. If the message does tell you to, begin with step 1 of "Starting over" above. If
 there is nothing you can put right, check the three points above, and do steps 3 to 6
@@ -609,9 +624,31 @@ this pipeline a slot, a `state_dir`, and a schema or a change file of its own.
 
 ### After an upgrade
 
+A state file of an earlier slip-stream cannot be carried on, and with it its copies or
+its change file. It holds no rows of the source's tables, and slip-stream needs them
+now. The message goes on with the steps, which are left out here:
+
+```
+error: the state file /srv/slip/state/state.redb was written by an earlier slip-stream (format 1), which kept no mirrors of the source's tables. Start over.
+```
+
+Start over with the models as they are:
+
+1. See that the disk of `state_dir` has room for the rows of your tables ("The state
+   folder" in the source guide).
+2. Stop the earlier slip-stream, and start the new one once. It refuses the state file,
+   and leaves it and the copies as they are, so readers still have them. **Go on only if
+   the message printed the steps, and no other pipeline's config names this slot,** as in
+   step 2 of "Starting over" above.
+3. Do steps 3 to 6 of "Starting over", or of "With a change file".
+4. If you set `REPLICA IDENTITY FULL` on a table only for slip-stream, you can take it
+   back now. "Going back from `FULL` to the default" in the source guide says how.
+
+#### From before there was a state file
+
 Copies and change files from before slip-stream kept a state file cannot be
-carried on. The message about them names the format, 1 to 4 for copies and 1 to 3
-for a change file. It goes on with the steps, which are left out here:
+carried on either. The message about them names the format, 1 to 4 for copies and 1
+to 3 for a change file. It goes on with the steps too:
 
 ```
 error: search._slip_stream_progress was written by an earlier slip-stream (format version 4), which kept no state file, so slip-stream does not know how to go on from its copies.
