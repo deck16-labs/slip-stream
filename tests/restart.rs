@@ -1,6 +1,7 @@
 //! Restarts, run through the binary for both kinds of destination: whether the state
 //! file, the copies, and the source's slot still belong together, what is said when they
-//! do not, and that the steps to start over work as they are printed.
+//! do not, that the steps to start over work as they are printed, and where a start goes on
+//! in each step of the first copy.
 
 mod support;
 
@@ -19,13 +20,13 @@ use slip_stream::run::run_pipeline;
 use slip_stream::source::postgres::lsn;
 use slip_stream::state::redb::RedbStores;
 use slip_stream::state::store::{Stores, Table, Write};
-use slip_stream::state::{Progress, Saved};
+use slip_stream::state::{FirstCopy, Progress, Saved};
 use support::copy::{Rows, copy_rows, hidden, read_progress, source_rows, wait_rows};
-use support::pg::PgServer;
+use support::pg::{PgServer, wait_until};
 use support::stream::{
     HeldReads, Running, Slot, StreamFixture, complete_lines, confirmed_flush_lsn, dest_url,
-    open_state, position_in, replay, run_sql, wait_confirmed, wait_schema_unlocked,
-    wait_slot_inactive, written_at,
+    is_read_after, is_read_again, open_state, position_in, replay, run_sql, state_left,
+    wait_confirmed, wait_schema_unlocked, wait_slot_inactive, written_at,
 };
 use support::*;
 
@@ -40,6 +41,15 @@ enum To {
 }
 
 const BOTH: [To; 2] = [To::File, To::Postgres];
+
+/// How a test ends a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum How {
+    /// By SIGTERM.
+    Stopped,
+    /// By SIGKILL.
+    Killed,
+}
 
 /// A pipeline of one table with the columns `id`, its key, and `note`. The table, its
 /// model, the publication, the slot, and the schema of the copy are all called `name`.
@@ -103,13 +113,18 @@ impl<'a> Pipe<'a> {
 
     /// What the destination holds. Nothing before the copy is live.
     fn rows(&self) -> Rows {
+        self.rows_of(&self.name)
+    }
+
+    /// The same of the copy of another model, with the same columns.
+    fn rows_of(&self, model: &str) -> Rows {
         match self.to {
             To::File => match self.f.changes_path().exists() {
-                true => replay(&self.f.changes_path(), &self.name).0,
+                true => replay(&self.f.changes_path(), model).0,
                 false => Rows::new(),
             },
             To::Postgres => {
-                let copy = format!("{0}.{0}", self.name);
+                let copy = format!("{}.{model}", self.name);
                 let mut client = self.server.admin_db(&self.database);
                 let live = client.query_one("select to_regclass($1) is not null", &[&copy]);
                 match live.unwrap().get(0) {
@@ -141,6 +156,22 @@ impl<'a> Pipe<'a> {
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
         assert!(!stderr.contains("error:"), "{stderr}");
+        self.wait_free();
+        stderr
+    }
+
+    /// Ends a run that waits for a lock, and only then lets go of that with `release`. Gives
+    /// what the run wrote to stderr.
+    fn end(&self, running: Running, how: How, release: impl FnOnce()) -> String {
+        let stderr = match how {
+            How::Stopped => clean_exit(&running.stop()),
+            How::Killed => {
+                let out = running.kill();
+                assert_no_secrets(&out);
+                String::from_utf8(out.stderr).unwrap()
+            }
+        };
+        release();
         self.wait_free();
         stderr
     }
@@ -1350,4 +1381,192 @@ fn a_source_crash_does_not_stop(to: To) {
     let resuming = format!("\ninfo: resuming after {}\n", lsn::show(saved));
     assert!(stderr.contains(&resuming), "{stderr}");
     assert_eq!(pipe.rows().len(), 6);
+}
+
+/// The reads of tables in schema public that a server's `log` has, in order. Each is a table
+/// with the key that a read of the whole table goes on after, or the keys of the rows that are
+/// read again.
+fn reads_in(log: &str) -> Vec<String> {
+    let statements = log
+        .lines()
+        .filter_map(|line| line.split_once("statement: "));
+    let reads = statements.filter(|(_, sql)| sql.starts_with("SELECT "));
+    let reads = reads.filter_map(|(_, sql)| sql.split_once(" FROM ONLY public."));
+    let read = |(_, sql): (&str, &str)| {
+        let table = sql.split(' ').next().unwrap();
+        let keys: Vec<&str> = sql.split('\'').skip(1).step_by(2).collect();
+        match (sql.contains(" LIMIT "), &keys[..]) {
+            (true, []) => format!("{table} from its start"),
+            (true, keys) => format!("{table} after {}", keys.join(", ")),
+            (false, keys) => format!("{table} again {}", keys.join(", ")),
+        }
+    };
+    reads.map(read).collect()
+}
+
+/// Each run of a pipeline begins in the step that the one before it ended in, and ends in the
+/// next one: while the second table is read, while a row is read again, while the copies are
+/// written, and before they are live. What the runs read is in the server's log.
+#[test]
+fn a_start_in_every_step_goes_on_there() {
+    thread::scope(|scope| {
+        for to in BOTH {
+            for how in [How::Stopped, How::Killed] {
+                scope.spawn(move || a_start_goes_on(to, how));
+            }
+        }
+    });
+}
+
+fn a_start_goes_on(to: To, how: How) {
+    let server = PgServer::start(&[], &[("log_statement", "all")]);
+    let table = "create table {t} (id bigint primary key, note text);
+         alter table {t} alter note set storage external;
+         insert into {t} select g, 'row ' || g from generate_series(1, 2000) g;
+         insert into {t} values (2001, repeat('x', 3000));
+         create table {t}_b (id bigint primary key, note text);
+         insert into {t}_b select g, 'row ' || g from generate_series(1, 2000) g;";
+    let mut pipe = Pipe::over(&server, to, "rs_steps", table);
+    let first = pipe.name.clone();
+    let second = format!("{first}_b");
+    let add = format!("alter publication {first} add table {second}");
+    sql(&server, &add);
+    let models = [&first, &second].map(|table| format!("select * from {table}"));
+    pipe.f
+        .with_models(&[(&first, &models[0]), (&second, &models[1])]);
+    let _slot = pipe.slot();
+    let mut logged = 0;
+    let mut reads = || {
+        let log = fs::read_to_string(server.dir.join("log")).unwrap();
+        let reads = reads_in(&log).split_off(logged);
+        logged += reads.len();
+        reads
+    };
+    let says = |stderr: &str, line: &str| {
+        let line = format!("\ninfo: {line}\n");
+        assert!(stderr.contains(&line), "{to:?}, {how:?}: no {line}{stderr}");
+    };
+
+    // Ends in step 1, with the first table read and a part of the second.
+    let mut held = HeldReads::of(&server, &second);
+    let running = pipe.f.spawn();
+    held.wait_for(is_read_after(1024), TIMEOUT);
+    pipe.end(running, how, || held.release());
+    assert_eq!(
+        reads(),
+        [
+            format!("{first} from its start"),
+            format!("{first} after 1024"),
+            format!("{first} after 2001"),
+            format!("{second} from its start"),
+            format!("{second} after 1024"),
+        ]
+    );
+    let saved = state_left(&pipe.f);
+    assert_eq!(saved.first_copy, FirstCopy::Read);
+    assert!(saved.read[0].done && !saved.read[1].done, "{saved:?}");
+    // A stop saves what was read. Before a kill that may not have been due yet.
+    let of_second = saved.read[1].rows;
+    let is_saved = of_second == 1024;
+    assert!(is_saved || how == How::Killed && of_second == 0);
+
+    // Ends in step 2, while the source waits to read the moved row again.
+    let moves = format!("update {first} set id = 0 where id = 2001");
+    sql(&server, &moves);
+    let mut held = HeldReads::of(&server, &first);
+    let running = pipe.f.spawn();
+    held.wait_for(is_read_again, TIMEOUT);
+    let stderr = pipe.end(running, how, || held.release());
+    let read = 2001 + of_second;
+    says(
+        &stderr,
+        &format!("resuming the first copy after {read} rows read"),
+    );
+    let mut expected = vec![
+        format!("{second} after 1024"),
+        format!("{second} after 2000"),
+        format!("{first} again 0"),
+    ];
+    if !is_saved {
+        expected.insert(0, format!("{second} from its start"));
+    }
+    assert_eq!(reads(), expected);
+    let saved = state_left(&pipe.f);
+    let FirstCopy::CatchUp { end, .. } = saved.first_copy else {
+        panic!("{saved:?}");
+    };
+
+    // Ends in step 3: a stop before the first row is written, and a kill between the two
+    // tables. Nothing can hold a change file there, so that kill comes after the last row.
+    let mut held = HeldReads::of(&server, "pg_catalog.pg_settings");
+    let running = pipe.f.spawn();
+    held.wait_for(|query| query.contains("max_slot_wal_keep_size"), TIMEOUT);
+    let stderr = if (to, how) == (To::Postgres, How::Killed) {
+        let copy = hidden(&first, &second);
+        let mut holder = server.admin_db(&pipe.database);
+        let lock = format!("begin; lock table {copy} in share mode");
+        holder.batch_execute(&lock).unwrap();
+        let oid = format!("select '{copy}'::regclass::oid");
+        let oid: u32 = holder.query_one(&oid, &[]).unwrap().get(0);
+        held.release();
+        let waits = "select exists (select 1 from pg_locks where not granted and relation";
+        let otherwise = "nothing was written to the second copy";
+        wait_until(&server, &format!("{waits} = {oid})"), otherwise);
+        pipe.end(running, how, || holder.batch_execute("commit").unwrap())
+    } else {
+        if how == How::Killed {
+            held.wait_for(|query| query.contains("wal_segment_size"), TIMEOUT);
+        }
+        pipe.end(running, how, || held.release())
+    };
+    let at = lsn::show(saved.position);
+    let end = lsn::show(end);
+    says(
+        &stderr,
+        &format!("resuming the first copy at {at}; catching up to {end}"),
+    );
+    assert_eq!(reads(), [format!("{first} again 0")]);
+    if how == How::Stopped {
+        // And once more in the middle. Its start is not seen, for it runs in this process.
+        pipe.write_until_flush(1);
+    }
+    let saved = state_left(&pipe.f);
+    assert_eq!(saved.first_copy, FirstCopy::Write);
+    let written: u64 = saved.written.iter().map(|table| table.rows).sum();
+    let expected = match (to, how) {
+        (_, How::Stopped) => 1024,
+        (To::Postgres, How::Killed) => 2001,
+        (To::File, How::Killed) => 4001,
+    };
+    assert_eq!(written, expected, "{to:?}, {how:?}");
+
+    // Ends in step 4, in which the server cannot decode the first change: the copies are
+    // written, and not live.
+    pipe.insert(3000);
+    let mut held = HeldReads::of(&server, "pg_catalog.pg_publication");
+    let running = pipe.f.spawn();
+    held.wait_for(|query| query.starts_with("START_REPLICATION"), TIMEOUT);
+    let stderr = pipe.end(running, how, || held.release());
+    says(
+        &stderr,
+        &format!("resuming the first copy after {written} rows written"),
+    );
+    let rest = format!("\ninfo: wrote {} rows in ", 4001 - written);
+    assert!(stderr.contains(&rest), "{to:?}, {how:?}: {stderr}");
+    let saved = state_left(&pipe.f);
+    let FirstCopy::Written { end, .. } = saved.first_copy else {
+        panic!("{saved:?}");
+    };
+    assert!(saved.position < end, "{saved:?}");
+
+    let stderr = pipe.run();
+    let at = lsn::show(saved.position);
+    let end = lsn::show(end);
+    says(
+        &stderr,
+        &format!("resuming after {at}; catching up to the fill end {end}"),
+    );
+    let expected = source_rows(&server, &second, "id, note");
+    assert_eq!(pipe.rows_of(&second), expected);
+    assert_eq!(reads(), Vec::<String>::new());
 }

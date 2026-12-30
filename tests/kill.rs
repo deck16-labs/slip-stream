@@ -14,7 +14,6 @@ mod support;
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -31,7 +30,7 @@ use support::copy::Rows;
 use support::harness::{Side, Sides, compare_mirrors, mirrored_tables, model_files, models};
 use support::pg::PgServer;
 use support::stream::{
-    Rng, Running, Slot, StreamFixture, copied_before, filled_ids, open_state, replay, run_sql,
+    Rng, Running, Slot, StreamFixture, copied_before, filled_ids, replay, run_sql, state_left,
     transactions, wait_for, wait_schema_unlocked, wait_slot_inactive, wal_position, written_at,
 };
 use support::workload::{Batch, Change, Identity, MARKER_ID, Workload};
@@ -138,13 +137,9 @@ enum Phase {
     Current,
 }
 
-/// Reads a copy of the state file that the last run of `f` left. After a kill, opening the
-/// file repairs it, and that is for the next run to do.
+/// Where the last run of `f` left the state.
 fn phase(f: &StreamFixture) -> Phase {
-    let dir = tempfile::tempdir().unwrap();
-    fs::copy(f.state_path(), dir.path().join("state.redb")).unwrap();
-    let state = open_state(dir.path()).expect("the run made its state file");
-    let saved = state.saved();
+    let saved = state_left(f);
     assert_eq!(saved.read.len(), 2, "the tables in the state");
     let rows = |of: &[Progress]| of.iter().map(|table| table.rows).sum();
     match saved.first_copy {

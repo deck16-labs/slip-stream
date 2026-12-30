@@ -1,0 +1,314 @@
+//! Rows whose key changes while the first copy reads their table, with real servers. Postgres
+//! leaves a large value that did not change out of what it streams, and the row's old key may
+//! have no row in the mirror, or another one. Each test holds the reads, changes rows between
+//! two of them, and asks at the end that the copy, which is a change file, and the mirror equal
+//! the table, and that slip-stream read as many rows again as it had to.
+
+mod support;
+
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::thread;
+use std::time::Duration;
+
+use slip_stream::engine::Timings;
+use slip_stream::run::Failed;
+use slip_stream::source::postgres::error::StreamError;
+use support::clean_exit;
+use support::compare::{Differences, Table, compare, read};
+use support::harness::mirrored_tables;
+use support::mirror::read_mirror;
+use support::pg::{COMMIT_WAITS, PgServer, committing, wait_until};
+use support::stream::{
+    HeldReads, Running, Slot, StreamFixture, error_within, is_read_after, is_read_again, replay,
+    run_sql, wait_replayed, wait_slot_inactive,
+};
+
+/// The most any wait takes; a passing test is done long before.
+const TIMEOUT: Duration = Duration::from_secs(30);
+/// The rows of a table, with the ids 1 to this. That takes three reads.
+const ROWS: i64 = 3000;
+/// The id of the last row that the first read finds.
+const FIRST_READ: i64 = 1024;
+
+/// A pipeline of one table with the columns `id`, its key, `n`, and `big`, which is stored
+/// apart. The table, its model, the publication, and the slot are all called `name`.
+struct Pipe<'a> {
+    /// Where the table is changed.
+    primary: &'a PgServer,
+    /// Where slip-stream reads it, if that is a standby.
+    standby: Option<&'a PgServer>,
+    name: String,
+    f: StreamFixture,
+    _slot: Slot,
+}
+
+/// A value for `big`, as SQL. It starts with `text`.
+fn big(text: &str) -> String {
+    format!("rpad('{text} ', 3000, 'x')")
+}
+
+fn sql(server: &PgServer, text: &str) {
+    run_sql(&mut server.admin(), text).unwrap();
+}
+
+impl<'a> Pipe<'a> {
+    fn new(primary: &'a PgServer, standby: Option<&'a PgServer>, name: &str) -> Pipe<'a> {
+        sql(
+            primary,
+            &format!(
+                "create table {name} (id bigint primary key, n int, big text);
+                 alter table {name} alter big set storage external;
+                 insert into {name} select g, 0, rpad(g || ' ', 3000, 'x')
+                   from generate_series(1, {ROWS}) g;
+                 create publication {name} for table {name};"
+            ),
+        );
+        let slot = match standby {
+            None => Slot::logical(primary, name),
+            Some(standby) => {
+                wait_replayed(standby, primary);
+                Slot::on_standby(standby, primary, name)
+            }
+        };
+        Pipe {
+            primary,
+            standby,
+            name: name.to_string(),
+            f: StreamFixture::new(standby.unwrap_or(primary), name, name, name),
+            _slot: slot,
+        }
+    }
+
+    fn held(&self) -> HeldReads<'a> {
+        match self.standby {
+            None => HeldReads::of(self.primary, &self.name),
+            Some(standby) => HeldReads::on_standby(self.primary, standby, &self.name),
+        }
+    }
+
+    /// Waits until `running` has written the copies, and stops it. Then the copy and the mirror
+    /// have to equal the table. Gives what it wrote to stderr.
+    fn ends_right(&self, running: Running) -> String {
+        running.wait_stderr(|stderr| stderr.contains("\ninfo: wrote "), TIMEOUT);
+        let stderr = clean_exit(&running.stop());
+        wait_slot_inactive(self.standby.unwrap_or(self.primary), &self.name);
+
+        let query = format!("select * from {}", self.name);
+        let table = read(&mut self.primary.admin(), &query);
+        let (rows, _) = replay(&self.f.changes_path(), &self.name);
+        let copy = Table {
+            columns: table.columns.clone(),
+            rows: rows.into_values().collect(),
+        };
+        let shape = &mirrored_tables(&self.f)[0];
+        let recorded = shape.table.recorded();
+        let mirror = read_mirror(&self.f.state_path(), &recorded, &shape.columns, &shape.key);
+        for (what, found) in [("copy", copy), ("mirror", mirror)] {
+            let differences = Differences {
+                what,
+                ..compare(&found, &table, &["id"])
+            };
+            assert!(
+                differences.is_empty(),
+                "{}: {differences}\n{stderr}",
+                self.name
+            );
+        }
+        stderr
+    }
+}
+
+/// Runs `test` on a primary and, beside it, on a standby of another one.
+fn on_both(name: &str, test: impl Fn(&Pipe<'_>) + Sync) {
+    let shared = PgServer::shared();
+    thread::scope(|scope| {
+        scope.spawn(|| test(&Pipe::new(shared, None, name)));
+        if shared.version_num < 160_000 {
+            eprintln!("only on a primary: logical slots on a standby need Postgres 16");
+            return;
+        }
+        scope.spawn(|| {
+            let primary = PgServer::start(&[], &[]);
+            let standby = primary.standby_of("standby_phys");
+            test(&Pipe::new(&primary, Some(&standby), name));
+        });
+    });
+}
+
+/// How many rows a run read again, for each round that did, as its log says it.
+fn read_again(stderr: &str) -> Vec<&str> {
+    let lines = stderr.lines();
+    let lines = lines.filter_map(|line| line.strip_prefix("info: reading "));
+    let counts = lines.filter_map(|line| line.strip_suffix(" again whose key changed meanwhile"));
+    counts.collect()
+}
+
+/// How many rows the reads of the whole table found, as the log says it.
+fn rows_read(stderr: &str) -> &str {
+    let (_, rest) = stderr.split_once("\ninfo: read ").expect("the reads ended");
+    rest.split_once(" rows in ").unwrap().0
+}
+
+/// The reads are past the row's new key when it moves, and find nothing under its old one.
+#[test]
+fn a_row_that_moves_behind_the_reads_is_whole() {
+    on_both("miss_behind", |pipe| {
+        let name = &pipe.name;
+        let mut held = pipe.held();
+        let running = pipe.f.spawn();
+        held.wait_for(is_read_after(FIRST_READ), TIMEOUT);
+        // Beside it, one that a read found and that keeps its key, and one that moves with its
+        // value: neither has to be read again.
+        held.change(&format!(
+            "update {name} set id = 0 where id = {ROWS};
+             update {name} set n = 1 where id = 1;
+             update {name} set id = -1, big = {} where id = 2;",
+            big("new")
+        ));
+        held.release();
+        let stderr = pipe.ends_right(running);
+        assert_eq!(rows_read(&stderr), "2999", "{stderr}");
+        assert_eq!(read_again(&stderr), ["1 row"], "{stderr}");
+    });
+}
+
+/// The reads find another row under the old key, whose value is not the moved one's.
+#[test]
+fn a_reused_key_keeps_the_rows_apart() {
+    on_both("miss_reused", |pipe| {
+        let name = &pipe.name;
+        let mut held = pipe.held();
+        let running = pipe.f.spawn();
+        held.wait_for(is_read_after(FIRST_READ), TIMEOUT);
+        held.change(&format!(
+            "update {name} set id = 0 where id = {ROWS};
+             insert into {name} values ({ROWS}, 0, {});",
+            big("new")
+        ));
+        held.release();
+        let stderr = pipe.ends_right(running);
+        assert_eq!(rows_read(&stderr), "3000", "{stderr}");
+        assert_eq!(read_again(&stderr), ["1 row"], "{stderr}");
+    });
+}
+
+/// Two rows move once more before the source reads them again. It finds nothing under the
+/// first one's key, and another row under the second one's.
+#[test]
+fn a_row_that_moves_while_it_is_read_again_is_whole() {
+    on_both("miss_again", |pipe| {
+        let name = &pipe.name;
+        let mut held = pipe.held();
+        let running = pipe.f.spawn();
+        held.wait_for(is_read_after(FIRST_READ), TIMEOUT);
+        held.change(&format!(
+            "update {name} set id = 0 where id = {ROWS};
+             update {name} set id = -1 where id = {ROWS} - 1;"
+        ));
+        held.wait_for(is_read_again, TIMEOUT);
+        held.change(&format!(
+            "update {name} set id = -2 where id = 0;
+             update {name} set id = -3 where id = -1;
+             insert into {name} values (-1, 0, {});",
+            big("new")
+        ));
+        held.release();
+        let stderr = pipe.ends_right(running);
+        assert_eq!(rows_read(&stderr), "2998", "{stderr}");
+        assert_eq!(read_again(&stderr), ["2 rows", "2 rows"], "{stderr}");
+    });
+}
+
+/// A pipeline on `server`, which no other test uses, with a second table that is read last:
+/// while that is held, the first step cannot end. Only a session that asks for it waits for a
+/// synchronous standby.
+fn with_a_gate<'a>(server: &'a PgServer, name: &str) -> (Pipe<'a>, String) {
+    let mut pipe = Pipe::new(server, None, name);
+    let gate = format!("{name}_z");
+    sql(
+        server,
+        &format!(
+            "create table {gate} (id bigint primary key);
+             alter publication {name} add table {gate};
+             alter role postgres set synchronous_commit = local;"
+        ),
+    );
+    let (whole, last) = (
+        format!("select * from {name}"),
+        format!("select * from {gate}"),
+    );
+    pipe.f.with_models(&[(name, &whole), (&gate, &last)]);
+    (pipe, gate)
+}
+
+/// Gives the last row the key 0, once the reads wait at the gate, in a transaction whose commit
+/// waits for a synchronous standby. Lets the reads end once it does, so the stream has the
+/// change before others on the source see it. What this returns gets a message when the commit
+/// is through.
+fn move_and_wait(pipe: &Pipe<'_>, mut gate: HeldReads<'_>) -> Receiver<()> {
+    gate.wait_for_the_fill(TIMEOUT);
+    let through = committing(
+        pipe.primary,
+        &format!(
+            "set synchronous_commit = on; update {} set id = 0 where id = {ROWS}",
+            pipe.name
+        ),
+    );
+    wait_until(pipe.primary, COMMIT_WAITS, "the commit did not wait");
+    gate.release();
+    through
+}
+
+/// The row can be read again only once its transaction is over, and that waits for
+/// slip-stream. So slip-stream has to confirm it first.
+#[test]
+fn slip_stream_as_the_only_synchronous_standby_gets_past_step_2() {
+    let server = PgServer::start(&[], &[]);
+    let (pipe, gate) = with_a_gate(&server, "miss_sync");
+    let _waits = server.while_commits_wait_for("*");
+    let held = HeldReads::of(&server, &gate);
+    let running = pipe.f.spawn();
+    let through = move_and_wait(&pipe, held);
+    // nothing else could let it through
+    let through = through.recv_timeout(TIMEOUT);
+    through.expect("the commit goes through once slip-stream has confirmed it");
+    let stderr = pipe.ends_right(running);
+    assert_eq!(read_again(&stderr), ["1 row"], "{stderr}");
+}
+
+#[test]
+fn another_standby_that_does_not_answer_ends_the_run_and_the_next_goes_on() {
+    let server = PgServer::start(&[], &[]);
+    let (pipe, gate) = with_a_gate(&server, "miss_nobody");
+    let waits = server.while_commits_wait_for("nobody");
+    let held = HeldReads::of(&server, &gate);
+    let answer_limit = Duration::from_secs(2);
+    let timings = Timings {
+        answer_limit,
+        ..Timings::default()
+    };
+    let mut through = None;
+    let error = error_within(&pipe.f, timings, TIMEOUT, || {
+        through = Some(move_and_wait(&pipe, held));
+    });
+    let through = through.unwrap();
+    assert_eq!(through.try_recv(), Err(TryRecvError::Empty));
+    let error = error.expect("the run ended");
+    let Failed::Source(source) = &error.what else {
+        panic!("{error}");
+    };
+    let Some(StreamError::RowsUnfinished { table, limit, .. }) = source.downcast_ref() else {
+        panic!("{error}");
+    };
+    assert_eq!(table.to_string(), format!("public.{}", pipe.name));
+    assert_eq!(*limit, answer_limit);
+    drop(waits);
+    let through = through.recv_timeout(TIMEOUT);
+    through.expect("the commit goes through");
+    wait_slot_inactive(&server, &pipe.name);
+
+    let stderr = pipe.ends_right(pipe.f.spawn());
+    let resuming = "\ninfo: resuming the first copy at ";
+    assert!(stderr.contains(resuming), "{stderr}");
+    assert_eq!(read_again(&stderr), ["1 row"], "{stderr}");
+}

@@ -4,7 +4,6 @@ mod support;
 
 use std::collections::HashSet;
 use std::pin::pin;
-use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,7 +22,7 @@ use slip_stream::source::{
 };
 use slip_stream::state::State;
 use slip_stream::written;
-use support::pg::{PG_PASSWORD, PgServer};
+use support::pg::{PG_PASSWORD, PgServer, signal};
 use support::stream::{StreamFixture, new_state, one_at_a_time};
 use support::*;
 
@@ -197,15 +196,6 @@ async fn transaction_changes(
     }
 }
 
-/// Sends `signal` to process `pid`.
-fn signal(pid: i32, signal: &str) {
-    let sent = Command::new("kill")
-        .args([signal, &pid.to_string()])
-        .status()
-        .unwrap();
-    assert!(sent.success());
-}
-
 /// Sends `signal` to the server process that streams slot `slot`.
 fn signal_sender(server: &PgServer, slot: &str, signal: &str) {
     let pid: i32 = blocking(|| {
@@ -218,7 +208,7 @@ fn signal_sender(server: &PgServer, slot: &str, signal: &str) {
             .unwrap()
             .get(0)
     });
-    self::signal(pid, signal);
+    support::pg::signal(pid, signal);
 }
 
 /// A server whose disk stalls can hold up its sender for longer than

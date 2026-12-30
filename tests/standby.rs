@@ -8,7 +8,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use slip_stream::fill::{KeyValue, RowKey};
-use slip_stream::position::Position;
 use slip_stream::source::postgres::PostgresSource;
 use slip_stream::source::postgres::error::StreamError;
 use slip_stream::source::postgres::lsn;
@@ -16,57 +15,14 @@ use slip_stream::source::postgres::resume::ResumeFault;
 use slip_stream::source::{Resume, ResumeError, Source, SourceEvent};
 use support::copy::{copy_rows, source_rows, wait_live, wait_rows};
 use support::pg::PgServer;
-use support::stream::{Slot, StreamFixture, Writer, dest_url, new_state};
+use support::stream::{
+    Slot, StreamFixture, Writer, dest_url, new_state, wait_replayed, wal_position,
+};
 use support::{SourceKind, assert_no_secrets};
 
 /// The most any wait takes; a passing test is done long before.
 const TIMEOUT: Duration = Duration::from_secs(30);
 const ROWS: i64 = 2000;
-
-/// Makes slot `name` on `standby`. That waits until the standby has replayed
-/// a snapshot of the running transactions, which a quiet primary seldom
-/// writes by itself.
-fn slot_on(standby: &PgServer, primary: &PgServer, name: &str) -> Slot {
-    let mut admin = primary.admin();
-    thread::scope(|scope| {
-        let making = scope.spawn(|| Slot::logical(standby, name));
-        while !making.is_finished() {
-            admin
-                .batch_execute("select pg_log_standby_snapshot()")
-                .unwrap();
-            thread::sleep(Duration::from_millis(50));
-        }
-        making.join().unwrap()
-    })
-}
-
-fn wal_lsn(server: &PgServer, function: &str) -> Position {
-    let text: String = server
-        .admin()
-        .query_one(&format!("select {function}()::text"), &[])
-        .unwrap()
-        .get(0);
-    lsn::parse(&text).unwrap()
-}
-
-/// Waits until `standby` has replayed everything `primary` has written.
-fn wait_replayed(standby: &PgServer, primary: &PgServer) {
-    let written = wal_lsn(primary, "pg_current_wal_lsn");
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        let replayed = wal_lsn(standby, "pg_last_wal_replay_lsn");
-        if replayed >= written {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the standby replayed up to {replayed}, not {written}, within {TIMEOUT:?}",
-            replayed = lsn::show(replayed),
-            written = lsn::show(written)
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
-}
 
 #[test]
 fn a_fill_from_a_standby_ends_equal_to_the_primarys_table() {
@@ -84,7 +40,7 @@ fn a_fill_from_a_standby_ends_equal_to_the_primarys_table() {
         ))
         .unwrap();
     let standby = primary.standby_of("standby_phys");
-    let _slot = slot_on(&standby, &primary, "far");
+    let _slot = Slot::on_standby(&standby, &primary, "far");
     let f = StreamFixture::postgres(&standby, "far", "far", "far", "far").with_dest_url(&dest_url(
         &primary,
         "postgres",
@@ -129,7 +85,7 @@ fn a_standby_that_is_behind_is_waited_for() {
         )
         .unwrap();
     let standby = primary.standby_of("standby_phys");
-    let _slot = slot_on(&standby, &primary, "late");
+    let _slot = Slot::on_standby(&standby, &primary, "late");
     let pipeline = StreamFixture::new(&standby, "late", "late", "late")
         .load()
         .unwrap();
@@ -142,7 +98,7 @@ fn a_standby_that_is_behind_is_waited_for() {
         let state = new_state(&mut source, dir.path()).await;
         (source, state)
     });
-    let ahead = lsn::position(lsn::lsn(wal_lsn(&primary, "pg_current_wal_lsn")) + (1 << 20));
+    let ahead = lsn::position(lsn::lsn(wal_position(&mut primary.admin())) + (1 << 20));
     let records = state.records();
     let resume = Resume {
         saved: state.saved().position,
@@ -220,7 +176,7 @@ fn a_standby_that_is_promoted_while_waited_for_is_told_of_its_timeline() {
         )
         .unwrap();
     let standby = primary.standby_of("standby_phys");
-    let _slot = slot_on(&standby, &primary, "promoted");
+    let _slot = Slot::on_standby(&standby, &primary, "promoted");
     let pipeline = StreamFixture::new(&standby, "promoted", "promoted", "promoted")
         .load()
         .unwrap();
@@ -234,7 +190,7 @@ fn a_standby_that_is_promoted_while_waited_for_is_told_of_its_timeline() {
         (source, state)
     });
     // far past what the promotion writes, so that only the timeline can end the wait
-    let written = lsn::lsn(wal_lsn(&primary, "pg_current_wal_lsn"));
+    let written = lsn::lsn(wal_position(&mut primary.admin()));
     let records = state.records();
     let resume = Resume {
         saved: state.saved().position,
@@ -306,40 +262,44 @@ fn rows_are_read_again_from_a_standby() {
         )
         .unwrap();
     let standby = primary.standby_of("standby_phys");
-    let _slot = slot_on(&standby, &primary, "again");
+    let _slot = Slot::on_standby(&standby, &primary, "again");
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let mut source = runtime.block_on(connect(&standby, "again"));
     let after = source.startup().confirmed;
     runtime.block_on(source.start(after)).unwrap();
 
-    primary.commits_wait_for("nobody");
     let read = thread::scope(|scope| {
+        // The scope waits for the writer, also after a panic, and the writer for this.
+        let waits = primary.while_commits_wait_for("nobody");
         let writer = scope.spawn(|| {
             let change =
                 "delete from again where id = 2; update again set note = 'second' where id = 1";
             primary.admin().batch_execute(change).unwrap();
         });
         let read = runtime.block_on(async {
-            let id = loop {
-                let event = tokio::time::timeout(TIMEOUT, source.next()).await;
-                match event.expect("the change came").unwrap().unwrap() {
-                    SourceEvent::Begin { id, .. } => break id,
-                    SourceEvent::Progress { .. } => {}
-                    other => panic!("expected a transaction to begin, got {other:?}"),
+            let begun = async {
+                loop {
+                    match source.next().await.unwrap().unwrap() {
+                        SourceEvent::Begin { id, .. } => break id,
+                        SourceEvent::Progress { .. } => {}
+                        other => panic!("expected a transaction to begin, got {other:?}"),
+                    }
                 }
             };
+            let id = tokio::time::timeout(TIMEOUT, begun).await;
+            let id = id.expect("the change came");
             let rows = [1, 2, 3].map(|id| RowKey(vec![KeyValue::Int(id)]));
             let rows = rows.map(|key| (key, id.clone()));
             tokio::time::timeout(TIMEOUT, source.read_again(0, &rows)).await
         });
-        let waits = !writer.is_finished();
-        primary.commits_wait_no_more();
-        read.map(|read| (read, waits))
+        let waited = !writer.is_finished();
+        drop(waits);
+        read.map(|read| (read, waited))
     });
-    let (read, waits) = read.expect("it did not wait for the primary");
+    let (read, waited) = read.expect("it did not wait for the primary");
     let batch = read.unwrap().unwrap();
     runtime.block_on(source.shutdown());
-    assert!(waits, "the commit did not wait on the primary");
+    assert!(waited, "the commit did not wait on the primary");
     let mut rows: Vec<String> = (0..batch.num_rows())
         .map(|row| format!("{:?} {:?}", batch.value(0, row), batch.value(1, row)))
         .collect();
@@ -366,7 +326,7 @@ fn a_standby_promoted_between_two_streams_ends_the_run() {
         )
         .unwrap();
     let standby = primary.standby_of("standby_phys");
-    let _slot = slot_on(&standby, &primary, "raised");
+    let _slot = Slot::on_standby(&standby, &primary, "raised");
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let mut source = runtime.block_on(connect(&standby, "raised"));
     let after = source.startup().confirmed;

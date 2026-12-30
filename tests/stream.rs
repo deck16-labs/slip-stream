@@ -8,21 +8,20 @@ use std::fs;
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Output};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use slip_stream::engine::Timings;
 use slip_stream::pairing::PairingId;
 use slip_stream::position::Position;
-use slip_stream::run::run_pipeline;
+use slip_stream::run::{RunError, run_pipeline};
 use slip_stream::source::postgres::lsn;
 use slip_stream::state::FirstCopy;
 use support::copy::source_rows;
-use support::pg::PgServer;
+use support::pg::{COMMIT_WAITS, PgServer, committing, wait_until};
 use support::stream::{
-    HeldReads, Slot, StreamFixture, Writer, confirmed_flush_lsn, open_state, position_in, replay,
-    run_sql, wait_confirmed, wait_for, wait_slot_inactive,
+    HeldReads, Slot, StreamFixture, Writer, confirmed_flush_lsn, error_within, open_state,
+    position_in, replay, run_sql, wait_confirmed, wait_for, wait_slot_inactive,
 };
 use support::*;
 
@@ -43,15 +42,6 @@ fn table(server: &PgServer, name: &str, setup: &str) -> (Slot, StreamFixture) {
     );
     let slot = Slot::logical(server, name);
     (slot, StreamFixture::new(server, name, name, name))
-}
-
-/// Asserts exit code 0, no error, and no secrets; returns stderr.
-fn clean_exit(out: &Output) -> String {
-    assert_no_secrets(out);
-    let stderr = String::from_utf8(out.stderr.clone()).unwrap();
-    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
-    assert!(!stderr.contains("error:"), "{stderr}");
-    stderr
 }
 
 /// Asserts exit code 1 and no secrets; returns stderr.
@@ -1336,20 +1326,6 @@ fn own_server(name: &str) -> (PgServer, StreamFixture) {
     (server, f)
 }
 
-/// Runs `text` in a session of its own; what it returns gets a message once the
-/// commit is through.
-fn committing(server: &PgServer, text: &str) -> mpsc::Receiver<()> {
-    let (done, through) = mpsc::channel();
-    let (mut session, text) = (server.admin(), text.to_string());
-    std::thread::spawn(move || {
-        // the test may be over, and the server gone, before the commit is through
-        if session.batch_execute(&text).is_ok() {
-            let _ = done.send(());
-        }
-    });
-    through
-}
-
 /// With `*`, a commit on the source waits until slip-stream has confirmed it. So
 /// slip-stream must not wait for the commit in turn, before it passes its changes
 /// on: not even for the first ones after a start.
@@ -1402,20 +1378,6 @@ fn slip_stream_as_a_synchronous_standby_does_not_hold_up_commits() {
     );
 }
 
-/// Polls until `query` gives true.
-fn wait_until(server: &PgServer, query: &str, otherwise: &str) {
-    let mut admin = server.admin();
-    let deadline = Instant::now() + TIMEOUT;
-    while !admin.query_one(query, &[]).unwrap().get::<_, bool>(0) {
-        assert!(Instant::now() < deadline, "{otherwise}");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-/// Whether some commit waits for a synchronous standby.
-const COMMIT_WAITS: &str =
-    "select exists (select 1 from pg_stat_activity where wait_event = 'SyncRep')";
-
 /// The commit holds its lock on the table until slip-stream confirms it, and the
 /// startup needs a lock there before the stream can start.
 #[test]
@@ -1452,8 +1414,8 @@ fn a_start_while_a_truncate_waits_for_slip_stream_is_s25() {
 
 /// Asserts that `error` ended a run because a transaction that locked `table` and
 /// wrote to it did not finish within 2 s.
-fn assert_unfinished(error: Option<String>, server: &PgServer, table: &str) {
-    let error = error.expect("the run ended");
+fn assert_unfinished(error: Option<RunError>, server: &PgServer, table: &str) {
+    let error = error.expect("the run ended").to_string();
     let (_, rest) = error.split_once("transaction ").unwrap_or_default();
     let xid = rest.split(' ').next().unwrap_or_default();
     assert!(xid.parse::<u32>().is_ok(), "{error}");
@@ -1464,25 +1426,6 @@ fn assert_unfinished(error: Option<String>, server: &PgServer, table: &str) {
             server.port
         )
     );
-}
-
-/// Runs `f`'s pipeline in this process with `timings`, for as long as `limit`;
-/// gives the error that ends it. `meanwhile` runs beside it.
-fn error_within(
-    f: &StreamFixture,
-    timings: Timings,
-    limit: Duration,
-    meanwhile: impl FnOnce(),
-) -> Option<String> {
-    let pipeline = f.load().unwrap();
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let run = runtime.spawn(async move {
-        let run = run_pipeline(&pipeline, timings, std::future::pending());
-        tokio::time::timeout(limit, run).await
-    });
-    meanwhile();
-    let ended = runtime.block_on(run).unwrap().ok()?;
-    Some(ended.unwrap_err().to_string())
 }
 
 /// The columns may be other ones after such a transaction, and nobody can see
@@ -1541,17 +1484,7 @@ fn the_limit_holds_while_the_catch_up_reports() {
             &server,
             "set synchronous_commit = on; alter table e2e_limit add x int; insert into e2e_limit values (1, 10, 5)",
         );
-        let deadline = Instant::now() + TIMEOUT;
-        let waiting = "select exists (select 1 from pg_stat_activity where wait_event = 'SyncRep')";
-        while !server
-            .admin()
-            .query_one(waiting, &[])
-            .unwrap()
-            .get::<_, bool>(0)
-        {
-            assert!(Instant::now() < deadline, "the commit did not wait");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_until(&server, COMMIT_WAITS, "the commit did not wait");
         held.release();
     });
     server.commits_wait_no_more();

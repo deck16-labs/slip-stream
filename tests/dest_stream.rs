@@ -6,7 +6,7 @@
 mod support;
 
 use std::collections::BTreeSet;
-use std::process::{Command, Output};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -48,15 +48,6 @@ fn simple(server: &PgServer, name: &str) -> (Slot, StreamFixture) {
         name,
         &format!("create table public.{name} (id bigint primary key, note text)"),
     )
-}
-
-/// Asserts exit code 0, no error, and no secrets; returns stderr.
-fn clean_exit(out: &Output) -> String {
-    assert_no_secrets(out);
-    let stderr = String::from_utf8(out.stderr.clone()).unwrap();
-    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
-    assert!(!stderr.contains("error:"), "{stderr}");
-    stderr
 }
 
 /// Waits until the copy in `slip_dest` is live, and so has its name.

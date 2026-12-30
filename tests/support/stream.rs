@@ -16,13 +16,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use slip_stream::dest::postgres::checks::lock_key;
+use slip_stream::engine::Timings;
 use slip_stream::pairing::PairingId;
 use slip_stream::position::Position;
+use slip_stream::run::{RunError, run_pipeline};
 use slip_stream::source::postgres::lsn;
 use slip_stream::source::{Source, StreamNames};
-use slip_stream::state::{FirstCopy, NewPipeline, Opened, State, StateDir};
+use slip_stream::state::{FirstCopy, NewPipeline, Opened, Saved, State, StateDir};
 
-use super::pg::{PG_PASSWORD, PgServer};
+use super::pg::{PG_PASSWORD, PgServer, signal};
 use super::{Fixture, TableName, names::is_valid_name};
 
 /// A destination URL for `user` (with the test password) in `database` on
@@ -210,6 +212,25 @@ path = "{changes}"
     pub fn run_binary(&self, timeout: Duration) -> Output {
         self.spawn().wait(timeout)
     }
+}
+
+/// Runs `f`'s pipeline in this process with `timings`, for as long as `limit`;
+/// gives the error that ends it. `meanwhile` runs beside it.
+pub fn error_within(
+    f: &StreamFixture,
+    timings: Timings,
+    limit: Duration,
+    meanwhile: impl FnOnce(),
+) -> Option<RunError> {
+    let pipeline = f.load().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let run = runtime.spawn(async move {
+        let run = run_pipeline(&pipeline, timings, std::future::pending());
+        tokio::time::timeout(limit, run).await
+    });
+    meanwhile();
+    let ended = runtime.block_on(run).unwrap().ok()?;
+    Some(ended.unwrap_err())
 }
 
 impl Deref for StreamFixture {
@@ -471,44 +492,73 @@ pub fn wait_slot_inactive(server: &PgServer, slot: &str) {
     }
 }
 
+/// Whether slip-stream's `query` reads a table on after the row with this id.
+pub fn is_read_after(id: i64) -> impl Fn(&str) -> bool {
+    move |query| is_read(query) && query.contains(&format!(" '{id}' ORDER BY "))
+}
+
+/// Whether slip-stream's `query` reads rows again by their keys.
+pub fn is_read_again(query: &str) -> bool {
+    is_read(query) && !query.contains(" LIMIT ")
+}
+
+/// Whether slip-stream's `query` reads rows of a source's table.
+fn is_read(query: &str) -> bool {
+    query.starts_with("SELECT ") && query.contains(" FROM ONLY ")
+}
+
 /// Holds a table of the source locked against every read, so that the first step of the
 /// first copy waits at its next one. Nothing is written to the destination before every
 /// table is read. Dropping it lets the reads go on.
 pub struct HeldReads<'a> {
+    /// Where the table is locked.
     server: &'a PgServer,
+    /// Where slip-stream reads, if that is a standby of it.
+    standby: Option<&'a PgServer>,
     table: String,
     session: postgres::Client,
 }
 
 impl<'a> HeldReads<'a> {
     pub fn of(server: &'a PgServer, table: &str) -> HeldReads<'a> {
-        let mut session = server.admin();
-        session
-            .batch_execute(&format!(
-                "begin; lock table {table} in access exclusive mode"
-            ))
-            .unwrap();
         HeldReads {
             server,
+            standby: None,
             table: table.to_string(),
-            session,
+            session: locking(server, table),
         }
     }
 
-    /// Polls until slip-stream's fill waits to read the table. Before the fill,
-    /// the startup waits there too, to ask what a model means: that is let
-    /// through, and the table held again behind it.
+    /// Holds the reads on `standby`, which gets the lock from `primary` with the WAL: nobody
+    /// can take it there.
+    pub fn on_standby(primary: &'a PgServer, standby: &'a PgServer, table: &str) -> HeldReads<'a> {
+        let held = HeldReads {
+            standby: Some(standby),
+            ..HeldReads::of(primary, table)
+        };
+        wait_replayed(standby, primary);
+        held
+    }
+
+    /// Polls until slip-stream's fill waits to read the table.
     pub fn wait_for_the_fill(&mut self, timeout: Duration) {
-        let mut admin = self.server.admin();
+        self.wait_for(is_read, timeout);
+    }
+
+    /// Polls until a statement of slip-stream waits for the table that `is_meant` picks.
+    /// Others wait there too, such as the startup, which asks what a model means: each is let
+    /// through, and the table held again behind it.
+    pub fn wait_for(&mut self, is_meant: impl Fn(&str) -> bool, timeout: Duration) {
+        let mut admin = self.standby.unwrap_or(self.server).admin();
         let deadline = Instant::now() + timeout;
-        // The two views are not read at the same moment, so a read that has just begun to
-        // wait can be shown with the statement before it. What still waits at the next look
-        // is shown as it is.
-        let mut startup_waits = false;
+        // The two views are not read at the same moment, so a statement that has just begun
+        // to wait can be shown as the one before it. What still waits at the next look is
+        // shown as it is.
+        let mut seen: Option<String> = None;
         loop {
-            let waiting: Option<bool> = admin
+            let waiting: Option<String> = admin
                 .query_opt(
-                    "select a.query like 'SELECT % FROM ONLY %' from pg_locks l \
+                    "select a.query from pg_locks l \
                      join pg_stat_activity a using (pid) \
                      where not l.granted and l.relation = $1::text::regclass \
                      and a.application_name = 'slip-stream'",
@@ -517,56 +567,74 @@ impl<'a> HeldReads<'a> {
                 .unwrap()
                 .map(|row| row.get(0));
             match waiting {
-                Some(true) => return,
-                Some(false) if startup_waits => {
-                    let (server, table) = (self.server, self.table.clone());
-                    let next = HeldReads::of_after(server, &table, &mut self.session);
-                    self.session = next;
-                    startup_waits = false;
+                Some(query) if seen.as_ref() == Some(&query) => {
+                    if is_meant(&query) {
+                        return;
+                    }
+                    self.let_one_through();
+                    seen = None;
                 }
-                _ => startup_waits = waiting.is_some(),
+                waiting => seen = waiting,
             }
             assert!(
                 Instant::now() < deadline,
-                "the fill did not read {} within {timeout:?}",
+                "what was expected to wait for {} did not within {timeout:?}",
                 self.table
             );
             thread::sleep(POLL);
         }
     }
 
+    /// Changes rows of the table in the transaction that holds it: a read that waits finds
+    /// them changed, and so does every one after it.
+    pub fn change(&mut self, sql: &str) {
+        self.session.batch_execute(sql).unwrap();
+    }
+
     /// Lets the read that waits go on, once `wait_for_the_fill` has seen it, and
     /// holds the one after it: a fill then has read one batch.
-    pub fn release_one_read(self) -> HeldReads<'a> {
+    pub fn release_one_read(mut self) -> HeldReads<'a> {
+        self.let_one_through();
+        self
+    }
+
+    fn let_one_through(&mut self) {
         let (server, table) = (self.server, self.table.clone());
-        self.release_before(|| HeldReads::of(server, &table))
+        self.session = self.release_before(|| locking(server, &table));
     }
 
     /// Lets the read that waits go on, once `wait_for_the_fill` has seen it, and
     /// runs `sql` before the one after it. `sql` must start by altering the table.
     /// On a shared server, hold `one_at_a_time` from before the table is held: a slot
     /// made meanwhile waits for that, and `sql` would run while it is made.
-    pub fn release_to(self, sql: &str) {
+    pub fn release_to(mut self, sql: &str) {
         let server = self.server;
         self.release_before(|| server.admin().batch_execute(sql).unwrap());
     }
 
-    /// Releases the table and runs `next`, which asks for it, before any read
-    /// to come.
-    fn release_before<T: Send>(mut self, next: impl FnOnce() -> T + Send) -> T {
-        release_for(self.server, &self.table, &mut self.session, next)
-    }
-
-    /// The session of a new hold on `table`, taken once what waits now on the
-    /// one `session` holds has had it.
-    fn of_after(
-        server: &PgServer,
-        table: &str,
-        session: &mut postgres::Client,
-    ) -> postgres::Client {
-        release_for(server, table, session, || {
-            HeldReads::of(server, table).session
-        })
+    /// Releases the table once `next` has asked for it. Postgres gives a lock in the order it
+    /// was asked for: `next`, which asks for it for itself, gets it after what waits now, and
+    /// before anything that asks later. A standby asks for the lock of `next` only once it has
+    /// replayed the end of this one. So what waits there stands still until then.
+    fn release_before<T: Send>(&mut self, next: impl FnOnce() -> T + Send) -> T {
+        let waiting = self
+            .standby
+            .map(|standby| Stopped::waiting_for(&self.table, standby));
+        let done = thread::scope(|scope| {
+            let next = scope.spawn(next);
+            let in_time = is_asked_for(&self.table, self.server);
+            // In any case: the scope waits for `next`, which waits for this.
+            self.session.batch_execute("commit").unwrap();
+            let done = next.join().unwrap();
+            assert!(in_time, "the lock on {} was not asked for", self.table);
+            done
+        });
+        if let Some(standby) = self.standby {
+            let in_time = is_asked_for(&self.table, standby);
+            assert!(in_time, "the standby did not ask for {}", self.table);
+        }
+        drop(waiting);
+        done
     }
 
     pub fn release(mut self) {
@@ -574,31 +642,75 @@ impl<'a> HeldReads<'a> {
     }
 }
 
-/// Commits `session`, which holds `table`, once `next` has asked for the table.
-/// Postgres gives a lock in the order it was asked for: `next`, which asks for it
-/// for itself, gets it after what waits now, and before anything that asks later.
-fn release_for<T: Send>(
-    server: &PgServer,
-    table: &str,
-    session: &mut postgres::Client,
-    next: impl FnOnce() -> T + Send,
-) -> T {
+/// The server process of a statement of slip-stream, which does nothing until this is dropped.
+struct Stopped(i32);
+
+impl Stopped {
+    /// The one that waits for `table` on `server`.
+    fn waiting_for(table: &str, server: &PgServer) -> Stopped {
+        let waiting = "select l.pid from pg_locks l join pg_stat_activity a using (pid) \
+                       where not l.granted and l.relation = $1::text::regclass \
+                       and a.application_name = 'slip-stream'";
+        let pid = server.admin().query_one(waiting, &[&table]).unwrap().get(0);
+        signal(pid, "-STOP");
+        Stopped(pid)
+    }
+}
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        signal(self.0, "-CONT");
+    }
+}
+
+/// Polls until something waits for the lock on `table` that `locking` takes, for up to 10 s.
+/// Gives whether it does.
+fn is_asked_for(table: &str, server: &PgServer) -> bool {
     let mut admin = server.admin();
-    thread::scope(|scope| {
-        let next = scope.spawn(next);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let asked = "select exists (select 1 from pg_locks where not granted \
-                     and relation = $1::text::regclass and mode = 'AccessExclusiveLock')";
-        while !admin.query_one(asked, &[&table]).unwrap().get::<_, bool>(0) {
-            assert!(
-                Instant::now() < deadline,
-                "the lock on {table} was not asked for"
-            );
-            thread::sleep(POLL);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let asked = "select exists (select 1 from pg_locks where not granted \
+                 and relation = $1::text::regclass and mode = 'AccessExclusiveLock')";
+    while !admin.query_one(asked, &[&table]).unwrap().get::<_, bool>(0) {
+        if Instant::now() >= deadline {
+            return false;
         }
-        session.batch_execute("commit").unwrap();
-        next.join().unwrap()
-    })
+        thread::sleep(POLL);
+    }
+    true
+}
+
+/// A session with a transaction that holds `table` locked against every read.
+fn locking(server: &PgServer, table: &str) -> postgres::Client {
+    let mut session = server.admin();
+    let lock = format!("begin; lock table {table} in access exclusive mode");
+    session.batch_execute(&lock).unwrap();
+    // The lock has a record in the WAL. On a server where nothing else happens, only the next
+    // commit writes that out, and until then no stream and no standby gets there.
+    let commit = "select pg_logical_emit_message(true, '', '')";
+    server.admin().batch_execute(commit).unwrap();
+    session
+}
+
+/// Waits until `standby` has replayed everything `primary` has written.
+pub fn wait_replayed(standby: &PgServer, primary: &PgServer) {
+    let written = wal_position(&mut primary.admin());
+    let mut admin = standby.admin();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let replayed = "select pg_last_wal_replay_lsn()::text";
+        let replayed: String = admin.query_one(replayed, &[]).unwrap().get(0);
+        let replayed = lsn::parse(&replayed).unwrap();
+        if replayed >= written {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the standby replayed up to {}, not {}, within 30 s",
+            lsn::show(replayed),
+            lsn::show(written)
+        );
+        thread::sleep(POLL);
+    }
 }
 
 /// Changes a source table from its own session, one row at a time: inserts,
@@ -788,6 +900,23 @@ impl Slot {
             name: name.to_string(),
         }
     }
+
+    /// Makes slot `name` on `standby`. That waits until the standby has replayed
+    /// a snapshot of the running transactions, which a quiet primary seldom
+    /// writes by itself.
+    pub fn on_standby(standby: &PgServer, primary: &PgServer, name: &str) -> Slot {
+        let mut admin = primary.admin();
+        thread::scope(|scope| {
+            let making = scope.spawn(|| Slot::logical(standby, name));
+            while !making.is_finished() {
+                admin
+                    .batch_execute("select pg_log_standby_snapshot()")
+                    .unwrap();
+                thread::sleep(Duration::from_millis(50));
+            }
+            making.join().unwrap()
+        })
+    }
 }
 
 impl Drop for Slot {
@@ -825,6 +954,15 @@ pub fn open_state(dir: &Path) -> Option<State> {
         Opened::State(state) => Some(state),
         Opened::Older(older) => panic!("the state file has format {}", older.format),
     }
+}
+
+/// The state that the last run of `f` left, from a copy of its file. After a kill, opening the
+/// file repairs it, and that is for the next run to do.
+pub fn state_left(f: &StreamFixture) -> Saved {
+    let dir = tempfile::tempdir().unwrap();
+    fs::copy(f.state_path(), dir.path().join("state.redb")).unwrap();
+    let state = open_state(dir.path()).expect("the run made its state file");
+    state.saved().clone()
 }
 
 /// Where the copies were written, which the state in `dir` has to know. Only while nothing

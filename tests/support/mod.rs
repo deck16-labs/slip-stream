@@ -165,3 +165,12 @@ pub fn assert_no_secrets(out: &Output) {
         assert!(!stderr.contains(secret), "{secret} in stderr: {stderr}");
     }
 }
+
+/// Asserts exit code 0, no error, and no secrets; returns stderr.
+pub fn clean_exit(out: &Output) -> String {
+    assert_no_secrets(out);
+    let stderr = String::from_utf8(out.stderr.clone()).unwrap();
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    assert!(!stderr.contains("error:"), "{stderr}");
+    stderr
+}

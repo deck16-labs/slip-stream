@@ -334,8 +334,8 @@ impl Workload {
     /// Four transactions that move one row of `table` out of a filter and into it, and another
     /// one into it and out. `out` and `into` say what to set, whatever the row has: chance
     /// alone may give a short run no row that moves. The first row is one whose text is stored
-    /// apart, if there is one: when it comes back, an update that leaves the text out has to
-    /// bring it. The table must have two rows, which it does unless there are truncates.
+    /// apart, if there is one: then the update that takes it out leaves the text out too. The
+    /// table must have two rows, which it does unless there are truncates.
     pub fn move_across(&mut self, table: usize, out: &Sets, into: &Sets) -> Batch {
         let Ids { all, large } = &self.tables[table].rows;
         let first = *large.first().or(all.first()).expect("a row");
@@ -350,7 +350,8 @@ impl Workload {
     /// The SQL that updates the row `id`, which gets the key `to` if there is one, and what
     /// that changes: nothing, when there is no such row. Whether it leaves out a text that is
     /// stored apart is known here alone, so every update of a run is to come from here, but
-    /// for the upsert in `statement`, which sets all columns.
+    /// for the upsert in `statement`, which sets all columns, and the one of the marker, whose
+    /// text is short.
     fn update(
         &mut self,
         table: usize,

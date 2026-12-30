@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
@@ -211,7 +212,8 @@ impl PgServer {
     /// `synchronous_standby_names` takes them, and returns once they do. A
     /// session with `synchronous_commit = local` never waits.
     pub fn commits_wait_for(&self, names: &str) {
-        self.set_synchronous_standbys(&format!("set synchronous_standby_names = '{names}'"));
+        self.set_synchronous_standbys(&format!("set synchronous_standby_names = '{names}'"))
+            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let waited = AtomicBool::new(false);
         thread::scope(|scope| {
@@ -241,15 +243,26 @@ impl PgServer {
         assert!(waited.into_inner(), "commits do not wait");
     }
 
-    /// Ends every wait `commits_wait_for` made, and makes no more.
-    pub fn commits_wait_no_more(&self) {
-        self.set_synchronous_standbys("reset synchronous_standby_names");
+    /// `commits_wait_for`, until what it gives goes out of scope, even when the test fails.
+    pub fn while_commits_wait_for(&self, names: &str) -> CommitsWait<'_> {
+        let waits = CommitsWait(self);
+        self.commits_wait_for(names);
+        waits
     }
 
-    fn set_synchronous_standbys(&self, how: &str) {
-        let mut admin = self.admin();
-        admin.batch_execute(&format!("alter system {how}")).unwrap();
-        admin.batch_execute("select pg_reload_conf()").unwrap();
+    /// Ends every wait `commits_wait_for` made, and makes no more.
+    pub fn commits_wait_no_more(&self) {
+        self.end_waits().unwrap();
+    }
+
+    fn end_waits(&self) -> Result<(), postgres::Error> {
+        self.set_synchronous_standbys("reset synchronous_standby_names")
+    }
+
+    fn set_synchronous_standbys(&self, how: &str) -> Result<(), postgres::Error> {
+        let mut admin = self.connect("slip")?;
+        admin.batch_execute(&format!("alter system {how}"))?;
+        admin.batch_execute("select pg_reload_conf()")
     }
 
     /// Stops the server in immediate mode (SIGQUIT, as in a crash), then
@@ -370,6 +383,53 @@ impl Drop for PgServer {
         }
         drop(self.stdin.take());
         let _ = self.wrapper.wait();
+    }
+}
+
+/// Sends `signal` to process `pid`.
+pub fn signal(pid: i32, signal: &str) {
+    let sent = Command::new("kill")
+        .args([signal, &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+}
+
+/// Lets commits go on when it is dropped.
+pub struct CommitsWait<'a>(&'a PgServer);
+
+impl Drop for CommitsWait<'_> {
+    fn drop(&mut self) {
+        // the server may be gone, and that be why the test failed
+        let _ = self.0.end_waits();
+    }
+}
+
+/// Whether some commit waits for a synchronous standby.
+pub const COMMIT_WAITS: &str =
+    "select exists (select 1 from pg_stat_activity where wait_event = 'SyncRep')";
+
+/// Runs `text` in a session of its own; what it returns gets a message once the
+/// commit is through.
+pub fn committing(server: &PgServer, text: &str) -> mpsc::Receiver<()> {
+    let (done, through) = mpsc::channel();
+    let (mut session, text) = (server.admin(), text.to_string());
+    thread::spawn(move || {
+        // the test may be over, and the server gone, before the commit is through
+        if session.batch_execute(&text).is_ok() {
+            let _ = done.send(());
+        }
+    });
+    through
+}
+
+/// Polls until `query` gives true; panics with `otherwise` after 30 s.
+pub fn wait_until(server: &PgServer, query: &str, otherwise: &str) {
+    let mut admin = server.admin();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !admin.query_one(query, &[]).unwrap().get::<_, bool>(0) {
+        assert!(Instant::now() < deadline, "{otherwise}");
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
