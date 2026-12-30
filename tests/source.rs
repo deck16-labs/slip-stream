@@ -20,7 +20,7 @@ use slip_stream::source::{RecordChange, Resume, ResumeError, Source, SourceEvent
 use slip_stream::state::State;
 use slip_stream::written;
 use support::pg::{PG_PASSWORD, PgServer};
-use support::stream::{StreamFixture, new_state};
+use support::stream::{StreamFixture, new_state, one_at_a_time};
 use support::*;
 
 /// How long a test waits for the next event.
@@ -32,8 +32,14 @@ fn blocking<T>(f: impl FnOnce() -> T) -> T {
     tokio::task::block_in_place(f)
 }
 
+/// Runs `text`, one call at a time: some make a table, and some a slot. A test must not call
+/// it while it holds a transaction open itself: a slot that another test makes waits for
+/// that one, and this waits for the slot.
 fn sql(server: &PgServer, text: &str) {
-    blocking(|| server.admin().batch_execute(text).unwrap());
+    blocking(|| {
+        let _alone = one_at_a_time();
+        server.admin().batch_execute(text).unwrap();
+    });
 }
 
 /// A pgoutput replication slot in database `slip`, dropped when this goes
@@ -1624,7 +1630,9 @@ async fn a_replica_identity_that_changes_while_it_is_read_is_no_other_key() {
                 _ => "full".to_string(),
             };
             let change = format!("alter table {t} replica identity {identity}");
+            let alone = one_at_a_time();
             session.batch_execute(&change).unwrap();
+            drop(alone);
             let row = format!("insert into {t} values ({i})");
             session.batch_execute(&row).unwrap();
         }

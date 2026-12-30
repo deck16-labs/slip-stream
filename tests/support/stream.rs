@@ -729,8 +729,8 @@ pub fn wait_confirmed(server: &PgServer, slot: &str, position: Position) -> Posi
 
 /// Held while a test changes the source's catalog or makes a slot. Postgres, up to 19
 /// at least, can make a slot that does not know of a table committed while it was made
-/// beside a long transaction. Such a slot fails at the next change to that table, with
-/// `could not map filenumber`.
+/// beside other transactions, short ones too. Such a slot fails at the next change to that
+/// table, with `could not map filenumber`.
 pub fn one_at_a_time() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
