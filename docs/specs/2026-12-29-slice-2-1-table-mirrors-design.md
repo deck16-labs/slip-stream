@@ -182,6 +182,17 @@ Claude's call, shown to the project owner. See "Missing values" for how they com
   that, the destination has no change that it could miss.
 - The copies stay hidden until they are current, as the owner decided in slice 1.4.
 
+The source gives a fill end only once everything a read could have seen lies before it:
+
+- **On a standby that is not where it has replayed to.** A standby shows what a commit did
+  before that position is past the commit. So the end is the position that it has received,
+  or, without a stream from its primary, the one that it has replayed once that has moved
+  on. A standby that has crashed starts again from an earlier position than it showed
+  before. So the state keeps how far a standby had shown its WAL when the rows of step 1
+  were read, and step 2 catches up at least to there.
+- **On a silent source,** step 2 waits up to a second for the server to say that it is at
+  the end.
+
 ### Why the mirrors are right after step 2
 
 For every key, as in slice 1.4:
@@ -326,6 +337,7 @@ New in it:
 | The step the first copy is in, and the fill end of the mirrors | Resuming it |
 | The position the copies were written at in step 3 | Telling a destination that lost changes (T7) |
 | For each source table, the last key read and the rows read | Resuming step 1 |
+| How far a standby had shown its WAL when the rows of step 1 were read (`seen`). A primary has none | The fill end after a crash of the standby |
 | The rows with missing values, each with the transaction that last changed it, and the rows read again in this round | Resuming step 2 |
 | For each source table, the last mirror row that the destination has | Resuming step 3 |
 
@@ -348,8 +360,9 @@ The rest stays as slice 1.8 has it. The file's format becomes 2.
   off.
 - A file that is no redb file, was cut short, or has a damaged header is still refused at
   the start (T1).
-- Other damage shows when that part of the file is read. redb may panic there. Any panic of
-  redb is caught and ends the run with T1.
+- Other damage shows when that part of the file is read. redb may panic there. A panic of
+  redb is caught and ends the run with T1. Only a second panic, while the first one unwinds,
+  cannot be caught: the process ends without T1 (3 of 12,000 runs over damaged files).
 - Damage that redb does not notice can give a wrong value. A kill or a power cut does not
   cause any of this: a save is whole or absent. It takes a faulty disk, or someone who
   writes to the file.
@@ -360,6 +373,7 @@ The rest stays as slice 1.8 has it. The file's format becomes 2.
 |---|---|
 | S9 | Goes, with every form of it: a table with large values needs no `REPLICA IDENTITY FULL`. Its number is not used again. |
 | R2 | Is now for two cases that a source set up by the guide does not have. See below. |
+| S31 | New: the table's key comes from an index that tells values apart that the column's type calls equal, such as one with `text_ops` on a `citext` column. The reads go by the type's comparison, so the copy could miss rows. S9 refused most of these tables before. It is asked at the start only, and prints the steps. |
 | T3 | An older state file: the message gives the steps to start over, all three parts. A newer one is refused as today. |
 | T1 | Also for a failed lookup, and for a panic of redb. |
 | T7 | A destination that has no position of its own yet is where the copies were written, no longer where the pipeline began. Before step 4 only the number of its last flush counts. |
@@ -370,7 +384,8 @@ The rest stays as slice 1.8 has it. The file's format becomes 2.
 - **A change omits a value, and the state has no such row,** after the mirrors were current.
   The state then does not match the source, for example because the publication left out
   inserts for a while (a known limit until 4.7). The message says that, and gives the steps
-  to start over.
+  to start over. It has a second text for a row with a missing value that is not at the
+  source when it is read again, while no change up to the new fill end says why.
 - **A change omits a key value and does not give the old key.** Without it, nobody can tell
   which row it is. Postgres sends the old key for this since a fix of February 2022. The
   message names the table and says to update Postgres to its latest minor release, or to set
