@@ -1554,3 +1554,192 @@ async fn a_bookkeeping_table_that_is_gone_or_changed_is_told() {
         );
     }
 }
+
+/// `by_id (id bigint primary key, note text)` and `by_two (region text, note text, id integer,
+/// primary key (id, region))`.
+fn keyed() -> [CopyShape; 2] {
+    let column = |name: &str, type_name: &str| hinted(name, ValueKind::Text, type_name);
+    let note = || column("note", "text");
+    let by_two = [column("region", "text"), note(), column("id", "integer")];
+    [
+        copy_of("by_id", &[column("id", "bigint"), note()], &[0]),
+        copy_of("by_two", &by_two, &[2, 0]),
+    ]
+}
+
+/// Changes to the rows `numbers` of a copy of `keyed`. The note begins with the row's number,
+/// and is so long that a page holds few rows.
+fn keyed_rows(copy: usize, op: Op, numbers: impl Iterator<Item = i64>) -> ChangeBatch {
+    let shape = &keyed()[copy];
+    let columns: Vec<ColumnSpec> = shape.columns.iter().map(|c| c.spec.clone()).collect();
+    let mut changes = ChangeBatchBuilder::new(&columns, &shape.key);
+    for number in numbers {
+        let (id, region) = (number.to_string(), format!("r{}", number % 3));
+        let note = format!("{number} {}", "x".repeat(900));
+        let row: &[&str] = match copy {
+            0 => &[&id, &note],
+            _ => &[&region, &note, &id],
+        };
+        let row: Vec<ValueRef> = row.iter().map(|text| ValueRef::Text(text)).collect();
+        changes.push(op, &row);
+    }
+    changes.finish(&table())
+}
+
+/// The numbers of the rows in a copy of `keyed`.
+fn numbers(server: &PgServer, table: &str) -> Vec<i64> {
+    let query = format!("select split_part(note, ' ', 1)::bigint from {table} order by 1");
+    let rows = blocking(|| server.admin_db("slip_dest").query(&query, &[]).unwrap());
+    rows.iter().map(|row| row.get(0)).collect()
+}
+
+/// How many rows the catalog says a table in `slip_dest` has, and how many pages.
+fn said(server: &PgServer, table: &str) -> (f32, i32) {
+    let query = "select reltuples, relpages from pg_class where oid = $1::text::regclass";
+    let row = blocking(|| {
+        let mut client = server.admin_db("slip_dest");
+        client.query_one(query, &[&table]).unwrap()
+    });
+    (row.get(0), row.get(1))
+}
+
+/// Writes rows to a hidden copy of `keyed`, and has a vacuum look at it when the first are not
+/// committed yet. The catalog then says that the copy has pages and no rows, and Postgres
+/// takes it for empty, however large it gets.
+async fn fill_with_a_vacuum(dest: &mut PostgresDest, copy: usize, table: &str, rows: i64) {
+    let server = shared();
+    // no other vacuum looks at it
+    let alone = format!("alter table {table} set (autovacuum_enabled = off)");
+    run_sql(server, &alone);
+    let first = keyed_rows(copy, Op::Insert, 1..101);
+    dest.fill_rows(&[(copy, first)]).await.unwrap();
+    run_sql(server, &format!("vacuum {table}"));
+    let rest = keyed_rows(copy, Op::Insert, 101..rows + 1);
+    dest.fill_rows(&[(copy, rest)]).await.unwrap();
+    let (said, pages) = said(server, table);
+    assert!(said == 0.0 && pages > 0, "{said} rows in {pages} pages");
+}
+
+/// Else a crash in between would leave the catalog as it was for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rows_are_counted_in_the_transaction_that_ends_the_fill() {
+    let server = shared();
+    let schema = "apply_counted";
+    let copies = [keyed()[0].clone(), keyed()[1].clone(), copies()[0].clone()];
+    let mut dest = connect_with(fixture(server, schema), &copies).await;
+    open_for(&mut dest, &copies, Standing::New).await.unwrap();
+    let hidden = ["by_id", "by_two", "t"].map(|name| hidden(schema, name));
+    // committed before the end, and not yet
+    fill_with_a_vacuum(&mut dest, 0, &hidden[0], 700).await;
+    dest.fill_flush(1).await.unwrap();
+    fill_with_a_vacuum(&mut dest, 1, &hidden[1], 300).await;
+    dest.fill_end(2, pos("0/2000")).await.unwrap();
+
+    let rows = |table: &String| said(server, table).0;
+    assert_eq!(hidden.each_ref().map(rows), [700.0, 300.0, 0.0]);
+    let transactions: i64 = blocking(|| {
+        let query = format!(
+            "select count(distinct xmin::text) from (select xmin from pg_statistic \
+             where starelid in ('{}'::regclass, '{}'::regclass) \
+             union all select xmin from {schema}._slip_stream_progress) written",
+            hidden[0], hidden[1]
+        );
+        let mut client = server.admin_db("slip_dest");
+        client.query_one(&query, &[]).unwrap().get(0)
+    });
+    assert_eq!(transactions, 1);
+}
+
+/// Deletes `rows` from a copy. Gives how many rows that read from the copy's table without an
+/// index, and how many entries of the key's index.
+async fn delete_reads(
+    dest: &mut PostgresDest,
+    copy: usize,
+    table: &str,
+    rows: &ChangeBatch,
+) -> (i64, i64) {
+    let query = format!(
+        "select pg_stat_get_xact_tuples_returned(indrelid), \
+         pg_stat_get_xact_tuples_returned(indexrelid) \
+         from pg_index where indrelid = '{table}'::regclass and indisprimary"
+    );
+    // it opens the transaction, within which the numbers only grow
+    let nothing = keyed_rows(copy, Op::Delete, 0..0);
+    dest.changes(copy, &nothing).await.unwrap();
+    let before = dest.client().query_one(&query, &[]).await.unwrap();
+    dest.changes(copy, rows).await.unwrap();
+    let after = dest.client().query_one(&query, &[]).await.unwrap();
+    dest.flush().await.unwrap();
+    let read = |of| after.get::<_, i64>(of) - before.get::<_, i64>(of);
+    (read(0), read(1))
+}
+
+/// With the catalog that the vacuum leaves, every delete would read the whole index.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vacuum_during_the_fill_does_not_slow_the_deletes_after_it() {
+    const ROWS: i64 = 2000;
+    let server = shared();
+    let schema = "apply_vacuumed";
+    let copies = keyed();
+    let mut dest = connect_with(fixture(server, schema), &copies).await;
+    open_for(&mut dest, &copies, Standing::New).await.unwrap();
+    let mut tables = keyed().map(|copy| hidden(schema, &copy.name));
+    for (copy, table) in tables.iter().enumerate() {
+        fill_with_a_vacuum(&mut dest, copy, table, ROWS).await;
+    }
+    dest.fill_end(1, pos("0/2000")).await.unwrap();
+
+    let mut next = 1;
+    // while the copies catch up, and once they are live
+    for live in [false, true] {
+        if live {
+            dest.progress(pos("0/2000")).await.unwrap();
+            dest.flush().await.unwrap();
+            tables = keyed().map(|copy| format!("{schema}.{}", copy.name));
+        }
+        for count in [1, 10] {
+            // Postgres may keep a prepared statement's plan after the fifth time
+            for _ in 0..7 {
+                for (copy, table) in tables.iter().enumerate() {
+                    let gone = keyed_rows(copy, Op::Delete, next..next + count);
+                    let read = delete_reads(&mut dest, copy, table, &gone).await;
+                    assert_eq!(read, (0, count), "{count} rows of {table}");
+                }
+                next += count;
+            }
+        }
+    }
+    let left: Vec<i64> = (next..ROWS + 1).collect();
+    for table in &tables {
+        assert_eq!(numbers(server, table), left, "{table}");
+    }
+}
+
+/// `1.0` and `1.00` are one key to Postgres, and two texts to slip-stream.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_that_two_deletes_name_is_deleted() {
+    let server = shared();
+    let schema = "apply_named_twice";
+    let columns = [
+        hinted("k", ValueKind::Text, "numeric"),
+        hinted("note", ValueKind::Text, "text"),
+    ];
+    let copies = [copy_of("t", &columns, &[0])];
+    let mut dest = connect_with(fixture(server, schema), &copies).await;
+    open_for(&mut dest, &copies, Standing::New).await.unwrap();
+    make_live(&mut dest, "0/1000").await;
+    let rows = |op, keys: &[&str]| {
+        let mut rows = ChangeBatchBuilder::new(&columns, &[0]);
+        for key in keys {
+            rows.push(op, &[ValueRef::Text(key), ValueRef::Text("x")]);
+        }
+        rows.finish(&table())
+    };
+    let before = rows(Op::Insert, &["1", "2", "3", "4"]);
+    dest.changes(0, &before).await.unwrap();
+    let gone = rows(Op::Delete, &["1.0", "3", "1.00", "9"]);
+    dest.changes(0, &gone).await.unwrap();
+    dest.flush().await.unwrap();
+    let left = blocking(|| copy_rows(server, "slip_dest", &format!("{schema}.t"), "k"));
+    assert_eq!(left.into_keys().collect::<Vec<_>>(), ["2", "4"]);
+}

@@ -225,6 +225,14 @@ pub fn rename_sql(schema: &str, copies: &[CopyTable]) -> String {
     renames.join("; ")
 }
 
+/// Has Postgres count the rows of each hidden copy.
+pub fn analyze_sql(schema: &str, copies: &[CopyTable]) -> String {
+    let hidden = copies
+        .iter()
+        .map(|copy| qualified(schema, &hidden_name(&copy.name)));
+    format!("ANALYZE {}", hidden.collect::<Vec<_>>().join(", "))
+}
+
 /// One `$n::text[]` per copy column, in copy-column order.
 pub fn upsert_sql(schema: &str, copy: &str, columns: &[CopyColumn], key: &[usize]) -> String {
     let all = names(columns, 0..columns.len()).join(", ");
@@ -347,7 +355,7 @@ mod tests {
     }
 
     #[test]
-    fn every_copy_is_renamed() {
+    fn every_hidden_copy_is_renamed_and_counted() {
         let copies = [
             copy("Order Lines", cols(), &[0]),
             copy("orders", cols(), &[0]),
@@ -356,6 +364,10 @@ mod tests {
             rename_sql("search", &copies),
             "ALTER TABLE search.\"_slip_stream_fill_Order Lines_7bf0ae0c\" RENAME TO \"Order Lines\"; \
              ALTER TABLE search._slip_stream_fill_orders_325e96ec RENAME TO orders"
+        );
+        assert_eq!(
+            analyze_sql("search", &copies),
+            "ANALYZE search.\"_slip_stream_fill_Order Lines_7bf0ae0c\", search._slip_stream_fill_orders_325e96ec"
         );
     }
 

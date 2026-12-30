@@ -248,6 +248,11 @@ You may query this column. The others, and slip-stream's tables
 `_slip_stream_copies` and `_slip_stream_types`, are its own bookkeeping. Read
 them if you like, but never change any of them.
 
+If slip-stream falls behind after nearly all rows of a table were deleted and then
+written anew in one large transaction, autovacuum may have looked at the copy in
+between, and Postgres takes it for empty: run `ANALYZE search.orders;` as
+`slip_stream`, or wait until autovacuum comes again.
+
 ## 8. Long queries can hold slip-stream up
 
 slip-stream needs a copy to itself for a moment, with an `ACCESS EXCLUSIVE`

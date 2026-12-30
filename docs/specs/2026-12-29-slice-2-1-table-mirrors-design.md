@@ -173,6 +173,9 @@ Claude's call, shown to the project owner. See "Missing values" for how they com
   row that the destination has.
 - **The mirrors do not change in step 3.** So the copies are exactly the tables at one
   position, and a resumed run writes from the same rows.
+- **Step 3 ends with an `ANALYZE` of the copies,** in the transaction that records its end:
+  a vacuum that looked at a copy before its first rows were committed makes Postgres take it
+  for empty, and then every batch of deletes can read all of it.
 - **The source holds WAL** from the start until step 2 passes it, and from the saved
   position on during step 3 until step 4 passes it. In step 2 it can drop what is applied.
 - **Nothing reads the slot in steps 1 and 3.** The warning about the idle-slot timeout (W2)
@@ -564,6 +567,10 @@ Everything below holds on Postgres 14 to 19.
 - A model that cannot compute an old version of a row still stops all models when that
   version is replayed in step 4.
 - A delete can still name a row the copy never had, in the one case under "Deletes".
+- When all or nearly all rows of a live copy are deleted, then written anew in one large
+  transaction, and autovacuum looks in between, Postgres takes the copy for empty. A batch of
+  deletes can then read all of it, until autovacuum comes again, usually about a minute
+  later. `ANALYZE` on the copy puts it right at once.
 - State files made by earlier slices, and with them their copies, must start over.
 
 ## How later slices build on this

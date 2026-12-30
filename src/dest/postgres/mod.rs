@@ -31,8 +31,8 @@ use crate::source::ANSWER_LIMIT;
 use crate::types::TypeTree;
 use progress::{Held, ProgressRow, VERSION, held};
 use sql::{
-    COPIES, CopyColumn, CopyTable, EARLIER_TABLES, OWN_TABLES, PROGRESS, TYPES, copy_table,
-    create_sql, delete_sql, hidden_name, rename_sql, upsert_sql,
+    COPIES, CopyColumn, CopyTable, EARLIER_TABLES, OWN_TABLES, PROGRESS, TYPES, analyze_sql,
+    copy_table, create_sql, delete_sql, hidden_name, rename_sql, upsert_sql,
 };
 use types::{TypeNames, extension_types, is_restorable};
 
@@ -1099,9 +1099,22 @@ impl Destination for PostgresDest {
             .await
     }
 
+    /// A vacuum that looked at a copy while its first rows were not committed yet has left in
+    /// the catalog that it has pages and no rows. Postgres would then take it for empty,
+    /// however large it is, and read all of it for every delete. So the rows are counted now
+    /// that all are there, in the transaction that records the end: a run that is killed
+    /// before it is recorded ends the fill again. A vacuum that still runs keeps this waiting,
+    /// so what it writes comes first, and a later one finds the rows committed.
     async fn fill_end(&mut self, number: u64, end: Position) -> Result<(), DestError> {
-        self.commit_fill(number, "while recording the fill's end")
-            .await?;
+        const DURING: &str = "while recording the fill's end";
+        self.begin(DURING).await?;
+        let copies = self.write_mut().copies.clone();
+        let analyze = analyze_sql(&self.schema, &copies);
+        self.client
+            .batch_execute(&analyze)
+            .await
+            .map_err(|error| self.failed(DURING, &error))?;
+        self.commit_fill(number, DURING).await?;
         self.write_mut().fill_end = Some(end);
         Ok(())
     }
