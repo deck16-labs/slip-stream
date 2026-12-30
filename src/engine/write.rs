@@ -146,7 +146,11 @@ pub(super) async fn write<S: Source, D: Destination>(
         flushes.flush(dest, state, place, &progress).await?;
         after = None;
     }
-    let end = source.fill_end().await.map_err(EngineError::Source)?;
+    let end = tokio::select! {
+        biased;
+        () = &mut stop => return Ok(false),
+        end = source.fill_end() => end.map_err(EngineError::Source)?,
+    };
     let last = flushes.number + 1;
     dest.fill_end(last, end)
         .await
@@ -563,6 +567,26 @@ mod tests {
         let (result, calls) = run(&mut source, &mut state, 300).await;
         assert!(!is_over(result));
         assert_eq!(calls, [(0, begins(0, 1))]);
+    }
+
+    /// A source can need some time to know where it is.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_while_the_source_says_where_it_is_keeps_what_was_written() {
+        let mut source = source_of(one_table());
+        source.end_takes = Duration::from_secs(5);
+        let mut state = state_with(&source, &[&[1]], &[], None).await;
+        let (result, calls) = run(&mut source, &mut state, 300).await;
+        assert!(!is_over(result));
+        assert_eq!(calls.last(), Some(&(0, SaveFill(1))));
+        assert_eq!(state.saved().first_copy, FirstCopy::Write);
+        assert_eq!(state.saved().written, [done(1, 1)]);
+
+        // The next run only asks that.
+        source.end_takes = Duration::ZERO;
+        source.recorder.clear();
+        assert!(is_over(run(&mut source, &mut state, 60_000).await.0));
+        let expected = [begins(1, 1), FillEnd(2, 0x500), SaveFillEnd(2, 0x500)];
+        assert_eq!(source.recorder.made(), expected);
     }
 
     #[tokio::test(start_paused = true)]

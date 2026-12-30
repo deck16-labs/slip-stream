@@ -280,7 +280,11 @@ async fn read_again<S: Source, D: Destination>(
         }
     }
     // Asked only now, so that every change that a read could have seen is before it.
-    let end = source.fill_end().await.map_err(EngineError::Source)?;
+    let end = tokio::select! {
+        biased;
+        () = &mut stop => return Ok(None),
+        end = source.fill_end() => end.map_err(EngineError::Source)?,
+    };
     let names: BTreeSet<Bytes> = whole.keys().cloned().collect();
     for (name, row) in whole {
         state.mirrors_mut().put(name, row);
@@ -1490,9 +1494,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_stop_while_rows_are_read_again_keeps_none_of_them() {
-        // In the first read, between the two, and in the second one.
-        for (stop_ms, reads) in [(500, 1), (1000, 1), (1500, 2)] {
+        // In the first read, between the two, in the second one, and while the source says
+        // where it is.
+        for (stop_ms, reads) in [(500, 1), (1000, 1), (1500, 2), (2500, 2)] {
             let (mut source, mut state) = moved(101).await;
+            source.end_takes = Duration::from_secs(5);
             let (result, calls) = run(&mut source, &mut state, stop_ms).await;
             assert!(!is_over(result));
             let calls = calls.iter().filter(|(_, call)| !matches!(call, Asked(..)));
@@ -1517,6 +1523,37 @@ mod tests {
             let [rows, _] = rows_of(&source, &state).await;
             assert_eq!(rows, Vec::from_iter((1..=101).map(|id| (id, id))));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_progress_line_comes_once_the_source_has_said_where_it_is() {
+        let row = whole((1, 1));
+        let mut script: Vec<Step> = does(0x100, &[Moves(1001, row)], 0x200).into();
+        script.extend([wait(500), progress(0x300)]);
+        let mut source = source_with(script, &[moment(&[row], 0x300)]);
+        source.end_takes = Duration::from_secs(5);
+        let mut state = state_of(&source, [&[], &[]], 0x200).await;
+        let timings = Timings {
+            report_every: Duration::from_secs(2),
+            ..Timings::default()
+        };
+        let mut dest = FakeDest::new(&source.recorder, None);
+        let (result, calls) = run_beside(&mut source, &mut dest, &mut state, 60_000, timings).await;
+        assert!(is_over(result));
+        assert_eq!(
+            calls[3..],
+            [
+                (0, ReadAgain(0, 1)),
+                (0, Asked(1, 0x100)),
+                (5000, SaveReadAgain(0x300)),
+                (5000, Check(FillStage::MirrorsCatchUp)),
+                (5000, Look),
+                (5500, Save(0x300)),
+                (5500, Confirm(0x300)),
+                (5500, SaveCaughtUp),
+                (5500, Stop),
+            ]
+        );
     }
 
     /// No read is given up for one.

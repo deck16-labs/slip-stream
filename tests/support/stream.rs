@@ -691,6 +691,16 @@ fn locking(server: &PgServer, table: &str) -> postgres::Client {
     session
 }
 
+/// Makes some hundred tables, and gives the SQL that drops them all. A standby that replays a
+/// commit which did takes some milliseconds to remove their files, and shows everything that
+/// the transaction changed by then.
+pub fn make_many_tables(client: &mut postgres::Client) -> String {
+    let names: Vec<String> = (0..500).map(|i| format!("dropped_{i}")).collect();
+    let make = |name: &String| format!("create table {name} (id int);");
+    run_sql(client, &names.iter().map(make).collect::<String>()).unwrap();
+    format!("drop table {};", names.join(", "))
+}
+
 /// Waits until `standby` has replayed everything `primary` has written.
 pub fn wait_replayed(standby: &PgServer, primary: &PgServer) {
     let written = wal_position(&mut primary.admin());

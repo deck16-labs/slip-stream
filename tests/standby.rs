@@ -1,6 +1,6 @@
 //! A source that is a physical standby, which holds the logical slot: a fill from it
-//! while a writer changes the table on its primary, a resume while it is behind, and rows
-//! that are read again.
+//! while a writer changes the table on its primary, a resume while it is behind, rows that are
+//! read again, and where the fill ends.
 
 mod support;
 
@@ -14,9 +14,10 @@ use slip_stream::source::postgres::lsn;
 use slip_stream::source::postgres::resume::ResumeFault;
 use slip_stream::source::{Resume, ResumeError, Source, SourceEvent};
 use support::copy::{copy_rows, source_rows, wait_live, wait_rows};
-use support::pg::PgServer;
+use support::pg::{PG_PASSWORD, PgServer, wait_until};
 use support::stream::{
-    Slot, StreamFixture, Writer, dest_url, new_state, wait_replayed, wal_position,
+    Slot, StreamFixture, Writer, dest_url, make_many_tables, new_state, wait_replayed,
+    wait_slot_inactive, wal_position,
 };
 use support::{SourceKind, assert_no_secrets};
 
@@ -236,9 +237,11 @@ fn a_standby_that_is_promoted_while_waited_for_is_told_of_its_timeline() {
 
 /// The pipeline of table, publication, and slot `name` on `standby`, connected and checked.
 async fn connect(standby: &PgServer, name: &str) -> PostgresSource {
-    let pipeline = StreamFixture::new(standby, name, name, name)
-        .load()
-        .unwrap();
+    connect_to(&StreamFixture::new(standby, name, name, name)).await
+}
+
+async fn connect_to(f: &StreamFixture) -> PostgresSource {
+    let pipeline = f.load().unwrap();
     let SourceKind::Postgres(config) = &pipeline.source.kind;
     let source = PostgresSource::connect(config, &pipeline.models).await;
     source.unwrap()
@@ -351,4 +354,149 @@ fn a_standby_promoted_between_two_streams_ends_the_run() {
             standby.port
         )
     );
+}
+
+/// Its role sees of the WAL receiver only that there is one, and that is enough: nothing is
+/// waited for on a standby whose primary is silent. The stream has to get to that end by
+/// itself, also when the last record ends with its page.
+#[test]
+fn the_fill_ends_where_a_standby_has_received() {
+    let primary = PgServer::start(&[], &[]);
+    if primary.version_num < 160_000 {
+        eprintln!("skipped: logical slots on a standby need Postgres 16");
+        return;
+    }
+    primary
+        .admin()
+        .batch_execute(&format!(
+            "create table received (id bigint primary key);
+             create publication received for table received;
+             create role received login replication password '{PG_PASSWORD}';
+             grant select on received to received;"
+        ))
+        .unwrap();
+    let standby = primary.standby_of("standby_phys");
+    let _slot = Slot::on_standby(&standby, &primary, "received");
+    let mut f = StreamFixture::new(&standby, "received", "received", "received");
+    f.replace("user = \"postgres\"", "user = \"received\"");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for ends_a_page in [false, true] {
+        match ends_a_page {
+            false => {
+                let message = "select pg_logical_emit_message(true, '', 'x')";
+                primary.admin().batch_execute(message).unwrap();
+            }
+            true => primary.end_wal_at_a_page_boundary(),
+        }
+        wait_replayed(&standby, &primary);
+        let written = wal_position(&mut primary.admin());
+        runtime.block_on(async {
+            let mut source = connect_to(&f).await;
+            let started = Instant::now();
+            let end = source.fill_end().await.unwrap();
+            let took = started.elapsed();
+            // a silent primary still writes something of its own now and then
+            let after = tokio::task::block_in_place(|| wal_position(&mut primary.admin()));
+            let positions = [written, end, after].map(lsn::show);
+            assert!(written <= end && end <= after, "{positions:?}");
+            assert!(took < Duration::from_secs(4), "took {took:?}");
+
+            let after = source.startup().confirmed;
+            source.start(after).await.unwrap();
+            let there = async {
+                loop {
+                    match source.next().await.unwrap().unwrap() {
+                        SourceEvent::Progress { position } if position >= end => return,
+                        SourceEvent::Progress { .. } => {}
+                        other => panic!("nothing changed the table: {other:?}"),
+                    }
+                }
+            };
+            let there = tokio::time::timeout(TIMEOUT, there).await;
+            there.expect("the stream gets to the end");
+            source.shutdown().await;
+        });
+        wait_slot_inactive(&standby, "received");
+    }
+}
+
+/// Without a stream from its primary, a standby takes the WAL from an archive, and nothing says
+/// how far that goes. A commit that it shows is over once the replay has moved. Here all that
+/// came over the stream is replayed, so the received position is where the commit begins.
+#[test]
+fn the_fill_ends_past_every_commit_that_a_standby_without_a_stream_shows() {
+    let primary = PgServer::start(&[], &[]);
+    if primary.version_num < 160_000 {
+        eprintln!("skipped: logical slots on a standby need Postgres 16");
+        return;
+    }
+    let mut writer = primary.admin();
+    writer
+        .batch_execute(
+            "create table archived (id bigint primary key);
+             create publication archived for table archived;",
+        )
+        .unwrap();
+    let dropped = make_many_tables(&mut writer);
+    let standby = primary.standby_of("standby_phys");
+    let _slot = Slot::on_standby(&standby, &primary, "archived");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut source = runtime.block_on(connect(&standby, "archived"));
+    writer
+        .batch_execute(&format!(
+            "begin; insert into archived values (1); {dropped}"
+        ))
+        .unwrap();
+    // another commit, which writes that out
+    let message = "select pg_logical_emit_message(true, '', '')";
+    primary.admin().batch_execute(message).unwrap();
+    wait_replayed(&standby, &primary);
+
+    // the primary's own files are the archive
+    let archive = primary.dir.join("data/pg_wal/%f");
+    let mut admin = standby.admin();
+    for setting in [
+        "primary_conninfo = ''".to_string(),
+        "wal_retrieve_retry_interval = '20ms'".to_string(),
+        format!("restore_command = 'cp \"{}\" \"%p\"'", archive.display()),
+    ] {
+        let set = format!("alter system set {setting}");
+        admin.batch_execute(&set).unwrap();
+    }
+    admin.batch_execute("select pg_reload_conf()").unwrap();
+    let alone = "select not exists (select 1 from pg_stat_wal_receiver)";
+    wait_until(&standby, alone, "the standby still has a stream");
+    let query = "select pg_current_wal_insert_lsn()::text";
+    let before: String = writer.query_one(query, &[]).unwrap().get(0);
+    let before = lsn::parse(&before).unwrap();
+    writer.batch_execute("commit").unwrap();
+    runtime.block_on(async {
+        let shown = async {
+            while source.read_rows(0, None).await.unwrap().is_none() {}
+            source.fill_end().await.unwrap()
+        };
+        let end = tokio::time::timeout(TIMEOUT, shown).await;
+        let end = end.expect("the standby shows the row");
+        assert!(
+            end > before,
+            "the end {} is before the commit, whose record begins at or after {}",
+            lsn::show(end),
+            lsn::show(before)
+        );
+
+        // Nothing comes any more, and that takes a while to tell. The primary may write
+        // something of its own meanwhile, and then the standby has moved.
+        let started = Instant::now();
+        let later = source.fill_end().await.unwrap();
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_secs(5) || later > end,
+            "took {took:?}"
+        );
+        assert!(
+            later >= end && took < Duration::from_secs(10),
+            "took {took:?}"
+        );
+        source.shutdown().await;
+    });
 }

@@ -10,6 +10,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread;
 use std::time::Duration;
 
+use serde_json::Value;
 use slip_stream::engine::Timings;
 use slip_stream::run::Failed;
 use slip_stream::source::postgres::error::StreamError;
@@ -19,8 +20,8 @@ use support::harness::mirrored_tables;
 use support::mirror::read_mirror;
 use support::pg::{COMMIT_WAITS, PgServer, committing, wait_until};
 use support::stream::{
-    HeldReads, Running, Slot, StreamFixture, error_within, is_read_after, is_read_again, replay,
-    run_sql, wait_replayed, wait_slot_inactive,
+    HeldReads, Running, Slot, StreamFixture, error_within, is_read_after, is_read_again,
+    make_many_tables, replay, run_sql, wait_for, wait_replayed, wait_slot_inactive,
 };
 
 /// The most any wait takes; a passing test is done long before.
@@ -217,6 +218,44 @@ fn a_row_that_moves_while_it_is_read_again_is_whole() {
         assert_eq!(rows_read(&stderr), "2998", "{stderr}");
         assert_eq!(read_again(&stderr), ["2 rows", "2 rows"], "{stderr}");
     });
+}
+
+/// A standby shows what a commit did while it still replays it: the files of dropped tables are
+/// removed after that, for one. The row is read again just then, and finds another one under
+/// its key. A round that ended before that commit would take the other row's value for right.
+#[test]
+fn a_commit_that_is_seen_before_its_replay_ends_is_before_the_rounds_end() {
+    let primary = PgServer::start(&[], &[]);
+    if primary.version_num < 160_000 {
+        eprintln!("skipped: logical slots on a standby need Postgres 16");
+        return;
+    }
+    let dropped = make_many_tables(&mut primary.admin());
+    let standby = primary.standby_of("standby_phys");
+    let pipe = Pipe::new(&primary, Some(&standby), "miss_seen");
+    let name = &pipe.name;
+    let mut held = pipe.held();
+    let running = pipe.f.spawn();
+    held.wait_for(is_read_after(FIRST_READ), TIMEOUT);
+    held.change(&format!("update {name} set id = 0 where id = {ROWS}"));
+    held.wait_for(is_read_again, TIMEOUT);
+    held.change(&format!(
+        "update {name} set id = -2 where id = 0;
+         insert into {name} values (0, 0, {});
+         {dropped}",
+        big("new")
+    ));
+    held.release();
+    running.wait_stderr(|stderr| stderr.contains("\ninfo: wrote "), TIMEOUT);
+    // The stream is past that commit once the file has this row.
+    sql(
+        &primary,
+        &format!("insert into {name} values (9999, 0, 'last')"),
+    );
+    let is_last = |line: &Value| line["key"]["id"] == 9999;
+    wait_for(&pipe.f, |lines| lines.iter().any(is_last), TIMEOUT);
+    let stderr = pipe.ends_right(running);
+    assert_eq!(read_again(&stderr), ["1 row", "1 row"], "{stderr}");
 }
 
 /// A pipeline on `server`, which no other test uses, with a second table that is read last:

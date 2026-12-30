@@ -193,7 +193,7 @@ pub trait Source {
         rows: &[(RowKey, TransactionId)],
     ) -> impl Future<Output = Result<Option<ChangeBatch>, Self::Error>> + Send;
     /// Where the source is now: at or past the commit of every change that an earlier read
-    /// could have seen.
+    /// could have seen. It may take some seconds to know that. The engine drops it only to stop.
     fn fill_end(&mut self) -> impl Future<Output = Result<Position, Self::Error>> + Send;
     /// At each progress line of the first copy; an error stops the run.
     fn check_fill(

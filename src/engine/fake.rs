@@ -327,6 +327,8 @@ pub(crate) struct FakeSource {
     pub(crate) begin_takes: Duration,
     /// How long `start` takes.
     pub(crate) start_takes: Duration,
+    /// How long `fill_end` takes.
+    pub(crate) end_takes: Duration,
     /// Each table's reads. Once they are empty, a read finds no rows.
     pub(crate) reads: Vec<VecDeque<ReadStep>>,
     /// What each check gives, in order; once empty, an empty report.
@@ -359,6 +361,7 @@ impl FakeSource {
             saving: false,
             begin_takes: Duration::ZERO,
             start_takes: Duration::ZERO,
+            end_takes: Duration::ZERO,
             reads: Vec::new(),
             checks: VecDeque::new(),
             fill_end: at(0),
@@ -488,6 +491,9 @@ impl Source for FakeSource {
     }
 
     async fn fill_end(&mut self) -> Result<Position, FakeError> {
+        if !self.end_takes.is_zero() {
+            tokio::time::sleep(self.end_takes).await;
+        }
         Ok(self.fill_end)
     }
 

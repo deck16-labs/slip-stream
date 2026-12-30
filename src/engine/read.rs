@@ -119,7 +119,11 @@ pub(super) async fn read<S: Source, D: Destination>(
         after = None;
         announce(index + 1);
     }
-    let end = source.fill_end().await.map_err(EngineError::Source)?;
+    let end = tokio::select! {
+        biased;
+        () = &mut stop => return Ok(false),
+        end = source.fill_end() => end.map_err(EngineError::Source)?,
+    };
     state.read_ended(end).await.map_err(EngineError::State)?;
     // What this run read, since the time is this run's too.
     eprintln!(
@@ -549,6 +553,24 @@ mod tests {
         let (result, calls) = run(&mut source, &mut state, 300).await;
         assert!(!is_over(result));
         assert_eq!(calls, [(0, begins(0))]);
+    }
+
+    /// A source can need some time to know where it is.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_while_the_source_says_where_it_is_keeps_what_was_read() {
+        let mut source = source_of(vec![rows(&[1])]);
+        source.end_takes = Duration::from_secs(5);
+        let mut state = state_with(&source, &[], None).await;
+        let (result, calls) = run(&mut source, &mut state, 300).await;
+        assert!(!is_over(result));
+        assert_eq!(calls.last(), Some(&(0, SaveTableRead(1))));
+        assert_eq!(state.saved().first_copy, FirstCopy::Read);
+
+        // The next run only asks that.
+        source.end_takes = Duration::ZERO;
+        source.recorder.clear();
+        assert!(is_over(run(&mut source, &mut state, 60_000).await.0));
+        assert_eq!(source.recorder.made(), [begins(1), SaveReadEnd(0x500)]);
     }
 
     #[tokio::test(start_paused = true)]

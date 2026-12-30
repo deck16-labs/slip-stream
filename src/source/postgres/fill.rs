@@ -42,8 +42,12 @@ pub const CONFLICT_WAITS: [Duration; 4] = [
     Duration::from_secs(8),
 ];
 
-/// How often to look whether a transaction is over.
+/// How often to look whether a transaction is over, or a standby has replayed a record.
 const FINISHED_POLL: Duration = Duration::from_millis(20);
+
+/// How long to ask a standby that has no stream from its primary whether it has replayed more.
+/// After that it is taken to have nothing to replay.
+const REPLAY_WAIT: Duration = Duration::from_secs(5);
 
 /// Whether an error is a standby cancelling a read because it held up WAL
 /// replay: SQLSTATE 40001 or 40P01 with "conflict with recovery" in the
@@ -87,13 +91,52 @@ where
     }
 }
 
-/// Where the fill ends: the replay position on a standby, else where the next
-/// WAL record would start. Then the sizes of a WAL page and of a segment.
-const FILL_END_SQL: &str = "select (case when pg_catalog.pg_is_in_recovery() \
-     then pg_catalog.pg_last_wal_replay_lsn() \
-     else pg_catalog.pg_current_wal_insert_lsn() end)::text, \
+/// How far a server is with its WAL. On a primary, where the next record would start, and the
+/// sizes of a WAL page and of a segment. On a standby the first is NULL, and the last three are
+/// what `Standby` has: whether a WAL receiver runs, of which every role sees that much, how far
+/// it has received, and how far the standby has replayed.
+const WAL_SQL: &str = "select (case when not pg_catalog.pg_is_in_recovery() \
+     then pg_catalog.pg_current_wal_insert_lsn() end)::text, \
      (select setting from pg_catalog.pg_settings where name = 'wal_block_size'), \
-     (select setting from pg_catalog.pg_settings where name = 'wal_segment_size')";
+     (select setting from pg_catalog.pg_settings where name = 'wal_segment_size'), \
+     exists (select from pg_catalog.pg_stat_wal_receiver), \
+     pg_catalog.pg_last_wal_receive_lsn()::text, \
+     pg_catalog.pg_last_wal_replay_lsn()::text";
+
+/// How far a standby is with its primary's WAL.
+#[derive(Debug, Clone, Copy)]
+struct Standby {
+    /// Whether a WAL receiver runs. Without one, `received` is from an earlier time.
+    receives: bool,
+    received: Option<Position>,
+    replayed: Position,
+}
+
+impl Standby {
+    /// Where the fill ends, or `None` when nothing says it yet. `first` is how far the standby
+    /// had replayed when it was asked first.
+    ///
+    /// Not simply `replayed`: a standby shows what a commit did while it still replays it, and
+    /// moves `replayed` only after that. A read may have seen such a commit. If it came over
+    /// the stream, it was received before. If not, it begins where `replayed` was, and is over
+    /// once that has moved.
+    fn fill_end(self, first: Position) -> Option<Position> {
+        let Standby {
+            receives,
+            received,
+            replayed,
+        } = self;
+        let received = received.filter(|received| receives && *received >= replayed);
+        received.or_else(|| (replayed > first).then_some(replayed))
+    }
+}
+
+/// What `WAL_SQL` gives.
+enum Wal {
+    /// Where the last record ends.
+    Primary(Position),
+    Standby(Standby),
+}
 
 /// Where the last WAL record ends, from `insert`, where the next one would
 /// start. They differ only at a page boundary, where the insert position is
@@ -513,15 +556,36 @@ impl Reader {
     }
 
     /// Where the fill ends: at or past the commit of every row a read before
-    /// it saw.
+    /// it saw. A standby without a stream from its primary may have to be asked
+    /// for up to `REPLAY_WAIT`.
     pub async fn fill_end(&self) -> Result<Position, StreamError> {
+        let since = Instant::now();
+        let mut first = None;
+        loop {
+            let standby = match self.wal().await? {
+                Wal::Primary(end) => return Ok(end),
+                Wal::Standby(standby) => standby,
+            };
+            let first = *first.get_or_insert(standby.replayed);
+            if let Some(end) = standby.fill_end(first) {
+                return Ok(end);
+            }
+            if since.elapsed() >= REPLAY_WAIT {
+                return Ok(standby.replayed);
+            }
+            tokio::time::sleep(FINISHED_POLL).await;
+        }
+    }
+
+    /// How far the server is with its WAL.
+    async fn wal(&self) -> Result<Wal, StreamError> {
         let failed = |reason: String| StreamError::FillEnd {
             at: self.at.to_string(),
             reason,
         };
         let messages = self
             .client
-            .simple_query(FILL_END_SQL)
+            .simple_query(WAL_SQL)
             .await
             .map_err(|error| failed(reason(&error)))?;
         let row = messages.iter().find_map(|message| match message {
@@ -532,12 +596,25 @@ impl Reader {
             Ok(text) => Ok(text.flatten()),
             Err(error) => Err(failed(reason(&error))),
         };
-        let text = column(0)?.ok_or_else(|| failed("the server gave no WAL position".into()))?;
-        let position = lsn::parse(text).ok_or_else(|| {
-            failed(format!(
-                "the server gave {text:?} as its WAL position, which is not one"
-            ))
-        })?;
+        let position = |i: usize| {
+            let parsed = column(i)?.map(|text| {
+                lsn::parse(text).ok_or_else(|| {
+                    failed(format!(
+                        "the server gave {text:?} as its WAL position, which is not one"
+                    ))
+                })
+            });
+            parsed.transpose()
+        };
+        let Some(insert) = position(0)? else {
+            let replayed = position(5)?;
+            return Ok(Wal::Standby(Standby {
+                receives: column(3)? == Some("t"),
+                received: position(4)?,
+                replayed: replayed
+                    .ok_or_else(|| failed("the server gave no WAL position".into()))?,
+            }));
+        };
         let size = |i: usize, what: &str| {
             column(i)?
                 .and_then(|text| text.parse::<u64>().ok())
@@ -545,7 +622,7 @@ impl Reader {
                 .ok_or_else(|| failed(format!("the server gave no {what}")))
         };
         let (page, segment) = (size(1, "wal_block_size")?, size(2, "wal_segment_size")?);
-        Ok(last_record_end(position, page, segment))
+        Ok(Wal::Primary(last_record_end(insert, page, segment)))
     }
 
     /// The slot's WAL and its limits on a server of `version_num`; `None`
@@ -803,6 +880,37 @@ mod tests {
         assert_eq!(end(page), page);
         assert_eq!(end(page + 4096), page + 4096);
         assert_eq!(end(0), 0);
+    }
+
+    /// A commit that a read saw can still be replayed when the standby is asked.
+    #[test]
+    fn the_fill_ends_on_a_standby_past_what_it_replays() {
+        let at = lsn::position;
+        let end = |receives, received: Option<u64>, replayed| {
+            let received = received.map(at);
+            let standby = Standby {
+                receives,
+                received,
+                replayed: at(replayed),
+            };
+            // it was at 100 when it was asked first
+            standby.fill_end(at(100)).map(lsn::lsn)
+        };
+        // A receiver runs, with more received than is replayed, and with nothing more.
+        assert_eq!(end(true, Some(180), 100), Some(180));
+        assert_eq!(end(true, Some(100), 100), Some(100));
+        assert_eq!(end(true, Some(180), 150), Some(180));
+        // It begins at a segment's start, before what the standby had already.
+        assert_eq!(end(true, Some(64), 100), None);
+        assert_eq!(end(true, Some(64), 150), Some(150));
+        assert_eq!(end(true, None, 100), None);
+        // None runs: what was received is from before, wherever that is.
+        assert_eq!(end(false, Some(180), 100), None);
+        assert_eq!(end(false, Some(100), 100), None);
+        assert_eq!(end(false, Some(64), 100), None);
+        assert_eq!(end(false, None, 100), None);
+        assert_eq!(end(false, None, 150), Some(150));
+        assert_eq!(end(false, Some(180), 150), Some(150));
     }
 
     fn operators_in(schema: &str) -> KeyOperators {
