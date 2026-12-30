@@ -184,12 +184,13 @@ Claude's call, shown to the project owner. See "Missing values" for how they com
 
 The source gives a fill end only once everything a read could have seen lies before it:
 
-- **On a standby that is not where it has replayed to.** A standby shows what a commit did
-  before that position is past the commit. So the end is the position that it has received,
-  or, without a stream from its primary, the one that it has replayed once that has moved
-  on. A standby that has crashed starts again from an earlier position than it showed
-  before. So the state keeps how far a standby had shown its WAL when the rows of step 1
-  were read, and step 2 catches up at least to there.
+- **On a standby, the end is not the position that it has replayed.** A standby shows what a
+  commit did before that position is past the commit. So the end is the position that it has
+  received, or, without a stream from its primary, the one that it has replayed once that has
+  moved on, or after 5 s if it has not. So without a stream, a commit that takes longer to
+  remove its files can be missed. A standby that has crashed starts again from an earlier
+  position than it showed before. So the state keeps how far a standby had shown its WAL when
+  the rows of step 1 were read, and step 2 catches up at least to there.
 - **On a silent source,** step 2 waits up to a second for the server to say that it is at
   the end.
 
@@ -288,9 +289,10 @@ the old row is looked up and the filter runs on it. The delete is written if the
 passed.
 
 - A model without a `WHERE` needs no lookup: every row of the table is in its copy.
-- If the filter cannot be computed for the old row, the delete is written. That takes a
-  version that an earlier change in the same transaction made: nobody could read it, so it
-  did not stop the pipeline. The delete does no harm if there is nothing to delete.
+- If the model cannot compute the old row, in its filter or in a column, the delete is
+  written, although the copy may not have the row. That takes a version that an earlier
+  change in the same transaction made: nobody could read it, so it did not stop the
+  pipeline. The delete does no harm if there is nothing to delete.
 
 ### Which changes wait for a lookup
 
@@ -351,8 +353,9 @@ The rest stays as slice 1.8 has it. The file's format becomes 2.
   there.
 - **Every value comes back from the mirror as it went in,** for every type of slice 1.7.
 - **A truncate** must not take time for each row of a large mirror while the stream waits.
-- **Size:** in the measurement, the file was about twice as large as the rows in it. It does
-  not shrink when rows are deleted, but uses the room again.
+- **Size:** in the measurement, the file was about twice as large as the rows in it. Once
+  built, it was up to three times as large while it grew, and four to five times for rows of
+  some 20 bytes. It does not shrink when rows are deleted, but uses the room again.
 
 ### A damaged file
 
@@ -387,7 +390,7 @@ The rest stays as slice 1.8 has it. The file's format becomes 2.
   to start over. It has a second text for a row with a missing value that is not at the
   source when it is read again, while no change up to the new fill end says why.
 - **A change omits a key value and does not give the old key.** Without it, nobody can tell
-  which row it is. Postgres sends the old key for this since a fix of February 2022. The
+  which row it is. Postgres sends the old key for this since 14.3 of May 2022. The
   message names the table and says to update Postgres to its latest minor release, or to set
   `REPLICA IDENTITY FULL`, and then to start over. The builder confirms on 14 to 19 that a
   current minor release sends it, and that a key that did not change is not taken for a
@@ -517,7 +520,8 @@ Everything below holds on Postgres 14 to 19.
 - A change file does not have the single transactions made while the mirrors were filled.
 - While a source transaction that moved a row with a large value waits for a synchronous
   standby that does not answer, the first copy cannot get past step 2.
-- `state_dir` needs room for the columns that the models read of every row, about twice.
+- `state_dir` needs room for the columns that the models read of every row, about twice, and
+  more for short rows (see "The state file").
 - The mirrors' changes of one source transaction are in memory until it ends. A transaction
   of millions of rows can take gigabytes (slice 4.4).
 - A lookup waits for the disk when the row is not in memory. On a slow disk, a busy table
