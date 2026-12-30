@@ -1750,6 +1750,92 @@ fn a_key_that_an_index_compared_differently_is_copied_whole_after_the_steps() {
     }
 }
 
+/// The same for a `WITHOUT OVERLAPS` constraint, which compares a `citext` as text: as a
+/// replica identity, and as the primary key, whose place a plain unique index takes.
+#[test]
+fn a_key_without_overlaps_is_copied_whole_after_the_steps() {
+    if PgServer::shared().version_num < 180000 {
+        return;
+    }
+    citext();
+    sql(PgServer::shared(), "create extension btree_gist schema ext");
+    for to in BOTH {
+        for (name, constraint, identity) in [
+            ("mdl_periods", "unique", "using index {t}_k"),
+            ("mdl_periods_pk", "primary key", "default"),
+            ("mdl_periods_full", "primary key", "full"),
+        ] {
+            let query = "select k, r, n from {t}";
+            let pipe = Pipe::new(
+                to,
+                name,
+                &format!(
+                    "create table {{t}} (k ext.citext not null, r daterange not null, n int,
+                       constraint {{t}}_k {constraint} (k, r without overlaps));
+                     alter table {{t}} replica identity {identity};
+                     insert into {{t}} select v.k, '[2026-01-01,2026-02-01)', v.n
+                       from (values ('a', 1), ('A', 2), ('b', 3)) v (k, n)"
+                ),
+                "{t}",
+                &[("m", query)],
+            );
+            // the slot has changes from before
+            pipe.sql("update {t} set n = 30 where n = 3");
+            let error = pipe.error(pipe.f.spawn());
+            let what = format!("the index {}_k, which tells values of k apart", pipe.name);
+            assert!(error.contains(&what), "{error}");
+            assert!(!error.contains("drop and recreate it"), "{error}");
+            pipe.sql("update {t} set k = 'c' where n = 2");
+            for step in error.lines().filter(|line| line.ends_with(';')) {
+                pipe.sql(step);
+            }
+            let running = pipe.live();
+            // by `k` alone, which is enough here
+            let equal = |rows: usize| {
+                let expected = pipe.source(query, "k, r, n");
+                assert_eq!(expected.len(), rows, "{to:?} {name}");
+                let copied = || {
+                    let rows = pipe.rows("m", "k, r, n").into_values();
+                    rows.map(|row| (row[0].clone().unwrap(), row)).collect()
+                };
+                wait_rows(copied, &expected, TIMEOUT);
+            };
+            equal(3);
+            pipe.sql("insert into {t} values ('d', '[2026-01-01,2026-02-01)', 4); update {t} set n = -n; delete from {t} where k = 'a'");
+            equal(3);
+            pipe.stop(running);
+        }
+    }
+}
+
+/// From 18 on, a generated column can be virtual. The stream never has it, and an update
+/// that leaves out a large value beside it is filled from the mirror as any other.
+#[test]
+fn a_large_value_beside_a_virtual_column_is_filled() {
+    if PgServer::shared().version_num < 180000 {
+        return;
+    }
+    for to in BOTH {
+        let query = "select id, n, big from {t}";
+        let pipe = Pipe::new(
+            to,
+            "mdl_beside_virtual",
+            "create table {t} (id int primary key, n int, v int generated always as (n * 2) virtual, big text);
+             alter table {t} alter column big set storage external;
+             insert into {t} (id, n, big) select g, g, repeat('x', 4000 + g) from generate_series(1, 3) g",
+            "{t}",
+            &[("m", query)],
+        );
+        let running = pipe.live();
+        pipe.sql("update {t} set n = -n where id < 3");
+        pipe.sql("update {t} set id = 10 where id = 2");
+        let rows = pipe.wait_equal("m", query, "id, n, big");
+        assert_eq!(rows["1"][1].as_deref(), Some("-1"));
+        assert_eq!(rows["10"][2].as_ref().unwrap().len(), 4002);
+        pipe.stop(running);
+    }
+}
+
 /// Each finds its class another way, and a key of several columns mixes them:
 /// its own type's (`citext`, `uuid`), a type it is stored as (`varchar`), one
 /// for every enum or array, the type under a domain, and two columns whose

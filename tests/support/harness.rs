@@ -467,11 +467,15 @@ impl Harness {
     /// Compares each mirror with its table, and gives the rows of them all. Call it between
     /// two checkpoints: the copy has everything then, and nothing else is written. The file
     /// can be read only while slip-stream does not run. So this stops it, which saves all that
-    /// the copy has, and starts it again once every mirror is right.
+    /// the copy has, and starts it again once every mirror is right. It waits until the new
+    /// run has taken over: a kill may come next, and is to hit one that streams.
     pub fn compare_mirrors(&mut self) -> Result<usize, Failure> {
         self.end_run();
         let rows = self.compare_saved()?;
         self.start();
+        let resumed = |stderr: &str| stderr.contains("info: resuming after ");
+        let running = self.running.as_ref().unwrap();
+        running.wait_stderr(resumed, self.timeout);
         Ok(rows)
     }
 

@@ -23,7 +23,9 @@ use support::harness::{
 };
 use support::pg::PgServer;
 use support::stream::{Rng, Slot, StreamFixture, open_state, run_sql};
-use support::workload::{Batch, COLUMNS, Change, Identity, Kind, MARKER_ID, Workload};
+use support::workload::{
+    Batch, COLUMNS, Change, Identity, Kind, LARGE, LeftOut, MARKER_ID, Workload,
+};
 
 fn table(columns: &[&str], rows: &[&[Option<&str>]]) -> Table {
     Table {
@@ -179,8 +181,6 @@ fn a_seed_repeats_the_workload() {
 fn changed_once_leaves_out_repeated_ids_and_key_changes() {
     use Change::*;
     let batch = Batch {
-        sql: Vec::new(),
-        places: Vec::new(),
         changes: vec![
             vec![
                 (0, Insert(1)),
@@ -201,6 +201,7 @@ fn changed_once_leaves_out_repeated_ids_and_key_changes() {
             ],
             vec![(0, Rekey { from: 9, to: 3 }), (0, Delete(10))],
         ],
+        ..Batch::default()
     };
     assert_eq!(batch.changed_once(0, Kind::Insert), [1, 7]);
     assert_eq!(batch.changed_once(0, Kind::Update), [2]);
@@ -359,6 +360,41 @@ fn moves(server: &PgServer, table: &str) -> (i64, i64) {
     (row.get(0), row.get(1))
 }
 
+/// Records in `{table}_left_out` each update of a row of `table` that leaves out a text
+/// that is stored apart, and whether it changes the key. That table is not published.
+fn count_left_out(server: &PgServer, table: &str) {
+    run_sql(
+        &mut server.admin(),
+        &format!(
+            "create table {table}_left_out (new_key bool not null);
+             create function {table}_left_out() returns trigger language plpgsql as $$
+             begin
+               insert into {table}_left_out values (new.id <> old.id);
+               return null;
+             end $$;
+             create trigger left_out after update on {table} for each row
+               when (length(new.s) >= {LARGE} and new.s = old.s)
+               execute function {table}_left_out();"
+        ),
+    )
+    .unwrap();
+}
+
+/// How many such updates `table` had: in what the source sends of the new row, and with it
+/// in what only the mirror can fill in, unless the identity is `FULL`.
+fn left_out(server: &PgServer, table: &str) -> LeftOut {
+    let count = format!(
+        "select count(*) filter (where not new_key), count(*) filter (where new_key) \
+         from {table}_left_out"
+    );
+    let row = server.admin().query_one(&count, &[]).unwrap();
+    let count = |i: usize| usize::try_from(row.get::<_, i64>(i)).unwrap();
+    LeftOut {
+        same_key: count(0),
+        new_key: count(1),
+    }
+}
+
 /// One update that moves a row of `table` out of `filter`, and one that moves a row into
 /// it: by then there is one. Each is what to set.
 fn move_across(table: &str, filter: Filter, [out, into]: [&str; 2]) -> [String; 2] {
@@ -414,13 +450,15 @@ fn count_kills(kills: &[Option<Kill>]) -> String {
     )
 }
 
+/// With kills, slip-stream is killed on the way, and the mirrors are compared after every
+/// fourth checkpoint too, which stops it. Without, one process streams it all.
 fn a_whole_copy_passes(
     name: &str,
     identity: Identity,
     checkpoints: usize,
     transactions: usize,
     truncates: bool,
-    kills: bool,
+    with_kills: bool,
 ) {
     let started = Instant::now();
     let (mut rng, seed) = Rng::from_env();
@@ -435,14 +473,24 @@ fn a_whole_copy_passes(
     ];
     for (table, filter, _) in filtered {
         count_moves(server, table, filter);
+        count_left_out(server, table);
     }
-    let kills = match kills {
+    let kills = match with_kills {
         true => drawn_kills(&mut rng, checkpoints),
         false => vec![None; checkpoints],
     };
     let (mut changes, mut rows, mut mirrored) = (0, 0, 0);
+    let mut leaves_out = LeftOut::default();
     for (checkpoint, &kill) in (1..).zip(&kills) {
-        let mut batch = workload.batch(&mut rng, transactions, truncates);
+        // Chance alone may give a run no update that leaves out a large value. These come
+        // before the rest, so that the value is from an earlier checkpoint.
+        let mut batch = match checkpoint == checkpoints {
+            true => workload.leave_out(&mut rng),
+            false => Batch::default(),
+        };
+        batch.append(workload.batch(&mut rng, transactions, truncates));
+        leaves_out.same_key += batch.left_out.same_key;
+        leaves_out.new_key += batch.left_out.new_key;
         let changed: usize = batch.changes.iter().map(Vec::len).sum();
         // one transaction alone may be rolled back, or find no rows
         assert!(
@@ -460,7 +508,7 @@ fn a_whole_copy_passes(
             .checkpoint_with(&batch.sql, kill)
             .unwrap_or_else(|failed| panic!("{failed}"));
         // the end compares them too
-        if checkpoint % 4 == 0 && checkpoint < checkpoints {
+        if with_kills && checkpoint % 4 == 0 && checkpoint < checkpoints {
             let compared = harness.compare_mirrors();
             mirrored += compared
                 .unwrap_or_else(|failure| panic!("after checkpoint {checkpoint}: {failure}"));
@@ -491,6 +539,23 @@ fn a_whole_copy_passes(
         );
         moved += &format!("{entered} rows of {table} into its filter and {left} out, ");
     }
+    let counted = [name, &name_b].map(|table| left_out(server, table));
+    let counted = LeftOut {
+        same_key: counted.iter().map(|count| count.same_key).sum(),
+        new_key: counted.iter().map(|count| count.new_key).sum(),
+    };
+    assert!(
+        counted.same_key > 0 && counted.new_key > 0,
+        "seed {seed}: too few updates left out a large value: {counted:?}"
+    );
+    assert_eq!(
+        counted, leaves_out,
+        "seed {seed}: the workload's account of what is left out is wrong"
+    );
+    moved += &format!(
+        "a large value left out {} times and {} times with a new key, ",
+        counted.same_key, counted.new_key
+    );
     mirrored += harness.stop();
     eprintln!(
         "seed {seed}: {checkpoints} checkpoints, {} transactions, {changes} changes, {moved}{rows} rows compared and {mirrored} of the mirrors, {}, in {:.2?}",

@@ -1028,7 +1028,8 @@ fn a_changed_source_table_is_t10() {
 }
 
 /// The key keeps its column, so nothing that is compared with the state has changed. A copy
-/// in Postgres could already lack a row by then: 'A' takes the place of 'a' there.
+/// in Postgres could already lack a row by then: 'A' takes the place of 'a' there. So the
+/// message says to start over, which works after its steps.
 #[test]
 fn an_identity_index_that_is_replaced_under_a_pipeline_is_s31() {
     let server = PgServer::shared();
@@ -1059,12 +1060,23 @@ fn an_identity_index_that_is_replaced_under_a_pipeline_is_s31() {
                  insert into {name} values ('A', 'two')"
             ),
         );
+        let error = pipe.refused();
         assert_eq!(
-            pipe.refused(),
+            error,
             format!(
-                "error: public.{name} takes its key from the index {name}_k, which tells values of id apart that Postgres calls equal: the copy would miss rows\n  ALTER TABLE public.{name} ADD PRIMARY KEY (id), REPLICA IDENTITY DEFAULT;\n  Postgres refuses this while two rows have values there that it calls equal: change these first.\n  ADD PRIMARY KEY builds an index, and locks the table meanwhile.\n  If slip-stream has copied the table already, start over after these steps (docs/postgres-destination-setup.md, \"Starting over\"): rows may be missing from the copy.\n"
+                "error: public.{name} takes its key from the index {name}_k, which tells values of id apart that Postgres calls equal: the copy could miss rows\n  ALTER TABLE public.{name} ADD PRIMARY KEY (id), REPLICA IDENTITY DEFAULT;\n  Postgres refuses this while two rows have values there that it calls equal: change these first.\n  ADD PRIMARY KEY builds an index, and locks the table meanwhile.\n  If slip-stream has copied the table already, start over after these steps (docs/postgres-destination-setup.md, \"Starting over\"): rows may be missing from the copy.\n"
             )
         );
+        sql(
+            server,
+            &format!("update {name} set id = 'b' where note = 'two'"),
+        );
+        for step in error.lines().filter(|line| line.ends_with(';')) {
+            sql(server, step);
+        }
+        follow_steps(&pipe, &pipe.steps());
+        pipe.run();
+        assert_eq!(pipe.rows().len(), 2);
     }
 }
 

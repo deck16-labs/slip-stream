@@ -496,6 +496,11 @@ fn ids_after(changes: &[Vec<(usize, Change)>], table: usize) -> BTreeSet<i64> {
 /// `held` before. A model without a filter has one line, or two for a new key, for each
 /// change. One with a filter writes nothing for a row it drops and did not hold, and must
 /// delete one that it held.
+///
+/// This does not know which rows pass a filter. So for a model with one it takes two faults
+/// for right: an upsert that is missing, since the filter could have dropped the row, and
+/// with it the missing delete of a row that came and went within the transaction. The rows
+/// at the end and the mirrors show both, unless a later change of the row heals them.
 fn fits(lines: &[String], changes: &[Change], filtered: bool, held: &BTreeSet<i64>) -> bool {
     // Whether the model holds the row `id` once it has written the first `at` lines.
     let holds = |at: usize, id: i64| {
@@ -666,6 +671,7 @@ fn kills_leave_a_complete_file(name: &str, truncates: bool) {
         mut sql,
         mut changes,
         mut places,
+        ..
     } = writes(&mut workload, &mut rng, truncates);
     // the last transaction inserts id -1, which the last run waits for
     places.push(sql.len());

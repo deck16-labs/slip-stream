@@ -10,6 +10,8 @@ use super::stream::Rng;
 pub const COLUMNS: &str = "id, n, s, amount, flag, stamp";
 /// The marker row's id, which the workload never uses.
 pub const MARKER_ID: i64 = -1;
+/// The fewest characters of a text that is stored apart. The others have up to 20.
+pub const LARGE: i64 = 3000;
 /// Characters for text values: quotes and a backslash for the SQL and JSON
 /// escapes, a newline, and characters of two and three bytes.
 const CHARS: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 '\"\\\né€";
@@ -39,6 +41,15 @@ pub enum Kind {
     Delete,
 }
 
+/// Updates of a row whose text is stored apart that do not set it, so that what Postgres
+/// sends of the new row leaves it out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LeftOut {
+    pub same_key: usize,
+    pub new_key: usize,
+}
+
+#[derive(Default)]
 pub struct Batch {
     /// Each transaction's SQL, sent in one round trip.
     pub sql: Vec<String>,
@@ -47,9 +58,41 @@ pub struct Batch {
     pub changes: Vec<Vec<(usize, Change)>>,
     /// The place in `sql` of each of these.
     pub places: Vec<usize>,
+    /// How many of the changes are such updates.
+    pub left_out: LeftOut,
 }
 
 impl Batch {
+    /// Adds a batch that was made after this one.
+    pub fn append(&mut self, later: Batch) {
+        let before = self.sql.len();
+        self.sql.extend(later.sql);
+        self.changes.extend(later.changes);
+        let places = later.places.into_iter().map(|place| before + place);
+        self.places.extend(places);
+        self.left_out.same_key += later.left_out.same_key;
+        self.left_out.new_key += later.left_out.new_key;
+    }
+
+    /// Adds a transaction that commits these changes, each with its table and whether it
+    /// leaves out a text that is stored apart.
+    fn commit(&mut self, changes: Vec<(usize, Change, bool)>) {
+        if changes.is_empty() {
+            return;
+        }
+        for (_, change, _) in changes.iter().filter(|(_, _, leaves_out)| *leaves_out) {
+            match change {
+                Change::Rekey { .. } => self.left_out.new_key += 1,
+                _ => self.left_out.same_key += 1,
+            }
+        }
+        let changes = changes
+            .into_iter()
+            .map(|(table, change, _)| (table, change));
+        self.changes.push(changes.collect());
+        self.places.push(self.sql.len());
+    }
+
     /// The ids of `table` changed exactly once in the batch, and by `kind`, in
     /// order. A key change counts as a change of both its ids, and is none of
     /// the kinds. Panics if the batch truncates the table.
@@ -113,10 +156,34 @@ pub struct Workload {
 /// One of the workload's tables, whose ids are its own.
 struct Table {
     name: String,
-    /// The ids in the table as the workload goes, as Postgres has them.
-    ids: BTreeSet<i64>,
+    rows: Ids,
     /// The last id handed out above the first rows' and the picked ones.
     fresh: i64,
+}
+
+/// The rows of a table as the workload goes, as Postgres has them.
+#[derive(Clone, Default)]
+struct Ids {
+    all: BTreeSet<i64>,
+    /// Those whose text is stored apart.
+    large: BTreeSet<i64>,
+}
+
+impl Ids {
+    /// Puts in the row `id`, with a text that is stored apart or not. Gives whether it is
+    /// new.
+    fn put(&mut self, id: i64, large: bool) -> bool {
+        match large {
+            true => self.large.insert(id),
+            false => self.large.remove(&id),
+        };
+        self.all.insert(id)
+    }
+
+    fn remove(&mut self, id: i64) -> bool {
+        self.large.remove(&id);
+        self.all.remove(&id)
+    }
 }
 
 impl Workload {
@@ -147,7 +214,10 @@ impl Workload {
         let table = |(name, ids): (&&str, BTreeSet<i64>)| Table {
             name: name.to_string(),
             fresh: ids.last().copied().unwrap_or(0).max(picks * step),
-            ids,
+            rows: Ids {
+                all: ids,
+                large: BTreeSet::new(),
+            },
         };
         Workload {
             tables: tables.iter().zip(first).map(table).collect(),
@@ -165,8 +235,8 @@ impl Workload {
     pub fn setup_sql(&self) -> String {
         assert!(!self.started, "the first rows are no longer known");
         let mut sql = String::new();
-        for Table { name, ids, .. } in &self.tables {
-            let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
+        for Table { name, rows, .. } in &self.tables {
+            let ids: Vec<String> = rows.all.iter().map(i64::to_string).collect();
             let (key, identity) = match self.identity {
                 Identity::Default => ("primary key", String::new()),
                 Identity::Full => (
@@ -207,20 +277,51 @@ impl Workload {
     /// `truncates`, one in a hundred truncates one of the tables.
     pub fn batch(&mut self, rng: &mut Rng, transactions: usize, truncates: bool) -> Batch {
         self.started = true;
-        let mut batch = Batch {
-            sql: Vec::new(),
-            changes: Vec::new(),
-            places: Vec::new(),
-        };
+        let mut batch = Batch::default();
         for _ in 0..transactions {
             self.transaction(rng, truncates, &mut batch);
         }
         batch
     }
 
+    /// Two transactions on each table: an update that leaves out a text that is stored apart,
+    /// and one that does so and changes the key. A short run may have none by chance. They are
+    /// about a row that has such a text already, which is written first if there is none.
+    pub fn leave_out(&mut self, rng: &mut Rng) -> Batch {
+        self.started = true;
+        let mut batch = Batch::default();
+        for table in 0..self.tables.len() {
+            let mut run = |sql: String, change: Change, leaves_out: bool| {
+                batch.commit(vec![(table, change, leaves_out)]);
+                batch.sql.push(sql);
+            };
+            let name = self.tables[table].name.clone();
+            let large = self.tables[table].rows.large.first().copied();
+            let id = large.unwrap_or_else(|| {
+                let (id, stamp) = (self.unused_id(rng, table), self.next_stamp());
+                self.tables[table].rows.put(id, true);
+                let insert = format!(
+                    "insert into {name} values ({id}, 1, repeat('L', 4000), 1, true, {stamp})"
+                );
+                run(insert, Change::Insert(id), false);
+                id
+            });
+            let (to, stamp) = (self.unused_id(rng, table), self.next_stamp());
+            let update = format!("update {name} set n = 1, stamp = {stamp} where id = {id}");
+            run(update, Change::Update(id), true);
+            let stamp = self.next_stamp();
+            let rekey = format!("update {name} set id = {to}, stamp = {stamp} where id = {id}");
+            run(rekey, Change::Rekey { from: id, to }, true);
+            let rows = &mut self.tables[table].rows;
+            rows.remove(id);
+            rows.put(to, true);
+        }
+        batch
+    }
+
     /// The ids in `table` after the batches so far, without the marker.
     pub fn ids(&self, table: usize) -> &BTreeSet<i64> {
-        &self.tables[table].ids
+        &self.tables[table].rows.all
     }
 
     /// On the first table: one position covers them all.
@@ -240,32 +341,29 @@ impl Workload {
         let statements = rng.range(1, 20);
         let truncate_at = (may_truncate && rng.one_in(100)).then(|| rng.range(1, statements));
         let rolled_back = rng.one_in(20);
-        let before: Option<Vec<BTreeSet<i64>>> =
-            rolled_back.then(|| self.tables.iter().map(|t| t.ids.clone()).collect());
+        let before: Option<Vec<Ids>> =
+            rolled_back.then(|| self.tables.iter().map(|t| t.rows.clone()).collect());
         let mut sql = String::from("begin;\n");
         let mut changes = Vec::new();
         for i in 1..=statements {
             let table = rng.below(self.tables.len() as u64) as usize;
             if Some(i) == truncate_at {
                 writeln!(sql, "truncate {};", self.tables[table].name).unwrap();
-                self.tables[table].ids.clear();
-                changes.push((table, Change::Truncate));
+                self.tables[table].rows = Ids::default();
+                changes.push((table, Change::Truncate, false));
             } else {
                 let change = self.statement(rng, table, &mut sql);
-                changes.extend(change.map(|change| (table, change)));
+                changes.extend(change.map(|(change, leaves_out)| (table, change, leaves_out)));
             }
         }
         if let Some(before) = before {
             sql.push_str("rollback;");
-            for (table, ids) in self.tables.iter_mut().zip(before) {
-                table.ids = ids;
+            for (table, rows) in self.tables.iter_mut().zip(before) {
+                table.rows = rows;
             }
         } else {
             sql.push_str("commit;");
-            if !changes.is_empty() {
-                batch.changes.push(changes);
-                batch.places.push(batch.sql.len());
-            }
+            batch.commit(changes);
         }
         batch.sql.push(sql);
     }
@@ -273,12 +371,19 @@ impl Workload {
     /// An insert half the time, which updates an existing row; an update
     /// three times in ten, one in ten of them changing the key to an unused
     /// id; else a delete. An update or a delete of an id not in the table
-    /// changes nothing.
-    fn statement(&mut self, rng: &mut Rng, table: usize, sql: &mut String) -> Option<Change> {
+    /// changes nothing. Gives the change, and whether it leaves out a text that is stored
+    /// apart.
+    fn statement(
+        &mut self,
+        rng: &mut Rng,
+        table: usize,
+        sql: &mut String,
+    ) -> Option<(Change, bool)> {
         let id = rng.range(1, self.picks) * self.step;
         match rng.below(10) {
             0..5 => {
-                let (n, s, amount, flag) = (int(rng), self.text(rng), amount(rng), flag(rng));
+                let (n, (s, large)) = (int(rng), self.text(rng));
+                let (amount, flag) = (amount(rng), flag(rng));
                 let stamp = self.next_stamp();
                 writeln!(
                     sql,
@@ -286,11 +391,11 @@ impl Workload {
                     self.tables[table].name
                 )
                 .unwrap();
-                Some(if self.tables[table].ids.insert(id) {
-                    Change::Insert(id)
-                } else {
-                    Change::Update(id)
-                })
+                let change = match self.tables[table].rows.put(id, large) {
+                    true => Change::Insert(id),
+                    false => Change::Update(id),
+                };
+                Some((change, false))
             }
             5..8 => {
                 let new_id = rng.one_in(10).then(|| self.unused_id(rng, table));
@@ -299,8 +404,12 @@ impl Workload {
                 if rng.one_in(2) {
                     sets.push(format!("n = {}", int(rng)));
                 }
+                // whether the text that it sets is stored apart, if it sets one
+                let mut set = None;
                 if rng.one_in(2) {
-                    sets.push(format!("s = {}", self.text(rng)));
+                    let (s, large) = self.text(rng);
+                    sets.push(format!("s = {s}"));
+                    set = Some(large);
                 }
                 if rng.one_in(2) {
                     sets.push(format!("amount = {}", amount(rng)));
@@ -316,26 +425,23 @@ impl Workload {
                     sets.join(", ")
                 )
                 .unwrap();
-                let ids = &mut self.tables[table].ids;
-                if !ids.contains(&id) {
+                let rows = &mut self.tables[table].rows;
+                if !rows.all.contains(&id) {
                     return None;
                 }
-                Some(match new_id {
-                    Some(new_id) => {
-                        ids.remove(&id);
-                        ids.insert(new_id);
-                        Change::Rekey {
-                            from: id,
-                            to: new_id,
-                        }
-                    }
+                let had = rows.large.contains(&id);
+                rows.remove(id);
+                rows.put(new_id.unwrap_or(id), set.unwrap_or(had));
+                let change = match new_id {
+                    Some(to) => Change::Rekey { from: id, to },
                     None => Change::Update(id),
-                })
+                };
+                Some((change, had && set.is_none()))
             }
             _ => {
-                let Table { name, ids, .. } = &mut self.tables[table];
+                let Table { name, rows, .. } = &mut self.tables[table];
                 writeln!(sql, "delete from {name} where id = {id};").unwrap();
-                ids.remove(&id).then_some(Change::Delete(id))
+                rows.remove(id).then_some((Change::Delete(id), false))
             }
         }
     }
@@ -351,7 +457,7 @@ impl Workload {
         let table = &mut self.tables[table];
         let unused: Vec<i64> = (1..=self.picks)
             .map(|pick| pick * self.step)
-            .filter(|id| !table.ids.contains(id))
+            .filter(|id| !table.rows.all.contains(id))
             .collect();
         if unused.is_empty() {
             table.fresh += 1;
@@ -360,16 +466,17 @@ impl Workload {
         unused[rng.below(unused.len() as u64) as usize]
     }
 
-    /// A `text` literal: one time in ten 3000 to 6000 characters, which is
-    /// stored out of line; else NULL one time in ten; else `x`, which a model
-    /// filters out, one time in ten; else up to 20 characters.
-    fn text(&self, rng: &mut Rng) -> String {
-        let len = if rng.one_in(10) {
-            rng.range(3000, 6000)
+    /// A `text` literal, and whether it is stored apart: one time in ten 3000 to 6000
+    /// characters, which are; else NULL one time in ten; else `x`, which a model filters
+    /// out, one time in ten; else up to 20 characters.
+    fn text(&self, rng: &mut Rng) -> (String, bool) {
+        let large = rng.one_in(10);
+        let len = if large {
+            rng.range(LARGE, 6000)
         } else if rng.one_in(10) {
-            return "null".to_string();
+            return ("null".to_string(), false);
         } else if rng.one_in(10) {
-            return "'x'".to_string();
+            return ("'x'".to_string(), false);
         } else {
             rng.range(0, 20)
         };
@@ -381,7 +488,7 @@ impl Workload {
             }
         }
         literal.push('\'');
-        literal
+        (literal, large)
     }
 }
 

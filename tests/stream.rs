@@ -398,10 +398,23 @@ fn an_unchanged_large_value_is_filled_from_the_mirror() {
     ] {
         sql(server, change);
     }
-    wait_for(&f, |lines| commits(lines) == 4, TIMEOUT);
+    let brought = wait_for(&f, |lines| commits(lines) == 4, TIMEOUT);
+    let mut brought = brought.iter().rev();
+    let last = brought
+        .find_map(|line| position_in(line, "commit"))
+        .unwrap();
+    // What is confirmed was saved before, and then only the state file has it: here a row
+    // that this run got from the stream, and that no first copy read.
+    let deadline = Instant::now() + TIMEOUT;
+    while confirmed_flush_lsn(server, "e2e_toast") < last {
+        assert!(Instant::now() < deadline, "the changes are not confirmed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sql(server, "update e2e_toast set n = 3 where id = 3");
+    wait_for(&f, |lines| commits(lines) == 5, TIMEOUT);
     clean_exit(&running.stop());
 
-    // now only the state file has the values
+    // and now for every row
     wait_slot_inactive(server, "e2e_toast");
     for change in [
         "update e2e_toast set n = 4 where id = 10",
@@ -411,7 +424,7 @@ fn an_unchanged_large_value_is_filled_from_the_mirror() {
         sql(server, change);
     }
     let running = f.spawn();
-    wait_for(&f, |lines| commits(lines) == 7, TIMEOUT);
+    wait_for(&f, |lines| commits(lines) == 8, TIMEOUT);
     clean_exit(&running.stop());
 
     let upsert = |id: i64, n: i64| {
@@ -434,10 +447,12 @@ fn an_unchanged_large_value_is_filled_from_the_mirror() {
         commit(),
         upsert(3, 2),
         commit(),
+        upsert(3, 3),
+        commit(),
         upsert(10, 4),
         commit(),
         delete(3),
-        upsert(30, 2),
+        upsert(30, 3),
         commit(),
         upsert(2, 5),
         commit(),

@@ -34,6 +34,9 @@ const PUBLISHES_GENERATED: u32 = 180000;
 /// The setting that makes one publish them.
 const PUBLISH_GENERATED: &str = "publish_generated_columns = stored";
 
+/// What `ADD PRIMARY KEY` does to a table meanwhile, for messages.
+const BUILDS_INDEX: &str = "\n  ADD PRIMARY KEY builds an index, and locks the table meanwhile.";
+
 /// What the end of `REPLICA IDENTITY FULL` costs, for messages.
 const LOSES_OLD_ROWS: &str = "\n  Other programs may read a slot without a publication, as wal2json does: they then no longer get the full old rows.";
 
@@ -167,8 +170,8 @@ pub struct TableInfo {
     pub oid: u32,
     /// In column order, without dropped columns.
     pub columns: Vec<CatalogColumn>,
-    /// The key's column names, in key order. Empty when it has no key, which
-    /// is S8.
+    /// The key's column names, in key order. Empty when it has none, which is S8, or
+    /// none yet that can be followed, which is S31.
     pub key: Vec<String>,
     /// Whether the table is `REPLICA IDENTITY FULL`.
     pub full: bool,
@@ -217,9 +220,9 @@ pub struct UnsentIdentity {
     pub full: bool,
 }
 
-/// A table whose key comes from the index that its replica identity names, which tells
-/// values apart that the column's type calls equal. The first copy reads page after page
-/// by the type's own comparison, and the key of a copy in Postgres compares by it too.
+/// A table whose key comes from an index that tells values apart that the column's type
+/// calls equal. The first copy reads page after page by the type's own comparison, and the
+/// key of a copy in Postgres compares by it too.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ToldApart {
     pub table: TableName,
@@ -228,17 +231,27 @@ pub struct ToldApart {
     pub column: String,
     /// The key's columns.
     pub key: Vec<String>,
-    pub primary: Option<PrimaryKey>,
+    pub step: NewKey,
     pub slot: String,
 }
 
-/// A table's primary key.
+/// What can give such a table its key instead.
 #[derive(Debug, PartialEq, Eq)]
-pub struct PrimaryKey {
-    pub constraint: String,
-    pub columns: Vec<String>,
-    /// Postgres then does not take it for a replica identity.
-    pub deferrable: bool,
+pub enum NewKey {
+    /// Its primary key, over these columns.
+    Primary { columns: Vec<String> },
+    /// The same, once it is no longer deferrable: Postgres takes no deferrable one for a
+    /// replica identity.
+    Immediate {
+        constraint: String,
+        columns: Vec<String>,
+    },
+    /// A primary key over the key's columns. It has none.
+    Added,
+    /// A plain unique index of this name over the key's columns. Its primary key does not
+    /// help: it is a `WITHOUT OVERLAPS` one. `full` is whether the table is `REPLICA
+    /// IDENTITY FULL`, which it cannot stay.
+    Index { name: String, full: bool },
 }
 
 /// A problem the startup checks found. Each message names what to fix and
@@ -632,7 +645,7 @@ impl fmt::Display for CheckError {
                 let columns: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
                 write!(
                     f,
-                    "{table} has a deferrable primary key, which slip-stream cannot follow: within one statement two rows can have the same key, and the changes no longer say which one is left\n  ALTER TABLE {} DROP CONSTRAINT {}, ADD PRIMARY KEY ({});\n  ADD PRIMARY KEY builds an index, and locks the table meanwhile.",
+                    "{table} has a deferrable primary key, which slip-stream cannot follow: within one statement two rows can have the same key, and the changes no longer say which one is left\n  ALTER TABLE {} DROP CONSTRAINT {}, ADD PRIMARY KEY ({});{BUILDS_INDEX}",
                     table.sql(),
                     quote_ident(constraint),
                     columns.join(", ")
@@ -686,43 +699,64 @@ impl fmt::Display for ToldApart {
             index,
             column,
             key,
-            primary,
+            step,
             slot,
         } = self;
+        let sql = table.sql();
+        let list = |columns: &[String]| {
+            let columns: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
+            columns.join(", ")
+        };
+        let equal = "while two rows have values there that it calls equal: change these first.";
         write!(
             f,
-            "{table} takes its key from the index {index}, which tells values of {column} apart that Postgres calls equal: the copy would miss rows\n  ALTER TABLE {} ",
-            table.sql()
+            "{table} takes its key from the index {index}, which tells values of {column} apart that Postgres calls equal: the copy could miss rows"
         )?;
-        // the primary key to add, where there is none that can be the identity
-        let add = match primary {
-            None => Some(key),
-            Some(primary) if primary.deferrable => {
-                write!(f, "DROP CONSTRAINT {}, ", quote_ident(&primary.constraint))?;
-                Some(&primary.columns)
+        match step {
+            NewKey::Primary { .. } => f.write_str(&default_identity(table))?,
+            NewKey::Immediate {
+                constraint,
+                columns,
+            } => write!(
+                f,
+                "\n  ALTER TABLE {sql} DROP CONSTRAINT {}, ADD PRIMARY KEY ({}), REPLICA IDENTITY DEFAULT;{BUILDS_INDEX}",
+                quote_ident(constraint),
+                list(columns)
+            )?,
+            NewKey::Added => write!(
+                f,
+                "\n  ALTER TABLE {sql} ADD PRIMARY KEY ({}), REPLICA IDENTITY DEFAULT;\n  Postgres refuses this {equal}{BUILDS_INDEX}",
+                list(key)
+            )?,
+            NewKey::Index { name, .. } => write!(
+                f,
+                "\n  CREATE UNIQUE INDEX {name} ON {sql} ({});\n  ALTER TABLE {sql} REPLICA IDENTITY USING INDEX {name};\n  Postgres refuses the index {equal}\n  CREATE UNIQUE INDEX holds up every write to the table until it is done.",
+                list(key),
+                name = quote_ident(name)
+            )?,
+        }
+        // what a publication must fit from then on, and did not have to before
+        let narrower = match step {
+            NewKey::Primary { columns } | NewKey::Immediate { columns, .. } => {
+                (columns != key).then_some("the primary key")
             }
-            Some(_) => None,
+            NewKey::Added => None,
+            NewKey::Index { full, .. } => full.then_some("that index"),
         };
-        if let Some(columns) = add {
-            let columns: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
-            write!(f, "ADD PRIMARY KEY ({}), ", columns.join(", "))?;
-        }
-        f.write_str("REPLICA IDENTITY DEFAULT;")?;
-        if primary.is_none() {
-            f.write_str("\n  Postgres refuses this while two rows have values there that it calls equal: change these first.")?;
-        }
-        if add.is_some() {
-            f.write_str("\n  ADD PRIMARY KEY builds an index, and locks the table meanwhile.")?;
-        }
-        if primary
-            .as_ref()
-            .is_some_and(|primary| primary.columns != *key)
-        {
-            // the key has other columns from then on
+        if let Some(identity) = narrower {
             write!(
                 f,
-                "\n  Check the publications of the table first: from then on, Postgres refuses every UPDATE and DELETE on it while one of them has a row filter or a column list that does not fit the primary key, or, from Postgres 18, leaves out a generated column of that key.\n  If slot {slot} already exists, drop and recreate it after this change."
+                "\n  Check the publications of the table first: from then on, Postgres refuses every UPDATE and DELETE on it while one of them has a row filter or a column list that does not fit {identity}, or, from Postgres 18, leaves out a generated column of it."
             )?;
+        }
+        match step {
+            NewKey::Index { full: true, .. } => f.write_str(LOSES_OLD_ROWS)?,
+            // the key has other columns from then on
+            NewKey::Primary { .. } | NewKey::Immediate { .. } if narrower.is_some() => write!(
+                f,
+                "\n  If slot {slot} already exists, drop and recreate it after this change."
+            )?,
+            _ => {}
         }
         f.write_str("\n  If slip-stream has copied the table already, start over after these steps (docs/postgres-destination-setup.md, \"Starting over\"): rows may be missing from the copy.")
     }
@@ -782,8 +816,8 @@ impl CheckError {
     }
 }
 
-/// The step that ends `REPLICA IDENTITY FULL`. The table has a primary key: with
-/// `FULL`, its key comes from there.
+/// The step that ends another replica identity. The table has a primary key: with
+/// `FULL`, for one, its key comes from there.
 fn default_identity(table: &TableName) -> String {
     format!("\n  ALTER TABLE {} REPLICA IDENTITY DEFAULT;", table.sql())
 }
@@ -918,7 +952,7 @@ pub async fn read_tables(
     }
 
     let oids = oids(&tables.found);
-    let told_apart = read_columns(client, &oids, &mut tables.found).await?;
+    let otherwise = read_columns(client, &oids, &mut tables.found).await?;
     let indexes = select(client, TABLES, &indexes_sql(&oids)).await?;
     let indexes = key_indexes(&indexes, 0)?;
     read_children(client, &oids, &mut tables.found).await?;
@@ -930,9 +964,7 @@ pub async fn read_tables(
             Ok(index) => {
                 let known = info.columns.iter().map(|c| (c.number, &c.name));
                 let names = |index: &KeyIndex| index.column_names(&info.table, known.clone());
-                let key = names(index)?;
-                let apart = |(number, _): &(&i16, _)| told_apart.contains(&(info.oid, **number));
-                let first = index.columns.iter().zip(&key).find(apart);
+                let mut key = names(index)?;
                 if !index.immediate {
                     // Postgres names a constraint and its index alike
                     tables.problems.push(CheckError::DeferrableKey {
@@ -940,24 +972,40 @@ pub async fn read_tables(
                         constraint: index.name.clone(),
                         columns: key.clone(),
                     });
-                } else if let (true, Some((_, column))) = (index.identity, first) {
-                    let of_primary = |primary: &KeyIndex| {
-                        Ok(PrimaryKey {
+                } else if let Some(place) = otherwise.place(index) {
+                    let step = match primary {
+                        None => NewKey::Added,
+                        // A plain one in the place of a deferrable one would let periods
+                        // overlap.
+                        Some(primary)
+                            if otherwise.place(primary).is_some()
+                                || primary.overlaps && !primary.immediate =>
+                        {
+                            NewKey::Index {
+                                name: format!("slip_stream_key_{}", info.oid),
+                                full: info.full,
+                            }
+                        }
+                        Some(primary) if primary.immediate => NewKey::Primary {
+                            columns: names(primary)?,
+                        },
+                        Some(primary) => NewKey::Immediate {
                             constraint: primary.name.clone(),
                             columns: names(primary)?,
-                            deferrable: !primary.immediate,
-                        })
+                        },
                     };
                     let apart = ToldApart {
                         table,
                         index: index.name.clone(),
-                        column: column.clone(),
-                        key: key.clone(),
-                        primary: primary.map(of_primary).transpose()?,
+                        column: key[place].clone(),
+                        key,
+                        step,
                         slot: slot.to_string(),
                     };
                     let apart = CheckError::KeyToldApart(Box::new(apart));
                     tables.problems.push(apart);
+                    // What waits for a key waits for the one that this gives the table.
+                    key = Vec::new();
                 }
                 info.key = key;
             }
@@ -1019,7 +1067,7 @@ pub fn tables_now_sql(tables: &[TableInfo]) -> String {
     format!(
         "select c.oid, n.nspname, c.relname, c.relreplident, \
          a.attname, a.attnum, a.atttypid, a.atttypmod, a.attcollation, \
-         null, null, null, null, null, null, null \
+         null, null, null, null, null, null, null, null \
          from pg_catalog.pg_class c \
          join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
          left join pg_catalog.pg_attribute a \
@@ -1143,16 +1191,42 @@ fn of_table<'t>(
     Ok(tables.iter_mut().find(|table| table.oid == oid))
 }
 
-/// Fills in the columns of `tables`, whose oids are `oids`. Gives the oid of the table and
-/// the number of each column that the index of a replica identity compares by another
-/// equality than the column's type and collation do, so that it can tell values apart that
-/// are equal for them (S31). Under a deterministic collation only the same text is equal,
-/// and it is under every other one too: there an index's collation does not matter.
+/// The columns that an index compares by another equality than the column's type and
+/// collation do, so that it can tell values apart that are equal for them (S31). Each is its
+/// table's oid and its number.
+#[derive(Default)]
+struct ComparedOtherwise {
+    /// By the index of the table's replica identity.
+    identity: BTreeSet<(u32, i16)>,
+    /// By its primary key's.
+    primary: BTreeSet<(u32, i16)>,
+}
+
+impl ComparedOtherwise {
+    /// The place in the key of the first such column of `index`.
+    fn place(&self, index: &KeyIndex) -> Option<usize> {
+        let columns = match index.identity {
+            true => &self.identity,
+            false => &self.primary,
+        };
+        let mut numbers = index.columns.iter();
+        numbers.position(|number| columns.contains(&(index.table, *number)))
+    }
+}
+
+/// Fills in the columns of `tables`, whose oids are `oids`, and says which of them their
+/// indexes compare otherwise. For a plain unique index the operator class has the operator.
+/// That of a `WITHOUT OVERLAPS` constraint is not in it: Postgres looks for one when the
+/// constraint is made, and finds `text`'s for a `citext`. The last column of such a one is
+/// left out. It is a range that is never empty, and equal ones overlap.
+///
+/// Under a deterministic collation only the same text is equal, and it is under every other
+/// one too: there an index's collation does not matter.
 async fn read_columns(
     client: &mut ReplicationClient,
     oids: &str,
     tables: &mut [TableInfo],
-) -> Result<BTreeSet<(u32, i16)>, CheckError> {
+) -> Result<ComparedOtherwise, CheckError> {
     let rows = select(
         client,
         TABLES,
@@ -1169,15 +1243,7 @@ async fn read_columns(
                       and not exists (select 1 from pg_catalog.pg_cast k where k.castsource = x.oid \
                         and k.casttarget = 25 and k.castmethod <> 'i' and x.typname <> 'citext')), \
                     base.typmod, \
-                    exists (select 1 from pg_catalog.pg_index i \
-                      cross join pg_catalog.generate_series(0, i.indnkeyatts - 1) k \
-                      join pg_catalog.pg_opclass c on c.oid = i.indclass[k] \
-                      join pg_catalog.pg_am m on m.oid = c.opcmethod and m.amname = 'btree' \
-                      join pg_catalog.pg_amop o on o.amopfamily = c.opcfamily and o.amopstrategy = 3 \
-                        and o.amoplefttype = c.opcintype and o.amoprighttype = c.opcintype \
-                      where i.indrelid = a.attrelid and i.indisreplident and i.indkey[k] = a.attnum \
-                        and (o.amopopr <> ordered.equal_oid \
-                          or not l.collisdeterministic and i.indcollation[k] <> a.attcollation)) \
+                    otherwise.by_identity, otherwise.by_primary \
              from pg_catalog.pg_attribute a \
              join pg_catalog.pg_type t on t.oid = a.atttypid \
              left join pg_catalog.pg_type e on e.oid = t.typelem and t.typcategory = 'A' \
@@ -1217,16 +1283,35 @@ async fn read_columns(
                order by c.opcintype = u.oid desc, \
                  i.typispreferred and i.typcategory = u.typcategory desc \
                limit 1) ordered on true \
+             cross join lateral ( \
+               select coalesce(pg_catalog.bool_or(differs) filter (where i.indisreplident), false) \
+                        as by_identity, \
+                      coalesce(pg_catalog.bool_or(differs) filter (where i.indisprimary), false) \
+                        as by_primary \
+               from pg_catalog.pg_index i \
+               left join pg_catalog.pg_constraint x on x.conrelid = i.indrelid \
+                 and x.conindid = i.indexrelid and x.contype in ('p', 'u') and x.conexclop is not null \
+               cross join pg_catalog.generate_series(0, i.indnkeyatts - 1) k \
+               join pg_catalog.pg_opclass c on c.oid = i.indclass[k] \
+               join pg_catalog.pg_am m on m.oid = c.opcmethod \
+               left join pg_catalog.pg_amop o on m.amname = 'btree' and o.amopfamily = c.opcfamily \
+                 and o.amopstrategy = 3 and o.amoplefttype = c.opcintype and o.amoprighttype = c.opcintype \
+               cross join lateral (select coalesce(x.conexclop[k + 1], o.amopopr) <> ordered.equal_oid \
+                 or not l.collisdeterministic and i.indcollation[k] <> a.attcollation as differs) d \
+               where i.indrelid = a.attrelid and i.indkey[k] = a.attnum \
+                 and (x.oid is null or k < i.indnkeyatts - 1)) otherwise \
              where a.attrelid in ({oids}) and a.attnum > 0 and not a.attisdropped \
              order by a.attrelid, a.attnum"
         ),
     )
     .await?;
-    let mut told_apart = BTreeSet::new();
+    let mut otherwise = ComparedOtherwise::default();
     for row in &rows {
         let row = Row::new(row, TABLES);
-        if row.flag(19)? {
-            told_apart.insert((row.parse(0)?, row.parse(1)?));
+        for (at, columns) in [(19, &mut otherwise.identity), (20, &mut otherwise.primary)] {
+            if row.flag(at)? {
+                columns.insert((row.parse(0)?, row.parse(1)?));
+            }
         }
         let collation: u32 = row.parse(10)?;
         let operator = |schema: usize, name: usize| -> Result<Option<String>, CheckError> {
@@ -1287,7 +1372,7 @@ async fn read_columns(
             table.columns.push(column);
         }
     }
-    Ok(told_apart)
+    Ok(otherwise)
 }
 
 /// A table's primary key, or the index its replica identity names.
@@ -1302,6 +1387,8 @@ struct KeyIndex {
     /// Whether it holds at every moment, as the index of a deferrable
     /// constraint does not.
     immediate: bool,
+    /// Whether it is that of a `WITHOUT OVERLAPS` constraint.
+    overlaps: bool,
 }
 
 impl KeyIndex {
@@ -1360,7 +1447,7 @@ fn key_index<'i>(
 fn indexes_sql(oids: &str) -> String {
     format!(
         "select i.indrelid, c.relname, i.indkey, i.indnkeyatts, i.indisprimary, \
-         i.indisreplident, i.indimmediate \
+         i.indisreplident, i.indimmediate, i.indisexclusion \
          from pg_catalog.pg_index i \
          join pg_catalog.pg_class c on c.oid = i.indexrelid \
          where i.indrelid in ({oids}) and (i.indisprimary or i.indisreplident)"
@@ -1388,6 +1475,7 @@ fn key_indexes<'r>(
             primary: row.flag(at + 4)?,
             identity: row.flag(at + 5)?,
             immediate: row.flag(at + 6)?,
+            overlaps: row.flag(at + 7)?,
         })
     };
     rows.into_iter().map(index).collect()
@@ -1623,8 +1711,8 @@ pub async fn check_publication(
 ///
 /// On every version the same happens to a table without a replica identity. So S12
 /// waits while one of `standing`, the problems found before, is about its key, unless
-/// it is `FULL` and stays so. That problem refuses the start, and S10 comes only when
-/// there is none.
+/// it is `FULL` and stays so, which it does under S8 and S24, but not under S31. That
+/// problem refuses the start, and S10 comes only when there is none.
 pub fn check_left_out(
     tables: &[TableInfo],
     publication: &str,
@@ -1639,8 +1727,9 @@ pub fn check_left_out(
     for info in tables.iter().filter(left_out) {
         let hidden = info.generated(Generated::Virtual).next();
         let hidden = hidden.filter(|_| info.full && version_num >= PUBLISHES_GENERATED);
-        // the step for a virtual one gives it the default identity: its key
-        let full = info.full && hidden.is_none();
+        // The step for a virtual one gives it the default identity: its key. S31's gives
+        // it another key.
+        let full = info.full && hidden.is_none() && !told_apart(&info.table, standing);
         if !full && awaits_key(&info.table, standing) {
             continue;
         }
@@ -1686,9 +1775,15 @@ fn awaits_key(table: &TableName, problems: &[CheckError]) -> bool {
         | CheckError::IdentityNothing { table: its }
         | CheckError::IdentityIndexGone { table: its, .. }
         | CheckError::DeferrableKey { table: its, .. } => its == table,
-        CheckError::KeyToldApart(apart) => apart.table == *table,
         _ => false,
-    })
+    }) || told_apart(table, problems)
+}
+
+/// Whether S31 is among them for this table.
+fn told_apart(table: &TableName, problems: &[CheckError]) -> bool {
+    problems
+        .iter()
+        .any(|problem| matches!(problem, CheckError::KeyToldApart(apart) if apart.table == *table))
 }
 
 /// S12's query: for each of the tables `oids`, which are ordinary tables and
@@ -2158,21 +2253,20 @@ mod tests {
     fn every_message_reads_as_specified() {
         let orders = TableName::parse("public.orders").unwrap();
         let spaced = TableName::parse("Sales.Order Lines").unwrap();
-        // S31, with a primary key over these columns, which is deferrable or not
-        let told_apart = |primary: Option<(&[&str], bool)>| {
-            let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let names = |names: &[&str]| -> Vec<String> { names.iter().map(|&n| n.into()).collect() };
+        let told_apart = |step: NewKey| {
             CheckError::KeyToldApart(Box::new(ToldApart {
                 table: spaced.clone(),
                 index: "By Code".into(),
                 column: "Code".into(),
                 key: names(&["id", "Code"]),
-                primary: primary.map(|(columns, deferrable)| PrimaryKey {
-                    constraint: "Lines_pkey".into(),
-                    columns: names(columns),
-                    deferrable,
-                }),
+                step,
                 slot: "s".into(),
             }))
+        };
+        let index = |full: bool| NewKey::Index {
+            name: "slip_stream_key_16385".into(),
+            full,
         };
         let cases: Vec<(CheckError, &str)> = vec![
             (
@@ -2470,21 +2564,36 @@ mod tests {
                 "Sales.Order Lines has a deferrable primary key, which slip-stream cannot follow: within one statement two rows can have the same key, and the changes no longer say which one is left\n  ALTER TABLE \"Sales\".\"Order Lines\" DROP CONSTRAINT \"Lines_pkey\", ADD PRIMARY KEY (id, \"Line No\");\n  ADD PRIMARY KEY builds an index, and locks the table meanwhile.",
             ),
             (
-                told_apart(None),
-                "Sales.Order Lines takes its key from the index By Code, which tells values of Code apart that Postgres calls equal: the copy would miss rows\n  ALTER TABLE \"Sales\".\"Order Lines\" ADD PRIMARY KEY (id, \"Code\"), REPLICA IDENTITY DEFAULT;\n  Postgres refuses this while two rows have values there that it calls equal: change these first.\n  ADD PRIMARY KEY builds an index, and locks the table meanwhile.\n  If slip-stream has copied the table already, start over after these steps (docs/postgres-destination-setup.md, \"Starting over\"): rows may be missing from the copy.",
+                told_apart(NewKey::Added),
+                "Sales.Order Lines takes its key from the index By Code, which tells values of Code apart that Postgres calls equal: the copy could miss rows\n  ALTER TABLE \"Sales\".\"Order Lines\" ADD PRIMARY KEY (id, \"Code\"), REPLICA IDENTITY DEFAULT;\n  Postgres refuses this while two rows have values there that it calls equal: change these first.\n  ADD PRIMARY KEY builds an index, and locks the table meanwhile.\n  If slip-stream has copied the table already, start over after these steps (docs/postgres-destination-setup.md, \"Starting over\"): rows may be missing from the copy.",
             ),
             (
-                told_apart(Some((&["Line No"], false))),
-                "Sales.Order Lines takes its key from the index By Code, which tells values of Code apart that Postgres calls equal: the copy would miss rows\n  ALTER TABLE \"Sales\".\"Order Lines\" REPLICA IDENTITY DEFAULT;\n  Check the publications of the table first: from then on, Postgres refuses every UPDATE and DELETE on it while one of them has a row filter or a column list that does not fit the primary key, or, from Postgres 18, leaves out a generated column of that key.\n  If slot s already exists, drop and recreate it after this change.\n  If slip-stream has copied the table already, start over after these steps (docs/postgres-destination-setup.md, \"Starting over\"): rows may be missing from the copy.",
-            ),
-            (
-                told_apart(Some((&["Line No"], true))),
-                "Sales.Order Lines takes its key from the index By Code, which tells values of Code apart that Postgres calls equal: the copy would miss rows\n  ALTER TABLE \"Sales\".\"Order Lines\" DROP CONSTRAINT \"Lines_pkey\", ADD PRIMARY KEY (\"Line No\"), REPLICA IDENTITY DEFAULT;\n  ADD PRIMARY KEY builds an index, and locks the table meanwhile.\n  Check the publications of the table first: from then on, Postgres refuses every UPDATE and DELETE on it while one of them has a row filter or a column list that does not fit the primary key, or, from Postgres 18, leaves out a generated column of that key.\n  If slot s already exists, drop and recreate it after this change.\n  If slip-stream has copied the table already, start over after these steps (docs/postgres-destination-setup.md, \"Starting over\"): rows may be missing from the copy.",
+                told_apart(NewKey::Primary {
+                    columns: names(&["Line No"]),
+                }),
+                "Sales.Order Lines takes its key from the index By Code, which tells values of Code apart that Postgres calls equal: the copy could miss rows\n  ALTER TABLE \"Sales\".\"Order Lines\" REPLICA IDENTITY DEFAULT;\n  Check the publications of the table first: from then on, Postgres refuses every UPDATE and DELETE on it while one of them has a row filter or a column list that does not fit the primary key, or, from Postgres 18, leaves out a generated column of it.\n  If slot s already exists, drop and recreate it after this change.\n  If slip-stream has copied the table already, start over after these steps (docs/postgres-destination-setup.md, \"Starting over\"): rows may be missing from the copy.",
             ),
             // the key stays what it is
             (
-                told_apart(Some((&["id", "Code"], false))),
-                "Sales.Order Lines takes its key from the index By Code, which tells values of Code apart that Postgres calls equal: the copy would miss rows\n  ALTER TABLE \"Sales\".\"Order Lines\" REPLICA IDENTITY DEFAULT;\n  If slip-stream has copied the table already, start over after these steps (docs/postgres-destination-setup.md, \"Starting over\"): rows may be missing from the copy.",
+                told_apart(NewKey::Primary {
+                    columns: names(&["id", "Code"]),
+                }),
+                "Sales.Order Lines takes its key from the index By Code, which tells values of Code apart that Postgres calls equal: the copy could miss rows\n  ALTER TABLE \"Sales\".\"Order Lines\" REPLICA IDENTITY DEFAULT;\n  If slip-stream has copied the table already, start over after these steps (docs/postgres-destination-setup.md, \"Starting over\"): rows may be missing from the copy.",
+            ),
+            (
+                told_apart(NewKey::Immediate {
+                    constraint: "Lines_pkey".into(),
+                    columns: names(&["Line No"]),
+                }),
+                "Sales.Order Lines takes its key from the index By Code, which tells values of Code apart that Postgres calls equal: the copy could miss rows\n  ALTER TABLE \"Sales\".\"Order Lines\" DROP CONSTRAINT \"Lines_pkey\", ADD PRIMARY KEY (\"Line No\"), REPLICA IDENTITY DEFAULT;\n  ADD PRIMARY KEY builds an index, and locks the table meanwhile.\n  Check the publications of the table first: from then on, Postgres refuses every UPDATE and DELETE on it while one of them has a row filter or a column list that does not fit the primary key, or, from Postgres 18, leaves out a generated column of it.\n  If slot s already exists, drop and recreate it after this change.\n  If slip-stream has copied the table already, start over after these steps (docs/postgres-destination-setup.md, \"Starting over\"): rows may be missing from the copy.",
+            ),
+            (
+                told_apart(index(false)),
+                "Sales.Order Lines takes its key from the index By Code, which tells values of Code apart that Postgres calls equal: the copy could miss rows\n  CREATE UNIQUE INDEX slip_stream_key_16385 ON \"Sales\".\"Order Lines\" (id, \"Code\");\n  ALTER TABLE \"Sales\".\"Order Lines\" REPLICA IDENTITY USING INDEX slip_stream_key_16385;\n  Postgres refuses the index while two rows have values there that it calls equal: change these first.\n  CREATE UNIQUE INDEX holds up every write to the table until it is done.\n  If slip-stream has copied the table already, start over after these steps (docs/postgres-destination-setup.md, \"Starting over\"): rows may be missing from the copy.",
+            ),
+            (
+                told_apart(index(true)),
+                "Sales.Order Lines takes its key from the index By Code, which tells values of Code apart that Postgres calls equal: the copy could miss rows\n  CREATE UNIQUE INDEX slip_stream_key_16385 ON \"Sales\".\"Order Lines\" (id, \"Code\");\n  ALTER TABLE \"Sales\".\"Order Lines\" REPLICA IDENTITY USING INDEX slip_stream_key_16385;\n  Postgres refuses the index while two rows have values there that it calls equal: change these first.\n  CREATE UNIQUE INDEX holds up every write to the table until it is done.\n  Check the publications of the table first: from then on, Postgres refuses every UPDATE and DELETE on it while one of them has a row filter or a column list that does not fit that index, or, from Postgres 18, leaves out a generated column of it.\n  Other programs may read a slot without a publication, as wal2json does: they then no longer get the full old rows.\n  If slip-stream has copied the table already, start over after these steps (docs/postgres-destination-setup.md, \"Starting over\"): rows may be missing from the copy.",
             ),
             (
                 CheckError::TableLocked {

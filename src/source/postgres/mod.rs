@@ -543,10 +543,10 @@ fn new_mapper(plan: &Plan, tables: &[TableInfo], slot: &str) -> ChangeMapper {
 }
 
 /// The tables the models read, the publication, and the models themselves
-/// (S6 to S8, S10 to S13, S23, S24, and S31): the plan, and its tables in its order. Everything
-/// found wrong is reported together. Only S10 and S11, which are about the
-/// publication and no table, stand alone, once nothing else is wrong: S10's
-/// step can only be run when every table is there.
+/// (S6 to S8, S10 to S13, S23, S24, and S31): the plan, and its tables in its
+/// order. Everything found wrong is reported together. Only S10 and S11, which are
+/// about the publication and no table, stand alone, once nothing else is wrong:
+/// S10's step can only be run when every table is there.
 async fn check_plan(
     client: &mut ReplicationClient,
     config: &PostgresSourceConfig,
