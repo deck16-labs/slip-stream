@@ -916,40 +916,41 @@ mod tests {
         // One name at a time, so that a damaged row keeps no other one back.
         let parts = names.chunks(if in_pages { 40 } else { 1 });
         for (index, part) in parts.enumerate() {
-            let read = match in_pages {
+            let (found, error) = match in_pages {
                 true => whole_mirror(&mirrors, index).await,
-                false => mirrors.rows(part).await.map(|found| {
-                    let named = part.iter().cloned().zip(found);
-                    named.filter_map(|(name, row)| Some((name, row?))).collect()
-                }),
-            };
-            match read {
-                Ok(found) => {
-                    missing += part.len().saturating_sub(found.len());
-                    rows.extend(found);
-                }
-                Err(error) => {
-                    let is_over = error != mirrors.unreadable();
-                    told.push(error);
-                    if is_over {
-                        break;
+                false => match mirrors.rows(part).await {
+                    Ok(found) => {
+                        let named = part.iter().cloned().zip(found);
+                        let found = named.filter_map(|(name, row)| Some((name, row?)));
+                        (found.collect(), None)
                     }
-                }
+                    Err(error) => (Vec::new(), Some(error)),
+                },
+            };
+            if error.is_none() {
+                missing += part.len().saturating_sub(found.len());
+            }
+            rows.extend(found);
+            let is_over = error.as_ref().is_some_and(|e| *e != mirrors.unreadable());
+            told.extend(error);
+            if is_over {
+                break;
             }
         }
         (rows, told, missing)
     }
 
-    /// Every row of a mirror, in pages of 7.
-    async fn whole_mirror(mirrors: &Mirrors, place: usize) -> Result<Vec<Entry>, StateError> {
+    /// Every row of a mirror, in pages of 7, up to one that is refused: step 3 has written the
+    /// pages before that by then.
+    async fn whole_mirror(mirrors: &Mirrors, place: usize) -> (Vec<Entry>, Option<StateError>) {
         let mut rows: Vec<Entry> = Vec::new();
         loop {
             let after = rows.last().map(|(name, _)| name.clone());
-            let page = mirrors.page(place, after.as_ref(), 7).await?;
-            if page.is_empty() {
-                return Ok(rows);
+            match mirrors.page(place, after.as_ref(), 7).await {
+                Ok(page) if page.is_empty() => return (rows, None),
+                Ok(page) => rows.extend(page),
+                Err(error) => return (rows, Some(error)),
             }
-            rows.extend(page);
         }
     }
 

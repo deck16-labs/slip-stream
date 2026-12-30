@@ -10,8 +10,10 @@ const POLYNOMIAL: u32 = 0x82F6_3B78;
 static TABLES: [[u32; 256]; 8] = tables();
 
 /// What the file has for a row: the row's bytes, as `crate::row` writes them, and then 4 more,
-/// the CRC-32C of its name and those bytes, little-endian. `name` is what `Mirrors::key` gave.
-/// The checksum covers it so that a row under another one's name is refused too.
+/// little-endian: the CRC-32C of the length of the row's name (4 bytes, little-endian), the
+/// name, and the row's bytes. `name` is what `Mirrors::key` gave. It is covered so that a row
+/// under another one's name is refused too, and its length so that a row is whose border with
+/// its name has moved.
 pub fn with_checksum(name: &[u8], row: &[u8]) -> Bytes {
     [row, &checksum(name, row).to_le_bytes()].concat().into()
 }
@@ -24,9 +26,15 @@ pub fn without_checksum(name: &[u8], value: &Bytes) -> Option<Bytes> {
     is_right.then(|| value.slice_ref(row))
 }
 
-/// The CRC-32C of `name` and `row`, one after the other.
 fn checksum(name: &[u8], row: &[u8]) -> u32 {
-    !go_on(go_on(!0, name), row)
+    // redb takes no name that is longer than 4 bytes can say.
+    let length = (name.len() as u32).to_le_bytes();
+    crc32c(&[&length, name, row])
+}
+
+/// The CRC-32C of `parts`, one after the other.
+fn crc32c(parts: &[&[u8]]) -> u32 {
+    !parts.iter().fold(!0, |crc, part| go_on(crc, part))
 }
 
 /// Takes `bytes` into the checksum so far, eight at a time.
@@ -92,9 +100,9 @@ mod tests {
 
     /// The check value of the CRC catalogues, and the examples of RFC 3720, B.4.
     #[test]
-    fn it_is_the_published_one() {
-        assert_eq!(checksum(b"", b"123456789"), 0xE306_9283);
-        assert_eq!(checksum(b"", b""), 0);
+    fn it_is_the_published_crc() {
+        assert_eq!(crc32c(&[b"123456789"]), 0xE306_9283);
+        assert_eq!(crc32c(&[]), 0);
 
         let up: Vec<u8> = (0..32).collect();
         let down: Vec<u8> = (0..32).rev().collect();
@@ -120,7 +128,7 @@ mod tests {
             (&down, [0x5C, 0xDB, 0x3F, 0x11]),
             (&command, [0x56, 0x3A, 0x96, 0xD9]),
         ] {
-            assert_eq!(with_checksum(b"", bytes), [bytes, &expected].concat());
+            assert_eq!(crc32c(&[bytes]).to_le_bytes(), expected);
         }
     }
 
@@ -132,8 +140,8 @@ mod tests {
             let bytes = &bytes[..length];
             let expected = bit_by_bit(bytes);
             for split in 0..=length {
-                let (name, row) = bytes.split_at(split);
-                assert_eq!(checksum(name, row), expected, "{split} of {length} bytes");
+                let (one, two) = bytes.split_at(split);
+                assert_eq!(crc32c(&[one, two]), expected, "{split} of {length} bytes");
             }
         }
     }
@@ -143,7 +151,9 @@ mod tests {
         let long = vec![7; 1000];
         for row in [&b""[..], b"\0", b"a row", &long] {
             let value = with_checksum(b"name", row);
-            assert_eq!(value.len(), row.len() + 4);
+            let covered = [b"\x04\0\0\0name", row].concat();
+            let checksum = bit_by_bit(&covered).to_le_bytes();
+            assert_eq!(value, [row, &checksum].concat());
             assert_eq!(without_checksum(b"name", &value).as_deref(), Some(row));
             assert_eq!(without_checksum(b"nam", &value), None);
             for length in 0..value.len() {

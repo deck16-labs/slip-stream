@@ -1029,6 +1029,21 @@ mod tests {
         others.insert((MIRRORS, name(0, 1)), value(1, 1));
         assert_refused(others, "the row of the same key in another mirror").await;
 
+        // The border between a row's name and its bytes, further on by up to the whole row, and
+        // further back by up to its key.
+        let whole_entry = [&name(0, 1)[..], &value(0, 1)].concat();
+        let right = name(0, 1).len();
+        for border in (4..=right + b"one".len()).filter(|border| *border != right) {
+            let (moved_name, moved_value) = whole_entry.split_at(border);
+            let [moved_name, moved_value] = [moved_name, moved_value].map(Bytes::copy_from_slice);
+            let mut moved = whole.clone();
+            moved.remove(&(MIRRORS, name(0, 1)));
+            moved.insert((MIRRORS, moved_name), moved_value);
+            let state = state_from(&Recorder::new(), moved, None);
+            let page = state.mirrors().page(0, None, 9).await;
+            assert_eq!(page, Err(state.mirrors().unreadable()), "{border}");
+        }
+
         // The mirror's last row, and its number is another one now. Its page would only be
         // shorter.
         let mut moved = whole.clone();

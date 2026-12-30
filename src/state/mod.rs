@@ -1399,8 +1399,8 @@ mod tests {
         // the length of the transaction's id, then that, then the columns
         let (one, two) = (b"\0\x02tx\0\0", b"\0\0\0\0\0\x01");
         let mirrors = [
-            (MIRRORS, bytes(line), bytes(b"a line\x96.Q>")),
-            (MIRRORS, bytes(order), bytes(b"an order\xe3\xfc\xe6w")),
+            (MIRRORS, bytes(line), bytes(b"a line\x1b\xc5W\xfa")),
+            (MIRRORS, bytes(order), bytes(b"an order\x1e\xad\x08\x06")),
             (MISSING, bytes(line), bytes(two)),
             (MISSING, bytes(order), bytes(one)),
         ];
