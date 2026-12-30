@@ -5,18 +5,27 @@
 //!
 //! None of the three is kinder than a real one. The destination loses what it had not made
 //! durable. The source goes on committing, sends everything after its slot's position
-//! again, and its slot can fall back. Each refuses what the real one would, and after every
-//! step the order that the engine promises is asserted.
+//! again, and its slot can fall back. Its reads can see a transaction later than its stream
+//! has it. A save of a position takes a while, in which the run goes on, and can die. Each
+//! refuses what the real one would. After every step the order that the engine promises is
+//! asserted, after every save the mirrors, and after every transaction at the destination the
+//! copies.
+//!
+//! What happens on the source is a `History`: the one written by hand, or a random one.
 
-use std::collections::{BTreeMap, VecDeque};
+mod histories;
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::future::{Future, poll_fn};
 use std::io;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use tokio::time::{Instant, sleep, sleep_until};
+use tokio::time::{Instant, advance, sleep, sleep_until};
 
 use super::{RunError, run_with};
 use crate::change::{
@@ -38,173 +47,45 @@ use crate::start_over::StartsOver;
 use crate::state::store::{Entry, Store, StoreError, Stores, Table, Write};
 use crate::state::{State, StateDir};
 
-/// The two tables, by their index in the plan. Each has the columns `id`, its key, and `n`.
-const A: usize = 0;
-const B: usize = 1;
+use histories::{
+    BIG, BIG_COLUMN, BY_HAND, Big, Change, Commits, CopyRows, History, MODELS, Met, Row, Rows,
+    Seen, TABLES, Transaction,
+};
 
-const TABLES: [&str; 2] = ["a", "b"];
-
-const MODELS: [(&str, &str); 3] = [
-    ("a_all", "select * from a"),
-    ("b_all", "select * from b"),
-    ("b_large", "select id, n * 2 as twice from b where n > 25"),
-];
-
-/// The rows of a table, or of a copy: an id, and the one other column.
-type Rows = &'static [(i64, i64)];
-
-/// What the tables hold when the slot is made, and where that is. No transaction before the
-/// truncate brings the last row of `b`: only the reads do, with the last one.
-const FIRST_ROWS: [Rows; 2] = [
-    &[(1, 10), (2, 20), (3, 30)],
-    &[(1, 10), (2, 20), (3, 30), (4, 40), (5, 50), (9, 90)],
-];
+/// Where the slot is made.
 const FIRST: u64 = 0x100;
 
-/// How many rows a read gives at most, and how long it takes. At that pace a save comes
-/// after every second read, and the rows of a last one wait for the table's end.
-const READ_ROWS: usize = 2;
+/// How long a read takes. At that pace a save comes after every second read of the history
+/// written by hand, and the rows of a last one wait for the table's end.
 const READ_TAKES: Duration = Duration::from_millis(600);
+
+/// How long it takes to read rows again.
+const READ_AGAIN_TAKES: Duration = Duration::from_millis(100);
 
 /// How long the destination takes for the rows of a page of a mirror, which has all rows of
 /// its table. So a flush is due before it is known that the table has no more.
 const WRITE_TAKES: Duration = Duration::from_millis(1200);
 
-struct Transaction {
-    /// Its `Begin.commit` and its `Commit.end`.
-    commit: u64,
-    end: u64,
-    /// Where the source's WAL ends until the next one.
-    head: u64,
-    commits: Commits,
-    /// How long after the one before it the stream has it.
-    pause: Duration,
-    changes: &'static [Change],
-    /// The rows of each copy that has everything up to here, in the order of `MODELS`.
-    copies: [Rows; 3],
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Commits {
-    /// Just before the read of this table that goes on after this id.
-    BeforeRead(usize, i64),
-    /// Between the end of the first stream and the first rows that are written.
-    BeforeWriting,
-    /// While the stream runs.
-    InStream,
-}
-
-enum Change {
-    Insert(usize, i64, i64),
-    Update(usize, i64, i64),
-    Delete(usize, i64),
-    Truncate(usize),
-}
-
-use Change::*;
-
-/// Nearly every row changes only once: a later change would hide that one was lost.
-/// Positions touch where the contract lets them.
-const TRANSACTIONS: [Transaction; 6] = [
-    Transaction {
-        commit: FIRST,
-        end: 0x180,
-        head: 0x200,
-        commits: Commits::BeforeRead(A, 2),
-        pause: Duration::ZERO,
-        changes: &[
-            Truncate(A),
-            Insert(A, 8, 80),
-            Insert(A, 9, 90),
-            // not read yet: the first is deleted where it never was, the second written twice
-            Delete(B, 4),
-            Insert(B, 6, 60),
-        ],
-        copies: [
-            &[(8, 80), (9, 90)],
-            &[(1, 10), (2, 20), (3, 30), (5, 50), (6, 60), (9, 90)],
-            &[(3, 60), (5, 100), (6, 120), (9, 180)],
-        ],
-    },
-    Transaction {
-        commit: 0x200,
-        end: 0x280,
-        head: 0x300,
-        commits: Commits::BeforeRead(B, 2),
-        pause: Duration::from_millis(150),
-        changes: &[
-            // read already, so only the stream tells of these three
-            Update(B, 1, 100),
-            Delete(B, 2),
-            Insert(A, 4, 40),
-            Update(B, 5, 5),
-        ],
-        copies: [
-            &[(4, 40), (8, 80), (9, 90)],
-            &[(1, 100), (3, 30), (5, 5), (6, 60), (9, 90)],
-            &[(1, 200), (3, 60), (6, 120), (9, 180)],
-        ],
-    },
-    Transaction {
-        commit: 0x300,
-        end: 0x380,
-        head: 0x380,
-        commits: Commits::BeforeWriting,
-        pause: Duration::from_millis(300),
-        // `b_large` had the first, and never has the last.
-        changes: &[Update(B, 3, 3), Insert(A, 10, 100), Insert(B, 10, 10)],
-        copies: [
-            &[(4, 40), (8, 80), (9, 90), (10, 100)],
-            &[(1, 100), (3, 3), (5, 5), (6, 60), (9, 90), (10, 10)],
-            &[(1, 200), (6, 120), (9, 180)],
-        ],
-    },
-    Transaction {
-        commit: 0x380,
-        end: 0x400,
-        head: 0x480,
-        commits: Commits::InStream,
-        pause: Duration::ZERO,
-        changes: &[
-            Delete(A, 8),
-            Update(B, 6, 61),
-            // `b_large` has nothing to do for these two
-            Update(B, 10, 11),
-            Delete(B, 10),
-            Delete(B, 9),
-        ],
-        copies: [
-            &[(4, 40), (9, 90), (10, 100)],
-            &[(1, 100), (3, 3), (5, 5), (6, 61)],
-            &[(1, 200), (6, 122)],
-        ],
-    },
-    Transaction {
-        commit: 0x500,
-        end: 0x580,
-        head: 0x580,
-        commits: Commits::InStream,
-        pause: Duration::from_millis(300),
-        changes: &[Truncate(B), Insert(B, 7, 70)],
-        copies: [&[(4, 40), (9, 90), (10, 100)], &[(7, 70)], &[(7, 140)]],
-    },
-    Transaction {
-        commit: 0x600,
-        end: 0x680,
-        head: 0x700,
-        commits: Commits::InStream,
-        pause: Duration::from_millis(1500),
-        changes: &[Update(A, 9, 91), Insert(B, 8, 8)],
-        copies: [
-            &[(4, 40), (9, 91), (10, 100)],
-            &[(7, 70), (8, 8)],
-            &[(7, 140)],
-        ],
-    },
-];
+/// The plan of `MODELS` over `TABLES`.
+static PLAN: LazyLock<Arc<Plan>> = LazyLock::new(|| {
+    let shape = |table: &&str| TableShape {
+        table: TableName::parse(table).unwrap(),
+        columns: columns(),
+        key: vec![0],
+    };
+    plan_over(TABLES.iter().map(shape).collect(), &MODELS)
+});
 
 /// Long after the last transaction, and after the engine wrote that the source is quiet.
-const QUIET: Duration = Duration::from_secs(60);
+const QUIET: Duration = Duration::from_secs(600);
+
+/// How long a thread that saves waits for `with_open_saves` at most, in real time. It needs
+/// that only when a run fails while it has a batch: then nothing says that it waits for the save.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// What every wait in a world is a multiple of, so that `with_open_saves` can move the clock by
+/// this much and miss nothing.
+const TICK: Duration = Duration::from_millis(100);
 
 /// Something that a run does for good.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,6 +101,8 @@ enum Step {
     /// The same once the table is read to its end.
     SaveTableRead,
     SaveReadEnd,
+    /// The state has the rows that were read again, and where the next round ends.
+    SaveReadAgain,
     SaveCaughtUp,
     /// The destination flushes rows of a table that has more, and the state saves that.
     FillFlush,
@@ -231,9 +114,10 @@ enum Step {
     SaveFillEnd,
     /// The flush that gives the copies their names.
     GoLive,
-    /// Any other flush of the stream after that, and the save and the confirmation of a
-    /// position, before the copies are written and after.
+    /// Any other flush of the stream after that.
     Flush,
+    /// A save of a position lands, before the copies are written and after. It began a while
+    /// ago, and other steps can have come since. Then the position is confirmed.
     Save,
     Confirm,
 }
@@ -368,41 +252,104 @@ struct Copies {
     names: StreamNames,
     shapes: Vec<CopyShape>,
     /// Each copy's rows, in the order of `shapes`.
-    rows: Vec<BTreeMap<i64, i64>>,
+    rows: Vec<CopyRows>,
+    /// The first rows as a change file has them, in which a row that is written twice is there
+    /// twice: each with the flush it came with, its copy, and its id.
+    first_rows: Vec<(u64, usize, i64)>,
     position: Option<Position>,
     /// The last flush of their first rows.
     flush: u64,
     live: bool,
 }
 
+/// A save of a position that has begun.
+#[derive(Debug, Clone)]
+struct Saving {
+    position: Position,
+    lands_at: Instant,
+    fate: Fate,
+    /// What it writes, once its thread is there.
+    writes: Vec<Write>,
+}
+
+/// What comes of a save.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    /// Its thread waits for the disk.
+    Open,
+    Lands,
+    /// The run ended before.
+    Lost,
+}
+
+/// What a run did, and what came after it, for a test that fails.
+#[derive(Debug, Clone, Default)]
+struct Run {
+    steps: Vec<Step>,
+    died: Option<Died>,
+    /// Whether the save that was open then landed.
+    landed: bool,
+    then: Option<Meanwhile>,
+}
+
 /// What outlives a run, and what the runs so far did to it.
 #[derive(Clone)]
 struct Lasting {
-    /// How many of `TRANSACTIONS` are committed.
+    history: Arc<History>,
+    /// How many of its transactions are committed.
     committed: usize,
+    /// How many calls the source had since the last of them.
+    calls_since: usize,
+    /// Those that no read sees yet, by their index, and when one will. `None` until their
+    /// position is confirmed.
+    unseen: BTreeMap<usize, Option<Instant>>,
     slot: Position,
     /// Every position that the slot was told, the first one included, in order.
     told: Vec<Position>,
+    /// Where the source was when the engine last asked. Once the copies are written, that is
+    /// where they may go live.
+    written_until: Position,
     /// What the destination has made durable. `None` before it has copies.
     copies: Option<Copies>,
     /// The state file's entries. `None` when there is no file.
     state: Option<Entries>,
     state_is_open: bool,
+    /// The save that runs. After a death it stays here: it may have landed or not.
+    saving: Option<Saving>,
+    /// How many saves of a position have begun.
+    saves: usize,
+    /// Whether the engine may be looking a row up, on another thread: from when it has a batch
+    /// until it asks for more.
+    looks_up: bool,
+    /// Whether the engine waits for the stream's next event, among other things.
+    is_asked: bool,
+    /// When the run is stopped.
+    stops_at: Instant,
     /// When the run dies; `None` for never. Each step takes one off `Fuse::Steps`.
     fuse: Option<Fuse>,
-    /// Where the run died.
-    died: Option<Died>,
     /// How many of each of `CALLS` it made.
     calls: BTreeMap<&'static str, usize>,
     /// Whether the last page of a mirror was empty: its table is written then.
     mirror_is_over: bool,
-    /// The steps of each run.
-    runs: Vec<Vec<Step>>,
+    /// The rows that were asked for again in this round.
+    asked: BTreeSet<(usize, i64)>,
+    /// Those that changed in this round, and whether the engine can know that they are exact.
+    changed: BTreeMap<(usize, i64), bool>,
+    met: BTreeSet<Met>,
+    runs: Vec<Run>,
 }
 
 impl Lasting {
+    fn died(&self) -> Option<Died> {
+        self.runs.last().and_then(|run| run.died)
+    }
+
+    fn run(&mut self) -> &mut Run {
+        self.runs.last_mut().expect("a run does this")
+    }
+
     fn alive(&self) -> Result<(), Fault> {
-        match self.died {
+        match self.died() {
             None => Ok(()),
             Some(_) => Err(Fault::Died),
         }
@@ -413,15 +360,14 @@ impl Lasting {
         self.alive()?;
         if let Some(Fuse::Steps(left)) = &mut self.fuse {
             let Some(rest) = left.checked_sub(1) else {
-                self.died = Some(Died::Before(step));
+                self.run().died = Some(Died::Before(step));
                 return Err(Fault::Died);
             };
             *left = rest;
         }
         effect(self);
-        self.runs.last_mut().expect("a run makes it").push(step);
+        self.run().steps.push(step);
         self.assert_in_order();
-        self.assert_mirrors();
         Ok(())
     }
 
@@ -429,13 +375,13 @@ impl Lasting {
     /// next step, but the run finds out in another place.
     fn call(&mut self, call: &'static str) -> Result<(), Fault> {
         self.alive()?;
-        let calls = self.calls.entry(call).or_default();
+        let calls = self.calls.get(call).copied().unwrap_or(0);
         if let Some(Fuse::Call(of, before)) = self.fuse
-            && (CALLS[of], before) == (call, *calls)
+            && (CALLS[of], before) == (call, calls)
         {
-            self.died = Some(Died::In(call, before));
+            self.run().died = Some(Died::In(call, before));
         }
-        *calls += 1;
+        self.calls.insert(call, calls + 1);
         self.alive()
     }
 
@@ -448,9 +394,7 @@ impl Lasting {
             assert_eq!(slot, self.told[0], "nothing is saved");
             return;
         };
-        let bytes = |key: &'static str| &state[&("meta", key.into())][..];
-        let position = |key| Position::from_bytes(bytes(key).try_into().unwrap());
-        let saved = position("position");
+        let saved = self.saved("position");
         assert!(
             slot <= saved,
             "out of order: the slot at {}, the state at {}",
@@ -458,10 +402,10 @@ impl Lasting {
             show(saved)
         );
         let copies = self.copies.as_ref();
-        if bytes("step") == [4] {
+        if self.step_of_the_copy() == 4 {
             // Without a position of its own the destination has the copies as they were written.
             let destination = copies.and_then(|copies| copies.position);
-            let destination = destination.unwrap_or(position("written_at"));
+            let destination = destination.unwrap_or(self.saved("written_at"));
             assert!(
                 saved <= destination,
                 "out of order: the state at {}, the destination at {}",
@@ -469,7 +413,7 @@ impl Lasting {
                 show(destination)
             );
         }
-        let saved = u64::from_be_bytes(bytes("flush").try_into().unwrap());
+        let saved = u64::from_be_bytes(meta(state, "flush").try_into().unwrap());
         let flush = copies.map_or(0, |copies| copies.flush);
         assert!(
             saved <= flush,
@@ -477,96 +421,179 @@ impl Lasting {
         );
     }
 
-    /// While the tables are read, each mirror has the rows that the state says were read. Once
-    /// the mirrors are current, they are the tables as of the saved position.
+    /// A position that the state has.
+    fn saved(&self, key: &'static str) -> Position {
+        let state = self.state.as_ref().expect("the file is there");
+        Position::from_bytes(meta(state, key).try_into().unwrap())
+    }
+
+    /// Which rows a table of the state is about whose keys are those of the mirrors.
+    fn named_in(&self, table: Table) -> BTreeSet<(usize, i64)> {
+        let state = self.state.as_ref().expect("the file is there");
+        let named = page_of(state, table, &[], usize::MAX);
+        named.iter().map(|(key, _)| row_named(key)).collect()
+    }
+
+    /// While the tables are read, each mirror has the rows that the state says were read. At
+    /// the end of each round of step 2, every row is exact but for the missing values. From
+    /// step 3 on the mirrors are the tables as of the saved position.
     fn assert_mirrors(&self) {
-        let Some(state) = &self.state else {
+        let state = self.state.as_ref().expect("the file is there");
+        let step = self.step_of_the_copy();
+        let position = self.saved("position");
+        if step == 2 && position < self.saved("mirror_end") {
             return;
-        };
+        }
         let form = RowForm::new(&columns());
-        let mut mirrors = [BTreeMap::new(), BTreeMap::new()];
-        for ((_, key), row) in state.iter().filter(|((table, _), _)| *table == "mirrors") {
-            // The numbers are in the order of the names, as the tables are.
-            let number = u32::from_be_bytes(*key.first_chunk().unwrap());
-            let row = form.read(row).expect("it is a row");
-            let [id, n] = [0, 1].map(|column| number_in(row[column].clone()));
-            mirrors[number as usize].insert(id, n);
+        let mut mirrors = [Rows::new(), Rows::new()];
+        for (key, row) in page_of(state, "mirrors", &[], usize::MAX) {
+            let (table, id) = row_named(&key);
+            let row = form.read(&row).expect("it is a row");
+            let row: Vec<Option<i64>> = row.into_iter().map(number_in).collect();
+            assert_eq!(
+                row[0],
+                Some(id),
+                "a row of {} has another key",
+                TABLES[table]
+            );
+            mirrors[table].insert(id, row[1..].try_into().unwrap());
         }
-        let meta = |key: &'static str| &state[&("meta", key.into())][..];
-        match meta("step") {
-            [1] => {
-                for (mirror, table) in mirrors.iter().zip(TABLES) {
-                    let read = &state[&("read", format!("public.{table}").into())];
-                    let rows = u64::from_be_bytes(read[1..9].try_into().unwrap());
-                    assert_eq!(mirror.len() as u64, rows, "the rows read of {table}");
-                }
-                return;
+        if step == 1 {
+            for (mirror, table) in mirrors.iter().zip(TABLES) {
+                let read = &state[&("read", format!("public.{table}").into())];
+                let rows = u64::from_be_bytes(read[1..9].try_into().unwrap());
+                assert_eq!(mirror.len() as u64, rows, "the rows read of {table}");
             }
-            [2] => return,
-            _ => {}
+            return;
         }
-        let position = Position::from_bytes(meta("position").try_into().unwrap());
-        let before = TRANSACTIONS.iter().take_while(|t| at(t.end) <= position);
-        let before = before.count();
-        for (table, mirror) in mirrors.iter().enumerate() {
-            let expected = table_after(table, before);
-            assert_eq!(*mirror, expected, "mirror {table} at {}", show(position));
+        let mut expected = self.history.tables_at(position).clone();
+        let marked = self.named_in("missing");
+        assert!(step == 2 || marked.is_empty(), "values are missing");
+        for (table, id) in marked {
+            let row = expected[table].get_mut(&id).expect("a row has the mark");
+            row[BIG] = None;
+        }
+        for ((mirror, expected), table) in mirrors.iter().zip(&expected).zip(TABLES) {
+            assert_eq!(mirror, expected, "mirror {table} at {}", show(position));
         }
     }
 
-    /// Live copies have the rows of the models at their position, and nobody sees others.
-    fn assert_rows(&self) {
-        let copies = self.copies.as_ref().expect("the copies are made");
-        assert!(copies.live, "the copies are hidden");
-        let mut before = TRANSACTIONS.iter().rev();
-        let last = before.find(|t| Some(at(t.end)) <= copies.position);
-        let expected = last.expect("they are live after the fill").copies;
-        let rows = copies.rows.iter();
-        let rows: Vec<Vec<(i64, i64)>> = rows
-            .map(|rows| rows.iter().map(|(id, n)| (*id, *n)).collect())
-            .collect();
-        assert_eq!(rows, expected, "at {:?}", copies.position.map(show));
+    /// The copies have the rows of the models at their position, also while nobody sees them.
+    fn assert_rows(&self, copies: &Copies) {
+        // Without one of their own they are as they were written.
+        let position = copies.position.unwrap_or_else(|| self.saved("written_at"));
+        let expected = self.history.copies_at(position);
+        for ((rows, expected), (model, _)) in copies.rows.iter().zip(expected).zip(MODELS) {
+            assert_eq!(rows, expected, "copy {model} at {}", show(position));
+        }
+    }
+
+    /// Every row of the copies is written, and each one once.
+    fn assert_first_rows(&self, copies: &Copies) {
+        let expected = self.history.copies_at(self.saved("position"));
+        for (copy, (expected, (model, _))) in expected.iter().zip(MODELS).enumerate() {
+            assert_eq!(copies.rows[copy], *expected, "the first rows of {model}");
+            let ids = copies.first_rows.iter().filter(|(_, of, _)| *of == copy);
+            let ids: Vec<i64> = ids.map(|(.., id)| *id).collect();
+            let once: Vec<i64> = expected.keys().copied().collect();
+            assert_eq!(ids, once, "the first rows of {model} in a change file");
+        }
     }
 
     /// The last run ended by itself: everything has come all the way, and the source knows.
     fn assert_current(&self) {
-        self.assert_rows();
-        assert_eq!(self.committed, TRANSACTIONS.len());
-        let destination = self.copies.as_ref().unwrap().position;
-        assert_eq!(destination, Some(self.head()), "the destination's position");
+        assert_eq!(self.committed, self.history.transactions.len());
+        let copies = self.copies.as_ref().expect("the copies are made");
+        assert!(copies.live, "the copies are hidden");
+        self.assert_rows(copies);
+        assert_eq!(
+            copies.position,
+            Some(self.head()),
+            "the destination's position"
+        );
         // and so is the saved one, which is between them
         assert_eq!(self.slot, self.head(), "the slot's position");
+        self.assert_mirrors();
         let state = self.state.as_ref().unwrap();
-        assert_eq!(
-            state[&("meta", "made".into())],
-            [1][..],
-            "the copies are noted"
-        );
+        assert_eq!(meta(state, "made"), [1], "the copies are noted");
     }
 
     /// Where the source's WAL ends.
     fn head(&self) -> Position {
         let last = self.committed.checked_sub(1);
-        at(last.map_or(FIRST, |last| TRANSACTIONS[last].head))
+        at(last.map_or(FIRST, |last| self.history.transactions[last].head))
     }
 
-    /// The rows of a source table, as of the transactions committed so far.
-    fn table(&self, table: usize) -> BTreeMap<i64, i64> {
-        table_after(table, self.committed)
+    fn is_seen(&self, transaction: usize) -> bool {
+        match self.unseen.get(&transaction) {
+            None => true,
+            Some(seen_at) => seen_at.is_some_and(|at| at <= Instant::now()),
+        }
+    }
+
+    /// The rows of a source table that a read finds now.
+    fn table(&self, table: usize) -> Rows {
+        let is_seen = |transaction| self.is_seen(transaction);
+        self.history.table_seen(table, self.committed, is_seen)
+    }
+
+    /// An earlier transaction that the next one has to wait for, by its index. Postgres lets
+    /// nobody change a row that another transaction has changed until that one is over, and
+    /// that is when others see it.
+    fn blocker(&self) -> Option<usize> {
+        let next = self.history.transactions.get(self.committed)?;
+        let mut unseen = self.unseen.keys().copied();
+        unseen.find(|earlier| {
+            !self.is_seen(*earlier) && next.conflicts(&self.history.transactions[*earlier])
+        })
+    }
+
+    /// Commits the next transaction, unless there is none, or it has to wait.
+    fn commit(&mut self) -> bool {
+        if self.committed == self.history.transactions.len() || self.blocker().is_some() {
+            return false;
+        }
+        match self.history.transactions[self.committed].seen {
+            Seen::AtOnce => {}
+            Seen::Later(later) => {
+                let seen_at = Instant::now() + later;
+                self.unseen.insert(self.committed, Some(seen_at));
+            }
+            Seen::OnceConfirmed(_) => _ = self.unseen.insert(self.committed, None),
+        }
+        self.committed += 1;
+        self.calls_since = 0;
+        true
+    }
+
+    /// When the next transaction commits.
+    fn next_commits(&self) -> Option<Commits> {
+        let next = self.history.transactions.get(self.committed);
+        next.map(|next| next.commits)
     }
 
     /// Commits the next transaction if it is one that commits now.
     fn commit_if(&mut self, now: Commits) {
-        let next = TRANSACTIONS.get(self.committed);
-        if next.is_some_and(|next| next.commits == now) {
-            self.committed += 1;
+        if self.next_commits() == Some(now) {
+            assert!(self.commit(), "it has to wait");
         }
+    }
+
+    /// The source has a call, and goes on by itself meanwhile.
+    fn goes_on(&mut self) {
+        let now = self.step_of_the_copy();
+        while let Some(Commits::InStep(step, calls)) = self.next_commits() {
+            let is_due = now > step || (now == step && self.calls_since >= calls);
+            if !is_due || !self.commit() {
+                break;
+            }
+        }
+        self.calls_since += 1;
     }
 
     /// The step of the first copy that the state is in.
     fn step_of_the_copy(&self) -> u8 {
-        let state = self.state.as_ref().expect("the file is there");
-        state[&("meta", "step".into())][0]
+        meta(self.state.as_ref().expect("the file is there"), "step")[0]
     }
 
     /// The slot may forget everything before `position`. It never goes back for that.
@@ -576,15 +603,62 @@ impl Lasting {
                 world.slot = position;
                 world.told.push(position);
             }
+            let history = world.history.clone();
+            for (transaction, seen_at) in &mut world.unseen {
+                let Transaction { end, seen, .. } = history.transactions[*transaction];
+                if let (Seen::OnceConfirmed(later), None) = (seen, &seen_at)
+                    && at(end) <= position
+                {
+                    *seen_at = Some(Instant::now() + later);
+                }
+            }
         })
     }
 
+    /// The engine is about to save this position.
+    fn save_begins(&mut self, position: Position) {
+        let saves = &self.history.saves;
+        let takes = saves[self.saves % saves.len()];
+        self.saves += 1;
+        self.saving = Some(Saving {
+            position,
+            lands_at: Instant::now() + takes,
+            fate: Fate::Open,
+            writes: Vec::new(),
+        });
+    }
+
+    /// Whether a save is open, and the run has nothing to do before some time has gone by. A
+    /// lookup on another thread takes none.
+    fn waits_for_time(&self) -> bool {
+        let saving = self.saving.as_ref();
+        saving.is_some_and(|saving| saving.fate == Fate::Open) && !self.looks_up
+    }
+
+    /// The save that was open when the run died landed all the same.
+    fn land(&mut self) {
+        let saving = self.saving.take().expect("a save was open");
+        apply(
+            &saving.writes,
+            self.state.as_mut().expect("the file is there"),
+        );
+        self.run().landed = true;
+        self.assert_in_order();
+        self.assert_mirrors();
+    }
+
     fn wait_for_the_next_run(&mut self, meanwhile: Meanwhile) {
+        self.run().then = Some(meanwhile);
+        if matches!(
+            meanwhile,
+            Meanwhile::SlotBackByOne | Meanwhile::SlotBackToFirst
+        ) {
+            // No commit waits for a standby any more, and everybody sees them all.
+            self.unseen.clear();
+        }
         match meanwhile {
             Meanwhile::Nothing => {}
-            Meanwhile::Commits => {
-                self.committed = (self.committed + 1).min(TRANSACTIONS.len());
-            }
+            Meanwhile::Commits => _ = self.commit(),
             Meanwhile::SlotBackByOne => {
                 let mut before = self.told.iter().rev();
                 if let Some(before) = before.find(|told| **told < self.slot) {
@@ -596,66 +670,84 @@ impl Lasting {
     }
 }
 
-/// The rows of a source table after the first `count` transactions.
-fn table_after(table: usize, count: usize) -> BTreeMap<i64, i64> {
-    let mut rows: BTreeMap<i64, i64> = FIRST_ROWS[table].iter().copied().collect();
-    let committed = TRANSACTIONS[..count].iter();
-    for change in committed.flat_map(|transaction| transaction.changes) {
-        match *change {
-            Insert(of, id, n) | Update(of, id, n) if of == table => {
-                rows.insert(id, n);
-            }
-            Delete(of, id) if of == table => {
-                rows.remove(&id);
-            }
-            Truncate(of) if of == table => rows.clear(),
-            _ => {}
-        }
+/// What the state says of itself under `key`.
+fn meta<'a>(state: &'a Entries, key: &'static str) -> &'a [u8] {
+    &state[&("meta", key.into())]
+}
+
+/// The table and the id of the row that has this key in the mirrors. Their numbers are in the
+/// order of the names, as the tables are.
+fn row_named(key: &Bytes) -> (usize, i64) {
+    let (number, key) = key.split_first_chunk().expect("a number comes first");
+    let key = RowKey::from_bytes(key, &[ValueKind::Int64]).expect("a key is one id");
+    (u32::from_be_bytes(*number) as usize, id_of(&key))
+}
+
+fn id_of(key: &RowKey) -> i64 {
+    match key.0[..] {
+        [KeyValue::Int(id)] => id,
+        _ => panic!("a key is one id: {key:?}"),
     }
-    rows
 }
 
 /// The world as a run's source, destination, and state hold it.
 #[derive(Clone)]
-struct World {
-    plan: Arc<Plan>,
-    lasting: Arc<Mutex<Lasting>>,
+struct World(Arc<Shared>);
+
+struct Shared {
+    lasting: Mutex<Lasting>,
+    /// For the thread of a save that is open, when its fate is known.
+    fate_is_known: Condvar,
 }
 
 impl World {
     /// Before the first run.
-    fn new() -> World {
-        let shape = |table: &&str| TableShape {
-            table: TableName::parse(table).unwrap(),
-            columns: columns(),
-            key: vec![0],
-        };
-        let lasting = Lasting {
+    fn new(history: &Arc<History>) -> World {
+        World::with(Lasting {
+            history: history.clone(),
             committed: 0,
+            calls_since: 0,
+            unseen: BTreeMap::new(),
             slot: at(FIRST),
             told: vec![at(FIRST)],
+            written_until: at(FIRST),
             copies: None,
             state: None,
             state_is_open: false,
+            saving: None,
+            saves: 0,
+            looks_up: false,
+            is_asked: false,
+            stops_at: Instant::now(),
             fuse: None,
-            died: None,
             calls: BTreeMap::new(),
             mirror_is_over: false,
+            asked: BTreeSet::new(),
+            changed: BTreeMap::new(),
+            met: BTreeSet::new(),
             runs: Vec::new(),
-        };
-        World {
-            plan: plan_over(TABLES.iter().map(shape).collect(), &MODELS),
-            lasting: Arc::new(Mutex::new(lasting)),
-        }
+        })
+    }
+
+    fn with(lasting: Lasting) -> World {
+        World(Arc::new(Shared {
+            lasting: Mutex::new(lasting),
+            fate_is_known: Condvar::new(),
+        }))
+    }
+
+    /// With the history written by hand.
+    fn by_hand() -> World {
+        World::new(&BY_HAND)
     }
 
     /// The same, but everything is committed before the slot is made, and nothing comes
     /// after. So the mirrors are current once they are read, and the stream brings nothing.
     fn quiet() -> World {
-        let world = World::new();
+        let world = World::by_hand();
         {
             let mut now = world.now();
-            now.committed = TRANSACTIONS.len();
+            now.committed = now.history.transactions.len();
             now.slot = now.head();
             now.told = vec![now.slot];
         }
@@ -664,31 +756,60 @@ impl World {
 
     /// Another world that is as this one is now.
     fn copy(&self) -> World {
-        World {
-            plan: self.plan.clone(),
-            lasting: Arc::new(Mutex::new(self.now().clone())),
-        }
+        World::with(self.now().clone())
     }
 
     /// Also after an assertion failed, while the test unwinds.
     fn now(&self) -> MutexGuard<'_, Lasting> {
-        self.lasting.lock().unwrap_or_else(PoisonError::into_inner)
+        let Shared { lasting, .. } = &*self.0;
+        lasting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What the death of the last run can have left. If a save was open then, that can have
+    /// landed or not. For a run that died just before the save landed, only one of the two is
+    /// here: the next fuse has the other.
+    fn left_by_the_death(&self) -> Vec<World> {
+        let is_either = {
+            let mut world = self.now();
+            let is_open = world.saving.is_some();
+            if is_open {
+                world.met.insert(Met::SaveOpenOverADeath);
+            }
+            is_open && world.died() != Some(Died::Before(Step::Save))
+        };
+        let mut left = vec![self.copy()];
+        if is_either {
+            let landed = self.copy();
+            let _show = ShowRuns(&landed);
+            landed.now().land();
+            left.push(landed.clone());
+        }
+        left
     }
 
     /// Runs until the source is quiet, or until `fuse` ends it. Gives whether it ended by
     /// itself. Any other end needs a person, and fails the test.
     async fn run(&self, fuse: Option<Fuse>) -> bool {
+        self.run_for(QUIET, fuse).await
+    }
+
+    /// The same with a stop after so long.
+    async fn run_for(&self, limit: Duration, fuse: Option<Fuse>) -> bool {
+        let _show = ShowRuns(self);
         {
             let mut world = self.now();
             world.fuse = fuse;
-            world.died = None;
             world.calls.clear();
-            world.runs.push(Vec::new());
+            world.asked.clear();
+            world.changed.clear();
+            world.saving = None;
+            world.stops_at = Instant::now() + limit;
+            world.runs.push(Run::default());
         }
-        let ended = self.run_to_its_end().await;
+        let ended = self.with_open_saves(self.run_to_its_end(limit)).await;
         let world = self.now();
         assert!(!world.state_is_open, "the run holds the state still");
-        match (ended, world.died) {
+        match (ended, world.died()) {
             (Ok(()), None) => true,
             // A confirmation cannot fail, and this one was the last call of a stop.
             (Ok(()), Some(Died::Before(Step::Confirm))) => false,
@@ -698,47 +819,120 @@ impl World {
         }
     }
 
-    async fn run_to_its_end(&self) -> Result<(), RunError> {
+    async fn run_to_its_end(&self, limit: Duration) -> Result<(), RunError> {
         let dir = StateDir::kept_by(Path::new("/srv/slip/state"), Arc::new(self.clone()));
         let state = State::open(&dir)?;
         let source = WorldSource {
             world: self.clone(),
+            history: self.now().history.clone(),
             names: names("slot_a"),
             next: 0,
             next_at: None,
             queue: VecDeque::new(),
+            batches_given: 0,
             streams: false,
             given: None,
+            ended: None,
         };
         let dest = WorldDest {
             world: self.clone(),
             checked: false,
             write: None,
         };
-        run_with(source, dest, &dir, state, Timings::default(), sleep(QUIET)).await
+        let timings = self.now().history.timings;
+        run_with(source, dest, &dir, state, timings, sleep(limit)).await
+    }
+
+    /// Polls `run` to its end, and lets each save of a position take the time that the history
+    /// gives it. tokio's paused clock stands still while a blocking thread works, and a save is
+    /// one that waits. So this moves the clock while one is open, whenever `run` has nothing to
+    /// do but wait for it. Nothing here depends on how quick a thread is.
+    async fn with_open_saves<T>(&self, run: impl Future<Output = T>) -> T {
+        let _lost = LostWithTheRun(self);
+        let mut run = std::pin::pin!(run);
+        loop {
+            let is_waiting = poll_fn(|_| match self.now().waits_for_time() {
+                true => Poll::Ready(()),
+                false => Poll::Pending,
+            });
+            tokio::select! {
+                biased;
+                ended = &mut run => return ended,
+                () = is_waiting => {}
+            }
+            let (died, lands_at) = {
+                let world = self.now();
+                (
+                    world.died(),
+                    world.saving.as_ref().map(|saving| saving.lands_at),
+                )
+            };
+            if died.is_some() {
+                self.end_save(Fate::Lost);
+            } else if lands_at <= Some(Instant::now()) {
+                self.end_save(Fate::Lands);
+            } else {
+                self.now().meets_a_wait();
+                advance(TICK).await;
+            }
+        }
+    }
+
+    /// Says what comes of the open save, if there is one.
+    fn end_save(&self, fate: Fate) {
+        if let Some(saving) = &mut self.now().saving
+            && saving.fate == Fate::Open
+        {
+            saving.fate = fate;
+            self.0.fate_is_known.notify_all();
+        }
     }
 
     /// The next run after a death goes on by itself, and brings everything up to date.
     async fn assert_resumes(&self) {
         assert!(self.run(None).await);
+        self.assert_current();
+    }
+
+    fn assert_current(&self) {
+        let _show = ShowRuns(self);
         self.now().assert_current();
     }
 }
 
-/// Shows what the runs did when a test fails.
-struct ShowRuns<'a>(&'a World, Meanwhile);
+/// Ends the open save when an assertion fails in a run. Its thread would wait on, and the test
+/// for it.
+struct LostWithTheRun<'a>(&'a World);
+
+impl Drop for LostWithTheRun<'_> {
+    fn drop(&mut self) {
+        self.0.end_save(Fate::Lost);
+    }
+}
+
+/// Shows the history, if it is a random one, and what the runs did when a test fails.
+struct ShowRuns<'a>(&'a World);
 
 impl Drop for ShowRuns<'_> {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            let ShowRuns(world, meanwhile) = self;
-            let world = world.now();
-            eprintln!("on the source between two runs: {meanwhile:?}; the steps of each run:");
-            for (run, steps) in (1..).zip(&world.runs) {
-                eprintln!("  run {run}: {steps:?}");
-            }
-            if let Some(died) = world.died {
-                eprintln!("  the last one died: {died:?}");
+            let world = self.0.now();
+            eprintln!("{}the steps of each run:", world.history);
+            for (number, run) in (1..).zip(&world.runs) {
+                let Run {
+                    steps,
+                    died,
+                    landed,
+                    then,
+                } = run;
+                eprintln!("  run {number}: {steps:?}");
+                if let Some(died) = died {
+                    let landed = if *landed { ", and its save landed" } else { "" };
+                    eprintln!("    died: {died:?}{landed}");
+                }
+                if let Some(then) = then {
+                    eprintln!("    then on the source: {then:?}");
+                }
             }
         }
     }
@@ -752,72 +946,122 @@ fn columns() -> Vec<ColumnSpec> {
         size: None,
         source_type: None,
     };
-    vec![column("id"), column("n")]
+    ["id", "n", "big", "twin"].map(column).into()
 }
 
-fn number_in(value: ValueRef<'_>) -> i64 {
+fn number_in(value: ValueRef<'_>) -> Option<i64> {
     match value {
-        ValueRef::Int(n) => n,
+        ValueRef::Int(n) => Some(n),
+        ValueRef::Null => None,
         other => panic!("every value is a number, not {other:?}"),
     }
+}
+
+/// The id of a row, and the values after it.
+fn row_in(batch: &ChangeBatch, row: usize) -> (i64, Vec<Option<i64>>) {
+    let id = number_in(batch.value(0, row)).expect("an id is never NULL");
+    let values = 1..batch.columns().len();
+    let values = values.map(|column| number_in(batch.value(column, row)));
+    (id, values.collect())
 }
 
 /// One run's session on the source.
 struct WorldSource {
     world: World,
+    history: Arc<History>,
     names: StreamNames,
     /// The transaction to send next, and when, once that is known: also after `next` was
     /// dropped.
     next: usize,
     next_at: Option<Instant>,
-    queue: VecDeque<SourceEvent>,
+    /// What comes before that, each with how long after the event before it.
+    queue: VecDeque<(Duration, SourceEvent)>,
+    /// How many batches the stream gave of the transaction before `next`.
+    batches_given: usize,
     /// Whether it was started, and not stopped since.
     streams: bool,
     /// The last position that this session gave: a transaction's end, or the WAL's.
     given: Option<Position>,
+    /// The end of the last transaction that it gave.
+    ended: Option<Position>,
 }
 
 impl WorldSource {
-    fn batch(&self, table: usize, rows: &[(Op, i64, Option<i64>)]) -> ChangeBatch {
+    /// The rows that a read finds, as inserts.
+    fn found(&self, table: usize, rows: &[(i64, Row)]) -> Option<ChangeBatch> {
+        let rows: Vec<Change> = rows
+            .iter()
+            .map(|(id, row)| Change::Insert(*id, *row))
+            .collect();
+        (!rows.is_empty()).then(|| self.changes(table, &rows).batch)
+    }
+
+    fn changes(&self, table: usize, changes: &[Change]) -> SourceChanges {
         let mut batch = ChangeBatchBuilder::new(&columns(), &[0]);
-        for (op, id, n) in rows {
-            let n = n.map_or(ValueRef::Null, ValueRef::Int);
-            batch.push(*op, &[ValueRef::Int(*id), n]);
+        let mut omitted = Vec::new();
+        let mut rows = 0;
+        let mut push = |op, id, [n, big, twin]: Row, sent| {
+            let big = match sent {
+                Big::Sent => big,
+                Big::LeftOut => {
+                    omitted.push((rows, BIG_COLUMN));
+                    None
+                }
+            };
+            let values = [Some(id), n, big, twin];
+            batch.push(op, &values.map(|n| n.map_or(ValueRef::Null, ValueRef::Int)));
+            rows += 1;
+        };
+        for change in changes {
+            match *change {
+                Change::Insert(id, row) => push(Op::Insert, id, row, Big::Sent),
+                Change::Update(id, row, big) => push(Op::Upsert, id, row, big),
+                Change::Move(from, to, row, big) => {
+                    push(Op::Delete, from, [None; 3], Big::Sent);
+                    push(Op::Insert, to, row, big);
+                }
+                Change::Delete(id) => push(Op::Delete, id, [None; 3], Big::Sent),
+                Change::Truncate => panic!("a truncate comes alone"),
+            }
         }
-        batch.finish(&self.world.plan.tables[table].table)
+        SourceChanges {
+            batch: batch.finish(&PLAN.tables[table].table),
+            omitted,
+        }
     }
 
     /// Queues the next transaction, which is committed by now, and where the WAL ends when
-    /// it was the last one.
+    /// it was the last one, or when the history says that the stream tells it.
     fn send(&mut self) {
-        let transaction = &TRANSACTIONS[self.next];
-        self.queue.push_back(SourceEvent::Begin {
+        let history = self.history.clone();
+        let transaction = &history.transactions[self.next];
+        let begin = SourceEvent::Begin {
             commit: at(transaction.commit),
             committed_at: UNIX_EPOCH,
             id: TransactionId(transaction.commit.to_be_bytes().to_vec()),
-        });
-        for change in transaction.changes {
-            let (table, row) = match *change {
-                Insert(table, id, n) => (table, Some((Op::Insert, id, Some(n)))),
-                Update(table, id, n) => (table, Some((Op::Upsert, id, Some(n)))),
-                Delete(table, id) => (table, Some((Op::Delete, id, None))),
-                Truncate(table) => (table, None),
-            };
-            self.queue.push_back(match row {
-                Some(row) => SourceEvent::Changes(SourceChanges {
-                    batch: self.batch(table, &[row]),
-                    omitted: Vec::new(),
-                }),
-                None => SourceEvent::Truncate {
-                    table: self.world.plan.tables[table].table.clone(),
+        };
+        self.queue.push_back((Duration::ZERO, begin));
+        for (table, changes) in &transaction.batches {
+            let event = match changes[..] {
+                [Change::Truncate] => SourceEvent::Truncate {
+                    table: PLAN.tables[*table].table.clone(),
                 },
-            });
+                _ => SourceEvent::Changes(self.changes(*table, changes)),
+            };
+            self.queue.push_back((transaction.spread, event));
         }
-        self.queue.push_back(SourceEvent::Commit {
+        let commit = SourceEvent::Commit {
             end: at(transaction.end),
             committed_at: UNIX_EPOCH,
-        });
+        };
+        self.queue.push_back((transaction.spread, commit));
         self.next += 1;
+        self.batches_given = 0;
+        if self.next < self.world.now().committed && transaction.tells_the_head {
+            let position = at(transaction.head);
+            let progress = SourceEvent::Progress { position };
+            self.queue.push_back((Duration::ZERO, progress));
+        }
         self.tell_the_head();
     }
 
@@ -825,10 +1069,50 @@ impl WorldSource {
     fn tell_the_head(&mut self) {
         let world = self.world.now();
         if self.next == world.committed {
-            self.queue.push_back(SourceEvent::Progress {
+            let progress = SourceEvent::Progress {
                 position: world.head(),
-            });
+            };
+            self.queue.push_back((Duration::ZERO, progress));
         }
+    }
+
+    /// Notes what the engine has with an event that it is given.
+    fn gives(&mut self, event: &SourceEvent) {
+        let mut world = self.world.now();
+        match event {
+            SourceEvent::Changes(_) | SourceEvent::Truncate { .. } => {
+                world.looks_up = true;
+                world.meets((self.next - 1, self.batches_given));
+                self.batches_given += 1;
+            }
+            SourceEvent::Commit { end, .. } => {
+                (self.given, self.ended) = (Some(*end), Some(*end));
+                match world.step_of_the_copy() {
+                    2 => world.goes_on(),
+                    _ if world.saving.is_some() => _ = world.met.insert(Met::TransactionInASave),
+                    _ => {}
+                }
+            }
+            SourceEvent::Progress { position: given } => self.given = Some(*given),
+            SourceEvent::Begin { .. } => {}
+        }
+    }
+}
+
+/// The source is asked for its next event, as long as this lives.
+struct Asked(World);
+
+impl Asked {
+    fn of(world: &World) -> Asked {
+        let mut now = world.now();
+        (now.is_asked, now.looks_up) = (true, false);
+        Asked(world.clone())
+    }
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        self.0.now().is_asked = false;
     }
 }
 
@@ -863,19 +1147,22 @@ impl Source for WorldSource {
     fn remember(&mut self, saved: Position) -> Vec<RecordChange> {
         // Where the destination is says nothing of what the engine went through.
         assert!(Some(saved) <= self.given, "saved what this run did not see");
+        self.world.now().save_begins(saved);
         vec![told(saved)]
     }
 
     /// S28 to S30.
     async fn check_resume(&mut self, resume: &Resume<'_>) -> Result<(), ResumeError<Fault>> {
-        let world = self.world.now().clone();
-        world.alive().map_err(ResumeError::Source)?;
+        let (slot, head) = {
+            let world = self.world.now();
+            world.alive().map_err(ResumeError::Source)?;
+            (world.slot, world.head())
+        };
         let Resume {
             saved,
             destination,
             records,
         } = *resume;
-        let (slot, head) = (world.slot, world.head());
         let known = records.get(&slot.to_bytes()).map_err(ResumeError::State)?;
         let why = if head < destination.unwrap_or(saved) {
             format!("the source ends at {}, before the copies", show(head))
@@ -890,7 +1177,7 @@ impl Source for WorldSource {
     }
 
     fn plan(&self) -> &Arc<Plan> {
-        &self.world.plan
+        &PLAN
     }
 
     fn estimated_rows(&self, _table: usize) -> Option<u64> {
@@ -904,6 +1191,7 @@ impl Source for WorldSource {
         if matches!(stage, FillStage::Writing { .. }) {
             world.commit_if(Commits::BeforeWriting);
         }
+        world.goes_on();
         Ok(FillReport::default())
     }
 
@@ -913,58 +1201,77 @@ impl Source for WorldSource {
         after: Option<&RowKey>,
     ) -> Result<Option<ChangeBatch>, Fault> {
         sleep(READ_TAKES).await;
-        let after = after.map(|key| match key.0[..] {
-            [KeyValue::Int(id)] => id,
-            _ => panic!("a key is one id: {key:?}"),
-        });
+        let after = after.map(id_of);
         let rows = {
             let mut world = self.world.now();
             world.alive()?;
             if let Some(after) = after {
                 world.commit_if(Commits::BeforeRead(table, after));
             }
+            world.goes_on();
             world.table(table)
         };
         let rows = rows.into_iter().filter(|(id, _)| Some(*id) > after);
-        let rows: Vec<(Op, i64, Option<i64>)> = rows
-            .take(READ_ROWS)
-            .map(|(id, n)| (Op::Insert, id, Some(n)))
-            .collect();
-        Ok((!rows.is_empty()).then(|| self.batch(table, &rows)))
+        let rows: Vec<(i64, Row)> = rows.take(self.history.read_rows).collect();
+        Ok(self.found(table, &rows))
     }
 
+    /// As in Postgres, a read does not see a transaction that is not over. So this waits until
+    /// each of those that it is given is, as the real one does. It gives up on one that waits
+    /// until slip-stream confirms it: nothing is confirmed while the engine waits here.
     async fn read_again(
         &mut self,
         table: usize,
         rows: &[(RowKey, TransactionId)],
     ) -> Result<Option<ChangeBatch>, Fault> {
-        let found = {
-            let world = self.world.now();
+        assert!(self.streams, "rows are read again while it streams");
+        let mut over = Instant::now();
+        {
+            let mut world = self.world.now();
             world.alive()?;
-            world.table(table)
-        };
-        let asked = |id: i64| rows.iter().any(|(key, _)| key.0 == [KeyValue::Int(id)]);
-        let rows: Vec<(Op, i64, Option<i64>)> = found
-            .into_iter()
-            .filter(|(id, _)| asked(*id))
-            .map(|(id, n)| (Op::Insert, id, Some(n)))
-            .collect();
-        Ok((!rows.is_empty()).then(|| self.batch(table, &rows)))
+            world.goes_on();
+            for (_, TransactionId(id)) in rows {
+                let commit = u64::from_be_bytes(id[..].try_into().unwrap());
+                let mut transactions = self.history.transactions.iter();
+                let by = transactions.position(|t| t.commit == commit);
+                match world.unseen.get(&by.expect("the source named it so")) {
+                    None => {}
+                    Some(Some(seen_at)) => over = over.max(*seen_at),
+                    Some(None) => return Err(refused("a transaction is still not over")),
+                }
+            }
+            if over > Instant::now() {
+                world.met.insert(Met::ReadThatWaits);
+            }
+        }
+        sleep_until(over).await;
+        sleep(READ_AGAIN_TAKES).await;
+        let mut world = self.world.now();
+        world.alive()?;
+        let asked: Vec<i64> = rows.iter().map(|(key, _)| id_of(key)).collect();
+        world.asked.extend(asked.iter().map(|id| (table, *id)));
+        let found = world.table(table).into_iter();
+        let found: Vec<(i64, Row)> = found.filter(|(id, _)| asked.contains(id)).collect();
+        // The change that moved or deleted a row can come right after it was read.
+        world.goes_on();
+        Ok(self.found(table, &found))
     }
 
     async fn fill_end(&mut self) -> Result<Position, Fault> {
-        let world = self.world.now();
+        let mut world = self.world.now();
         world.alive()?;
+        world.goes_on();
         let reading = world.step_of_the_copy() == 1;
-        let mut left = TRANSACTIONS[world.committed..].iter();
+        let mut left = self.history.transactions[world.committed..].iter();
         assert!(
             left.all(|transaction| match transaction.commits {
                 Commits::BeforeRead(..) => false,
                 Commits::BeforeWriting => reading,
-                Commits::InStream => true,
+                Commits::InStep(..) | Commits::InStream => true,
             }),
             "a transaction did not commit in its step"
         );
+        world.written_until = world.head();
         Ok(world.head())
     }
 
@@ -985,8 +1292,8 @@ impl Source for WorldSource {
                 show(slot)
             )));
         }
-        let sent = TRANSACTIONS.iter().take_while(|t| at(t.commit) < slot);
-        self.next = sent.count();
+        let sent = self.history.transactions.iter();
+        self.next = sent.take_while(|t| at(t.commit) < slot).count();
         self.streams = true;
         self.tell_the_head();
         let mut world = self.world.now();
@@ -1008,29 +1315,46 @@ impl Source for WorldSource {
 
     async fn next(&mut self) -> Result<Option<SourceEvent>, Fault> {
         assert!(self.streams, "only a stream has events");
+        let _asked = Asked::of(&self.world);
         loop {
+            let after = match (self.queue.front(), self.history.transactions.get(self.next)) {
+                (Some((after, _)), _) => *after,
+                (None, Some(transaction)) => transaction.pause,
+                (None, None) => return std::future::pending().await,
+            };
+            let next_at = *self.next_at.get_or_insert_with(|| Instant::now() + after);
+            if next_at > Instant::now() {
+                sleep_until(next_at).await;
+            }
             self.world.now().alive()?;
-            if let Some(event) = self.queue.pop_front() {
-                match event {
-                    SourceEvent::Commit { end: given, .. }
-                    | SourceEvent::Progress { position: given } => self.given = Some(given),
-                    _ => {}
-                }
+            if let Some((_, event)) = self.queue.pop_front() {
+                self.next_at = None;
+                self.gives(&event);
                 return Ok(Some(event));
             }
-            let Some(transaction) = TRANSACTIONS.get(self.next) else {
-                return std::future::pending().await;
-            };
-            let next_at = self.next_at;
-            let next_at = next_at.unwrap_or_else(|| Instant::now() + transaction.pause);
-            self.next_at = Some(next_at);
-            sleep_until(next_at).await;
-            self.next_at = None;
-            {
+            let seen_at = {
                 let mut world = self.world.now();
-                world.committed = world.committed.max(self.next + 1);
+                if self.next < world.committed {
+                    None
+                } else if world.step_of_the_copy() < 4 {
+                    // Nothing more comes in this step while the engine only waits.
+                    Some(None)
+                } else if let Some(blocker) = world.blocker() {
+                    Some(world.unseen[&blocker])
+                } else {
+                    world.commit();
+                    None
+                }
+            };
+            match seen_at {
+                None => {
+                    self.next_at = None;
+                    self.send();
+                }
+                Some(Some(seen_at)) => sleep_until(seen_at).await,
+                // The engine asks again once it has confirmed something.
+                Some(None) => return std::future::pending().await,
             }
-            self.send();
         }
     }
 
@@ -1040,7 +1364,25 @@ impl Source for WorldSource {
         let _ = self.world.now().tell(position);
     }
 
-    async fn shutdown(self) {}
+    /// This comes only after a clean stop. Every transaction that came whole is saved by then,
+    /// and the slot was told.
+    async fn shutdown(self) {
+        let world = self.world.now();
+        if !self.streams || world.died().is_some() {
+            return;
+        }
+        let saved = world.saved("position");
+        assert_eq!(world.slot, saved, "the slot after a clean stop");
+        let next = self.queue.front().map(|(_, event)| event);
+        let is_between = matches!(
+            next,
+            None | Some(SourceEvent::Begin { .. } | SourceEvent::Progress { .. })
+        );
+        assert!(
+            !is_between || self.ended <= Some(saved),
+            "a clean stop does not save the rest"
+        );
+    }
 }
 
 /// One run's session on the destination.
@@ -1087,15 +1429,21 @@ impl WorldDest {
         write.in_txn = true;
         let rows = &mut write.copies.rows[copy];
         assert_eq!(batch.key(), [0], "a copy's key is its id");
+        let mut is_large_deleted = false;
         for row in 0..batch.num_rows() {
-            let id = number_in(batch.value(0, row));
+            let (id, values) = row_in(batch, row);
             match batch.op(row) {
-                Op::Upsert | Op::Insert => _ = rows.insert(id, number_in(batch.value(1, row))),
+                Op::Upsert | Op::Insert => _ = rows.insert(id, values),
                 Op::Delete => {
                     let deleted = rows.remove(&id);
-                    assert!(deleted.is_some(), "copy {copy} has no row {id} to delete");
+                    let (model, _) = MODELS[copy];
+                    assert!(deleted.is_some(), "{model} has no row {id} to delete");
+                    is_large_deleted |= model == "b_large";
                 }
             }
+        }
+        if is_large_deleted {
+            self.world.now().met.insert(Met::LargeRowDeleted);
         }
         Ok(())
     }
@@ -1106,6 +1454,10 @@ impl WorldDest {
         assert_eq!(write.fill_end, None, "every row is written");
         assert!(number > write.copies.flush, "flush {number} again");
         write.copies.flush = number;
+        // Those that came since the last flush have no number yet.
+        for (of, ..) in &mut write.copies.first_rows {
+            *of = (*of).min(number);
+        }
         self.commit_open(step)
     }
 }
@@ -1155,15 +1507,22 @@ impl Destination for WorldDest {
                 pairing: opening.pairing,
                 names: opening.names.clone(),
                 shapes: opening.copies.to_vec(),
-                rows: vec![BTreeMap::new(); opening.copies.len()],
+                rows: vec![CopyRows::new(); opening.copies.len()],
+                first_rows: Vec::new(),
                 position: None,
                 flush: 0,
                 live: false,
             };
             world.step(Step::MakeCopies, |world| world.copies = Some(copies))?;
         }
+        let mut copies = world.copies.clone().expect("they are made");
+        if let Standing::Filling { flush } = opening.standing {
+            // A change file is cut back to what the state has. Tables keep the rows, and get
+            // them again.
+            copies.first_rows.retain(|(of, ..)| *of <= flush);
+        }
         self.write = Some(Writing {
-            copies: world.copies.clone().expect("they are made"),
+            copies,
             in_txn: false,
             in_source_txn: false,
             fill_end: match opening.standing {
@@ -1179,6 +1538,9 @@ impl Destination for WorldDest {
         assert_eq!(self.write()?.fill_end, None, "every row is written");
         for (copy, batch) in writes {
             self.write_rows(*copy, batch)?;
+            let ids = (0..batch.num_rows()).map(|row| row_in(batch, row).0);
+            let rows = ids.map(|id| (u64::MAX, *copy, id));
+            self.write()?.copies.first_rows.extend(rows);
         }
         Ok(())
     }
@@ -1193,6 +1555,9 @@ impl Destination for WorldDest {
 
     async fn fill_end(&mut self, number: u64, end: Position) -> Result<(), Fault> {
         self.flush_fill(number, Step::FillEnd)?;
+        let world = self.world.now();
+        world.assert_first_rows(world.copies.as_ref().expect("they are durable"));
+        drop(world);
         self.write()?.fill_end = Some(end);
         Ok(())
     }
@@ -1218,6 +1583,9 @@ impl Destination for WorldDest {
         );
         write.copies.position = Some(end);
         write.in_source_txn = false;
+        // Before a later transaction can heal a fault, also one of the same flush.
+        let copies = &self.write.as_ref().expect("it writes").copies;
+        self.world.now().assert_rows(copies);
         Ok(())
     }
 
@@ -1240,13 +1608,18 @@ impl Destination for WorldDest {
             return Ok(position);
         }
         write.copies.live |= goes_live;
-        let live = write.copies.live;
+        if goes_live {
+            let until = self.world.now().written_until;
+            assert!(position >= Some(until), "the copies go live too early");
+        }
         self.commit_open(match goes_live {
             true => Step::GoLive,
             false => Step::Flush,
         })?;
-        if live {
-            self.world.now().assert_rows();
+        let mut world = self.world.now();
+        world.assert_rows(world.copies.as_ref().expect("they are durable"));
+        if world.saving.is_some() {
+            world.met.insert(Met::FlushInASave);
         }
         Ok(position)
     }
@@ -1268,6 +1641,7 @@ impl Destination for WorldDest {
     }
 }
 
+/// The state file.
 impl Stores for World {
     fn open(&self, _path: &Path) -> Result<Option<Arc<dyn Store>>, StoreError> {
         let mut world = self.now();
@@ -1292,6 +1666,7 @@ impl Stores for World {
             apply(first, &mut entries);
             world.state = Some(entries);
         })?;
+        world.assert_mirrors();
         world.state_is_open = true;
         Ok(Arc::new(WorldStore(self.clone())))
     }
@@ -1329,6 +1704,7 @@ impl Store for WorldStore {
     fn save(&self, writes: &[Write]) -> Result<(), StoreError> {
         let mut world = self.0.now();
         let meta = |key: &str| put_in(writes, "meta", key.as_bytes());
+        let is_read_again = meta("round").is_some() && meta("step").is_none();
         // Whether a table is done comes first.
         let done = |table| put_into(writes, table).map(|progress| progress[0] == 1);
         let step = if meta("pairing").is_some() {
@@ -1342,6 +1718,8 @@ impl Store for WorldStore {
                 [4] => Step::SaveFillEnd,
                 other => panic!("there is no step {other:?}"),
             }
+        } else if is_read_again {
+            Step::SaveReadAgain
         } else if let Some(done) = done("read") {
             match done {
                 true => Step::SaveTableRead,
@@ -1356,9 +1734,32 @@ impl Store for WorldStore {
             assert!(meta("made").is_some(), "no state saves this: {writes:?}");
             Step::NoteCopies
         };
+        if step == Step::Save {
+            let saving = world.saving.as_mut();
+            saving.expect("the source remembers it").writes = writes.to_vec();
+            // Meanwhile the run goes on, and others read what was there before.
+            let is_open = |world: &mut Lasting| {
+                let saving = world.saving.as_ref();
+                saving.is_some_and(|saving| saving.fate == Fate::Open)
+            };
+            let fate_is_known = &self.0.0.fate_is_known;
+            let known = fate_is_known.wait_timeout_while(world, PATIENCE, is_open);
+            (world, _) = known.unwrap_or_else(PoisonError::into_inner);
+            let saving = world.saving.as_ref();
+            if saving.is_some_and(|saving| saving.fate == Fate::Lost) {
+                return Err(Fault::Died.into());
+            }
+        }
         world.step(step, |world| {
             apply(writes, world.state.as_mut().expect("the file is there"));
+            if step == Step::Save {
+                world.saving = None;
+            }
         })?;
+        if is_read_again {
+            world.meets_a_round();
+        }
+        world.assert_mirrors();
         Ok(())
     }
 }
@@ -1372,16 +1773,16 @@ async fn die_at_any_point(new: fn() -> World, meanwhile: Meanwhile) -> (Vec<Step
     let mut fuse = Some(Fuse::Steps(0));
     while let Some(this) = fuse {
         let world = new();
-        let _show = ShowRuns(&world, meanwhile);
         let survived = world.run(Some(this)).await;
         if survived {
-            let world = world.now();
             world.assert_current();
-            whole.clone_from(&world.runs[0]);
+            whole.clone_from(&world.now().runs[0].steps);
         } else {
-            deaths.extend(world.now().died);
-            world.now().wait_for_the_next_run(meanwhile);
-            world.assert_resumes().await;
+            deaths.extend(world.now().died());
+            for world in world.left_by_the_death() {
+                world.now().wait_for_the_next_run(meanwhile);
+                world.assert_resumes().await;
+            }
         }
         fuse = this.next(survived);
     }
@@ -1406,20 +1807,21 @@ async fn die_twice(new: fn() -> World, meanwhile: Meanwhile) {
         if survived {
             continue;
         }
-        once.now().wait_for_the_next_run(meanwhile);
-        let mut second = Some(Fuse::Steps(0));
-        while let Some(this) = second {
-            let world = once.copy();
-            let _show = ShowRuns(&world, meanwhile);
-            let survived = world.run(Some(this)).await;
-            if survived {
-                world.now().assert_current();
-            } else {
-                world.now().wait_for_the_next_run(meanwhile);
-                world.assert_resumes().await;
-                pairs += 1;
+        for once in once.left_by_the_death() {
+            once.now().wait_for_the_next_run(meanwhile);
+            let mut second = Some(Fuse::Steps(0));
+            while let Some(this) = second {
+                let world = once.copy();
+                let survived = world.run(Some(this)).await;
+                if survived {
+                    world.assert_current();
+                } else {
+                    world.now().wait_for_the_next_run(meanwhile);
+                    world.assert_resumes().await;
+                    pairs += 1;
+                }
+                second = this.next(survived);
             }
-            second = this.next(survived);
         }
     }
     eprintln!("on the source between two runs: {meanwhile:?}; {pairs} pairs of deaths");
@@ -1428,11 +1830,18 @@ async fn die_twice(new: fn() -> World, meanwhile: Meanwhile) {
 #[tokio::test(start_paused = true)]
 async fn a_run_that_dies_at_any_point_is_resumed() {
     for meanwhile in MEANWHILE {
-        let (whole, calls) = die_at_any_point(World::new, meanwhile).await;
+        let (whole, calls) = die_at_any_point(World::by_hand, meanwhile).await;
         let mut steps = whole.iter();
         for kind in KINDS {
             assert!(steps.any(|step| *step == kind), "no {kind:?}: {whole:?}");
         }
+        // The save that begins with the first of these is still open at the second.
+        let mut pairs = whole.windows(2);
+        let is_open = |pair: &[Step]| pair == [Step::GoLive, Step::Flush];
+        assert!(
+            pairs.any(is_open),
+            "no save is open over a flush: {whole:?}"
+        );
         // The start for the mirrors, the one for the copies, and the stop between them.
         let every = [
             Died::In("start", 0),
@@ -1446,7 +1855,7 @@ async fn a_run_that_dies_at_any_point_is_resumed() {
 #[tokio::test(start_paused = true)]
 async fn a_run_that_dies_twice_is_resumed() {
     for meanwhile in MEANWHILE {
-        die_twice(World::new, meanwhile).await;
+        die_twice(World::by_hand, meanwhile).await;
     }
 }
 
