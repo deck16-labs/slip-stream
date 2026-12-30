@@ -7,8 +7,9 @@ pub mod store;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+use bytes::Bytes;
 use serde_json::Value;
 
 use self::redb::RedbStores;
@@ -28,6 +29,9 @@ const MODELS: Table = "models";
 const TABLES: Table = "tables";
 const FILL: Table = "fill";
 const SOURCE: Table = "source";
+
+/// How many entries a loop over a table reads at once.
+const PAGE: usize = 256;
 
 /// The state file of a `state_dir`.
 pub fn file_in(dir: &Path) -> PathBuf {
@@ -110,7 +114,7 @@ pub struct Saved {
 pub struct State {
     path: PathBuf,
     /// Shared with a save, which runs on a thread of its own.
-    store: Arc<Mutex<Box<dyn Store>>>,
+    store: Arc<dyn Store>,
     saved: Saved,
 }
 
@@ -126,11 +130,7 @@ impl State {
             store: &*store,
         }
         .saved()?;
-        Ok(Some(State {
-            path,
-            store: Arc::new(Mutex::new(store)),
-            saved,
-        }))
+        Ok(Some(State { path, store, saved }))
     }
 
     /// Makes the file. When there is one by now, that is `InUse`.
@@ -141,11 +141,7 @@ impl State {
         let store = blocking(move || stores.make(&at, &writes))
             .await
             .map_err(problem(&path, "write"))?;
-        Ok(State {
-            path,
-            store: Arc::new(Mutex::new(store)),
-            saved,
-        })
+        Ok(State { path, store, saved })
     }
 
     pub fn path(&self) -> &Path {
@@ -166,7 +162,7 @@ impl State {
         let (saved, first) = begin(new);
         let everything = |table| Write::DeleteRange {
             table,
-            from: Vec::new(),
+            from: Bytes::new(),
             to: None,
         };
         let mut writes: Vec<Write> = [META, MODELS, TABLES, FILL, SOURCE].map(everything).into();
@@ -235,7 +231,7 @@ impl State {
 
     async fn write(&self, writes: Vec<Write>) -> Result<(), StateError> {
         let store = self.store.clone();
-        blocking(move || store.lock().unwrap().save(&writes))
+        blocking(move || store.save(&writes))
             .await
             .map_err(problem(&self.path, "write"))
     }
@@ -252,19 +248,27 @@ struct SourceRecords<'a>(&'a State);
 impl Records for SourceRecords<'_> {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
         let State { path, store, .. } = self.0;
-        let value = store.lock().unwrap().get(SOURCE, key);
-        value.map_err(problem(path, "read"))
+        let value = value_of(&**store, SOURCE, key);
+        let value = value.map_err(problem(path, "read"))?;
+        Ok(value.map(Vec::from))
     }
 
     fn next(&self, from: &[u8]) -> Result<Option<Record>, StateError> {
         let State { path, store, .. } = self.0;
-        let next = store.lock().unwrap().next(SOURCE, from);
-        next.map_err(problem(path, "read"))
+        let page = store.page(SOURCE, from, 1);
+        let mut page = page.map_err(problem(path, "read"))?;
+        Ok(page.pop().map(|(key, value)| (key.into(), value.into())))
     }
 
     fn unreadable(&self) -> StateError {
         unreadable(&self.0.path, SOURCE)
     }
+}
+
+/// What one key has.
+fn value_of(store: &dyn Store, table: Table, key: &[u8]) -> Result<Option<Bytes>, StoreError> {
+    let mut values = store.get(table, &[Bytes::copy_from_slice(key)])?;
+    Ok(values.pop().flatten())
 }
 
 /// What the file of a new pipeline says, and what to write for it.
@@ -318,8 +322,8 @@ fn begin(new: NewPipeline) -> (Saved, Vec<Write>) {
 fn put(table: Table, key: &str, value: impl Into<Vec<u8>>) -> Write {
     Write::Put {
         table,
-        key: key.into(),
-        value: value.into(),
+        key: Bytes::copy_from_slice(key.as_bytes()),
+        value: value.into().into(),
     }
 }
 
@@ -327,13 +331,13 @@ fn record(change: RecordChange) -> Write {
     match change {
         RecordChange::Put { key, value } => Write::Put {
             table: SOURCE,
-            key,
-            value,
+            key: key.into(),
+            value: value.into(),
         },
         RecordChange::DeleteRange { from, to } => Write::DeleteRange {
             table: SOURCE,
-            from,
-            to: Some(to),
+            from: from.into(),
+            to: Some(to.into()),
         },
     }
 }
@@ -390,8 +394,8 @@ impl Reader<'_> {
         })
     }
 
-    fn get(&self, table: Table, key: &str) -> Result<Option<Vec<u8>>, StateError> {
-        let value = self.store.get(table, key.as_bytes());
+    fn get(&self, table: Table, key: &str) -> Result<Option<Bytes>, StateError> {
+        let value = value_of(self.store, table, key.as_bytes());
         value.map_err(problem(self.path, "read"))
     }
 
@@ -412,15 +416,18 @@ impl Reader<'_> {
         let mut entries = Vec::new();
         let mut from = Vec::new();
         loop {
-            let next = self.store.next(table, &from);
-            let Some((key, value)) = next.map_err(problem(self.path, "read"))? else {
+            let page = self.store.page(table, &from, PAGE);
+            let page = page.map_err(problem(self.path, "read"))?;
+            let Some((last, _)) = page.last() else {
                 return Ok(entries);
             };
-            // The first key that can follow this one.
-            from = [&key[..], &[0]].concat();
-            let name = String::from_utf8(key).ok();
-            let entry = name.and_then(|name| read(name, &value));
-            entries.push(entry.ok_or_else(|| self.unreadable(table))?);
+            // The first key that can follow it.
+            from = [&last[..], &[0]].concat();
+            for (key, value) in page {
+                let name = String::from_utf8(key.into()).ok();
+                let entry = name.and_then(|name| read(name, &value));
+                entries.push(entry.ok_or_else(|| self.unreadable(table))?);
+            }
         }
     }
 
@@ -680,10 +687,8 @@ mod tests {
         let store = RedbStores.open(&file_in(dir.path())).unwrap().unwrap();
         let mut contents = Vec::new();
         for table in [META, MODELS, TABLES, FILL, SOURCE] {
-            let mut from = Vec::new();
-            while let Some((key, value)) = store.next(table, &from).unwrap() {
-                from = [&key[..], &[0]].concat();
-                contents.push((table, String::from_utf8(key).unwrap(), value));
+            for (key, value) in store.page(table, b"", usize::MAX).unwrap() {
+                contents.push((table, String::from_utf8(key.into()).unwrap(), value.into()));
             }
         }
         contents
@@ -691,7 +696,7 @@ mod tests {
 
     /// Changes the file from outside. Its store must be closed.
     fn alter(dir: &StateDir, writes: &[Write]) {
-        let mut store = RedbStores.open(&file_in(dir.path())).unwrap().unwrap();
+        let store = RedbStores.open(&file_in(dir.path())).unwrap().unwrap();
         store.save(writes).unwrap();
     }
 
@@ -768,6 +773,29 @@ mod tests {
         assert_eq!(records.next(b"c2").unwrap(), record("c3", "x"));
         assert_eq!(records.next(b"d").unwrap(), record("t", "1"));
         assert_eq!(records.next(b"u").unwrap(), None);
+    }
+
+    /// More of them than are read at once.
+    #[tokio::test]
+    async fn many_models_and_tables_read_back() {
+        let names: Vec<String> = (0..2 * PAGE + 1).map(|n| format!("t{n:04}")).collect();
+        let new = NewPipeline {
+            models: names
+                .iter()
+                .map(|name| model(name, name, "select"))
+                .collect(),
+            tables: (0..)
+                .zip(&names)
+                .map(|(n, t)| table(t, n, &["id"]))
+                .collect(),
+            ..pipeline()
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let dir = StateDir::new(folder.path());
+        let state = State::make(&dir, new.clone()).await.unwrap();
+        let state = reopen(state, &dir);
+        assert_eq!(state.saved().models, new.models);
+        assert_eq!(state.saved().tables, new.tables);
     }
 
     #[tokio::test]
@@ -884,7 +912,7 @@ mod tests {
     }
 
     struct FailingStore {
-        store: Box<dyn Store>,
+        store: Arc<dyn Store>,
         fails: Failing,
     }
 
@@ -896,19 +924,19 @@ mod tests {
     }
 
     impl Stores for Failing {
-        fn open(&self, path: &Path) -> Result<Option<Box<dyn Store>>, StoreError> {
+        fn open(&self, path: &Path) -> Result<Option<Arc<dyn Store>>, StoreError> {
             let store = RedbStores.open(path)?;
-            Ok(store.map(|store| -> Box<dyn Store> {
-                Box::new(FailingStore {
+            Ok(store.map(|store| -> Arc<dyn Store> {
+                Arc::new(FailingStore {
                     store,
                     fails: self.clone(),
                 })
             }))
         }
 
-        fn make(&self, path: &Path, first: &[Write]) -> Result<Box<dyn Store>, StoreError> {
+        fn make(&self, path: &Path, first: &[Write]) -> Result<Arc<dyn Store>, StoreError> {
             fail(&self.saves)?;
-            Ok(Box::new(FailingStore {
+            Ok(Arc::new(FailingStore {
                 store: RedbStores.make(path, first)?,
                 fails: self.clone(),
             }))
@@ -916,17 +944,17 @@ mod tests {
     }
 
     impl Store for FailingStore {
-        fn get(&self, table: Table, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        fn get(&self, table: Table, keys: &[Bytes]) -> Result<Vec<Option<Bytes>>, StoreError> {
             fail(&self.fails.reads)?;
-            self.store.get(table, key)
+            self.store.get(table, keys)
         }
 
-        fn next(&self, table: Table, from: &[u8]) -> Result<Option<Entry>, StoreError> {
+        fn page(&self, table: Table, from: &[u8], limit: usize) -> Result<Vec<Entry>, StoreError> {
             fail(&self.fails.reads)?;
-            self.store.next(table, from)
+            self.store.page(table, from, limit)
         }
 
-        fn save(&mut self, writes: &[Write]) -> Result<(), StoreError> {
+        fn save(&self, writes: &[Write]) -> Result<(), StoreError> {
             fail(&self.fails.saves)?;
             self.store.save(writes)
         }
@@ -1014,15 +1042,11 @@ mod tests {
         assert_eq!(told(&failing), cannot_read);
 
         // T3, which comes before anything else is read.
-        let newer = |key: &str, value: &[u8]| Write::Put {
-            table: META,
-            key: key.into(),
-            value: value.into(),
-        };
-        alter(
-            &dir,
-            &[newer("version", &[0, 0, 0, 2]), newer("names", b"")],
-        );
+        let newer = [
+            super::put(META, "version", [0, 0, 0, 2]),
+            super::put(META, "names", []),
+        ];
+        alter(&dir, &newer);
         assert_eq!(
             told(&dir),
             format!(
@@ -1053,12 +1077,7 @@ mod tests {
         let order = "public.order";
         let altered = |table: Table, key: &str, value: &str| {
             fs::write(&path, &whole).unwrap();
-            let write = Write::Put {
-                table,
-                key: key.into(),
-                value: value.into(),
-            };
-            alter(&dir, &[write]);
+            alter(&dir, &[super::put(table, key, value)]);
             State::open(&dir).err()
         };
         let damaged = |name: &str| {
@@ -1109,20 +1128,21 @@ mod tests {
             fs::write(&path, &whole).unwrap();
             let write = Write::Put {
                 table,
-                key: vec![0xFF],
-                value: b"{}".to_vec(),
+                key: Bytes::from_static(&[0xFF]),
+                value: Bytes::from_static(b"{}"),
             };
             alter(&dir, &[write]);
             assert_eq!(State::open(&dir).err(), damaged(table));
         }
 
         // Entries that are not there.
+        let bytes = |text: &str| Bytes::copy_from_slice(text.as_bytes());
         let missing = |table: Table, key: &str, end: Option<&str>| {
             fs::write(&path, &whole).unwrap();
             let write = Write::DeleteRange {
                 table,
-                from: key.into(),
-                to: end.map(Into::into),
+                from: bytes(key),
+                to: end.map(bytes),
             };
             alter(&dir, &[write]);
             State::open(&dir).err()

@@ -15,6 +15,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
 use tokio::time::{Instant, sleep, sleep_until};
 
 use super::{RunError, run_with};
@@ -22,7 +23,7 @@ use crate::change::{ChangeBatch, ChangeBatchBuilder, ColumnSpec, Op, ValueKind, 
 use crate::config::TableName;
 use crate::dest::{CopyShape, Destination, Found, OpenError, Opening, Reached, Standing};
 use crate::engine::Timings;
-use crate::engine::fake::{Entries, apply, names, next_entry, number_of, put_in};
+use crate::engine::fake::{Entries, apply, names, number_of, page_of, put_in, values_of};
 use crate::fill::{FillReport, FillStage, KeyValue, RowKey};
 use crate::model::{Plan, plan_over};
 use crate::pairing::PairingId;
@@ -363,7 +364,7 @@ impl Lasting {
             assert_eq!(slot, self.told[0], "nothing is saved");
             return;
         };
-        let bytes = |key: &str| &state[&("meta", key.as_bytes().to_vec())][..];
+        let bytes = |key: &'static str| &state[&("meta", key.into())][..];
         let position = |key| Position::from_bytes(bytes(key).try_into().unwrap());
         let saved = position("position");
         let copies = self.copies.as_ref();
@@ -409,8 +410,8 @@ impl Lasting {
         assert_eq!(self.slot, self.head(), "the slot's position");
         let state = self.state.as_ref().unwrap();
         assert_eq!(
-            state[&("meta", b"made".to_vec())],
-            [1],
+            state[&("meta", "made".into())],
+            [1][..],
             "the copies are noted"
         );
     }
@@ -1067,19 +1068,19 @@ impl Destination for WorldDest {
 }
 
 impl Stores for World {
-    fn open(&self, _path: &Path) -> Result<Option<Box<dyn Store>>, StoreError> {
+    fn open(&self, _path: &Path) -> Result<Option<Arc<dyn Store>>, StoreError> {
         let mut world = self.now();
         if world.state_is_open {
             return Err(StoreError::InUse);
         }
         world.state_is_open = world.state.is_some();
         Ok(match world.state_is_open {
-            true => Some(Box::new(WorldStore(self.clone()))),
+            true => Some(Arc::new(WorldStore(self.clone()))),
             false => None,
         })
     }
 
-    fn make(&self, _path: &Path, first: &[Write]) -> Result<Box<dyn Store>, StoreError> {
+    fn make(&self, _path: &Path, first: &[Write]) -> Result<Arc<dyn Store>, StoreError> {
         let mut world = self.now();
         world.alive()?;
         if world.state.is_some() {
@@ -1091,7 +1092,7 @@ impl Stores for World {
             world.state = Some(entries);
         })?;
         world.state_is_open = true;
-        Ok(Box::new(WorldStore(self.clone())))
+        Ok(Arc::new(WorldStore(self.clone())))
     }
 }
 
@@ -1105,21 +1106,21 @@ impl Drop for WorldStore {
 }
 
 impl Store for WorldStore {
-    fn get(&self, table: Table, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+    fn get(&self, table: Table, keys: &[Bytes]) -> Result<Vec<Option<Bytes>>, StoreError> {
         let world = self.0.now();
         world.alive()?;
         let entries = world.state.as_ref().expect("the file is there");
-        Ok(entries.get(&(table, key.to_vec())).cloned())
+        Ok(values_of(entries, table, keys))
     }
 
-    fn next(&self, table: Table, from: &[u8]) -> Result<Option<Entry>, StoreError> {
+    fn page(&self, table: Table, from: &[u8], limit: usize) -> Result<Vec<Entry>, StoreError> {
         let world = self.0.now();
         world.alive()?;
         let entries = world.state.as_ref().expect("the file is there");
-        Ok(next_entry(entries, table, from))
+        Ok(page_of(entries, table, from, limit))
     }
 
-    fn save(&mut self, writes: &[Write]) -> Result<(), StoreError> {
+    fn save(&self, writes: &[Write]) -> Result<(), StoreError> {
         let mut world = self.0.now();
         let has = |key: &str| put_in(writes, "meta", key.as_bytes()).is_some();
         let step = if has("pairing") {

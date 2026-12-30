@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
 use tokio::time::Instant;
 
 use crate::change::{ChangeBatch, ChangeBatchBuilder, ColumnSpec, Op, ValueKind, ValueRef};
@@ -512,11 +513,11 @@ pub(crate) struct FakeStores {
 struct FakeStore {
     recorder: Recorder,
     fail: Option<Fail>,
-    entries: Entries,
+    entries: Mutex<Entries>,
 }
 
 /// What a store in memory holds, in the order of the tables and their keys.
-pub(crate) type Entries = BTreeMap<(Table, Vec<u8>), Vec<u8>>;
+pub(crate) type Entries = BTreeMap<(Table, Bytes), Bytes>;
 
 /// Makes the changes of a save, in order.
 pub(crate) fn apply(writes: &[Write], entries: &mut Entries) {
@@ -524,6 +525,9 @@ pub(crate) fn apply(writes: &[Write], entries: &mut Entries) {
         match write {
             Write::Put { table, key, value } => {
                 entries.insert((table, key.clone()), value.clone());
+            }
+            Write::Delete { table, key } => {
+                entries.remove(&(*table, key.clone()));
             }
             Write::DeleteRange { table, from, to } => {
                 entries.retain(|(of, key), _| {
@@ -534,11 +538,20 @@ pub(crate) fn apply(writes: &[Write], entries: &mut Entries) {
     }
 }
 
-/// The first of `entries` in `table` at or after `from`.
-pub(crate) fn next_entry(entries: &Entries, table: Table, from: &[u8]) -> Option<Entry> {
-    let mut entries = entries.range((table, from.to_vec())..);
-    let next = entries.next().filter(|((of, _), _)| *of == table);
-    next.map(|((_, key), value)| (key.clone(), value.clone()))
+/// What each of `keys` has in `table`.
+pub(crate) fn values_of(entries: &Entries, table: Table, keys: &[Bytes]) -> Vec<Option<Bytes>> {
+    let value = |key: &Bytes| entries.get(&(table, key.clone())).cloned();
+    keys.iter().map(value).collect()
+}
+
+/// The first `limit` of `entries` in `table` from `from` on.
+pub(crate) fn page_of(entries: &Entries, table: Table, from: &[u8], limit: usize) -> Vec<Entry> {
+    let entries = entries.range((table, Bytes::copy_from_slice(from))..);
+    entries
+        .take_while(|((of, _), _)| *of == table)
+        .take(limit)
+        .map(|((_, key), value)| (key.clone(), value.clone()))
+        .collect()
 }
 
 /// A `state_dir` kept by the fakes, `/srv/slip/state`.
@@ -576,25 +589,25 @@ pub(crate) async fn unmade_state_at(source: &FakeSource, saved: u64, fail: Optio
 }
 
 impl Stores for FakeStores {
-    fn open(&self, _path: &Path) -> Result<Option<Box<dyn Store>>, StoreError> {
+    fn open(&self, _path: &Path) -> Result<Option<Arc<dyn Store>>, StoreError> {
         Ok(None)
     }
 
-    fn make(&self, _path: &Path, first: &[Write]) -> Result<Box<dyn Store>, StoreError> {
-        let mut store = FakeStore {
+    fn make(&self, _path: &Path, first: &[Write]) -> Result<Arc<dyn Store>, StoreError> {
+        let store = FakeStore {
             recorder: self.recorder.clone(),
             fail: self.fail,
-            entries: BTreeMap::new(),
+            entries: Mutex::default(),
         };
         self.recorder.record(Call::Make);
         store.write(first);
-        Ok(Box::new(store))
+        Ok(Arc::new(store))
     }
 }
 
 impl FakeStore {
-    fn write(&mut self, writes: &[Write]) {
-        apply(writes, &mut self.entries);
+    fn write(&self, writes: &[Write]) {
+        apply(writes, &mut self.entries.lock().unwrap());
         let saved = put_in(writes, "meta", b"position").map(position);
         if saved.is_some() {
             // What the source remembers of it goes with it.
@@ -633,15 +646,15 @@ fn number(bytes: &[u8]) -> u64 {
 }
 
 impl Store for FakeStore {
-    fn get(&self, table: Table, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
-        Ok(self.entries.get(&(table, key.to_vec())).cloned())
+    fn get(&self, table: Table, keys: &[Bytes]) -> Result<Vec<Option<Bytes>>, StoreError> {
+        Ok(values_of(&self.entries.lock().unwrap(), table, keys))
     }
 
-    fn next(&self, table: Table, from: &[u8]) -> Result<Option<Entry>, StoreError> {
-        Ok(next_entry(&self.entries, table, from))
+    fn page(&self, table: Table, from: &[u8], limit: usize) -> Result<Vec<Entry>, StoreError> {
+        Ok(page_of(&self.entries.lock().unwrap(), table, from, limit))
     }
 
-    fn save(&mut self, writes: &[Write]) -> Result<(), StoreError> {
+    fn save(&self, writes: &[Write]) -> Result<(), StoreError> {
         let made_again = put_in(writes, "meta", b"pairing").is_some();
         let saved = put_in(writes, "meta", b"position").map(position);
         let flush = put_in(writes, "meta", b"flush").map(number);

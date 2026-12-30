@@ -4,8 +4,12 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::ops::Bound;
 use std::os::unix::fs::OpenOptionsExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use bytes::Bytes;
 use redb::backends::FileBackend;
 use redb::{
     Builder, Database, DatabaseError, Error, ReadOnlyTable, ReadableDatabase, ReadableTable,
@@ -25,8 +29,8 @@ const NEW: &str = ".new-";
 pub struct RedbStores;
 
 impl Stores for RedbStores {
-    fn open(&self, path: &Path) -> Result<Option<Box<dyn Store>>, StoreError> {
-        let database = match builder().open(path) {
+    fn open(&self, path: &Path) -> Result<Option<Arc<dyn Store>>, StoreError> {
+        let database = match caught(|| builder().open(path))? {
             Err(DatabaseError::Storage(StorageError::Io(error)))
                 if error.kind() == io::ErrorKind::NotFound =>
             {
@@ -35,10 +39,10 @@ impl Stores for RedbStores {
             opened => opened.map_err(told)?,
         };
         remove_leftovers(path);
-        Ok(Some(Box::new(RedbStore { database })))
+        Ok(Some(Arc::new(RedbStore::of(database))))
     }
 
-    fn make(&self, path: &Path, first: &[Write]) -> Result<Box<dyn Store>, StoreError> {
+    fn make(&self, path: &Path, first: &[Write]) -> Result<Arc<dyn Store>, StoreError> {
         let working = working_name(path)?;
         let made = new_file(&working)
             .and_then(|file| store_in(file, first))
@@ -47,16 +51,13 @@ impl Stores for RedbStores {
             // A start that goes on failing would leave one each time.
             let _ = fs::remove_file(&working);
         }
-        Ok(Box::new(made?))
+        Ok(Arc::new(made?))
     }
 }
 
 fn builder() -> Builder {
     let mut builder = Builder::new();
-    builder
-        .set_cache_size(CACHE)
-        // Without it, redb may panic on a damaged file. It reads the whole file.
-        .set_check_integrity_on_open(true);
+    builder.set_cache_size(CACHE);
     builder
 }
 
@@ -83,8 +84,8 @@ fn new_file(path: &Path) -> Result<FileBackend, StoreError> {
 
 /// Makes a store in `file`, which is empty, with `first` in it, durably.
 fn store_in(file: impl StorageBackend, first: &[Write]) -> Result<RedbStore, StoreError> {
-    let database = builder().create_with_backend(file).map_err(told)?;
-    let mut store = RedbStore { database };
+    let database = caught(|| builder().create_with_backend(file))?;
+    let store = RedbStore::of(database.map_err(told)?);
     store.save(first)?;
     Ok(store)
 }
@@ -134,11 +135,28 @@ fn folder(path: &Path) -> &Path {
     }
 }
 
+/// Does `work`, which calls redb, and gives an error if that panicked. redb trusts what it
+/// reads, so on a damaged file nearly every call of it can panic, also the drop that closes
+/// the file.
+///
+/// Rust lets nobody catch a panic that comes while another one unwinds. redb has a few of
+/// those, in a commit on a damaged file, and they end the process.
+fn caught<T>(work: impl FnOnce() -> T) -> Result<T, StoreError> {
+    catch_unwind(AssertUnwindSafe(work)).map_err(|_| panicked())
+}
+
+/// What a panic of redb means here. Its own text went to stderr.
+fn panicked() -> StoreError {
+    StoreError::Damaged("redb stopped with an internal error".to_string())
+}
+
 /// What a redb error means here.
 fn told(error: impl Into<Error>) -> StoreError {
     match error.into() {
         Error::DatabaseAlreadyOpen | Error::LockProtocolMismatch => StoreError::InUse,
         Error::Corrupted(reason) => StoreError::Damaged(reason),
+        // By a panic in a call on another thread.
+        Error::LockPoisoned(_) => panicked(),
         Error::Io(error) if error.kind() == io::ErrorKind::InvalidData => {
             StoreError::Damaged(error.to_string())
         }
@@ -158,72 +176,140 @@ fn told(error: impl Into<Error>) -> StoreError {
 
 /// An open redb file. redb keeps it locked as long as this lives.
 pub struct RedbStore {
-    database: Database,
+    /// `None` only while this is dropped.
+    database: Option<Database>,
+    /// Whether redb panicked. Nobody knows what it left behind, so it is not called again.
+    has_panicked: AtomicBool,
 }
 
-type Bytes = &'static [u8];
+type Slice = &'static [u8];
 
-fn definition(table: Table) -> TableDefinition<'static, Bytes, Bytes> {
+fn definition(table: Table) -> TableDefinition<'static, Slice, Slice> {
     TableDefinition::new(table)
 }
 
+/// A table as of the last save, which stays that way. `None` when nothing was ever put in it.
+fn open_table(
+    database: &Database,
+    table: Table,
+) -> Result<Option<ReadOnlyTable<Slice, Slice>>, StoreError> {
+    let read = database.begin_read().map_err(told)?;
+    match read.open_table(definition(table)) {
+        Err(TableError::TableDoesNotExist(_)) => Ok(None),
+        opened => opened.map(Some).map_err(told),
+    }
+}
+
 impl RedbStore {
-    /// `None` when nothing was ever put in the table.
-    fn table(&self, table: Table) -> Result<Option<ReadOnlyTable<Bytes, Bytes>>, StoreError> {
-        let read = self.database.begin_read().map_err(told)?;
-        match read.open_table(definition(table)) {
-            Err(TableError::TableDoesNotExist(_)) => Ok(None),
-            opened => opened.map(Some).map_err(told),
+    fn of(database: Database) -> RedbStore {
+        RedbStore {
+            database: Some(database),
+            has_panicked: AtomicBool::new(false),
         }
+    }
+
+    /// Does `work`, unless redb has panicked before. Nothing of redb may leave it, because a
+    /// drop can panic too.
+    fn call<T>(
+        &self,
+        work: impl FnOnce(&Database) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        if self.has_panicked.load(Ordering::Relaxed) {
+            return Err(panicked());
+        }
+        let database = self.database.as_ref().expect("only the drop takes it");
+        let done = caught(|| work(database));
+        if done.is_err() {
+            self.has_panicked.store(true, Ordering::Relaxed);
+        }
+        done?
+    }
+}
+
+impl Drop for RedbStore {
+    fn drop(&mut self) {
+        let database = self.database.take();
+        // redb closes the file, and nobody is left to tell of an error.
+        let _ = caught(|| drop(database));
     }
 }
 
 impl Store for RedbStore {
-    fn get(&self, table: Table, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
-        let Some(table) = self.table(table)? else {
-            return Ok(None);
-        };
-        let value = table.get(key).map_err(told)?;
-        Ok(value.map(|value| value.value().to_vec()))
+    fn get(&self, table: Table, keys: &[Bytes]) -> Result<Vec<Option<Bytes>>, StoreError> {
+        self.call(|database| {
+            let Some(table) = open_table(database, table)? else {
+                return Ok(vec![None; keys.len()]);
+            };
+            let get = |key: &Bytes| {
+                let value = table.get(&key[..]).map_err(told)?;
+                Ok(value.map(|value| Bytes::copy_from_slice(value.value())))
+            };
+            keys.iter().map(get).collect()
+        })
     }
 
-    fn next(&self, table: Table, from: &[u8]) -> Result<Option<Entry>, StoreError> {
-        let Some(table) = self.table(table)? else {
-            return Ok(None);
-        };
-        let first = table.range(from..).map_err(told)?.next();
-        let first = first.transpose().map_err(told)?;
-        Ok(first.map(|(key, value)| (key.value().to_vec(), value.value().to_vec())))
-    }
-
-    fn save(&mut self, writes: &[Write]) -> Result<(), StoreError> {
-        // One that is dropped before its commit changes nothing.
-        let transaction = self.database.begin_write().map_err(told)?;
-        for write in writes {
-            let (Write::Put { table, .. } | Write::DeleteRange { table, .. }) = write;
-            let mut table = transaction.open_table(definition(table)).map_err(told)?;
-            match write {
-                Write::Put { key, value, .. } => {
-                    table.insert(&key[..], &value[..]).map_err(told)?;
+    fn page(&self, table: Table, from: &[u8], limit: usize) -> Result<Vec<Entry>, StoreError> {
+        self.call(|database| {
+            let Some(table) = open_table(database, table)? else {
+                return Ok(Vec::new());
+            };
+            let mut page: Vec<Entry> = Vec::new();
+            for entry in table.range(from..).map_err(told)?.take(limit) {
+                let (key, value) = entry.map_err(told)?;
+                let key = Bytes::copy_from_slice(key.value());
+                // Whoever goes on from a damaged last key could go round for ever.
+                if page.last().map_or(key < from, |(last, _)| key <= last) {
+                    let reason = "its keys are out of order".to_string();
+                    return Err(StoreError::Damaged(reason));
                 }
-                Write::DeleteRange { from, to, .. } => {
-                    let to = to.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
-                    table
-                        .retain_in((Bound::Included(&from[..]), to), |_, _| false)
-                        .map_err(told)?;
+                page.push((key, Bytes::copy_from_slice(value.value())));
+            }
+            Ok(page)
+        })
+    }
+
+    fn save(&self, writes: &[Write]) -> Result<(), StoreError> {
+        self.call(|database| {
+            // One that is dropped before its commit changes nothing.
+            let mut transaction = database.begin_write().map_err(told)?;
+            // After a kill, redb would otherwise read the whole file to open it.
+            transaction.set_quick_repair(true);
+            for writes in writes.chunk_by(|one, next| one.table() == next.table()) {
+                let table = definition(writes[0].table());
+                let mut table = transaction.open_table(table).map_err(told)?;
+                for write in writes {
+                    apply(write, &mut table).map_err(told)?;
                 }
             }
-        }
-        // redb's default is a commit that is durable when it returns.
-        transaction.commit().map_err(told)
+            // redb's default is a commit that is durable when it returns.
+            transaction.commit().map_err(told)
+        })
     }
+}
+
+/// Makes a change in its table.
+fn apply(write: &Write, table: &mut redb::Table<Slice, Slice>) -> Result<(), StorageError> {
+    match write {
+        Write::Put { key, value, .. } => {
+            table.insert(&key[..], &value[..])?;
+        }
+        Write::Delete { key, .. } => {
+            table.remove(&key[..])?;
+        }
+        Write::DeleteRange { from, to, .. } => {
+            let to = to.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+            table.retain_in((Bound::Included(&from[..]), to), |_, _| false)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Barrier};
+    use std::sync::Barrier;
+    use std::sync::atomic::AtomicUsize;
     use std::thread;
 
     use redb::BackendError;
@@ -233,20 +319,35 @@ mod tests {
     const A: Table = "a";
     const B: Table = "b";
 
+    fn bytes(text: &str) -> Bytes {
+        Bytes::copy_from_slice(text.as_bytes())
+    }
+
     fn put(table: Table, key: &str, value: &str) -> Write {
         Write::Put {
             table,
-            key: key.into(),
-            value: value.into(),
+            key: bytes(key),
+            value: bytes(value),
         }
     }
 
-    fn delete(table: Table, from: &str, to: Option<&str>) -> Write {
+    fn delete(table: Table, key: &str) -> Write {
+        Write::Delete {
+            table,
+            key: bytes(key),
+        }
+    }
+
+    fn delete_range(table: Table, from: &str, to: Option<&str>) -> Write {
         Write::DeleteRange {
             table,
-            from: from.into(),
-            to: to.map(Into::into),
+            from: bytes(from),
+            to: to.map(bytes),
         }
+    }
+
+    fn entry(key: &str, value: &str) -> Entry {
+        (bytes(key), bytes(value))
     }
 
     /// What a new file holds: more than one page of it.
@@ -257,36 +358,34 @@ mod tests {
         writes
     }
 
-    /// Every entry of a table, in the order `next` gives them.
-    fn entries(store: &dyn Store, table: Table) -> Result<Vec<(String, String)>, StoreError> {
-        let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+    /// Every entry of a table, in the order that its pages of at most `limit` give them.
+    fn paged(store: &dyn Store, table: Table, limit: usize) -> Result<Vec<Entry>, StoreError> {
         let mut entries = Vec::new();
         let mut from = Vec::new();
-        while let Some((key, value)) = store.next(table, &from)? {
-            entries.push((text(&key), text(&value)));
-            from = key;
-            from.push(0);
+        loop {
+            let page = store.page(table, &from, limit)?;
+            let Some((last, _)) = page.last() else {
+                return Ok(entries);
+            };
+            from = [&last[..], &[0]].concat();
+            entries.extend(page);
+            assert!(entries.len() < 100_000, "the pages do not end");
         }
-        Ok(entries)
+    }
+
+    fn entries(store: &dyn Store, table: Table) -> Result<Vec<Entry>, StoreError> {
+        paged(store, table, 64)
     }
 
     /// Whether the store holds `writes`, which only put, and nothing else in their tables.
     fn holds(store: &dyn Store, writes: &[Write]) -> Result<bool, StoreError> {
         for table in [A, B] {
-            let mut expected: Vec<(String, String)> = Vec::new();
-            for write in writes {
-                match write {
-                    Write::Put {
-                        table: of,
-                        key,
-                        value,
-                    } if *of == table => expected.push((
-                        String::from_utf8(key.clone()).unwrap(),
-                        String::from_utf8(value.clone()).unwrap(),
-                    )),
-                    Write::Put { .. } => {}
-                    Write::DeleteRange { .. } => panic!("only puts"),
-                }
+            let mut expected = Vec::new();
+            for write in writes.iter().filter(|write| write.table() == table) {
+                let Write::Put { key, value, .. } = write else {
+                    panic!("only puts");
+                };
+                expected.push((key.clone(), value.clone()));
             }
             if entries(store, table)? != expected {
                 return Ok(false);
@@ -295,7 +394,7 @@ mod tests {
         Ok(true)
     }
 
-    fn open(path: &Path) -> Box<dyn Store> {
+    fn open(path: &Path) -> Arc<dyn Store> {
         RedbStores.open(path).unwrap().expect("there is a file")
     }
 
@@ -319,13 +418,13 @@ mod tests {
         let made = RedbStores.make(&path, &first()).unwrap();
         assert!(holds(&*made, &first()).unwrap());
         drop(made);
-        let mut store = open(&path);
+        let store = open(&path);
         assert!(holds(&*store, &first()).unwrap());
 
         // In the order they are given, over what is there.
         store
             .save(&[
-                delete(A, "", None),
+                delete_range(A, "", None),
                 put(A, "a", "old"),
                 put(A, "c", "3"),
                 put(A, "b", "2"),
@@ -335,44 +434,178 @@ mod tests {
             ])
             .unwrap();
         drop(store);
-        let mut store = open(&path);
-        let pair = |key: &str, value: &str| (key.to_string(), value.to_string());
+        let store = open(&path);
         assert_eq!(
             entries(&*store, A).unwrap(),
             [
-                pair("a", "1"),
-                pair("ab", "12"),
-                pair("b", "2"),
-                pair("c", "3")
+                entry("a", "1"),
+                entry("ab", "12"),
+                entry("b", "2"),
+                entry("c", "3")
             ]
         );
-        assert_eq!(store.get(A, b"ab").unwrap().as_deref(), Some(&b"12"[..]));
-        assert_eq!(store.get(A, b"aa").unwrap(), None);
-        assert_eq!(store.get("none", b"a").unwrap(), None);
-        assert_eq!(store.next(A, b"d").unwrap(), None);
-        assert_eq!(store.next("none", b"").unwrap(), None);
+        // Each key's own, in the order they are asked for.
+        let keys = ["c", "aa", "ab", "c"].map(bytes);
+        let three = Some(bytes("3"));
+        assert_eq!(
+            store.get(A, &keys).unwrap(),
+            [three.clone(), None, Some(bytes("12")), three]
+        );
+        assert!(store.get(A, &[]).unwrap().is_empty());
+        assert_eq!(store.get("none", &keys).unwrap(), [None, None, None, None]);
 
         // Up to `to` and without it, and nothing when that is not past `from`.
         store
             .save(&[
-                delete(A, "ab", Some("c")),
-                delete(B, "two", Some("one")),
-                delete("none", "", None),
+                delete_range(A, "ab", Some("c")),
+                delete_range(B, "two", Some("one")),
+                delete_range("none", "", None),
             ])
             .unwrap();
         drop(store);
-        let mut store = open(&path);
+        let store = open(&path);
         assert_eq!(
             entries(&*store, A).unwrap(),
-            [pair("a", "1"), pair("c", "3")]
+            [entry("a", "1"), entry("c", "3")]
         );
         assert_eq!(
             entries(&*store, B).unwrap(),
-            [pair("one", "1"), pair("two", "2")]
+            [entry("one", "1"), entry("two", "2")]
         );
-        store.save(&[delete(A, "b", None)]).unwrap();
+        store.save(&[delete_range(A, "b", None)]).unwrap();
         drop(store);
-        assert_eq!(entries(&*open(&path), A).unwrap(), [pair("a", "1")]);
+        assert_eq!(entries(&*open(&path), A).unwrap(), [entry("a", "1")]);
+    }
+
+    #[test]
+    fn a_deleted_key_is_gone_and_its_neighbours_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        let store = RedbStores
+            .make(
+                &path,
+                &[
+                    put(A, "a", "1"),
+                    put(A, "b", "2"),
+                    put(A, "b\0", "3"),
+                    put(A, "c", "4"),
+                    put(B, "b", "5"),
+                ],
+            )
+            .unwrap();
+        store
+            .save(&[delete(A, "b"), delete(A, "bb"), delete("none", "b")])
+            .unwrap();
+        let left = [entry("a", "1"), entry("b\0", "3"), entry("c", "4")];
+        assert_eq!(entries(&*store, A).unwrap(), left);
+        assert_eq!(entries(&*store, B).unwrap(), [entry("b", "5")]);
+        assert_eq!(
+            store.get(A, &["a", "b", "b\0"].map(bytes)).unwrap(),
+            [Some(bytes("1")), None, Some(bytes("3"))]
+        );
+
+        // Beside other writes of its key, in the order they are given.
+        store
+            .save(&[
+                delete(A, "a"),
+                put(A, "a", "6"),
+                put(A, "c", "7"),
+                delete(A, "c"),
+            ])
+            .unwrap();
+        drop(store);
+        let left = [entry("a", "6"), entry("b\0", "3")];
+        assert_eq!(entries(&*open(&path), A).unwrap(), left);
+    }
+
+    #[test]
+    fn pages_go_on_where_the_last_one_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        let store = RedbStores.make(&path, &first()).unwrap();
+        let whole = store.page(A, b"", 1000).unwrap();
+        assert_eq!(whole.len(), 100);
+        assert!(whole.is_sorted_by(|(one, _), (next, _)| one < next));
+
+        // 14 pages of 7 rows and one of 2, and nothing after them.
+        let (mut pages, mut from) = (Vec::new(), Vec::new());
+        loop {
+            let page = store.page(A, &from, 7).unwrap();
+            let Some((last, _)) = page.last() else {
+                break;
+            };
+            from = [&last[..], &[0]].concat();
+            pages.push(page);
+        }
+        let sizes: Vec<usize> = pages.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [vec![7; 14], vec![2]].concat());
+        assert_eq!(pages.concat(), whole);
+
+        // From a key that is there it begins with that, and otherwise with the one after.
+        assert_eq!(store.page(A, b"key 098", 1).unwrap(), whole[98..99]);
+        assert_eq!(store.page(A, b"key 0975", 7).unwrap(), whole[98..]);
+        assert!(store.page(A, b"key 1", 7).unwrap().is_empty());
+        assert!(store.page(A, b"", 0).unwrap().is_empty());
+        assert!(store.page("none", b"", 7).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_store_can_be_read_while_it_saves() {
+        const ROWS: u32 = 20_000;
+        const SAVES: usize = 4;
+        let key = |row: u32| Bytes::copy_from_slice(&row.to_be_bytes());
+        let all_with = |value: usize| -> Vec<Write> {
+            let put = |row| Write::Put {
+                table: A,
+                key: key(row),
+                value: Bytes::copy_from_slice(&value.to_be_bytes()),
+            };
+            (0..ROWS).map(put).collect()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        let store = RedbStores.make(&path, &all_with(0)).unwrap();
+
+        // How often a save began or ended: odd while one runs.
+        let moments = AtomicUsize::new(0);
+        let mut during = 0;
+        thread::scope(|scope| {
+            let saver = scope.spawn(|| {
+                for value in 1..=SAVES {
+                    let writes = all_with(value);
+                    moments.fetch_add(1, Ordering::SeqCst);
+                    store.save(&writes).unwrap();
+                    moments.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            // Many, so that a save often ends in the middle of a read.
+            let far: Vec<Bytes> = (0..ROWS).step_by(10).map(key).collect();
+            for by_page in [false, true].into_iter().cycle() {
+                if saver.is_finished() {
+                    break;
+                }
+                let before = moments.load(Ordering::SeqCst);
+                let found: Vec<Bytes> = if by_page {
+                    let page = store.page(A, b"", far.len()).unwrap();
+                    page.into_iter().map(|(_, value)| value).collect()
+                } else {
+                    let found = store.get(A, &far).unwrap();
+                    found.into_iter().map(|value| value.unwrap()).collect()
+                };
+                let after = moments.load(Ordering::SeqCst);
+                assert_eq!(found.len(), far.len());
+                assert!(
+                    found.iter().all(|value| *value == found[0]),
+                    "half of a save was seen"
+                );
+                let value = usize::from_be_bytes(found[0][..].try_into().unwrap());
+                let saved = before / 2..=after.div_ceil(2);
+                assert!(saved.contains(&value), "{value} is not in {saved:?}");
+                during += usize::from(before % 2 == 1 && before == after);
+            }
+        });
+        assert!(during > 0, "every read waited for a save");
+        assert!(holds(&*store, &all_with(SAVES)).unwrap());
     }
 
     #[test]
@@ -481,79 +714,267 @@ mod tests {
         );
     }
 
-    #[test]
-    fn damage_is_told_and_never_panics() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state.redb");
-        let mut store = RedbStores.make(&path, &first()).unwrap();
+    /// Copies of a file, damaged in ways that are the same in every run.
+    ///
+    /// If one ever ends the tests with "panic in a destructor during cleanup", it is one of
+    /// the panics that `caught` cannot catch. Begin with another `random` then.
+    struct Damaged<'a> {
+        whole: &'a [u8],
+        random: u64,
+    }
+
+    impl Damaged<'_> {
+        /// SplitMix64
+        fn random(&mut self) -> usize {
+            self.random = self.random.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut random = self.random;
+            random = (random ^ (random >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            random = (random ^ (random >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            (random ^ (random >> 31)) as usize
+        }
+    }
+
+    impl Iterator for Damaged<'_> {
+        type Item = Vec<u8>;
+
+        /// One with up to 64 other bytes in a row.
+        fn next(&mut self) -> Option<Vec<u8>> {
+            let mut copy = self.whole.to_vec();
+            let at = self.random() % copy.len();
+            let end = copy.len().min(at + 1 + self.random() % 64);
+            for byte in &mut copy[at..end] {
+                *byte = self.random() as u8;
+            }
+            Some(copy)
+        }
+    }
+
+    /// Opens the file at `path` without ever waiting for the disk.
+    fn open_quickly(path: &Path) -> Result<RedbStore, StoreError> {
+        let file = OpenOptions::new().read(true).write(true).open(path);
+        let file = Watched::over(FileBackend::new(file.unwrap()));
+        let database = caught(|| builder().create_with_backend(file))?;
+        Ok(RedbStore::of(database.map_err(told)?))
+    }
+
+    /// The same, after redb has checked all of the file.
+    fn open_checked(path: &Path) -> Result<RedbStore, StoreError> {
+        let database = builder().set_check_integrity_on_open(true).open(path);
+        Ok(RedbStore::of(database.map_err(told)?))
+    }
+
+    /// The bytes of a file that holds `first()`: as a kill leaves it, before redb has put it
+    /// in order and made it shorter, and as it is after it was closed.
+    fn killed_and_closed(path: &Path) -> [Vec<u8>; 2] {
+        let store = RedbStores.make(path, &first()).unwrap();
         for _ in 0..5 {
             store.save(&first()).unwrap();
         }
-        // As a kill leaves it: redb has not put it in order, nor made it shorter.
-        let killed = fs::read(&path).unwrap();
+        let killed = fs::read(path).unwrap();
         drop(store);
+        [killed, fs::read(path).unwrap()]
+    }
+
+    #[test]
+    fn damage_is_told_or_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        let [killed, closed] = killed_and_closed(&path);
+        assert_told(&path, "empty", b"");
+        assert_told(&path, "foreign", b"hello\n");
+        for (name, bytes) in [("killed", &killed), ("closed", &closed)] {
+            fs::write(&path, bytes).unwrap();
+            assert!(holds(&*open(&path), &first()).unwrap(), "{name}");
+            // Also in the header, and to whole pages.
+            let mut cuts = vec![1, 14, 100, 315, 320, 8192, 65536, bytes.len() - 1];
+            cuts.extend([10, 50, 99].map(|percent| bytes.len() * percent / 100));
+            for cut in cuts {
+                assert_told(&path, &format!("{name}, cut to {cut}"), &bytes[..cut]);
+            }
+        }
+
+        let mut counts = BTreeMap::new();
+        let altered = Damaged {
+            whole: &killed,
+            random: 1,
+        };
+        for (copy, bytes) in altered.take(100).enumerate() {
+            fs::write(&path, &bytes).unwrap();
+            let read = open_quickly(&path).and_then(|store| holds(&store, &first()));
+            let found = match read {
+                Ok(true) => "right",
+                Ok(false) => {
+                    fs::write(&path, &bytes).unwrap();
+                    let checked = open_checked(&path).and_then(|store| holds(&store, &first()));
+                    assert!(
+                        matches!(checked, Ok(true) | Err(StoreError::Damaged(_))),
+                        "copy {copy}: {checked:?}"
+                    );
+                    "wrong"
+                }
+                Err(StoreError::Damaged(reason)) if !reason.is_empty() => "told as damaged",
+                Err(error) => panic!("copy {copy}: {error:?}"),
+            };
+            *counts.entry(found).or_insert(0) += 1;
+        }
+        eprintln!("100 altered copies: {counts:?}");
+    }
+
+    /// Asserts that a file with these bytes is refused when it is opened, or read.
+    fn assert_told(path: &Path, name: &str, bytes: &[u8]) {
+        fs::write(path, bytes).unwrap();
+        let opened = RedbStores.open(path);
+        let read = opened.and_then(|store| holds(&*store.expect("there is a file"), &first()));
+        match read {
+            Err(StoreError::Damaged(reason)) if !reason.is_empty() => {}
+            read => panic!("{name}: {read:?}"),
+        }
+    }
+
+    /// Whoever pages through a table must get to its end, or be told.
+    #[test]
+    fn keys_out_of_order_are_damage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        // With gaps, redb goes to the page before a page's first key to look for it.
+        let keys: Vec<String> = (1..100).map(|n| format!("key {n:03}0")).collect();
+        let value = "value".repeat(30);
+        let rows: Vec<Write> = keys.iter().map(|key| put(A, key, &value)).collect();
+        drop(RedbStores.make(&path, &rows).unwrap());
         let whole = fs::read(&path).unwrap();
 
-        // Whether it is told. What is not told must read whole.
-        let is_told = |name: &str, bytes: &[u8]| {
-            let path = dir.path().join(name);
-            fs::write(&path, bytes).unwrap();
-            let read = match RedbStores.open(&path) {
-                Ok(store) => holds(&*store.expect("there is a file"), &first()),
-                Err(error) => Err(error),
-            };
-            match read {
-                Ok(true) => false,
-                Ok(false) => panic!("{name} reads as something else"),
-                Err(StoreError::Damaged(reason)) => {
-                    assert!(!reason.is_empty(), "{name}");
-                    true
-                }
-                Err(error) => panic!("{name}: {error:?}"),
-            }
-        };
-        assert!(is_told("foreign", b"hello\n"));
-        assert!(!is_told("whole", &whole) && !is_told("killed", &killed));
-        // redb finds these in different ways: by the header, by the length, or by a read
-        // past the end, as it does at whole pages of a file that was not closed.
-        for (name, bytes) in [("whole", &whole), ("killed", &killed)] {
-            let len = bytes.len();
-            for cut in [0, 1, 14, 100, 315, 320, 8192, 65536, len / 2, len - 1] {
-                assert!(
-                    is_told(&format!("{name}-{cut}"), &bytes[..cut]),
-                    "{name} {cut}"
-                );
-            }
-        }
-
-        // Each has 16 other bytes somewhere, from a generator that gives the same ones
-        // in every run.
-        let mut random = 1_u64;
-        let mut next = || {
-            random ^= random << 13;
-            random ^= random >> 7;
-            random ^= random << 17;
-            random
-        };
-        let mut told = 0;
-        for copy in 0..100 {
+        // Each but the first becomes the lowest, wherever the file has it.
+        for key in &keys[1..] {
             let mut altered = whole.clone();
-            let at = next() as usize % (whole.len() - 16);
-            altered[at..at + 8].copy_from_slice(&next().to_le_bytes());
-            altered[at + 8..at + 16].copy_from_slice(&next().to_le_bytes());
-            told += usize::from(is_told(&format!("altered-{copy}"), &altered));
+            for at in 0..whole.len() {
+                if whole[at..].starts_with(key.as_bytes()) {
+                    altered[at..at + key.len()].copy_from_slice(b"key 0000");
+                }
+            }
+            fs::write(&path, &altered).unwrap();
+            let store = open_quickly(&path).unwrap();
+            for limit in [1, 7, 1000] {
+                match paged(&store, A, limit) {
+                    // It was passed over, as another key would be.
+                    Ok(entries) => assert!(limit < 1000 && entries.len() < rows.len()),
+                    Err(StoreError::Damaged(reason)) => {
+                        assert_eq!(reason, "its keys are out of order");
+                    }
+                    Err(error) => panic!("{key}, {limit} at once: {error:?}"),
+                }
+            }
         }
-        assert!(told > 0, "no copy was found damaged");
     }
 
-    /// A file that takes only so many writes and syncs, as if the process died there.
+    fn is_panic<T>(result: &Result<T, StoreError>) -> bool {
+        matches!(result, Err(StoreError::Damaged(reason)) if reason == "redb stopped with an internal error")
+    }
+
+    /// The first call for which redb panics, of those that open a file, read it, and save.
+    fn call_that_panics(path: &Path) -> Option<&'static str> {
+        let opened = open_quickly(path);
+        if is_panic(&opened) {
+            return Some("open");
+        }
+        let store = opened.ok()?;
+        let read = holds(&store, &first());
+        if is_panic(&read) {
+            return Some("read");
+        }
+        is_panic(&store.save(&first())).then_some("save")
+    }
+
+    #[test]
+    fn a_panic_of_redb_is_damage() {
+        // For a call that runs while another one panics.
+        let poisoned = told(Error::LockPoisoned(std::panic::Location::caller()));
+        assert!(is_panic(&Err::<(), _>(poisoned)));
+
+        // At the time of writing, one in 100 makes it panic in a read or a save, and one in
+        // 300 when the file is opened.
+        const COPIES: usize = 4000;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        let [_, closed] = killed_and_closed(&path);
+        let copies = Damaged {
+            whole: &closed,
+            random: 1,
+        };
+        let mut missing = BTreeSet::from(["open", "read", "save"]);
+        for bytes in copies.take(COPIES) {
+            fs::write(&path, &bytes).unwrap();
+            let Some(call) = call_that_panics(&path).filter(|call| missing.remove(call)) else {
+                continue;
+            };
+            fs::write(&path, &bytes).unwrap();
+            let opened = RedbStores.open(&path);
+            if call == "open" {
+                assert!(is_panic(&opened));
+            } else {
+                let store = opened.unwrap().unwrap();
+                let read = holds(&*store, &first());
+                assert!(is_panic(&read) || is_panic(&store.save(&first())), "{call}");
+                // Now it refuses everything, also what redb could still do.
+                assert!(is_panic(&store.get(A, &[])));
+                assert!(is_panic(&store.page("none", b"", 1)));
+                assert!(is_panic(&store.save(&[])));
+                drop(store);
+                let reopened = RedbStores.open(&path);
+                assert!(!matches!(reopened, Err(StoreError::InUse)), "{call}");
+            }
+            if missing.is_empty() {
+                return;
+            }
+        }
+        panic!("of {COPIES} altered copies, none made redb panic in these calls: {missing:?}");
+    }
+
+    #[test]
+    fn opening_after_a_kill_reads_little_of_the_file() {
+        const MB: usize = 1 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        let row = |row: u32| Write::Put {
+            table: A,
+            key: Bytes::copy_from_slice(&row.to_be_bytes()),
+            value: vec![row as u8; 3000].into(),
+        };
+        let rows: Vec<Write> = (0..8000).map(row).collect();
+        let store = RedbStores.make(&path, &rows).unwrap();
+        store.save(&rows[..10]).unwrap();
+        let killed = dir.path().join("killed.redb");
+        fs::copy(&path, &killed).unwrap();
+        drop(store);
+        assert!(fs::metadata(&killed).unwrap().len() as usize > 30 * MB);
+
+        let file = OpenOptions::new().read(true).write(true).open(&killed);
+        let file = Watched::over(FileBackend::new(file.unwrap()));
+        let read = file.read.clone();
+        let store = RedbStore::of(builder().create_with_backend(file).unwrap());
+        let read = read.load(Ordering::Relaxed);
+        assert!(read < MB, "opening it read {read} bytes");
+        assert!(holds(&store, &rows).unwrap());
+    }
+
+    /// A file that counts the bytes that are read, and takes only so many writes and syncs,
+    /// as if the process died there. It never waits for the disk: what a process wrote stays
+    /// when it dies.
     #[derive(Debug)]
-    struct CutShort {
+    struct Watched {
         file: FileBackend,
         left: Arc<AtomicUsize>,
+        read: Arc<AtomicUsize>,
     }
 
-    impl CutShort {
+    impl Watched {
+        fn over(file: FileBackend) -> Watched {
+            Watched {
+                file,
+                left: Arc::new(AtomicUsize::new(usize::MAX)),
+                read: Arc::default(),
+            }
+        }
+
         fn step(&self) -> Result<(), BackendError> {
             let take = |left: usize| left.checked_sub(1);
             match self
@@ -566,11 +987,12 @@ mod tests {
         }
     }
 
-    impl StorageBackend for CutShort {
+    impl StorageBackend for Watched {
         fn len(&self) -> Result<u64, BackendError> {
             self.file.len()
         }
         fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
+            self.read.fetch_add(out.len(), Ordering::Relaxed);
             self.file.read(offset, out)
         }
         fn set_len(&self, len: u64) -> Result<(), BackendError> {
@@ -578,8 +1000,7 @@ mod tests {
             self.file.set_len(len)
         }
         fn sync_data(&self) -> Result<(), BackendError> {
-            self.step()?;
-            self.file.sync_data()
+            self.step()
         }
         fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
             self.step()?;
@@ -601,9 +1022,9 @@ mod tests {
             let path = dir.path().join("state.redb");
             let left = Arc::new(AtomicUsize::new(steps));
             let working = working_name(&path).unwrap();
-            let file = CutShort {
-                file: new_file(&working).unwrap(),
+            let file = Watched {
                 left: left.clone(),
+                ..Watched::over(new_file(&working).unwrap())
             };
             let made = store_in(file, &first())
                 .and_then(|store| give_name(&working, &path).map(|()| store));
