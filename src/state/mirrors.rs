@@ -22,6 +22,11 @@ pub(super) const MISSING: Table = "missing";
 /// The rows that were read again in this round, under the same. They have no value here.
 pub(super) const AGAIN: Table = "again";
 
+/// What `Mirrors::waiting` counts for each changed row beside its key and the row itself: the
+/// map's entry and what the allocations round up to. Measured with 500,000 rows, that was 106
+/// bytes a row for keys at random, and 130 for keys in order.
+const BOOKKEEPING: usize = 128;
+
 /// The mirrors as they are now: what the file has, over it the rows of the save that runs,
 /// and over those the changes since. `place` is an index into `Saved::tables`.
 pub struct Mirrors {
@@ -186,19 +191,12 @@ impl Mirrors {
         self.since.0.insert(number, emptied);
     }
 
-    /// How many bytes of keys and rows are not in the file yet.
+    /// About how many bytes of memory the changed rows take that are not known to be in the
+    /// file: each its key, its newest version, and `BOOKKEEPING`. Those of the save that runs
+    /// count until it is done, also when their mirror was emptied meanwhile.
     pub fn waiting(&self) -> usize {
-        let waiting = |number: &u32| {
-            let mut bytes = 0;
-            for changes in self.layers().filter_map(|layer| layer.0.get(number)) {
-                bytes += changes.bytes;
-                if changes.emptied {
-                    break;
-                }
-            }
-            bytes
-        };
-        self.numbers.iter().map(waiting).sum()
+        let changes = self.layers().flat_map(|layer| layer.0.values());
+        changes.map(|changes| changes.bytes).sum()
     }
 
     /// The rows with missing values. Few, so they are all in memory.
@@ -261,7 +259,7 @@ struct Changes {
     rows: BTreeMap<Bytes, Option<Bytes>>,
     /// The same for the marks.
     marks: BTreeMap<Bytes, Option<Mark>>,
-    /// The size of the keys and versions in `rows`.
+    /// About how much memory `rows` takes.
     bytes: usize,
 }
 
@@ -306,11 +304,11 @@ impl Layer {
 
 impl Changes {
     fn set(&mut self, key: Bytes, row: Option<Bytes>) {
-        let size = |row: &Option<Bytes>| row.as_ref().map_or(0, Bytes::len);
-        self.bytes += key.len() + size(&row);
-        let key_size = key.len();
+        let around = key.len() + BOOKKEEPING;
+        let size = |row: &Option<Bytes>| around + row.as_ref().map_or(0, Bytes::len);
+        self.bytes += size(&row);
         if let Some(before) = self.rows.insert(key, row) {
-            self.bytes -= key_size + size(&before);
+            self.bytes -= size(&before);
         }
     }
 }
@@ -748,8 +746,8 @@ mod tests {
     #[tokio::test]
     async fn what_waits_is_counted_until_it_is_saved() {
         let mut kept = Kept::new().await;
-        // the number, and an id
-        const KEY: usize = 12;
+        // the mirror's number, an id, and what keeping a row takes
+        const KEY: usize = 4 + 8 + 128;
         let waiting = |kept: &Kept| kept.mirrors().waiting();
         assert_eq!(waiting(&kept), 0);
         kept.put(A, 1, "12345");
@@ -771,13 +769,13 @@ mod tests {
         kept.put(A, 1, "1");
         kept.put(B, 1, "1");
         assert_eq!(waiting(&kept), 5 * KEY + 5);
-        // Nothing of an emptied mirror is to come into the file any more.
+        // What the save writes is in memory all the same.
         kept.truncate(B);
-        assert_eq!(waiting(&kept), 2 * KEY + 1);
+        assert_eq!(waiting(&kept), 4 * KEY + 4);
         kept.put(B, 5, "12");
-        assert_eq!(waiting(&kept), 3 * KEY + 3);
+        assert_eq!(waiting(&kept), 5 * KEY + 6);
         kept.make_durable();
-        assert_eq!(waiting(&kept), 3 * KEY + 3);
+        assert_eq!(waiting(&kept), 5 * KEY + 6);
         kept.end_save().await;
         assert_eq!(waiting(&kept), 2 * KEY + 3, "the save is done");
         kept.save().await;
