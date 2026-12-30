@@ -122,8 +122,9 @@ pub(super) struct Transaction {
     pub pause: Duration,
     /// How long after the one before it the stream has each of its batches, and its commit.
     pub spread: Duration,
-    /// Whether the stream says after it where the WAL ends until the next one.
-    pub tells_the_head: bool,
+    /// A position that the stream tells right after it: where the WAL ends until the next one,
+    /// or an earlier one, which says nothing new.
+    pub tells: Option<u64>,
     pub batches: Vec<Batch>,
 }
 
@@ -186,6 +187,9 @@ pub(super) struct History {
     pub read_rows: usize,
     /// How long the saves of a position take, in turn.
     pub saves: Vec<Duration>,
+    /// Whether the slot misses the last confirmation when the engine ends its first stream. The
+    /// real client waits only so long for it to go out.
+    pub loses_a_confirmation: bool,
     pub timings: Timings,
 }
 
@@ -205,6 +209,7 @@ impl History {
             tables,
             read_rows: 2,
             saves: vec![Duration::from_millis(500)],
+            loses_a_confirmation: false,
             timings: Timings::default(),
         }
     }
@@ -259,19 +264,15 @@ impl History {
         last.is_some_and(|last| from < at(last.end) && at(last.end) <= to)
     }
 
-    /// What this row is before `batch` of the transaction at `index`.
-    pub fn row_before(
-        &self,
-        (index, batch): (usize, usize),
-        (table, id): (usize, i64),
-    ) -> Option<Row> {
+    /// A table's rows before `batch` of the transaction at `index`.
+    pub fn rows_before(&self, (index, batch): (usize, usize), table: usize) -> Rows {
         let mut rows = self.tables[index][table].clone();
         for (of, changes) in &self.transactions[index].batches[..batch] {
             if *of == table {
                 changes.iter().for_each(|change| change.apply(&mut rows));
             }
         }
-        rows.get(&id).copied()
+        rows
     }
 }
 
@@ -295,7 +296,7 @@ pub(super) static BY_HAND: LazyLock<Arc<History>> = LazyLock::new(|| {
                 seen: Seen::AtOnce,
                 pause: Duration::from_millis(pause),
                 spread: Duration::ZERO,
-                tells_the_head: false,
+                tells: None,
                 batches: changes.into_iter().map(alone).collect(),
             }
         };
@@ -388,7 +389,8 @@ pub(super) enum Met {
     LookupInTheSave,
     /// A delete that `b_large` got.
     LargeRowDeleted,
-    /// A row of `b` that went, or changed, and that `b_large` did not have.
+    /// A row of `b` that went, or changed, and that `b_large` did not have, in a transaction that
+    /// was written.
     NothingToDelete,
 }
 
@@ -410,38 +412,48 @@ impl Met {
 }
 
 impl Lasting {
-    /// Notes what the engine meets with this batch, now that the stream gives it.
-    pub(super) fn meets(&mut self, place: (usize, usize)) {
+    /// Notes what the engine meets with this batch, now that the stream gives it. It skips what
+    /// the state has already, which the stream can give again after a restart.
+    pub(super) fn meets(&mut self, (index, batch): (usize, usize)) {
         let history = self.history.clone();
-        let (index, batch) = place;
-        let (table, changes) = &history.transactions[index].batches[batch];
+        let transaction = &history.transactions[index];
+        let (table, changes) = &transaction.batches[batch];
+        let commit = at(transaction.commit);
+        if commit < self.saved("position") {
+            return;
+        }
         let step = self.step_of_the_copy();
-        for change in changes {
-            if step == 2 {
-                self.follows(*table, change);
-                continue;
-            }
-            let before = |id| history.row_before(place, (*table, id));
-            let is_large = |row: &Row| row[0].is_some_and(|n| n > 25);
+        // What the destination has is not written again.
+        let copies = self.copies.as_ref().expect("the copies are made");
+        let is_written = step == 4 && Some(commit) >= copies.position;
+        let is_large = |row: &Row| row[0].is_some_and(|n| n > 25);
+        let mut rows = history.rows_before((index, batch), *table);
+        for (nth, change) in changes.iter().enumerate() {
             let ended = match change {
-                Delete(id) | Move(id, ..) => before(*id),
-                Update(id, row, _) if !is_large(row) => before(*id),
+                Delete(id) | Move(id, ..) => rows.get(id),
+                Update(id, row, _) if !is_large(row) => rows.get(id),
                 _ => None,
             };
-            if *table == B && ended.is_some_and(|row| !is_large(&row)) {
+            if is_written && *table == B && ended.is_some_and(|row| !is_large(row)) {
                 self.met.insert(Met::NothingToDelete);
             }
-        }
-        let Some(saving) = &self.saving else { return };
-        let since = (self.saved("position"), saving.position);
-        let looks_up = changes.iter().any(|change| match change {
-            Update(id, _, Big::LeftOut) => {
-                history.last_changed_between(place, (*table, *id), since)
+            change.apply(&mut rows);
+            if step == 2 {
+                self.follows(*table, change);
             }
-            _ => false,
-        });
-        if saving.fate == Fate::Open && looks_up {
-            self.met.insert(Met::LookupInTheSave);
+            // The row that an earlier change of the batch made needs no lookup.
+            if let Update(id, _, Big::LeftOut) = *change
+                && !changes[..nth].iter().any(|earlier| earlier.touches(id))
+                && let Some(saving) = &self.saving
+                && saving.fate == Fate::Open
+                && history.last_changed_between(
+                    (index, batch),
+                    (*table, id),
+                    (self.saved("position"), saving.position),
+                )
+            {
+                self.met.insert(Met::LookupInTheSave);
+            }
         }
     }
 
@@ -519,12 +531,13 @@ impl fmt::Display for History {
                 seen,
                 pause,
                 spread,
-                tells_the_head,
+                tells,
                 batches,
             } = transaction;
+            let tells = tells.map_or("nothing".to_string(), |position| format!("{position:#x}"));
             writeln!(
                 f,
-                "  {commit:#x} to {end:#x}, then the WAL to {head:#x}: commits {commits:?}, seen {seen:?}, sent after {pause:?}, its batches {spread:?} apart, tells the head: {tells_the_head}"
+                "  {commit:#x} to {end:#x}, then the WAL to {head:#x}: commits {commits:?}, seen {seen:?}, sent after {pause:?}, its batches {spread:?} apart, tells {tells} after it"
             )?;
             for (table, changes) in batches {
                 let changes = changes.iter().map(|change| match change {
@@ -552,8 +565,8 @@ impl fmt::Display for History {
         } = self.timings;
         writeln!(
             f,
-            "  a read gives {} rows; the saves take {:?} in turn",
-            self.read_rows, self.saves
+            "  a read gives {} rows; the saves take {:?} in turn; the last confirmation of the first stream is lost: {}",
+            self.read_rows, self.saves, self.loses_a_confirmation
         )?;
         writeln!(
             f,
@@ -620,12 +633,17 @@ impl Changes {
         [self.n(), big, big]
     }
 
-    /// What an update makes of a row. Half of them leave `big` alone. A NULL is not large, so the
-    /// source sends it all the same.
-    fn updated(&mut self, table: usize, [_, big, _]: Row) -> (Row, Big) {
-        if !self.random.one_in(2) {
-            return (self.new_row(table), Big::Sent);
+    /// What an update makes of a row. Half of them leave `big` alone.
+    fn updated(&mut self, table: usize, row: Row) -> (Row, Big) {
+        match self.random.one_in(2) {
+            true => self.kept(row),
+            false => (self.new_row(table), Big::Sent),
         }
+    }
+
+    /// What an update makes of a row that leaves `big` alone. A NULL is not large, so the source
+    /// sends it all the same.
+    fn kept(&mut self, [_, big, _]: Row) -> (Row, Big) {
         let sent = if big.is_some() {
             Big::LeftOut
         } else {
@@ -650,7 +668,7 @@ impl Changes {
     fn next(&mut self, table: usize) -> Change {
         // Often the same row again, also in one transaction.
         let id = match self.last[table] {
-            Some(last) if self.random.one_in(4) => last,
+            Some(last) if self.random.one_in(3) => last,
             _ => 1 + self.random.below(IDS as usize) as i64,
         };
         let taken: Vec<i64> = self.tables[table].keys().copied().collect();
@@ -685,7 +703,8 @@ impl Changes {
         change
     }
 
-    /// Two rows that change their keys with each other, by way of a third one.
+    /// Two rows that change their keys with each other, by way of a third one, and nothing else
+    /// but `n`. So a read that sees that already finds another row's `big` under each key.
     fn swap(&mut self, table: usize) -> Option<[Change; 3]> {
         let by = self.free_key(table)?;
         let mut taken: Vec<i64> = self.tables[table].keys().copied().collect();
@@ -695,7 +714,7 @@ impl Changes {
         let one = taken.swap_remove(self.random.below(taken.len()));
         let other = self.random.of(&taken);
         Some([(one, by), (other, one), (by, other)].map(|(from, to)| {
-            let (row, big) = self.updated(table, self.tables[table][&from]);
+            let (row, big) = self.kept(self.tables[table][&from]);
             let change = Move(from, to, row, big);
             change.apply(&mut self.tables[table]);
             change
@@ -705,22 +724,24 @@ impl Changes {
     /// The changes of one transaction, as the source sends them: those of a table together,
     /// unless a truncate comes in between, or there are too many for one batch, which happens
     /// here at random.
-    fn transaction(&mut self) -> Vec<Batch> {
+    fn transaction(&mut self, count: usize) -> Vec<Batch> {
         let mut batches: Vec<Batch> = Vec::new();
-        let count = 1 + self.random.below(6);
-        let truncate = self.random.one_in(10).then(|| self.random.below(count));
-        for index in 0..count {
+        let mut truncate = self.random.one_in(10).then(|| self.random.below(count));
+        let mut made = 0;
+        while made < count {
             let table = self.random.of(&[A, B]);
-            if truncate == Some(index) {
+            if truncate.take_if(|at| *at <= made).is_some() {
                 self.tables[table].clear();
                 batches.push((table, vec![Truncate]));
+                made += 1;
                 continue;
             }
-            let swap = match self.random.one_in(12) {
+            let swap = match made + 3 <= count && self.random.one_in(4) {
                 true => self.swap(table),
                 false => None,
             };
             let changes = swap.map_or_else(|| vec![self.next(table)], Vec::from);
+            made += changes.len();
             for change in changes {
                 let last = batches.iter_mut().rfind(|(of, _)| *of == table);
                 match last {
@@ -762,7 +783,12 @@ impl History {
         let in_step_3 = in_step_2 + changes.random.below(3);
         let mut head = FIRST;
         let transactions = (0..count).map(|index| {
-            let batches = changes.transaction();
+            // Those of step 2 are large, so that rows change again that are read again.
+            let size = match (in_step_1..in_step_2).contains(&index) {
+                true => 4 + changes.random.below(3),
+                false => 1 + changes.random.below(6),
+            };
+            let batches = changes.transaction(size);
             let random = &mut changes.random;
             let commit = head + 0x10 * random.below(2) as u64;
             let end = commit + 0x10;
@@ -791,7 +817,11 @@ impl History {
                     0 => random.ticks(5),
                     _ => Duration::ZERO,
                 },
-                tells_the_head: random.one_in(3),
+                tells: match random.below(6) {
+                    0..2 => Some(head),
+                    2 => Some(commit),
+                    _ => None,
+                },
                 batches,
             }
         });
@@ -811,6 +841,7 @@ impl History {
                     }
                 })
                 .collect(),
+            loses_a_confirmation: random.one_in(2),
             timings: Timings {
                 flush_delay: random.of(&[0, 1, 3]) * TICK,
                 quiet: random.of(&[seconds(1), seconds(10)]),
@@ -946,6 +977,10 @@ async fn go_on(mut world: World, random: &mut Random) -> World {
 /// A run for every number of steps, until one ends by itself, and after each the runs that
 /// `go_on` lets follow. The world compares the mirrors after every save, and the copies after
 /// every transaction and every flush.
+///
+/// A few faults of step 2 show in only one of these 60. So after a change to it, in
+/// `engine::catch_up`, `engine::rows`, or `state::mirrors`, run many more, which takes 9 minutes:
+/// `SLIP_STREAM_TEST_HISTORIES=20000 cargo test --release --lib match_any_history`
 #[test]
 fn mirrors_and_copies_match_any_history() {
     let test = "mirrors_and_copies_match_any_history";

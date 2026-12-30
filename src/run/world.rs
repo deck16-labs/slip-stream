@@ -3,13 +3,17 @@
 //! between two that come microseconds apart, where a kill at random rarely falls, and the
 //! next one has to go on.
 //!
-//! None of the three is kinder than a real one. The destination loses what it had not made
-//! durable. The source goes on committing, sends everything after its slot's position
-//! again, and its slot can fall back. Its reads can see a transaction later than its stream
-//! has it. A save of a position takes a while, in which the run goes on, and can die. Each
-//! refuses what the real one would. After every step the order that the engine promises is
-//! asserted, after every save the mirrors, and after every transaction at the destination the
-//! copies.
+//! None of the three is kinder than a real one, but for what is named below. The destination
+//! loses what it had not made durable. The source goes on committing, sends everything after its
+//! slot's position again, and its slot can fall back, or miss the last confirmation of a stream.
+//! Its reads can see a transaction later than its stream has it. A save of a position takes a
+//! while, in which the run goes on, and can die. Each refuses what the real one would. After
+//! every step the order that the engine promises is asserted, after every save the mirrors, and
+//! after every transaction at the destination the copies.
+//!
+//! They are kinder in two points: a call fails only once the run has died, and no save lands
+//! while a row is looked up. The tests of `engine` have such errors, and those of
+//! `state::mirrors` such saves.
 //!
 //! What happens on the source is a `History`: the one written by hand, or a random one.
 
@@ -336,6 +340,9 @@ struct Lasting {
     /// Those that changed in this round, and whether the engine can know that they are exact.
     changed: BTreeMap<(usize, i64), bool>,
     met: BTreeSet<Met>,
+    /// Whether the last session at the destination ended with writes that it had neither made
+    /// durable nor discarded.
+    left_open: bool,
     runs: Vec<Run>,
 }
 
@@ -659,13 +666,16 @@ impl Lasting {
         match meanwhile {
             Meanwhile::Nothing => {}
             Meanwhile::Commits => _ = self.commit(),
-            Meanwhile::SlotBackByOne => {
-                let mut before = self.told.iter().rev();
-                if let Some(before) = before.find(|told| **told < self.slot) {
-                    self.slot = *before;
-                }
-            }
+            Meanwhile::SlotBackByOne => self.slot_back_by_one(),
             Meanwhile::SlotBackToFirst => self.slot = self.told[0],
+        }
+    }
+
+    /// The slot is where it was before it was told the last position.
+    fn slot_back_by_one(&mut self) {
+        let mut before = self.told.iter().rev();
+        if let Some(before) = before.find(|told| **told < self.slot) {
+            self.slot = *before;
         }
     }
 }
@@ -725,6 +735,7 @@ impl World {
             asked: BTreeSet::new(),
             changed: BTreeMap::new(),
             met: BTreeSet::new(),
+            left_open: false,
             runs: Vec::new(),
         })
     }
@@ -810,7 +821,13 @@ impl World {
         let world = self.now();
         assert!(!world.state_is_open, "the run holds the state still");
         match (ended, world.died()) {
-            (Ok(()), None) => true,
+            (Ok(()), None) => {
+                assert!(
+                    !world.left_open,
+                    "a stop leaves the destination's writes open"
+                );
+                true
+            }
             // A confirmation cannot fail, and this one was the last call of a stop.
             (Ok(()), Some(Died::Before(Step::Confirm))) => false,
             (Err(error), Some(_)) if error.to_string().contains(DIED) => false,
@@ -980,7 +997,7 @@ struct WorldSource {
     batches_given: usize,
     /// Whether it was started, and not stopped since.
     streams: bool,
-    /// The last position that this session gave: a transaction's end, or the WAL's.
+    /// The furthest position that this session gave: a transaction's end, or one between two.
     given: Option<Position>,
     /// The end of the last transaction that it gave.
     ended: Option<Position>,
@@ -1030,8 +1047,8 @@ impl WorldSource {
         }
     }
 
-    /// Queues the next transaction, which is committed by now, and where the WAL ends when
-    /// it was the last one, or when the history says that the stream tells it.
+    /// Queues the next transaction, which is committed by now, the position that the stream tells
+    /// after it, and where the WAL ends when it was the last one.
     fn send(&mut self) {
         let history = self.history.clone();
         let transaction = &history.transactions[self.next];
@@ -1057,12 +1074,23 @@ impl WorldSource {
         self.queue.push_back((transaction.spread, commit));
         self.next += 1;
         self.batches_given = 0;
-        if self.next < self.world.now().committed && transaction.tells_the_head {
-            let position = at(transaction.head);
-            let progress = SourceEvent::Progress { position };
+        if let Some(position) = transaction.tells {
+            let progress = SourceEvent::Progress {
+                position: at(position),
+            };
             self.queue.push_back((Duration::ZERO, progress));
         }
         self.tell_the_head();
+    }
+
+    /// Whether it gave a transaction's `Begin`, and not its `Commit`. The rest of one waits in
+    /// the queue.
+    fn is_inside(&self) -> bool {
+        let next = self.queue.front().map(|(_, event)| event);
+        !matches!(
+            next,
+            None | Some(SourceEvent::Begin { .. } | SourceEvent::Progress { .. })
+        )
     }
 
     /// Queues where the WAL ends, if everything before that is sent.
@@ -1093,7 +1121,7 @@ impl WorldSource {
                     _ => {}
                 }
             }
-            SourceEvent::Progress { position: given } => self.given = Some(*given),
+            SourceEvent::Progress { position } => self.given = self.given.max(Some(*position)),
             SourceEvent::Begin { .. } => {}
         }
     }
@@ -1147,6 +1175,13 @@ impl Source for WorldSource {
     fn remember(&mut self, saved: Position) -> Vec<RecordChange> {
         // Where the destination is says nothing of what the engine went through.
         assert!(Some(saved) <= self.given, "saved what this run did not see");
+        // A save takes along every change that the mirrors have. In step 2 no comparison would
+        // tell: until a round is over, nobody knows what the mirrors have to be.
+        assert!(!self.is_inside(), "a save begins inside a transaction");
+        assert!(
+            self.ended <= Some(saved),
+            "a save is before what the mirrors have"
+        );
         self.world.now().save_begins(saved);
         vec![told(saved)]
     }
@@ -1310,6 +1345,9 @@ impl Source for WorldSource {
         self.queue.clear();
         self.next_at = None;
         self.streams = false;
+        if self.history.loses_a_confirmation {
+            self.world.now().slot_back_by_one();
+        }
         Ok(())
     }
 
@@ -1373,13 +1411,8 @@ impl Source for WorldSource {
         }
         let saved = world.saved("position");
         assert_eq!(world.slot, saved, "the slot after a clean stop");
-        let next = self.queue.front().map(|(_, event)| event);
-        let is_between = matches!(
-            next,
-            None | Some(SourceEvent::Begin { .. } | SourceEvent::Progress { .. })
-        );
         assert!(
-            !is_between || self.ended <= Some(saved),
+            self.is_inside() || self.ended <= Some(saved),
             "a clean stop does not save the rest"
         );
     }
@@ -1402,6 +1435,15 @@ struct Writing {
     in_source_txn: bool,
     /// Once every row is written.
     fill_end: Option<Position>,
+}
+
+/// The writes of an open transaction are lost with the session, as when a connection closes. But
+/// after a stop there may be none: see `Destination::discard`.
+impl Drop for WorldDest {
+    fn drop(&mut self) {
+        let is_open = self.write.as_ref().is_some_and(|write| write.in_txn);
+        self.world.now().left_open = is_open;
+    }
 }
 
 impl WorldDest {
@@ -1816,9 +1858,11 @@ async fn die_twice(new: fn() -> World, meanwhile: Meanwhile) {
                 if survived {
                     world.assert_current();
                 } else {
-                    world.now().wait_for_the_next_run(meanwhile);
-                    world.assert_resumes().await;
-                    pairs += 1;
+                    for world in world.left_by_the_death() {
+                        world.now().wait_for_the_next_run(meanwhile);
+                        world.assert_resumes().await;
+                        pairs += 1;
+                    }
                 }
                 second = this.next(survived);
             }
