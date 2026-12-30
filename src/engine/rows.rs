@@ -17,20 +17,45 @@ use crate::state::mirrors::{Mark, Mirrors};
 use crate::state::store::Entry;
 use crate::state::{Saved, StateError};
 
-/// R2: a change leaves a value out, and the state has no such row.
+/// R2: the state does not match the source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowUnknown {
     pub table: TableName,
+    pub why: Mismatch,
     /// Where, as the source shows it.
     pub at: String,
 }
 
+/// How that shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mismatch {
+    /// A change in the transaction at `at` leaves a value out, and the state has no such row.
+    NotInTheState,
+    /// A row whose missing values were to be read again is not there, and no change up to `at`
+    /// was about it.
+    NotAtTheSource,
+}
+
 impl fmt::Display for RowUnknown {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let RowUnknown { table, why, at } = self;
+        let (what, left_out) = match why {
+            Mismatch::NotInTheState => (
+                format!(
+                    "a change in the transaction at {at} leaves out a value that did not change, and the state has no such row"
+                ),
+                "inserts",
+            ),
+            Mismatch::NotAtTheSource => (
+                format!(
+                    "the state has a row that the source no longer has, and no change up to {at} says why"
+                ),
+                "updates or deletes",
+            ),
+        };
         write!(
             f,
-            "{}: a change in the transaction at {} leaves out a value that did not change, and the state has no such row. So the state does not match the source, for example because the publication left out the table's inserts for a while. See that it sends every change of the table, then start over.",
-            self.table, self.at
+            "{table}: {what}. So the state does not match the source, for example because the publication left out the table's {left_out} for a while. See that it sends every change of the table, then start over."
         )
     }
 }
@@ -57,6 +82,7 @@ pub(super) fn complete(
     }
     Err(RowUnknown {
         table: batch.table,
+        why: Mismatch::NotInTheState,
         at: at(),
     })
 }
@@ -137,8 +163,11 @@ impl Mirrored {
             for &column in &mark.columns {
                 values[column] = found.value(column, row);
             }
-            let whole = self.form.write(&values).into();
-            completed.push((name, whole));
+            let mut whole = self.form.write(&values);
+            // There can be many large ones, and a list that grew by itself can have twice the
+            // room. They are counted by their length.
+            whole.shrink_to_fit();
+            completed.push((name, whole.into()));
         }
         Ok(completed)
     }
@@ -394,6 +423,7 @@ mod tests {
             error,
             RowUnknown {
                 table: TableName::parse("public.orders").unwrap(),
+                why: Mismatch::NotInTheState,
                 at: "0/16B3748".to_string(),
             }
         );
@@ -401,10 +431,18 @@ mod tests {
 
     #[test]
     fn r2_for_an_unknown_row_reads_as_specified() {
-        let error = RowUnknown {
+        let error = |why| RowUnknown {
             table: TableName::parse("public.orders").unwrap(),
+            why,
             at: "0/16B3748".to_string(),
         };
+        let gone = error(Mismatch::NotAtTheSource);
+        assert!(gone.starts_over());
+        assert_eq!(
+            gone.to_string(),
+            "public.orders: the state has a row that the source no longer has, and no change up to 0/16B3748 says why. So the state does not match the source, for example because the publication left out the table's updates or deletes for a while. See that it sends every change of the table, then start over."
+        );
+        let error = error(Mismatch::NotInTheState);
         assert!(error.starts_over());
         assert_eq!(
             error.to_string(),

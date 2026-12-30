@@ -6,7 +6,8 @@
 //! value is marked missing. The step goes in rounds: once the mirrors have everything up to
 //! their end, every row without a mark is exact. Then those with one are read again by their
 //! keys, and the source says where the next round ends. Until that end, a row that was read
-//! again can have a value that is newer than the rest of it, or another row's.
+//! again can have a value that is newer than the rest of it, or another row's. When there is
+//! too much to read, some rows keep their marks and are read in the next round.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -16,7 +17,7 @@ use bytes::Bytes;
 use tokio::time::{Instant, sleep_until};
 
 use super::first_copy::ask_both;
-use super::rows::{Filling, Mirrored, NotPlaced, Placed, RowUnknown};
+use super::rows::{Filling, Mirrored, Mismatch, NotPlaced, Placed, RowUnknown};
 use super::{EngineError, Saves, Timings, catch_up_line, confirm, log_warnings, save_rest};
 use crate::config::TableName;
 use crate::dest::Destination;
@@ -34,7 +35,7 @@ use crate::state::{FirstCopy, State};
 /// Positions are saved and confirmed as in `stream`, only that there is no destination to wait
 /// for. A stop between two transactions saves the rest. Inside one nothing more is saved, and
 /// what the mirrors have of it goes with `state`. A stop while rows are read again keeps none
-/// of them. After an error a save may run still.
+/// that this round has read. After an error a save may run still.
 pub(super) async fn catch_up<S: Source, D: Destination>(
     source: &mut S,
     dest: &mut D,
@@ -89,7 +90,8 @@ async fn replay<S: Source, D: Destination>(
     let mut processed = saved;
     // Where the open transaction is placed and what the source calls it, if there is one.
     let mut txn: Option<(Position, TransactionId)> = None;
-    // The marks as they were when rows were last read again. After a restart nobody knows them.
+    // The rows that the last round asked for, each with the transaction that its mark had. After
+    // a restart nobody knows them.
     let mut asked = BTreeMap::new();
     let mut report_at = Instant::now() + timings.report_every;
     loop {
@@ -103,13 +105,15 @@ async fn replay<S: Source, D: Destination>(
             if let Some(table) = unexplained(state, tables, &asked) {
                 return Err(EngineError::Row(RowUnknown {
                     table: table.shape.table.clone(),
+                    why: Mismatch::NotAtTheSource,
                     at: source.show(end),
                 }));
             }
-            asked = state.mirrors().marks().clone();
             let stop = stop.as_mut();
-            if !read_again(source, dest, state, tables, &mut report_at, timings, stop).await? {
-                return Ok(false);
+            let read = read_again(source, dest, state, tables, &mut report_at, timings, stop);
+            match read.await? {
+                Some(rows) => asked = rows,
+                None => return Ok(false),
             }
             continue;
         }
@@ -152,6 +156,7 @@ async fn replay<S: Source, D: Destination>(
                                 NotPlaced::State(error) => EngineError::State(error),
                                 NotPlaced::Unknown => EngineError::Row(RowUnknown {
                                     table: table.shape.table.clone(),
+                                    why: Mismatch::NotInTheState,
                                     at: source.show(*commit),
                                 }),
                             })?;
@@ -209,18 +214,15 @@ async fn stopped<S: Source, D>(
     Ok(false)
 }
 
-/// A table with a row that was not there when the rows with the marks `asked` were read again,
-/// and that no change since was about. Then the source does not send every change, and to ask
+/// A table with a row that was not there when the last round asked for the rows `asked`, and
+/// that no change since was about. Then the source does not send every change, and to ask
 /// again would never end.
 fn unexplained<'a>(
     state: &State,
     tables: &'a [Mirrored],
-    asked: &BTreeMap<Bytes, Mark>,
+    asked: &BTreeMap<Bytes, TransactionId>,
 ) -> Option<&'a Mirrored> {
-    let is_as_asked = |(name, mark): (&Bytes, &Mark)| {
-        let asked = asked.get(name);
-        asked.is_some_and(|asked| asked.changed_by == mark.changed_by)
-    };
+    let is_as_asked = |(name, mark): (&Bytes, &Mark)| asked.get(name) == Some(&mark.changed_by);
     let mut tables = tables.iter();
     tables.find(|table| state.mirrors().marks_of(table.place).any(is_as_asked))
 }
@@ -228,10 +230,13 @@ fn unexplained<'a>(
 /// Reads the rows with a mark again, takes their missing values, and saves them with the end
 /// of the next round. Only once the mirrors have everything up to the end of this one, and
 /// that is saved and confirmed: a transaction that the source waits for may itself wait for
-/// slip-stream to have it. False when `stop` came first. A progress line that is due at
-/// `report_at` comes between two reads.
+/// slip-stream to have it. A progress line that is due at `report_at` comes between two reads.
 ///
-/// The mirrors stay as they are until everything is read, so that no stop and no error leaves
+/// All that is read is in memory until it is saved. So the round ends with the read that brings
+/// it to `most_waiting`, and the other rows keep their marks. Gives the rows that it asked for,
+/// each with the transaction that its mark had, or `None` when `stop` came first.
+///
+/// The mirrors stay as they are until the reads are over, so that no stop and no error leaves
 /// a value there that a save would write with the old end.
 async fn read_again<S: Source, D: Destination>(
     source: &mut S,
@@ -241,46 +246,54 @@ async fn read_again<S: Source, D: Destination>(
     report_at: &mut Instant,
     timings: Timings,
     mut stop: Pin<&mut impl Future<Output = ()>>,
-) -> Result<bool, EngineError<S::Error, D::Error>> {
+) -> Result<Option<BTreeMap<Bytes, TransactionId>>, EngineError<S::Error, D::Error>> {
     let (end, _) = round_of(state);
     let mirrors = state.mirrors();
     eprintln!("info: {}", read_again_line(mirrors.marks().len()));
-    let mut read = Vec::new();
-    for (index, table) in tables.iter().enumerate() {
-        let marks = mirrors.marks_of(table.place);
-        let rows = marks.map(|(name, mark)| {
-            let key = table.key(Mirrors::row_key(name));
-            key.map(|key| (key, mark.changed_by.clone()))
-        });
-        let rows: Option<Vec<_>> = rows.collect();
-        let rows = rows.ok_or_else(|| EngineError::State(mirrors.unreadable()))?;
-        for rows in rows.chunks(READ_AGAIN) {
+    let mut asked = BTreeMap::new();
+    // The rows that were found, with their missing values, and how much they are.
+    let (mut whole, mut size) = (BTreeMap::new(), 0);
+    'reads: for (index, table) in tables.iter().enumerate() {
+        let marks: Vec<(&Bytes, &Mark)> = mirrors.marks_of(table.place).collect();
+        for marks in marks.chunks(READ_AGAIN) {
             if *report_at <= Instant::now() {
                 report(source, dest, state.saved().position, end).await?;
                 *report_at = Instant::now() + timings.report_every;
             }
+            let rows = marks.iter().map(|(name, mark)| {
+                let key = table.key(Mirrors::row_key(name));
+                key.map(|key| (key, mark.changed_by.clone()))
+            });
+            let rows: Option<Vec<_>> = rows.collect();
+            let rows = rows.ok_or_else(|| EngineError::State(mirrors.unreadable()))?;
             let found = tokio::select! {
                 biased;
-                () = &mut stop => return Ok(false),
-                found = source.read_again(index, rows) => found.map_err(EngineError::Source)?,
+                () = &mut stop => return Ok(None),
+                found = source.read_again(index, &rows) => found.map_err(EngineError::Source)?,
             };
-            read.extend(found.map(|found| (table, found)));
+            let rows = marks.iter();
+            asked.extend(rows.map(|(name, mark)| ((*name).clone(), mark.changed_by.clone())));
+            if let Some(found) = found {
+                let rows = table.completed(&found, mirrors).await;
+                for (name, row) in rows.map_err(EngineError::State)? {
+                    size += Mirrors::size_of(&name, Some(&row));
+                    whole.insert(name, row);
+                }
+            }
+            if size >= timings.most_waiting {
+                break 'reads;
+            }
         }
     }
     // Asked only now, so that every change that a read could have seen is before it.
     let end = source.fill_end().await.map_err(EngineError::Source)?;
-    let mut whole = BTreeMap::new();
-    for (table, found) in &read {
-        let rows = table.completed(found, mirrors).await;
-        whole.extend(rows.map_err(EngineError::State)?);
-    }
     let names: BTreeSet<Bytes> = whole.keys().cloned().collect();
     for (name, row) in whole {
         state.mirrors_mut().put(name, row);
     }
     let saved = state.read_again(names, end).await;
     saved.map_err(EngineError::State)?;
-    Ok(true)
+    Ok(Some(asked))
 }
 
 fn table_of<'a>(tables: &'a [Mirrored], name: &TableName) -> &'a Mirrored {
@@ -1314,6 +1327,7 @@ mod tests {
                 panic!("{result:?}");
             };
             assert_eq!(error.table.to_string(), name);
+            assert_eq!(error.why, Mismatch::NotAtTheSource);
             assert_eq!(error.at, format!("at 0x{end:X}"));
             let mut expected = vec![
                 Start(0x100),
@@ -1477,7 +1491,7 @@ mod tests {
     /// The rows with the ids from 1 to `count`, and a transaction that moves each of them
     /// there, for a source that takes a second to read some of them again.
     async fn moved(count: i64) -> (FakeSource, State) {
-        let rows: Vec<Whole> = (1..=count).map(|id| (id, id, "a")).collect();
+        let rows: Vec<Whole> = (1..=count).map(|id| whole((id, id))).collect();
         let moves: Vec<Change> = rows.iter().map(|row| Moves(1000 + row.0, *row)).collect();
         let script = does(0x100, &moves, 0x200).into();
         let mut source = source_with(script, &[moment(&rows, 0x200)]);
@@ -1512,8 +1526,8 @@ mod tests {
             let mut state = state_from(&source.recorder, file, None);
             assert!(is_over(run(&mut source, &mut state, 60_000).await.0));
             assert_exact(&state);
-            let rows = Vec::from_iter((1..=101).map(|id| format!("{id} {id} a a")));
-            assert_eq!(shown(&source, &state).await, rows);
+            let [rows, _] = rows_of(&source, &state).await;
+            assert_eq!(rows, Vec::from_iter((1..=101).map(|id| (id, id))));
         }
     }
 
@@ -1550,6 +1564,156 @@ mod tests {
                 (3000, Stop),
             ]
         );
+    }
+
+    /// Timings that end a round once it has read so much.
+    fn at_most(most_waiting: usize) -> Timings {
+        Timings {
+            most_waiting,
+            ..Timings::default()
+        }
+    }
+
+    /// `run` with such timings.
+    async fn run_with(
+        source: &mut FakeSource,
+        state: &mut State,
+        stop_ms: u64,
+        timings: Timings,
+    ) -> Result<bool, EngineError<FakeError, FakeError>> {
+        let mut dest = FakeDest::new(&source.recorder, None);
+        run_beside(source, &mut dest, state, stop_ms, timings)
+            .await
+            .0
+    }
+
+    /// Nothing happens at the source meanwhile. So the marks that are left are as they were,
+    /// and that is no reason for R2: nobody asked for their rows.
+    #[tokio::test(start_paused = true)]
+    async fn a_round_that_has_read_too_much_leaves_the_rest_to_the_next() {
+        for (most_waiting, rounds) in [
+            (waiting(101).await, &[1..=200, 201..=250][..]),
+            (waiting(100).await, &[1..=100, 101..=200, 201..=250]),
+            // Each reads something.
+            (1, &[1..=100, 101..=200, 201..=250]),
+        ] {
+            let (mut source, mut state) = moved(250).await;
+            let ran = run_with(&mut source, &mut state, 60_000, at_most(most_waiting));
+            assert!(is_over(ran.await));
+            assert_exact(&state);
+            let rounds = rounds.iter().cloned();
+            let rounds = rounds.map(|ids| ids.map(|id| (id, 0x100)).collect());
+            let rounds: Vec<Vec<(i64, u64)>> = rounds.collect();
+            assert_eq!(asked(&source.recorder.made()), rounds);
+            let [rows, _] = rows_of(&source, &state).await;
+            assert_eq!(rows, Vec::from_iter((1..=250).map(|id| (id, id))));
+        }
+
+        // The next table is left too.
+        let script = vec![
+            begin(0x100),
+            changed("a", &[Moves(10, (5, 1, BIG))]),
+            changed(B, &[Moves(10, (6, 2, BIG))]),
+            commit(0x200),
+        ];
+        let now = moment_of([&[(5, 1, BIG)], &[(6, 2, BIG)]], 0x200);
+        let mut source = source_with(script, &[now]);
+        let mut state = state_of(&source, [&[], &[]], 0x200).await;
+        let ran = run_with(&mut source, &mut state, 60_000, at_most(1));
+        assert!(is_over(ran.await));
+        assert_exact(&state);
+        assert_eq!(rows_of(&source, &state).await, [vec![(5, 1)], vec![(6, 2)]]);
+        let asked = asked(&source.recorder.made());
+        assert_eq!(asked, [[(5, 0x100)], [(6, 0x100)]]);
+    }
+
+    /// In the first round, only the rows up to 100 are read.
+    #[tokio::test(start_paused = true)]
+    async fn rows_that_are_left_to_the_next_round_can_change_until_then() {
+        let rows = |ids: std::ops::RangeInclusive<i64>| ids.map(|id| (id, 0, "a"));
+        let moves: Vec<Change> = rows(1..=105).map(|row| Moves(1000 + row.0, row)).collect();
+        let script = all([
+            does(0x100, &moves, 0x200).into(),
+            does(
+                0x200,
+                &[
+                    Moves(1, (201, 1, "a")),
+                    // It has a mark still, so it lends nothing.
+                    Moves(101, (202, 1, "a")),
+                    Keeps((102, 1, "a")),
+                    Sets((103, 1, "b")),
+                    Deletes(104),
+                ],
+                0x280,
+            )
+            .into(),
+        ]);
+        let now: Vec<Whole> = rows(2..=100)
+            .chain([(102, 1, "a"), (103, 1, "b"), (105, 0, "a")])
+            .chain([(201, 1, "a"), (202, 1, "a")])
+            .collect();
+        let mut source = source_with(script, &[moment(&now, 0x280)]);
+        let mut state = state_of(&source, [&[], &[]], 0x200).await;
+        let ran = run_with(&mut source, &mut state, 60_000, at_most(1));
+        assert!(is_over(ran.await));
+        assert_exact(&state);
+        let expected = now
+            .iter()
+            .map(|(id, n, big)| format!("{id} {n} {big} {big}"));
+        assert_eq!(shown(&source, &state).await, Vec::from_iter(expected));
+        let first = (1..=100).map(|id| (id, 0x100)).collect();
+        let second = vec![(102, 0x200), (105, 0x100), (201, 0x200), (202, 0x200)];
+        assert_eq!(asked(&source.recorder.made()), [first, second]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_row_that_nothing_explains_ends_the_run_once_it_was_asked_for() {
+        for (gone, rounds) in [(1, 1), (100, 1), (101, 2)] {
+            let (mut source, mut state) = moved(250).await;
+            let rows: Vec<Whole> = (1..=250).map(|id| whole((id, id))).collect();
+            let there = rows.into_iter().filter(|row| row.0 != gone);
+            source.moments = [moment(&there.collect::<Vec<_>>(), 0x200)].into();
+            let ran = run_with(&mut source, &mut state, 60_000, at_most(1)).await;
+            assert!(matches!(ran, Err(EngineError::Row(_))), "{ran:?}");
+            assert_eq!(asked(&source.recorder.made()).len(), rounds, "{gone}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_run_that_ends_between_two_rounds_keeps_what_was_read() {
+        // Each read takes a second, and is a round.
+        let (mut source, mut state) = moved(250).await;
+        let before = source.recorder.files().len();
+        let ran = run_with(&mut source, &mut state, 1500, at_most(1)).await;
+        assert!(!is_over(ran));
+        assert_eq!(state.mirrors().marks().len(), 150);
+        let stopped = source.recorder.files().pop().unwrap();
+
+        let (mut source, mut state) = moved(250).await;
+        let ran = run_with(&mut source, &mut state, 60_000, at_most(1)).await;
+        assert!(is_over(ran));
+        let mut files = source.recorder.files().split_off(before);
+        files.pop();
+        let marks = |file: &Entries| {
+            let state = state_from(&Recorder::new(), file.clone(), None);
+            state.mirrors().marks().len()
+        };
+        assert_eq!(Vec::from_iter(files.iter().map(marks)), [250, 150, 50, 0]);
+        assert!(stopped == files[1]);
+
+        for file in files {
+            let left = marks(&file);
+            let (mut source, _) = moved(250).await;
+            let mut state = state_from(&source.recorder, file, None);
+            let ran = run_with(&mut source, &mut state, 60_000, at_most(1)).await;
+            assert!(is_over(ran));
+            assert_exact(&state);
+            let asked = asked(&source.recorder.made()).concat();
+            let ids = (1..=250).skip(250 - left);
+            assert_eq!(asked, Vec::from_iter(ids.map(|id| (id, 0x100))));
+            let [rows, _] = rows_of(&source, &state).await;
+            assert_eq!(rows, Vec::from_iter((1..=250).map(|id| (id, id))));
+        }
     }
 
     #[tokio::test(start_paused = true)]

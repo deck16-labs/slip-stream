@@ -33,7 +33,7 @@ use models::Models;
 
 pub use first_copy::first_copy;
 pub use models::{ModelError, RowAt};
-pub use rows::RowUnknown;
+pub use rows::{Mismatch, RowUnknown};
 
 /// When the engine flushes, saves, records a quiet stream's progress, and reports on the
 /// first copy.

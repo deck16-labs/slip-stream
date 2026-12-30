@@ -220,7 +220,9 @@ So in step 2:
    key's row, unless that row was read again in this round or has a missing value. Then it
    is marked again.
 5. This repeats from 3 until the fill end is reached and no row has a mark. A round only
-   meets the rows whose key changed again within the last one, so there are few.
+   meets the rows whose key changed again within the last one, so there are few. But a round
+   stops reading when its rows come to 128 MiB, and those that it did not read keep their
+   marks and are read in the next one.
 
 A row that is no longer there under its key when it is read again keeps its mark. The change
 that moved or deleted it is before the new fill end.

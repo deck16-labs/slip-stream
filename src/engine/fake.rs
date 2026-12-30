@@ -444,9 +444,6 @@ impl Source for FakeSource {
         let saved = self.recorder.positions.lock().unwrap().saved;
         assert_eq!(saved, Some(self.confirmed), "not all is confirmed");
         assert!((1..=READ_AGAIN).contains(&rows.len()), "{}", rows.len());
-        let made = self.recorder.made().into_iter();
-        let rounds = made.filter(|call| matches!(call, Call::SaveReadAgain(_)));
-        assert!(rounds.count() < 100, "it goes round for ever");
         self.recorder.record(Call::ReadAgain(table, rows.len()));
         for (key, TransactionId(id)) in rows {
             let id = u64::from_be_bytes(id[..].try_into().unwrap());
@@ -1092,6 +1089,9 @@ impl Store for FakeStore {
             (None, None, None, Some([1, rest @ ..])) => Call::SaveTableRead(number(&rest[..8])),
             (None, Some([2]), None, None) => Call::SaveReadEnd(position("mirror_end").unwrap()),
             (None, None, None, None) if meta("round").is_some() => {
+                let made = self.recorder.made().into_iter();
+                let rounds = made.filter(|call| matches!(call, Call::SaveReadAgain(_)));
+                assert!(rounds.count() < 100, "it goes round for ever");
                 Call::SaveReadAgain(position("mirror_end").unwrap())
             }
             (None, Some([3]), None, None) => Call::SaveCaughtUp,

@@ -223,6 +223,11 @@ impl Mirrors {
         changes.map(|changes| changes.bytes).sum()
     }
 
+    /// What `waiting` counts for one changed row, `None` for a deleted one.
+    pub fn size_of(key: &Bytes, row: Option<&Bytes>) -> usize {
+        key.len() + BOOKKEEPING + row.map_or(0, Bytes::len)
+    }
+
     /// The rows with missing values. Few, so they are all in memory.
     pub fn marks(&self) -> &BTreeMap<Bytes, Mark> {
         &self.marks
@@ -340,12 +345,11 @@ impl Layer {
 
 impl Changes {
     fn set(&mut self, key: Bytes, row: Option<Bytes>) {
-        let around = key.len() + BOOKKEEPING;
-        let size = |row: &Option<Bytes>| around + row.as_ref().map_or(0, Bytes::len);
-        self.bytes += size(&row);
-        if let Some(before) = self.rows.insert(key, row) {
-            self.bytes -= size(&before);
+        if let Some(before) = self.rows.get(&key) {
+            self.bytes -= Mirrors::size_of(&key, before.as_ref());
         }
+        self.bytes += Mirrors::size_of(&key, row.as_ref());
+        self.rows.insert(key, row);
     }
 }
 
