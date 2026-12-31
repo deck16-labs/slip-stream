@@ -14,6 +14,7 @@ use crate::config::names::quote_ident;
 use crate::dest::{ColumnRefused, Destination, Found, OpenError, Opening, Reached, Standing};
 use crate::model::{Expr, ModelsChanged, Plan, TableChanged};
 use crate::pairing::PairingId;
+use crate::position::Position;
 use crate::run::{Failed, RunError};
 use crate::source::{Resume, ResumeError, Source, StreamNames};
 use crate::start_over::{StartOver, StartsOver};
@@ -83,9 +84,9 @@ pub async fn start<S: Source, D: Destination>(
         }
         (Some(Opened::State(state)), None) => match state.saved().destination_made {
             true => StartError::CopiesGone { place, folder },
-            false => return make(source, dest, dir, Some(state)).await.map(Some),
+            false => return make(source, dest, dir, Some(state), stop).await,
         },
-        (None, None) => return make(source, dest, dir, None).await.map(Some),
+        (None, None) => return make(source, dest, dir, None, stop).await,
     };
     Err(refuse(refused, Failed::Start, dir, source, dest))
 }
@@ -111,7 +112,6 @@ async fn resume<S: Source, D: Destination>(
     stop: Pin<&mut impl Future<Output = ()>>,
 ) -> Result<Option<Started>, RunError> {
     let (names, plan) = (source.names().clone(), source.plan().clone());
-    let saved = state.saved().position;
     if let Err(changed) = compare(&plan, state.saved(), dest.place()) {
         return Err(refuse(changed, Failed::Start, dir, source, dest));
     }
@@ -134,23 +134,14 @@ async fn resume<S: Source, D: Destination>(
     if let Err(behind) = compare_reached(source, &reached, state.saved(), dest.place(), dir) {
         return Err(refuse(behind, Failed::Start, dir, source, dest));
     }
-    let judged = {
-        let records = state.records();
-        let resume = Resume {
-            saved,
-            destination: reached.position,
-            records: &records,
-        };
-        tokio::select! {
-            biased;
-            () = stop => return Ok(None),
-            judged = source.check_resume(&resume) => judged,
+    match can_stream(source, &state, reached.position, stop).await {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(ResumeError::Source(error)) => {
+            return Err(refuse(error, Failed::source, dir, source, dest));
         }
-    };
-    judged.map_err(|error| match error {
-        ResumeError::Source(error) => refuse(error, Failed::source, dir, source, dest),
-        ResumeError::State(error) => RunError::from(error),
-    })?;
+        Err(ResumeError::State(error)) => return Err(RunError::from(error)),
+    }
     if let Err(error) = dest.open(&opening).await {
         return Err(refuse(error, Failed::destination, dir, source, dest));
     }
@@ -159,6 +150,28 @@ async fn resume<S: Source, D: Destination>(
         state.destination_made().await?;
     }
     Ok(Some(Started { state, reached }))
+}
+
+/// Whether the source can stream from where `state` is, with a destination that is at
+/// `destination`. False when `stop` came first: the source may wait for itself, if it is only
+/// behind.
+async fn can_stream<S: Source>(
+    source: &mut S,
+    state: &State,
+    destination: Option<Position>,
+    stop: Pin<&mut impl Future<Output = ()>>,
+) -> Result<bool, ResumeError<S::Error>> {
+    let records = state.records();
+    let resume = Resume {
+        saved: state.saved().position,
+        destination,
+        records: &records,
+    };
+    tokio::select! {
+        biased;
+        () = stop => Ok(false),
+        judged = source.check_resume(&resume) => judged.map(|()| true),
+    }
 }
 
 /// T9 and T10: whether the models and the tables they read are still the ones that the
@@ -240,13 +253,17 @@ fn column_refused(plan: &Plan, refused: ColumnRefused) -> StartError {
 
 /// Makes a new pipeline, in place of the one in `state` if there is one: that one's
 /// destination was never made. A run that dies between two of the steps leaves what the
-/// next start can go on from.
+/// next start can go on from, and so does one that ends here.
+///
+/// The source is asked too. One that has crashed can be behind the position that the stream
+/// begins at, and what is read from it then lacks changes that never come again.
 async fn make<S: Source, D: Destination>(
     source: &mut S,
     dest: &mut D,
     dir: &StateDir,
     state: Option<State>,
-) -> Result<Started, RunError> {
+    stop: Pin<&mut impl Future<Output = ()>>,
+) -> Result<Option<Started>, RunError> {
     let (names, plan) = (source.names().clone(), source.plan().clone());
     let pairing = PairingId::random().map_err(|error| StateError::Io {
         path: state::file_in(dir.path()),
@@ -283,9 +300,16 @@ async fn make<S: Source, D: Destination>(
         }
         None => State::make(dir, new).await?,
     };
+    match can_stream(source, &state, None, stop).await {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        // The destination has nothing yet, so the steps would have nothing to delete there.
+        Err(ResumeError::Source(error)) => return Err(RunError::new(error, Failed::source, None)),
+        Err(ResumeError::State(error)) => return Err(RunError::from(error)),
+    }
     dest.open(&opening).await.map_err(destination)?;
     state.destination_made().await?;
-    Ok(Started { state, reached })
+    Ok(Some(Started { state, reached }))
 }
 
 /// `steps`, unless they could delete another pipeline's state or copies: `None` when the
@@ -569,6 +593,18 @@ mod tests {
     /// The one for new copies.
     const CHECK_NEW: Call = CheckCopies(Standing::New);
 
+    /// What a new pipeline with its source at 0x100 calls when it takes the place of one whose
+    /// destination was never made.
+    const MADE_AGAIN: [Call; 7] = [
+        Look,
+        Begin,
+        CHECK_NEW,
+        MakeAgain,
+        CheckResume(0x100, None),
+        Open(true),
+        Made,
+    ];
+
     /// Starts, and gives what was called.
     async fn run(
         (source, dest): (FakeSource, FakeDest),
@@ -608,7 +644,15 @@ mod tests {
         );
         let (started, calls) = run(sides_, None).await;
         let Started { state, reached } = started.unwrap();
-        let new_pipeline = [Look, Begin, CHECK_NEW, Make, Open(true), Made];
+        let new_pipeline = [
+            Look,
+            Begin,
+            CHECK_NEW,
+            Make,
+            CheckResume(0x100, None),
+            Open(true),
+            Made,
+        ];
         assert_eq!(calls, new_pipeline);
         assert_eq!(reached, Reached::default());
         let saved = state.saved();
@@ -672,7 +716,7 @@ mod tests {
         let state = unmade_state_at(&sides_.0, 0x50, None).await;
         let (started, calls) = run(sides_, Some(state)).await;
         let state = started.unwrap().state;
-        assert_eq!(calls, [Look, Begin, CHECK_NEW, MakeAgain, Open(true), Made]);
+        assert_eq!(calls, MADE_AGAIN);
         assert_ne!(state.saved().pairing, PairingId::from_bytes(PAIRING));
         assert_eq!(state.saved().position, at(0x100));
         assert!(state.saved().destination_made);
@@ -1265,7 +1309,7 @@ mod tests {
         let now = source.plan.recorded_models();
         let (started, calls) = run((source, dest), Some(state)).await;
         assert_eq!(started.unwrap().state.saved().models, now);
-        assert_eq!(calls, [Look, Begin, CHECK_NEW, MakeAgain, Open(true), Made]);
+        assert_eq!(calls, MADE_AGAIN);
     }
 
     /// The destination knows what it lacks, and the plan the model: together they say
@@ -1375,5 +1419,39 @@ mod tests {
             recorder.calls(),
             [(0, Look), (0, check_filled(0x200)), (0, asked)]
         );
+    }
+
+    /// A source that is asked for a new pipeline has a state by then, and the destination has
+    /// nothing. The next start makes the pipeline again.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_pipeline_is_made_again_after_the_source_ended_its_start() {
+        let asked = [Look, Begin, CHECK_NEW, Make, CheckResume(0x100, None)];
+        let failure = |starts_over| Some(FakeError { starts_over });
+        for refuses in [None, failure(false), failure(true)] {
+            let (mut source, mut dest) = sides();
+            source.refuses = refuses;
+            source.resume_takes = Duration::from_secs(1);
+            let recorder = source.recorder.clone();
+            let dir = state_dir(&recorder, None);
+            let stops_after = match refuses {
+                Some(_) => Duration::from_secs(3600),
+                None => Duration::from_millis(300),
+            };
+            let stop = std::pin::pin!(tokio::time::sleep(stops_after));
+            match start(&mut source, &mut dest, &dir, None, stop).await {
+                Ok(started) => assert!(started.is_none() && refuses.is_none()),
+                // There is nothing yet to start over from.
+                Err(error) => assert_eq!(error.to_string(), "fake failure"),
+            }
+            assert_eq!(recorder.made(), asked);
+
+            let left = recorder.files().pop().expect("the state is made");
+            let sides_ = sides();
+            let state = state_from(&sides_.0.recorder, left, None);
+            assert!(!state.saved().destination_made);
+            let (started, calls) = run(sides_, Some(state)).await;
+            assert!(started.unwrap().state.saved().destination_made);
+            assert_eq!(calls, MADE_AGAIN);
+        }
     }
 }

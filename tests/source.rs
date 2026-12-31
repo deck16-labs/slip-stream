@@ -23,7 +23,7 @@ use slip_stream::source::{
 use slip_stream::state::State;
 use slip_stream::written;
 use support::pg::{PG_PASSWORD, PgServer, signal};
-use support::stream::{StreamFixture, new_state, one_at_a_time};
+use support::stream::{StreamFixture, new_state, one_at_a_time, wal_position};
 use support::*;
 
 /// How long a test waits for the next event.
@@ -1089,17 +1089,29 @@ async fn a_resume_is_judged_against_the_slot() {
     assert_eq!(judged, Ok(()));
 
     // S28
-    let position = lsn::position(lsn::lsn(head) + (1 << 20));
-    let behind = ResumeFault::SourceBehind {
-        head,
-        position,
-        waited: None,
-    };
+    let position = lsn::position(lsn::lsn(head) + (1 << 30));
     let started = Instant::now();
     let judged = check_resume(&mut source, &state, head, Some(position)).await;
     let took = started.elapsed();
-    assert_eq!(judged, Err(behind));
+    let Err(ResumeFault::SourceBehind {
+        head: now,
+        position: of_the_copies,
+        waited: None,
+    }) = judged
+    else {
+        panic!("{judged:?}");
+    };
+    assert_eq!(of_the_copies, position);
+    assert!(head <= now && now < position, "{now:?} after {head:?}");
     assert!(took < Duration::from_secs(1), "took {took:?}");
+    // The slot is looked at after the source has said where it ends, so that is asked again.
+    sql(server, "insert into src_resume values (3)");
+    let later = blocking(|| wal_position(&mut server.admin()));
+    assert!(later > head);
+    // A commit takes all the WAL before it to the disk, and that is what counts.
+    sql(server, "insert into src_resume values (4)");
+    let judged = check_resume(&mut source, &state, head, Some(later)).await;
+    assert_eq!(judged, Ok(()));
 
     // S27, as after a failover
     let source_timeline = source.startup().timeline;

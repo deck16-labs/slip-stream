@@ -31,7 +31,8 @@ pub enum ResumeFault {
     /// S28
     SourceBehind {
         head: Position,
-        /// The destination's position, or the saved one when it has none yet.
+        /// The destination's position, or the saved one when it has none yet. For a new
+        /// pipeline that is where the slot is.
         position: Position,
         /// How long a standby was waited for. `None` for a primary.
         waited: Option<Duration>,
@@ -62,7 +63,7 @@ impl fmt::Display for ResumeFault {
             } => {
                 write!(
                     f,
-                    "the source's WAL ends at {}, before the copies' position {}: the source has lost changes the copies hold, for example in a restore.",
+                    "the source's WAL ends at {}, before this pipeline's position {}: the source has lost changes that it had, for example in a restore.",
                     lsn::show(*head),
                     lsn::show(*position)
                 )?;
@@ -387,7 +388,7 @@ mod tests {
             head: lsn::position(0x400),
             ..slot(0x500)
         };
-        let ahead = "the source's WAL ends at 0/400, before the copies' position 0/600: the source has lost changes the copies hold, for example in a restore.";
+        let ahead = "the source's WAL ends at 0/400, before this pipeline's position 0/600: the source has lost changes that it had, for example in a restore.";
         let cases = [
             (
                 pipeline.judge(

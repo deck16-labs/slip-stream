@@ -430,3 +430,71 @@ fn a_standby_that_crashed_is_waited_for_until_it_is_where_an_earlier_run_saw_it(
     let waits = format!("; catching up to {there}\ninfo: stopped during the first copy;");
     assert!(waited.contains(&waits), "{waited}");
 }
+
+/// The same before the first start: the slot is past a commit that the standby does not show
+/// any more. What the first read finds then is older than where the stream begins, and nothing
+/// would ever bring the changes in between.
+#[test]
+fn a_standby_that_crashed_is_waited_for_before_the_first_read() {
+    let primary = PgServer::start(&[], &[("bgwriter_lru_maxpages", "0")]);
+    if primary.version_num < 160_000 {
+        eprintln!("skipped: logical slots on a standby need Postgres 16");
+        return;
+    }
+    let standby = primary.standby_of("standby_phys");
+    let name = "miss_first";
+    sql(
+        &primary,
+        &format!(
+            "create table {name} (id bigint primary key, n int, big text);
+             insert into {name} select g, 0, 'x' from generate_series(1, 100) g;
+             create publication {name} for table {name};"
+        ),
+    );
+    wait_replayed(&standby, &primary);
+    for server in [&primary, &standby] {
+        sql(server, "checkpoint");
+        wait_replayed(&standby, &primary);
+    }
+    sql(
+        &primary,
+        &format!(
+            "begin;
+             update {name} set n = 1 where id = 5;
+             delete from {name} where id = 7;
+             commit"
+        ),
+    );
+    wait_replayed(&standby, &primary);
+    let pipe = Pipe {
+        primary: &primary,
+        standby: Some(&standby),
+        name: name.to_string(),
+        f: StreamFixture::new(&standby, name, name, name),
+        _slot: Slot::on_standby(&standby, &primary, name),
+    };
+
+    // From now on it waits before it replays a commit, once it takes connections.
+    sql(&standby, "alter system set recovery_min_apply_delay = '1h'");
+    standby.restart_immediately();
+    let shows = format!("select n = 1 from {name} where id = 5");
+    let shows: bool = standby.admin().query_one(&shows, &[]).unwrap().get(0);
+    assert!(!shows, "the standby is past the commit");
+    let running = pipe.f.spawn();
+    // Until it asks where the standby is before it says where it starts, or has read the rows
+    // and written them.
+    let asks = "select exists (select 1 from pg_stat_activity
+                  where backend_type = 'walsender' and query = 'IDENTIFY_SYSTEM')";
+    let waits = |stderr: &str| {
+        stderr.contains("\ninfo: source checks passed")
+            && !stderr.contains("\ninfo: starting at ")
+            && standby.admin().query_one(asks, &[]).unwrap().get(0)
+    };
+    let read = |stderr: &str| stderr.contains("\ninfo: wrote ");
+    running.wait_stderr(|stderr| read(stderr) || waits(stderr), TIMEOUT);
+
+    sql(&standby, "alter system reset recovery_min_apply_delay");
+    sql(&standby, "select pg_reload_conf()");
+    pipe.streams_past_now(&running);
+    pipe.ends_right(running);
+}

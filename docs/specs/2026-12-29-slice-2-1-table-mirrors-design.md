@@ -410,6 +410,7 @@ The rest stays as slice 1.8 has it. The file's format becomes 2.
 | T3 | An older state file: the message gives the steps to start over, all three parts. A newer one is refused as today. |
 | T1 | Also for a failed lookup, for a damaged row of a mirror, and for a panic of redb. |
 | T7 | A destination that has no position of its own yet is where the copies were written, no longer where the pipeline began. Before step 4 only the number of its last flush counts. |
+| S28 | Is asked for a new pipeline too, before the destination has its copies. A standby that has crashed can be behind the slot. What is read from it then lacks changes that never come again. So the first start waits for it as any other does. The text says "this pipeline's position" now, because a new one has no copies that could have one. It has no steps there: nothing is made yet. |
 | S20 | Compares the slot with the last position slip-stream confirmed, no longer with where the start found it: step 2 moves the slot, and step 4 opens the stream again. |
 
 **R2:**

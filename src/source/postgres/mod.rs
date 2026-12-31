@@ -689,13 +689,13 @@ impl Source for PostgresSource {
         let since = Instant::now();
         let mut now = self.startup;
         let judged = resume::judge(&now, resume).map_err(ResumeError::State)?;
-        let is_behind = matches!(judged, Err(ResumeFault::SourceBehind { .. }));
-        if !is_behind || !self.is_standby().await.map_err(ResumeError::Source)? {
+        if !matches!(judged, Err(ResumeFault::SourceBehind { .. })) {
             return judged.map_err(refused);
         }
         // A standby that has just restarted takes connections before it has replayed
         // all that it sent slip-stream earlier. Nothing here outlasts this call, so the
         // engine may drop it.
+        let is_standby = self.is_standby().await.map_err(ResumeError::Source)?;
         let limit = self.reader.limit;
         loop {
             (now.timeline, now.head) = self.wal_end().await.map_err(ResumeError::Source)?;
@@ -707,6 +707,11 @@ impl Source for PostgresSource {
             let ResumeFault::SourceBehind { head, position, .. } = fault else {
                 return Err(refused(fault));
             };
+            // A primary does not catch up. But this start asked it for its end before it looked
+            // at the slot, which may have been made in between.
+            if !is_standby {
+                return Err(refused(fault));
+            }
             let left = limit.saturating_sub(since.elapsed());
             if left.is_zero() {
                 return Err(refused(ResumeFault::SourceBehind {

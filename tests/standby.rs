@@ -128,7 +128,7 @@ fn a_standby_that_is_behind_is_waited_for() {
     assert_eq!(
         error.to_string(),
         format!(
-            "the source's WAL ends at {head}, before the copies' position {ahead}: the source has lost changes the copies hold, for example in a restore. This source is a standby, and may only be behind: it did not get there in 2 s. If so, start slip-stream again once it has caught up. Otherwise start over.",
+            "the source's WAL ends at {head}, before this pipeline's position {ahead}: the source has lost changes that it had, for example in a restore. This source is a standby, and may only be behind: it did not get there in 2 s. If so, start slip-stream again once it has caught up. Otherwise start over.",
             head = lsn::show(*head),
             ahead = lsn::show(ahead)
         )
