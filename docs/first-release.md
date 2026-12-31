@@ -203,7 +203,7 @@ write, go live.
   does not end. On a primary a round is over in a moment. On a standby it takes at least as
   long as the replay is behind.
 - `state_dir` needs room for the columns that the models read of every row: about twice
-  their size, up to three times while the file grows, and four to five times for rows of
+  their size, a good three times while the file grows, and four to five times for rows of
   some 20 bytes.
 - A process takes up to about 400 MB of memory with a full backlog, and does not give it
   back. A first copy of 2 million rows took 160 MB. Before the mirrors it was 43 MB.

@@ -259,8 +259,9 @@ fn read_again(stderr: &str) -> usize {
 
 /// Runs the writer's `sql` against the source while `f`, with slot `slot` and, for a
 /// Postgres destination, `schema`, is started and ended as `kills` say, and once more if no
-/// kill came after the copies were live; then starts the last run, waits for the writer to finish, and returns that run, still going, with how
-/// the others ended and the writer's note of each transaction.
+/// kill came after the copies were live; then starts the last run, waits for the writer to
+/// finish, and returns that run, still going, with how the others ended and the writer's note
+/// of each transaction.
 fn kill_and_restart(
     f: &StreamFixture,
     server: &PgServer,

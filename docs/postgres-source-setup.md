@@ -846,9 +846,9 @@ Put the two models of the example into `models`, next to this file.
 
 The folder that `state_dir` names gets a copy of each table that the models read: every
 row, with the key and the columns that they read. Before you start, see that its disk
-has room for three times the size of that, or five times when the rows are as short as
-those of `orders` here. Postgres may show you less than their real size ("The state
-folder" below).
+has room for a good three times the size of that, or five times when the rows are as
+short as those of `orders` here. Postgres may show you less than their real size ("The
+state folder" below).
 
 Give the process 500 MB of memory. A first copy of 2 million rows took 160 MB, and
 later, when more changes came than the disk could save at once, it took 400 MB. It does

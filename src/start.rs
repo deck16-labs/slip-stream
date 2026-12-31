@@ -29,7 +29,8 @@ pub struct Started {
 
 /// Pairs `state`, the one in `dir`, with the destination's copies, and lets each side
 /// judge whether they can go on. Makes a new pipeline when there is neither. Until it is
-/// known that nothing is wrong, nothing is written.
+/// known that nothing is wrong, nothing is written but a new pipeline's state file, which the
+/// next start replaces if this one ends there.
 ///
 /// `None` means that `stop` came while the source was asked, which can take long. Nothing
 /// else here is dropped for it, because a save must not be.
