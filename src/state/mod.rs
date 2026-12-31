@@ -896,7 +896,7 @@ impl fmt::Display for StateError {
             ),
             StateError::Damaged { path, reason } => write!(
                 f,
-                "the state file {} is damaged: {reason}. If it is this pipeline's, delete it and start slip-stream again: it then gives the steps to start over.",
+                "the state file {} is damaged: {reason}. Start slip-stream again. If it ends the same way and the file is this pipeline's, move the file aside and start once more: slip-stream then gives the steps to start over.",
                 path.display()
             ),
             StateError::InUse { path } => write!(
@@ -1817,7 +1817,7 @@ mod tests {
         assert_eq!(
             told(&dir),
             format!(
-                "the state file {shown} is damaged: {reason}. If it is this pipeline's, delete it and start slip-stream again: it then gives the steps to start over."
+                "the state file {shown} is damaged: {reason}. Start slip-stream again. If it ends the same way and the file is this pipeline's, move the file aside and start once more: slip-stream then gives the steps to start over."
             )
         );
     }

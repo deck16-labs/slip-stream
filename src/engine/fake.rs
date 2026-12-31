@@ -894,7 +894,7 @@ pub(crate) fn damage_row(file: &mut Entries, number: u32, id: i64) {
 /// The text of T1 for an entry of the fakes' state file that cannot be read.
 pub(crate) fn t1(entry: &str) -> String {
     format!(
-        "the state file /srv/slip/state/state.redb is damaged: its entry `{entry}` cannot be read. If it is this pipeline's, delete it and start slip-stream again: it then gives the steps to start over."
+        "the state file /srv/slip/state/state.redb is damaged: its entry `{entry}` cannot be read. Start slip-stream again. If it ends the same way and the file is this pipeline's, move the file aside and start once more: slip-stream then gives the steps to start over."
     )
 }
 

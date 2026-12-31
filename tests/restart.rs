@@ -1119,7 +1119,7 @@ fn no_output_has_a_key_value() {
         assert_eq!(
             error,
             format!(
-                "error: the state file {} is damaged: its entry `read` cannot be read. If it is this pipeline's, delete it and start slip-stream again: it then gives the steps to start over.\n",
+                "error: the state file {} is damaged: its entry `read` cannot be read. Start slip-stream again. If it ends the same way and the file is this pipeline's, move the file aside and start once more: slip-stream then gives the steps to start over.\n",
                 pipe.f.state_path().display()
             )
         );

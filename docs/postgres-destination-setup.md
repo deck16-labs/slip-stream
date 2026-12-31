@@ -572,10 +572,12 @@ where the pipeline was, under the name the slot had there. After step 5, a slot 
 that name can be the new one.
 
 **It says that the state belongs to other copies,** that the state file is
-damaged, or that the slot was invalidated. Then no name tells whose the state file
-is. First make sure that the right folder or volume is at `state_dir`. If it is,
-the file can still be from before you last started over, for example because you
-restored it, or the copies. Move it aside, and do not delete it:
+damaged, or that the slot was invalidated. If the file is damaged, start slip-stream
+again first: it may simply go on, and starting over takes long. When the message comes
+again, no name tells whose the state file is. First make sure that the right folder or
+volume is at `state_dir`. If it is, the file can still be from before you last started
+over, for example because you restored it, or the copies. Move it aside, and do not
+delete it:
 
 ```
 mv -i /srv/slip/state/state.redb /srv/slip/state/state.redb.aside

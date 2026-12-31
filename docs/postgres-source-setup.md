@@ -933,12 +933,13 @@ What to know about this file:
   reads that part of the file, at a start or later, and stops:
 
   ```
-  error: the state file /srv/slip/state/state.redb is damaged: redb found it corrupted. If it is this pipeline's, delete it and start slip-stream again: it then gives the steps to start over.
+  error: the state file /srv/slip/state/state.redb is damaged: redb found it corrupted. Start slip-stream again. If it ends the same way and the file is this pipeline's, move the file aside and start once more: slip-stream then gives the steps to start over.
   ```
 
-  Do not delete it yet. "When the message has no steps" in
-  `docs/postgres-destination-setup.md` says how to make sure whose it is, and how to
-  move it aside.
+  Often slip-stream simply goes on when you start it again. If not, "When the message
+  has no steps" in `docs/postgres-destination-setup.md` says how to make sure whose the
+  file is, and how to move it aside. Do not delete it: if it is another pipeline's, that
+  one needs it.
 
   A damaged row is never used. But some damage goes unnoticed: a row can be missing
   from the file, or be there as it once was, and then a copy can lack the row or have

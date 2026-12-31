@@ -419,7 +419,7 @@ The rest stays as slice 1.8 has it. The file's format becomes 2.
 | R2 | Is now for two cases that a source set up by the guide does not have. See below. |
 | S31 | New: the table's key comes from an index that tells values apart that the column's type calls equal, such as one with `text_ops` on a `citext` column. The reads go by the type's comparison, so the copy could miss rows. S9 refused most of these tables before. It is asked at the start only, and prints the steps. |
 | T3 | An older state file: the message gives the steps to start over, all three parts. A newer one is refused as today. |
-| T1 | Also for a failed lookup, for a damaged row of a mirror, and for a panic of redb. |
+| T1 | Also for a failed lookup, for a damaged row of a mirror, and for a panic of redb. So it can come after days of running, where a new start may simply go on. It says to start again first, and then to move the file aside, no longer to delete it. The next start finds copies without a state (T4) and prints the steps. |
 | T7 | A destination that has no position of its own yet is where the copies were written, no longer where the pipeline began. Before step 4 only the number of its last flush counts. |
 | T11 | New: the state is older than the copies, for example after an older state file was put back. What was written since then cannot be told from what is to be written again. It prints the steps. See "A damaged file". |
 | S28 | Is asked for a new pipeline too, before the destination has its copies. A standby that has crashed can be behind the slot. What is read from it then lacks changes that never come again. So the first start waits for it as any other does. The text says "this pipeline's position" now, because a new one has no copies that could have one. It has no steps there: nothing is made yet. |
@@ -435,9 +435,9 @@ The rest stays as slice 1.8 has it. The file's format becomes 2.
 - **A change omits a key value and does not give the old key.** Without it, nobody can tell
   which row it is. Postgres sends the old key for this since 14.3 of May 2022. The
   message names the table and says to update Postgres to its latest minor release, or to set
-  `REPLICA IDENTITY FULL`, and then to start over. The builder confirms on 14 to 19 that a
-  current minor release sends it, and that a key that did not change is not taken for a
-  changed one there.
+  `REPLICA IDENTITY FULL`, and then to start over. It adds which publications make Postgres
+  refuse updates on such a table. The builder confirms on 14 to 19 that a current minor
+  release sends it, and that a key that did not change is not taken for a changed one there.
 
 The checks for tables that are `REPLICA IDENTITY FULL` by their owner's choice stay: that
 `FULL` needs a primary key in slip-stream, and that some publications make Postgres refuse

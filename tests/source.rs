@@ -354,7 +354,7 @@ fn kept_apart(server: &PgServer, table: &str) -> i64 {
 }
 
 /// An update leaves out a large value that did not change, also one of the key. Then the
-/// old key comes with it, since Postgres's releases of February 2022.
+/// old key comes with it, of version 14 from 14.3 on.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unchanged_large_key_is_not_a_new_key() {
     let server = blocking(PgServer::shared);

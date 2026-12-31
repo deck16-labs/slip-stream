@@ -99,7 +99,7 @@ fn a_state_file_that_makes_redb_panic_ends_the_run_with_its_damage() {
     assert_eq!(
         lines.pop().unwrap(),
         format!(
-            "error: the state file {} is damaged: {REASON}. If it is this pipeline's, delete it and start slip-stream again: it then gives the steps to start over.",
+            "error: the state file {} is damaged: {REASON}. Start slip-stream again. If it ends the same way and the file is this pipeline's, move the file aside and start once more: slip-stream then gives the steps to start over.",
             path.display()
         )
     );

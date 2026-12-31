@@ -180,7 +180,7 @@ impl fmt::Display for StreamError {
                 position,
             } => write!(
                 f,
-                "{table}: the change at {} leaves out key column {column}, and does not say which row it is for. Postgres has sent the old key with such a change since its releases of February 2022. Update the source to the latest minor release of its version, or have it send whole old rows, which needs a primary key:\n  ALTER TABLE {} REPLICA IDENTITY FULL;\n  Then start over.",
+                "{table}: the change at {} leaves out key column {column}, and does not say which row it is for. Of version 14, Postgres sends the old key with such a change from 14.3 on, and every later version does. Update the source to the latest minor release of its version, or have it send whole old rows, which needs a primary key:\n  ALTER TABLE {} REPLICA IDENTITY FULL;\n  With that, Postgres refuses the application's updates of the table when a publication has a column list for it, or from version 18 on leaves out a generated column of it. \"The replica identity\" in docs/postgres-source-setup.md has the queries that find those.\n  Then start over.",
                 lsn::show(*position),
                 table.sql()
             ),
@@ -378,7 +378,7 @@ mod tests {
                     column: "code".into(),
                     position: lsn::position(0x16B3748),
                 },
-                "Sales.Order Lines: the change at 0/16B3748 leaves out key column code, and does not say which row it is for. Postgres has sent the old key with such a change since its releases of February 2022. Update the source to the latest minor release of its version, or have it send whole old rows, which needs a primary key:\n  ALTER TABLE \"Sales\".\"Order Lines\" REPLICA IDENTITY FULL;\n  Then start over.",
+                "Sales.Order Lines: the change at 0/16B3748 leaves out key column code, and does not say which row it is for. Of version 14, Postgres sends the old key with such a change from 14.3 on, and every later version does. Update the source to the latest minor release of its version, or have it send whole old rows, which needs a primary key:\n  ALTER TABLE \"Sales\".\"Order Lines\" REPLICA IDENTITY FULL;\n  With that, Postgres refuses the application's updates of the table when a publication has a column list for it, or from version 18 on leaves out a generated column of it. \"The replica identity\" in docs/postgres-source-setup.md has the queries that find those.\n  Then start over.",
             ),
             (
                 StreamError::Decode {
