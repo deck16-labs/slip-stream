@@ -564,14 +564,27 @@ fn a_whole_copy_passes(
     );
 }
 
+// Each of these has two runs of ten checkpoints, side by side. One of twenty decided how long
+// all the tests here take.
+
 #[test]
 fn a_whole_table_copy_passes() {
-    a_whole_copy_passes("whole", Identity::Default, 20, 30, false, true);
+    a_whole_copy_passes("whole", Identity::Default, 10, 30, false, true);
+}
+
+#[test]
+fn another_whole_table_copy_passes() {
+    a_whole_copy_passes("whole_too", Identity::Default, 10, 30, false, true);
 }
 
 #[test]
 fn a_whole_table_copy_passes_with_truncates() {
-    a_whole_copy_passes("whole_truncates", Identity::Default, 20, 30, true, true);
+    a_whole_copy_passes("whole_truncates", Identity::Default, 10, 30, true, true);
+}
+
+#[test]
+fn another_whole_table_copy_passes_with_truncates() {
+    a_whole_copy_passes("whole_truncates_too", Identity::Default, 10, 30, true, true);
 }
 
 #[test]

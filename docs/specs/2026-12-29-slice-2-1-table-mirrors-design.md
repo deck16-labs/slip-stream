@@ -554,7 +554,8 @@ Everything below holds on Postgres 14 to 19.
   for 1,000, 5,000, and 20,000 rows; a lookup with the file out of the operating system's
   cache; the time of a first copy; the state file's size; the binary's size; and the suite's
   duration. If the harness's test binary takes more than about 10 s, the project owner
-  decides on sizes.
+  decides on sizes. (It took 19 s. The owner had each of its two runs of 20 checkpoints
+  split into two of 10, and it takes 14 s.)
 - **Lag:** at a steady load with a save every second, the slowest hundredth of the changes
   reaches the destination no later than before this slice, within what the measurement
   varies by. If it does not, the builder brings the numbers to the project owner.
