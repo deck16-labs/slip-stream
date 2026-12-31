@@ -322,16 +322,7 @@ impl Workload {
         let mut batch = Batch::default();
         for table in 0..self.tables.len() {
             let large = self.tables[table].rows.large.first().copied();
-            let id = large.unwrap_or_else(|| {
-                let (id, stamp) = (self.unused_id(rng, table), self.next_stamp());
-                let Table { name, rows, .. } = &mut self.tables[table];
-                rows.put(id, true);
-                let insert = format!(
-                    "insert into {name} values ({id}, 1, repeat('L', 4000), 1, true, {stamp})"
-                );
-                batch.add(table, (insert, Some((Change::Insert(id), false))));
-                id
-            });
+            let id = large.unwrap_or_else(|| self.insert(rng, table, true, &mut batch));
             let sets = Sets {
                 columns: vec!["n = 1".to_string()],
                 text: None,
@@ -343,16 +334,32 @@ impl Workload {
         batch
     }
 
+    /// Adds a transaction to `batch` that writes a new row to `table`, with a text that is
+    /// stored apart or not. Gives the row's id.
+    fn insert(&mut self, rng: &mut Rng, table: usize, large: bool, batch: &mut Batch) -> i64 {
+        let (id, stamp) = (self.unused_id(rng, table), self.next_stamp());
+        let Table { name, rows, .. } = &mut self.tables[table];
+        rows.put(id, large);
+        let text = if large { "repeat('L', 4000)" } else { "'new'" };
+        let insert = format!("insert into {name} values ({id}, 1, {text}, 1, true, {stamp})");
+        batch.add(table, (insert, Some((Change::Insert(id), false))));
+        id
+    }
+
     /// Four transactions that move one row of `table` out of a filter and into it, and another
     /// one into it and out. `out` and `into` say what to set, whatever the row has: chance
     /// alone may give a short run no row that moves. The first row is one whose text is stored
-    /// apart, if there is one: then the update that takes it out leaves the text out too. The
-    /// table must have two rows, which it does unless there are truncates.
-    pub fn move_across(&mut self, table: usize, out: &Sets, into: &Sets) -> Batch {
+    /// apart, if there is one: then the update that takes it out leaves the text out too. After
+    /// a truncate the table can have fewer than two rows, and the ones it lacks are written
+    /// first.
+    pub fn move_across(&mut self, rng: &mut Rng, table: usize, out: &Sets, into: &Sets) -> Batch {
+        let mut batch = Batch::default();
+        while self.tables[table].rows.all.len() < 2 {
+            self.insert(rng, table, false, &mut batch);
+        }
         let Ids { all, large } = &self.tables[table].rows;
         let first = *large.first().or(all.first()).expect("a row");
         let second = *all.iter().find(|&&id| id != first).expect("another row");
-        let mut batch = Batch::default();
         for (id, sets) in [(first, out), (first, into), (second, into), (second, out)] {
             batch.add(table, self.update(table, id, None, sets.clone()));
         }

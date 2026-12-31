@@ -364,7 +364,7 @@ The rest stays as slice 1.8 has it. The file's format becomes 2.
   for that, so while it runs they are in memory twice.
 - **A truncate** must not take time for each row of a large mirror while the stream waits.
 - **Size:** in the measurement before the slice, the file was about twice as large as the rows
-  in it. With the finished code, it was up to three times as large while it grew, and four to
+  in it. With the finished code, it was a good three times as large while it grew, and four to
   five times for rows of some 20 bytes. It does not shrink when rows are deleted, but uses
   the room again. The checksums add 4 bytes a row. The file grows in large steps, and with 2
   million rows of 20 or of 200 bytes it was as large as without them.
@@ -555,7 +555,7 @@ Everything below holds on Postgres 14 to 19.
   cache; the time of a first copy; the state file's size; the binary's size; and the suite's
   duration. If the harness's test binary takes more than about 10 s, the project owner
   decides on sizes. (It took 19 s. The owner had each of its two runs of 20 checkpoints
-  split into two of 10, and it takes 14 s.)
+  split into two of 10, and it takes 12 to 14 s.)
 - **Lag:** at a steady load with a save every second, the slowest hundredth of the changes
   reaches the destination no later than before this slice, within what the measurement
   varies by. If it does not, the builder brings the numbers to the project owner.

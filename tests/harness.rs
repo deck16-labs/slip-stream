@@ -177,6 +177,33 @@ fn a_seed_repeats_the_workload() {
     assert!(run() == run(), "the same seed gave two workloads");
 }
 
+/// A truncate just before leaves fewer rows than the two that move.
+#[test]
+fn rows_move_across_a_filter_in_an_emptied_table_too() {
+    let mut rng = Rng::new(7);
+    let (empty, one) = (
+        Workload::half_full(&mut rng, &["t"], Identity::Default, 0),
+        Workload::full(&["t"], Identity::Default, 1, 1),
+    );
+    let two = Workload::full(&["t"], Identity::Default, 2, 2);
+    for (missing, mut workload) in [(2, empty), (1, one), (0, two)] {
+        let sets = Sets::default();
+        let batch = workload.move_across(&mut rng, 0, &sets, &sets);
+        let changes: Vec<Change> = batch.changes.iter().flatten().map(|c| c.1).collect();
+        let (inserts, updates) = changes.split_at(missing);
+        assert!(
+            inserts.iter().all(|c| matches!(c, Change::Insert(_))),
+            "{missing}: {changes:?}"
+        );
+        let ids: Vec<i64> = workload.ids(0).iter().copied().collect();
+        let [first, second] = ids[..] else {
+            panic!("{missing}: {ids:?}")
+        };
+        let expected = [first, first, second, second].map(Change::Update);
+        assert_eq!(updates, expected, "{missing}");
+    }
+}
+
 #[test]
 fn changed_once_leaves_out_repeated_ids_and_key_changes() {
     use Change::*;
@@ -417,18 +444,20 @@ fn whole_batch(
         };
         // out of `kept_filter`, of the first table, and into it, and the same for `dbt_filter`
         let (out, into) = (sets("flag = false", None), sets("flag = true, n = 1", None));
-        batch.append(workload.move_across(0, &out, &into));
+        batch.append(workload.move_across(rng, 0, &out, &into));
         let (out, into) = (sets("n = null", None), sets("n = 1", Some("null")));
-        batch.append(workload.move_across(1, &out, &into));
+        batch.append(workload.move_across(rng, 1, &out, &into));
     }
     batch
 }
 
 /// A kill, or none, for each of `checkpoints` checkpoints: a quarter of each
-/// kind and a quarter without, in a drawn order. The first checkpoint has no
-/// run before its batch, so it draws only a kill while catching up, or none.
+/// kind and a quarter without, in a drawn order. What four does not divide is
+/// drawn too. The first checkpoint has no run before its batch, so it draws
+/// only a kill while catching up, or none.
 fn drawn_kills(rng: &mut Rng, checkpoints: usize) -> Vec<Option<Kill>> {
-    let mut kills: Vec<Option<Kill>> = (0..checkpoints)
+    let from = rng.below(4) as usize;
+    let mut kills: Vec<Option<Kill>> = (from..from + checkpoints)
         .map(|i| match i % 4 {
             0 => Some(Kill::BeforeTheBatch),
             1 => Some(Kill::DuringTheBatch),
