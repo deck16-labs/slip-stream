@@ -7,11 +7,17 @@ mod support;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use support::assert_no_secrets;
-use support::harness::{Harness, Side, Sides, TIMEOUT, model_files};
+use serde_json::Value;
+use support::compare::{Table, compare, read};
+use support::harness::{
+    Harness, Side, Sides, TIMEOUT, compare_mirrors, mirrored_tables, model_files,
+};
 use support::pg::PgServer;
-use support::stream::{Rng, Slot, StreamFixture, replay, run_sql, wait_schema_unlocked};
+use support::stream::{
+    Rng, Slot, StreamFixture, replay, run_sql, wait_for, wait_schema_unlocked, wait_slot_inactive,
+};
 use support::workload::Marker;
+use support::{assert_no_secrets, clean_exit};
 
 /// The types with literals of their values, of which the first are the extreme ones.
 const TYPES: &[(&str, &[&str])] = &[
@@ -457,6 +463,129 @@ fn random_changes_of_every_type_stay_in_step() {
             .unwrap_or_else(|why| panic!("{why}"));
     }
     harness.stop();
+}
+
+/// Postgres leaves a value that is stored apart out of an update that does not set it. Rows
+/// with one of each type that can be stored so are changed in another column, and then get a
+/// new key.
+#[test]
+fn a_large_value_of_every_type_stays_when_it_is_left_out() {
+    const ROWS: usize = 20;
+    let server = server();
+    let t = "typ_large";
+    // Each with a value for the row `g`, as SQL.
+    let columns = [
+        ("text", r#"rpad('t' || g, 3000, 'é"\')"#),
+        (
+            "bytea",
+            "decode(repeat(lpad(to_hex(g), 2, '0'), 3000), 'hex')",
+        ),
+        (
+            "jsonb",
+            "jsonb_build_object('k', rpad('j' || g, 3000, 'x'), 'n', 1.50)",
+        ),
+        (
+            "json",
+            r#"('{"k":  "' || rpad('j' || g, 3000, 'x') || '"}')::json"#,
+        ),
+        ("text[]", "array_fill('a' || g, array[400])"),
+        ("int[]", "array_fill(g, array[1000])"),
+        (
+            "numeric",
+            "(repeat('123456789', 700) || g || '.500')::numeric",
+        ),
+        ("varchar(5000)", "rpad('v' || g, 3000, 'x')"),
+        ("char(3000)", "'c' || g"),
+        ("typ.note", "rpad('d' || g, 3000, 'x')"),
+        (
+            "typ.\"Noted\"",
+            "row(rpad('p' || g, 3000, 'x'), null)::typ.\"Noted\"",
+        ),
+    ];
+    let names: Vec<String> = (0..columns.len()).map(|c| format!("c{c}")).collect();
+    let each = |of: &dyn Fn(usize) -> String| {
+        let columns: Vec<String> = (0..columns.len()).map(of).collect();
+        columns.join(", ")
+    };
+    let _slot = set_up(
+        &format!(
+            "create domain typ.note as text;
+             create type typ.\"Noted\" as (note text, n int);
+             create table {t} (id int primary key, n int, {});
+             alter table {t} {};
+             insert into {t} select g, 0, {} from generate_series(1, {ROWS}) g;
+             create publication {t} for table {t};",
+            each(&|c| format!("{} {}", names[c], columns[c].0)),
+            each(&|c| format!("alter {} set storage external", names[c])),
+            each(&|c| columns[c].1.to_string()),
+        ),
+        t,
+    );
+    let mut source = server.pinned("slip");
+    let toast = "select reltoastrelid::regclass::text from pg_class where oid = $1::text::regclass";
+    let toast: String = source.query_one(toast, &[&t]).unwrap().get(0);
+    let apart = format!("select count(distinct chunk_id) from {toast}");
+    let apart: i64 = source.query_one(&apart, &[]).unwrap().get(0);
+    assert_eq!(
+        apart,
+        (ROWS * columns.len()) as i64,
+        "not every value is stored apart"
+    );
+
+    let to_file = format!("{t}_file");
+    let _slot_of_file = Slot::logical(server, &to_file);
+    let file = StreamFixture::new(server, t, t, &to_file);
+    let running = file.spawn();
+    let mut fixture = StreamFixture::postgres(server, t, t, t, t);
+    let models = || vec![side("whole", format!("select * from {t}"))];
+    fixture.with_models(&model_files(&models()));
+    let marker = Marker {
+        ensure: format!("insert into {t} (id, n) values (-1, 0) on conflict (id) do nothing"),
+        touch: format!("update {t} set n = n where id = -1"),
+    };
+    let sides = Sides::new(server, t, models());
+    let mut harness = Harness::new(fixture, sides, marker, (server, t), 0, 2);
+    let mut checkpoint = |sql: &[String]| {
+        let compared = harness.checkpoint(sql);
+        compared.unwrap_or_else(|why| panic!("{why}"));
+    };
+    checkpoint(&[]);
+    running.wait_stderr(|text| text.contains("info: wrote "), TIMEOUT);
+    checkpoint(&[
+        format!("update {t} set n = n + 1"),
+        format!("update {t} set id = id + 100 where id > 0"),
+        format!("update {t} set n = n + 1"),
+    ]);
+    harness.stop();
+
+    run_sql(
+        &mut source,
+        &format!("insert into {t} (id, n) values (0, 0)"),
+    )
+    .unwrap();
+    let is_last = |line: &Value| line["key"]["id"] == 0;
+    wait_for(&file, |lines| lines.iter().any(is_last), TIMEOUT);
+    clean_exit(&running.stop());
+    wait_slot_inactive(server, &to_file);
+    let (rows, _) = replay(&file.changes_path(), t);
+    // As the source sends them: `::text` cuts the spaces that end a `char(3000)`.
+    let sent = |c: usize| {
+        let name = &names[c];
+        format!("case when {name} is distinct from null then format('%s', {name}) end as {name}")
+    };
+    let table = read(
+        &mut source,
+        &format!("select id, n, {} from {t}", each(&sent)),
+    );
+    let found = Table {
+        columns: table.columns.clone(),
+        rows: rows.into_values().collect(),
+    };
+    let differences = compare(&found, &table, &["id"]);
+    assert!(differences.is_empty(), "the change file: {differences}");
+    assert_eq!(table.rows.len(), ROWS + 2);
+    compare_mirrors(&file, &mirrored_tables(&file), &mut source, 0)
+        .unwrap_or_else(|failure| panic!("{failure}"));
 }
 
 /// The kinds that are decoded reach a change file as the text that Postgres writes for

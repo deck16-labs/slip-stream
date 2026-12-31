@@ -216,10 +216,16 @@ impl Workload {
     }
 
     /// Starts each of `tables` with the rows 1 to `rows`, and changes `ids` of
-    /// them, spread evenly.
+    /// them, spread evenly. A fourth of these start with a text that is stored apart, so
+    /// that a change can leave out a text of the first copy. More would only take time.
     pub fn full(tables: &[&str], identity: Identity, rows: i64, ids: i64) -> Workload {
         let first = tables.iter().map(|_| (1..=rows).collect()).collect();
-        Workload::new(tables, identity, first, ids, rows / ids)
+        let step = rows / ids;
+        let mut workload = Workload::new(tables, identity, first, ids, step);
+        for table in &mut workload.tables {
+            table.rows.large = (1..=ids / 4).map(|pick| 4 * pick * step).collect();
+        }
+        workload
     }
 
     fn new(
@@ -254,7 +260,12 @@ impl Workload {
         assert!(!self.started, "the first rows are no longer known");
         let mut sql = String::new();
         for Table { name, rows, .. } in &self.tables {
-            let ids: Vec<String> = rows.all.iter().map(i64::to_string).collect();
+            let list = |ids: &mut dyn Iterator<Item = &i64>| {
+                let ids: Vec<String> = ids.map(i64::to_string).collect();
+                ids.join(",")
+            };
+            let small = list(&mut rows.all.difference(&rows.large));
+            let large = list(&mut rows.large.iter());
             let (key, identity) = match self.identity {
                 Identity::Default => ("primary key", String::new()),
                 Identity::Full => (
@@ -275,8 +286,9 @@ impl Workload {
                  {identity}
                  alter table {name} alter column s set storage external;
                  insert into {name} select g, g, 'seed ' || g, g / 100.0, g % 2 = 0, 0
-                   from unnest('{{{}}}'::bigint[]) g;",
-                ids.join(",")
+                   from unnest('{{{small}}}'::bigint[]) g;
+                 insert into {name} select g, g, rpad('seed ' || g, {LARGE}, 'x'), g / 100.0, g % 2 = 0, 0
+                   from unnest('{{{large}}}'::bigint[]) g;"
             )
             .unwrap();
         }

@@ -88,12 +88,15 @@ enum Kill {
     AfterMove,
     /// This long after the run has started to stream.
     After(Duration),
+    /// As soon as the slot is where the copies went live, or past it. Only once they are
+    /// written, and only if no other run got there.
+    Live,
 }
 
 impl Kill {
     /// Whether it comes before the copies are written.
     fn is_early(self) -> bool {
-        !matches!(self, Kill::AfterMove | Kill::After(_))
+        !matches!(self, Kill::AfterMove | Kill::After(_) | Kill::Live)
     }
 }
 
@@ -112,7 +115,7 @@ fn expected(kills: &[Kill]) -> Duration {
                     // the rest of a step comes before
                     Kill::ReadingSecond(delay) | Kill::CatchingUp(delay) => COPY + delay,
                     Kill::Written => COPY,
-                    Kill::AfterMove => CONFIRMS,
+                    Kill::AfterMove | Kill::Live => CONFIRMS,
                 }
         })
         .sum()
@@ -207,8 +210,9 @@ fn random_kills(rng: &mut Rng) -> Vec<Kill> {
     ]
 }
 
-/// How many runs ended in each phase, and how many of the kills that came
-/// when the slot moved came with the writer still writing.
+/// How many runs ended in each phase, how many of the kills that came when the slot moved
+/// came with the writer still writing, and how many rows with a large value the runs read
+/// again because their key had changed.
 #[derive(Default)]
 struct Ended {
     /// By SIGKILL or a stop, with that table not yet read.
@@ -220,13 +224,14 @@ struct Ended {
     current: usize,
     moved: usize,
     moved_while_writing: usize,
+    read_again: usize,
 }
 
 impl fmt::Display for Ended {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} runs ended while the first table was read, {} while the second was, {} while the mirrors caught up, {} while the copies were written, {} while these caught up, and {} after that; {} of {} after the slot moved with the writer still writing",
+            "{} runs ended while the first table was read, {} while the second was, {} while the mirrors caught up, {} while the copies were written, {} while these caught up, and {} after that; {} of {} after the slot moved with the writer still writing; {} rows were read again",
             self.first_table,
             self.second_table,
             self.mirrors,
@@ -234,7 +239,8 @@ impl fmt::Display for Ended {
             self.catching_up,
             self.current,
             self.moved_while_writing,
-            self.moved
+            self.moved,
+            self.read_again
         )
     }
 }
@@ -242,9 +248,18 @@ impl fmt::Display for Ended {
 /// A transaction's place in the source's WAL: the `wal_position` before it and after it.
 type Note = (Position, Position);
 
+/// How many rows a run read again, over all its rounds, as its log says it.
+fn read_again(stderr: &str) -> usize {
+    let lines = stderr.lines();
+    let rows = lines.filter_map(|line| line.strip_prefix("info: reading "));
+    let rows = rows.filter_map(|line| line.split_once(" again whose key changed"));
+    let counts = rows.map(|(rows, _)| rows.split(' ').next().unwrap().parse::<usize>());
+    counts.map(|count| count.unwrap()).sum()
+}
+
 /// Runs the writer's `sql` against the source while `f`, with slot `slot` and, for a
-/// Postgres destination, `schema`, is started and ended as `kills` say; then starts the
-/// last run, waits for the writer to finish, and returns that run, still going, with how
+/// Postgres destination, `schema`, is started and ended as `kills` say, and once more if no
+/// kill came after the copies were live; then starts the last run, waits for the writer to finish, and returns that run, still going, with how
 /// the others ended and the writer's note of each transaction.
 fn kill_and_restart(
     f: &StreamFixture,
@@ -303,12 +318,21 @@ fn kill_and_restart(
     let (mut read, mut written) = (0, 0);
     // whether a run has been killed while it read the second table
     let mut first_done = false;
-    for (i, &kill) in kills.iter().enumerate() {
+    let mut kills = kills.to_vec();
+    let mut i = 0;
+    while let Some(&kill) = kills.get(i) {
         finish_after(expected(&kills[i..]));
         if !kills[i..].iter().any(|kill| kill.is_early()) {
             drop(copying.take());
         }
-        let before = slot_position(&mut admin, slot);
+        let before = match kill {
+            Kill::Live => match state_left(f).first_copy {
+                // where the slot is not there yet
+                FirstCopy::Written { end, .. } => lsn::position(lsn::lsn(end) - 1),
+                step => panic!("seed {seed}: the copies are not written: {step:?}"),
+            },
+            _ => slot_position(&mut admin, slot),
+        };
         let running = f.spawn();
         let logs = |text: &str| running.wait_stderr(|e| e.contains(text), TIMEOUT);
         match kill {
@@ -331,6 +355,7 @@ fn kill_and_restart(
                 thread::sleep(delay);
             }
             Kill::Written => logs("info: wrote "),
+            Kill::Live => wait_slot_past(&mut admin, slot, before, seed),
             Kill::AfterMove => {
                 wait_slot_past(&mut admin, slot, before, seed);
                 ended.moved += 1;
@@ -358,8 +383,9 @@ fn kill_and_restart(
         } else {
             running.kill()
         };
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        ended.read_again += read_again(&stderr);
         if first_done {
-            let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(
                 !stderr.contains(", table 1 of 2"),
                 "seed {seed}: run {i} read the first table again; stderr:\n{stderr}"
@@ -400,6 +426,7 @@ fn kill_and_restart(
             (Kill::CatchingUp(_), Phase::Reading { .. }) => false,
             (Kill::Written, phase) => matches!(phase, Phase::CatchingUp | Phase::Current),
             (Kill::AfterMove | Kill::After(_), _) => true,
+            (Kill::Live, phase) => phase == Phase::Current,
             _ => panic!(
                 "seed {seed}: the step was over before run {i}, for {kill:?}, was ended, at {phase:?}: raise SEED_ROWS, or shorten the delay"
             ),
@@ -408,6 +435,10 @@ fn kill_and_restart(
             is_right,
             "seed {seed}: run {i}, for {kill:?}, left the state at {phase:?}, after stops with {read} rows read and {written} written"
         );
+        i += 1;
+        if i == kills.len() && ended.current == 0 {
+            kills.push(Kill::Live);
+        }
     }
     // a run whose kills all came too late would have proved nothing
     assert!(
@@ -415,6 +446,7 @@ fn kill_and_restart(
             && ended.second_table > 0
             && ended.mirrors > 0
             && ended.writing > 0
+            && ended.current > 0
             && ended.moved_while_writing > 0,
         "seed {seed}: {ended}"
     );
@@ -455,13 +487,7 @@ fn mirrors_are_right(f: &StreamFixture, server: &PgServer, slot: &str, seed: u64
 /// `FIRST_TRUNCATE` on may truncate a table.
 fn writes(workload: &mut Workload, rng: &mut Rng, truncates: bool) -> Batch {
     let mut batch = workload.batch(rng, FIRST_TRUNCATE, false);
-    let rest = workload.batch(rng, TRANSACTIONS - FIRST_TRUNCATE, truncates);
-    let sent = batch.sql.len();
-    batch
-        .places
-        .extend(rest.places.iter().map(|place| sent + place));
-    batch.sql.extend(rest.sql);
-    batch.changes.extend(rest.changes);
+    batch.append(workload.batch(rng, TRANSACTIONS - FIRST_TRUNCATE, truncates));
     batch
 }
 
@@ -666,7 +692,7 @@ fn kills_leave_a_complete_file(name: &str, truncates: bool) {
         mut sql,
         mut changes,
         mut places,
-        ..
+        left_out,
     } = writes(&mut workload, &mut rng, truncates);
     // the last transaction inserts id -1, which the last run waits for
     places.push(sql.len());
@@ -781,7 +807,9 @@ fn kills_leave_a_complete_file(name: &str, truncates: bool) {
     }
     let mirrored = mirrors_are_right(&f, server, name, seed);
     eprintln!(
-        "seed {seed}: {ended}; {rows_copied} rows copied with {earlier} transactions, {commits} after that, {rows_held} rows, {mirrored} in the mirrors, in {:.2?}",
+        "seed {seed}: {ended}; {} and {} updates left out a large value, with the same key and a new one; {rows_copied} rows copied with {earlier} transactions, {commits} after that, {rows_held} rows, {mirrored} in the mirrors, in {:.2?}",
+        left_out.same_key,
+        left_out.new_key,
         started.elapsed()
     );
 }
@@ -806,7 +834,7 @@ fn kills_leave_an_equal_copy(name: &str, truncates: bool) {
     let models = models(name);
     f.with_models(&model_files(&models));
 
-    let sql = writes(&mut workload, &mut rng, truncates).sql;
+    let Batch { sql, left_out, .. } = writes(&mut workload, &mut rng, truncates);
     let kills = random_kills(&mut rng);
     let (mut running, ended, _) = kill_and_restart(&f, server, name, Some(name), sql, &kills, seed);
 
@@ -826,7 +854,9 @@ fn kills_leave_an_equal_copy(name: &str, truncates: bool) {
     );
     let mirrored = mirrors_are_right(&f, server, name, seed);
     eprintln!(
-        "seed {seed}: {ended}; {rows} rows, {mirrored} in the mirrors, in {:.2?}",
+        "seed {seed}: {ended}; {} and {} updates left out a large value, with the same key and a new one; {rows} rows, {mirrored} in the mirrors, in {:.2?}",
+        left_out.same_key,
+        left_out.new_key,
         started.elapsed()
     );
 }
