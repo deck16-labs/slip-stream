@@ -12,9 +12,12 @@
 //! every step the order that the engine promises is asserted, after every save the mirrors, and
 //! after every transaction at the destination the copies.
 //!
-//! They are kinder in two points: a call fails only once the run has died, and no save lands
-//! while a row is looked up. The tests of `engine` have such errors, and those of
-//! `state::mirrors` such saves.
+//! They are kinder in four points. A call fails only once the run has died, and no save lands
+//! while a row is looked up: the tests of `engine` have such errors, and those of
+//! `state::mirrors` such saves. A source that shows less after a death catches up by a
+//! transaction with nearly every call. And where it says that it is, it is past every commit
+//! that it shows, while a standby can still replay one: the tests of `source::postgres::fill`
+//! have that.
 //!
 //! What happens on the source is a `History`: the one written by hand, or a random one.
 
@@ -1014,7 +1017,7 @@ struct WorldSource {
     batches_given: usize,
     /// Whether it was started, and not stopped since.
     streams: bool,
-    /// The furthest position that this session gave: a transaction's end, or one between two.
+    /// The end of the last transaction that this session gave, or a position after it.
     given: Option<Position>,
     /// The end of the last transaction that it gave.
     ended: Option<Position>,

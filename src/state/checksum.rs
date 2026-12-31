@@ -9,11 +9,14 @@ const POLYNOMIAL: u32 = 0x82F6_3B78;
 /// `TABLES[n][byte]` is what `byte` adds to the checksum when `n` more bytes come after it.
 static TABLES: [[u32; 256]; 8] = tables();
 
-/// What the file has for a row: the row's bytes, as `crate::row` writes them, and then 4 more,
-/// little-endian: the CRC-32C of the length of the row's name (4 bytes, little-endian), the
-/// name, and the row's bytes. `name` is what `Mirrors::key` gave. It is covered so that a row
-/// under another one's name is refused too, and its length so that a row is whose border with
-/// its name has moved.
+/// What the file has for a row: the row's bytes, as `crate::row` writes them, and then its
+/// checksum in 4 bytes, little-endian. That is the CRC-32C of three things, one after the other:
+/// the length of the row's name (4 bytes, little-endian), the name, and the row's bytes. `name`
+/// is what `Mirrors::key` gave.
+///
+/// The name is in it so that a row which is found under another row's name is refused. The
+/// length is in it because damage can move the border between name and row: the two together
+/// then have the same bytes as before, and only the length tells.
 pub fn with_checksum(name: &[u8], row: &[u8]) -> Bytes {
     [row, &checksum(name, row).to_le_bytes()].concat().into()
 }

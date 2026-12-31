@@ -779,8 +779,8 @@ impl History {
         let first = changes.tables.clone();
 
         let count = 12 + changes.random.below(9);
-        // Nearly half of all commit in step 1: some have to wait for one that is not over until
-        // slip-stream confirms it, and with them all that come after.
+        // More than a third of all commit in step 1 then. The others that are to do it have to
+        // wait for one that is not over until slip-stream confirms it.
         let in_step_1 = count * 3 / 5;
         let in_step_2 = in_step_1 + 2 + changes.random.below(3);
         let in_step_3 = in_step_2 + changes.random.below(3);

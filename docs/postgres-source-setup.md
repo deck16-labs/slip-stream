@@ -269,6 +269,9 @@ WHERE t.schemaname = 'public' AND t.tablename IN ('customers', 'orders')
   AND a.attgenerated <> '' AND a.attname <> ALL (t.attnames);
 ```
 
+If one of the two shows a row, leave the table's replica identity at the default. It is
+enough for slip-stream, and nothing has to be changed in that publication.
+
 ### Going back from `FULL` to the default
 
 Earlier versions of slip-stream asked for `FULL` on tables with large values. If
@@ -1125,8 +1128,8 @@ type at any time. A model with `*` reads every column.
 
 - **Rows with large values that get a new key again and again** can keep the first copy
   in its step 2 for good, on a standby whose replay is behind. The log then says
-  `reading 20 rows again whose key changed meanwhile` over and over, with the number of
-  your rows. Pause what changes these keys until the log says:
+  `reading 20 rows again whose key changed meanwhile` over and over, where 20 is the number
+  of such rows. Pause what changes these keys until the log says:
 
   ```
   info: the mirrors are current at 0/5EA023C8; writing the copies

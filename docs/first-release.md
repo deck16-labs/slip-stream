@@ -227,6 +227,10 @@ write, go live.
 - Each time the first copy catches up from a standby, it waits until that has replayed what
   it had received: with `recovery_min_apply_delay` for the delay, and while replay is paused
   until it is resumed.
+- All or nearly all rows of a live copy are deleted, and that is committed. Then another,
+  large transaction writes rows anew. If autovacuum has looked at the copy between the two,
+  Postgres takes it for empty. A batch of deletes can then read all of it, until autovacuum
+  comes again. `ANALYZE` on the copy puts it right at once.
 - From a standby without a stream from its primary, because it has just restarted or reads
   from an archive, the first copy can miss a commit whose dropped files take more than 5 s
   to remove.

@@ -360,11 +360,11 @@ The rest stays as slice 1.8 has it. The file's format becomes 2.
   and taken off where the file is read. Rows in memory do not have it. A save copies its rows
   for that, so while it runs they are in memory twice.
 - **A truncate** must not take time for each row of a large mirror while the stream waits.
-- **Size:** in the measurement, the file was about twice as large as the rows in it. Once
-  built, it was up to three times as large while it grew, and four to five times for rows of
-  some 20 bytes. It does not shrink when rows are deleted, but uses the room again. The
-  checksums add 4 bytes a row. The file grows in large steps, and with 2 million rows of 20
-  or of 200 bytes it was as large as without them.
+- **Size:** in the measurement before the slice, the file was about twice as large as the rows
+  in it. With the finished code, it was up to three times as large while it grew, and four to
+  five times for rows of some 20 bytes. It does not shrink when rows are deleted, but uses
+  the room again. The checksums add 4 bytes a row. The file grows in large steps, and with 2
+  million rows of 20 or of 200 bytes it was as large as without them.
 
 ### A damaged file
 
@@ -389,7 +389,7 @@ The rest stays as slice 1.8 has it. The file's format becomes 2.
   copy: when the mark of a missing value is altered or gone, step 3 writes the NULL that the
   row has in its place. Or a copy lacks rows, when it is noted that they are written.
 - One bit of the header says which of the file's two latest saves counts. If it is wrong, the
-  whole file is as it was before the last save, or redb notices it (T1).
+  whole file is as it was before the last save, or unchanged, or redb notices it (T1).
 - An older file, from that bit or put back by hand, does no harm. The start refuses it if the
   slot was told a later position (S29), if the copies are of a pipeline that a later save
   began (T5), if it is from before the file's first save (T1), or if it is older than what the
@@ -531,10 +531,11 @@ Their shape in code is the builder's call.
 - **The file:** a 2 GB file opens in well under a second after a kill. The damage tests of
   slice 1.8 pass in their new form: damage is either told as T1, or the rows read right,
   or, where only redb's full check would find it, the test counts and reports it.
-- **Damaged rows:** a row with any byte altered, one that is cut short, one under another
-  row's key, and one whose border with its key has moved are T1. Such a row ends the run in
-  step 2, in step 3 before anything of its page is written, and in the stream. No altered
-  copy of a file with mirrors gives a row with a wrong value.
+- **Damaged rows:** a row with any byte altered, one that is cut short, and one under another
+  row's key are T1. So is one whose border with its key has moved, when a page of rows is
+  read. A lookup does not find such a row, as if it were missing. A damaged row that is read
+  ends the run in step 2, in step 3 before anything of its page is written, and in the
+  stream. No altered copy of a file with mirrors gives a row with a wrong value.
 - **Messages:** R2 in both cases, T1 for a panic, and T3 with its steps, which are followed
   as printed.
 
@@ -576,16 +577,21 @@ Everything below holds on Postgres 14 to 19.
 - A lookup waits for the disk when the row is not in memory. On a slow disk, a busy table
   whose updates omit values can lag. `REPLICA IDENTITY FULL` avoids those lookups.
 - A damaged state file is not always noticed at the start. A damaged row is refused when it
+- The marks of rows with missing values are not counted in the 128 MiB, and take about 630
+  bytes each. Only a change of most keys of a table with large values, during the first copy,
+  makes many of them.
+- One read of the source takes up to 1,024 rows, or 100 when rows are read again, without a
+  limit by size. Step 3 reads 1,024 rows of a mirror at once in the same way (slice 4.3).
   is read, but a row that is missing, or is as it was before an earlier save, is not noticed.
   Nor is all damage in the small tables beside the mirrors, which can put a wrong value into
   a copy.
 - A model that cannot compute an old version of a row still stops all models when that
   version is replayed in step 4.
 - A delete can still name a row the copy never had, in the one case under "Deletes".
-- When all or nearly all rows of a live copy are deleted, then written anew in one large
-  transaction, and autovacuum looks in between, Postgres takes the copy for empty. A batch of
-  deletes can then read all of it, until autovacuum comes again, usually about a minute
-  later. `ANALYZE` on the copy puts it right at once.
+- All or nearly all rows of a live copy are deleted, and that is committed. Then another,
+  large transaction writes rows anew. If autovacuum has looked at the copy between the two,
+  Postgres takes it for empty. A batch of deletes can then read all of it, until autovacuum
+  comes again, usually about a minute later. `ANALYZE` on the copy puts it right at once.
 - State files made by earlier slices, and with them their copies, must start over.
 
 ## How later slices build on this
