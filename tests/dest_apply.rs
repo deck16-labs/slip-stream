@@ -235,6 +235,7 @@ fn reached(position: Option<&str>, flush: u64) -> Reached {
     Reached {
         position: position.map(pos),
         flush: Some(flush),
+        cuts_back: false,
     }
 }
 

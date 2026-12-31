@@ -225,12 +225,21 @@ pub fn rename_sql(schema: &str, copies: &[CopyTable]) -> String {
     renames.join("; ")
 }
 
-/// Has Postgres count the rows of each hidden copy.
-pub fn analyze_sql(schema: &str, copies: &[CopyTable]) -> String {
-    let hidden = copies
+/// The name that the table of `copy` has once the copies are live, or before.
+pub fn table_name(copy: &str, live: bool) -> String {
+    match live {
+        true => copy.to_string(),
+        false => hidden_name(copy),
+    }
+}
+
+/// Has Postgres count the rows of each copy, under the names they have when they are `live`
+/// or not.
+pub fn analyze_sql(schema: &str, copies: &[CopyTable], live: bool) -> String {
+    let tables = copies
         .iter()
-        .map(|copy| qualified(schema, &hidden_name(&copy.name)));
-    format!("ANALYZE {}", hidden.collect::<Vec<_>>().join(", "))
+        .map(|copy| qualified(schema, &table_name(&copy.name, live)));
+    format!("ANALYZE {}", tables.collect::<Vec<_>>().join(", "))
 }
 
 /// One `$n::text[]` per copy column, in copy-column order.
@@ -366,8 +375,12 @@ mod tests {
              ALTER TABLE search._slip_stream_fill_orders_325e96ec RENAME TO orders"
         );
         assert_eq!(
-            analyze_sql("search", &copies),
+            analyze_sql("search", &copies, false),
             "ANALYZE search.\"_slip_stream_fill_Order Lines_7bf0ae0c\", search._slip_stream_fill_orders_325e96ec"
+        );
+        assert_eq!(
+            analyze_sql("search", &copies, true),
+            "ANALYZE search.\"Order Lines\", search.orders"
         );
     }
 

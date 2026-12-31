@@ -281,6 +281,7 @@ impl Destination for JsonlFile {
         let reached = Reached {
             position: recovery.position,
             flush: recovery.flush,
+            cuts_back: true,
         };
         self.checked = Some(Checked { recovery, len });
         Ok(reached)
@@ -439,6 +440,7 @@ mod tests {
         Reached {
             position: position.map(position_at),
             flush,
+            cuts_back: true,
         }
     }
 

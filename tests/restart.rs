@@ -7,7 +7,7 @@ mod support;
 
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::Output;
 use std::task::Poll;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -478,30 +478,9 @@ fn assert_no_steps(error: &str) {
     }
 }
 
-/// Runs the steps to start over at the end of `error` as they are printed: each command
-/// is on a line of its own, under a line that says where it goes.
+/// Runs the steps to start over at the end of `error` as they are printed.
 fn follow_steps(pipe: &Pipe<'_>, error: &str) {
-    let (_, steps) = error.split_once("\n  To start over, ").unwrap();
-    let mut heading = "";
-    let mut commands = 0;
-    for line in steps.lines() {
-        let Some(command) = line.strip_prefix("    ") else {
-            heading = line;
-            continue;
-        };
-        commands += 1;
-        if heading.contains("on the source") {
-            sql(pipe.server, command);
-        } else if heading.contains("in the destination") {
-            let mut client = pipe.server.admin_db(&pipe.database);
-            client.batch_execute(command).unwrap();
-        } else {
-            let status = Command::new("sh").args(["-c", command]).status().unwrap();
-            assert!(status.success(), "{command}");
-        }
-    }
-    // the state file, the copies, and the slot, which is dropped and made
-    assert_eq!(commands, 4, "{error}");
+    support::stream::follow_steps(pipe.server, &pipe.database, error);
 }
 
 #[test]

@@ -32,7 +32,7 @@ use crate::types::TypeTree;
 use progress::{Held, ProgressRow, VERSION, held};
 use sql::{
     COPIES, CopyColumn, CopyTable, EARLIER_TABLES, OWN_TABLES, PROGRESS, TYPES, analyze_sql,
-    copy_table, create_sql, delete_sql, hidden_name, rename_sql, upsert_sql,
+    copy_table, create_sql, delete_sql, hidden_name, rename_sql, table_name, upsert_sql,
 };
 use types::{TypeNames, extension_types, is_restorable};
 
@@ -501,14 +501,6 @@ async fn server_instance(client: &Client, at: &Endpoint) -> Result<ServerInstanc
 /// signed bigint `pg_control_system()` gives, so D9 compares the same number.
 fn system_id_text(bigint: i64) -> String {
     (bigint as u64).to_string()
-}
-
-/// The name that the table of `copy` has once the copies are live, or before.
-fn table_name(copy: &str, live: bool) -> String {
-    match live {
-        true => copy.to_string(),
-        false => hidden_name(copy),
-    }
 }
 
 /// One `text[]` parameter per column.
@@ -1017,6 +1009,7 @@ impl Destination for PostgresDest {
         let reached = row.as_ref().map(|row| Reached {
             position: row.position,
             flush: Some(row.fill_flush),
+            cuts_back: false,
         });
         self.checked = Some(Checked {
             types,
@@ -1105,11 +1098,14 @@ impl Destination for PostgresDest {
     /// that all are there, in the transaction that records the end: a run that is killed
     /// before it is recorded ends the fill again. A vacuum that still runs keeps this waiting,
     /// so what it writes comes first, and a later one finds the rows committed.
+    ///
+    /// The copies can be live already, when the state file was put back as it was before.
     async fn fill_end(&mut self, number: u64, end: Position) -> Result<(), DestError> {
         const DURING: &str = "while recording the fill's end";
         self.begin(DURING).await?;
-        let copies = self.write_mut().copies.clone();
-        let analyze = analyze_sql(&self.schema, &copies);
+        let write = self.write_mut();
+        let (copies, live) = (write.copies.clone(), write.live);
+        let analyze = analyze_sql(&self.schema, &copies, live);
         self.client
             .batch_execute(&analyze)
             .await

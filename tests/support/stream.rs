@@ -214,6 +214,32 @@ path = "{changes}"
     }
 }
 
+/// Runs the steps to start over at the end of `error` as they are printed: each command
+/// is on a line of its own, under a line that says where it goes. `database` is the
+/// destination's, on `server` too.
+pub fn follow_steps(server: &PgServer, database: &str, error: &str) {
+    let (_, steps) = error.split_once("\n  To start over, ").unwrap();
+    let mut heading = "";
+    let mut commands = 0;
+    for line in steps.lines() {
+        let Some(command) = line.strip_prefix("    ") else {
+            heading = line;
+            continue;
+        };
+        commands += 1;
+        if heading.contains("on the source") {
+            run_sql(&mut server.admin(), command).unwrap();
+        } else if heading.contains("in the destination") {
+            server.admin_db(database).batch_execute(command).unwrap();
+        } else {
+            let status = Command::new("sh").args(["-c", command]).status().unwrap();
+            assert!(status.success(), "{command}");
+        }
+    }
+    // the state file, the copies, and the slot, which is dropped and made
+    assert_eq!(commands, 4, "{error}");
+}
+
 /// Runs `f`'s pipeline in this process with `timings`, for as long as `limit`;
 /// gives the error that ends it. `meanwhile` runs beside it.
 pub fn error_within(

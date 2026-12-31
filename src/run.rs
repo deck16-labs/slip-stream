@@ -722,6 +722,7 @@ mod tests {
             dest.checked = Ok(Reached {
                 position: None,
                 flush: destination_has,
+                cuts_back: false,
             });
             let dir = state_dir(&recorder, None);
             let stop = tokio::time::sleep(Duration::from_secs(1));

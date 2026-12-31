@@ -4,11 +4,16 @@
 //! process, with a source and a destination that fail on purpose right at the gap, and then
 //! the binary has to go on from what it left. The files are closed as after any error:
 //! `tests/kill.rs` kills the process itself.
+//!
+//! The same runs can keep an earlier state of the file, which is then put back: the next start
+//! has to end right with it, or to refuse it.
 
 mod support;
 
 use std::fmt;
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -30,11 +35,11 @@ use slip_stream::source::{
 };
 use slip_stream::start_over::StartsOver;
 use slip_stream::state::{FirstCopy, State, StateDir};
-use support::copy::{Rows, copy_rows, progress, source_rows, wait_rows};
+use support::copy::{Rows, copy_rows, hidden, progress, source_rows, wait_rows};
 use support::pg::PgServer;
 use support::stream::{
     Slot, StreamFixture, complete_lines, confirmed_flush_lsn, copied_before, filled_ids,
-    open_state, position_in, replay, run_sql, transactions, wait_schema_unlocked,
+    follow_steps, open_state, position_in, replay, run_sql, transactions, wait_schema_unlocked,
     wait_slot_inactive, wal_position, written_at,
 };
 use support::{DestinationKind, Pipeline, SourceKind, assert_no_secrets};
@@ -66,12 +71,27 @@ enum Gap {
     FillFlush,
     TableEnd,
     FillEnd,
+    /// It is at a position before the fill's end, so its copies are not live yet.
+    BeforeLive,
     /// It is at a position that the state is not at: with the flush that gives the copies
     /// their names, and with a later one, when the state has the fill's end.
     GoLive,
     Flush,
     /// The state is at a position that the slot was not told, but only earlier ones.
     Confirm,
+}
+
+/// When the state file is copied beside itself, to be put back once the run is dead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Older {
+    /// Nothing is read yet.
+    Reading,
+    /// The mirrors begin to catch up.
+    CatchingUp,
+    /// They are current, and none of the copies' rows is flushed.
+    Writing,
+    /// Every row is flushed, and the end of that is not.
+    AllWritten,
 }
 
 /// A call that a run can die at.
@@ -82,6 +102,8 @@ enum Call {
     ConfirmMirrors,
     FillFlush,
     FillEnd,
+    /// The end of a transaction, which is flushed at once.
+    BeforeLive,
     /// Only a flush at or past the fill's end counts.
     GoLive,
     /// Only a flush that begins when the state is at or past the fill's end counts. Saves
@@ -102,6 +124,7 @@ impl Gap {
             // One after each page, and this one.
             Gap::TableEnd => (Call::FillFlush, PAGES + 1),
             Gap::FillEnd => (Call::FillEnd, 1),
+            Gap::BeforeLive => (Call::BeforeLive, 1),
             Gap::GoLive => (Call::GoLive, 1),
             Gap::Flush => (Call::Flush, 1),
             // One comes with most flushes, so about every 100 ms, and slip-stream sends the
@@ -151,15 +174,28 @@ struct Dying<T> {
     /// The source's: whether the mirrors are current, and whether they have a transaction.
     mirrored: bool,
     has_one: bool,
-    /// The last position that the source was told, which the state then has.
-    told: Told,
+    shared: Shared,
 }
 
 /// Shared by the two sides of a run.
-type Told = Arc<Mutex<Option<Position>>>;
+#[derive(Clone)]
+struct Shared {
+    /// The last position that the source was told, which the state then has.
+    told: Arc<Mutex<Option<Position>>>,
+    /// The state file, and when it is copied. The slot is told nothing by such a run, because
+    /// it would be past the copy.
+    keeps: Option<(Older, PathBuf)>,
+    /// How many transactions the test has made.
+    made: Arc<AtomicUsize>,
+}
+
+/// Where a copy of the state file at `path` is.
+fn kept(path: &Path) -> PathBuf {
+    path.with_extension("older")
+}
 
 impl<T> Dying<T> {
-    fn at(gap: Gap, side: T, told: &Told) -> Dying<T> {
+    fn at(gap: Gap, side: T, shared: &Shared) -> Dying<T> {
         let (call, left) = gap.call();
         Dying {
             side,
@@ -168,7 +204,17 @@ impl<T> Dying<T> {
             fill_end: None,
             mirrored: false,
             has_one: false,
-            told: told.clone(),
+            shared: shared.clone(),
+        }
+    }
+
+    /// Copies the state file, if that is to be done `now` for the first time.
+    fn keep(&self, now: Older) {
+        if let Some((older, path)) = &self.shared.keeps
+            && *older == now
+            && !kept(path).exists()
+        {
+            fs::copy(path, kept(path)).unwrap();
         }
     }
 
@@ -218,11 +264,13 @@ impl<D: Destination + Send> Destination for Dying<D> {
     }
 
     async fn fill_flush(&mut self, number: u64) -> Result<(), Self::Error> {
+        self.keep(Older::Writing);
         self.side.fill_flush(number).await.map_err(Broken::Real)?;
         self.after(Call::FillFlush)
     }
 
     async fn fill_end(&mut self, number: u64, end: Position) -> Result<(), Self::Error> {
+        self.keep(Older::AllWritten);
         let ended = self.side.fill_end(number, end).await;
         ended.map_err(Broken::Real)?;
         self.fill_end = Some(end);
@@ -238,7 +286,11 @@ impl<D: Destination + Send> Destination for Dying<D> {
     }
 
     async fn commit(&mut self, end: Position, at: SystemTime) -> Result<(), Self::Error> {
-        self.side.commit(end, at).await.map_err(Broken::Real)
+        self.side.commit(end, at).await.map_err(Broken::Real)?;
+        if self.call == Call::BeforeLive {
+            self.side.flush().await.map_err(Broken::Real)?;
+        }
+        self.after(Call::BeforeLive)
     }
 
     async fn progress(&mut self, position: Position) -> Result<(), Self::Error> {
@@ -246,7 +298,7 @@ impl<D: Destination + Send> Destination for Dying<D> {
     }
 
     async fn flush(&mut self) -> Result<Option<Position>, Self::Error> {
-        let told = *self.told.lock().unwrap();
+        let told = *self.shared.told.lock().unwrap();
         let position = self.side.flush().await.map_err(Broken::Real)?;
         if self.fill_end.is_some() && position >= self.fill_end {
             self.after(Call::GoLive)?;
@@ -311,6 +363,7 @@ impl<S: Source + Send> Source for Dying<S> {
 
     async fn begin_fill(&mut self, stage: FillStage) -> Result<FillReport, Self::Error> {
         self.mirrored = matches!(stage, FillStage::Writing { .. });
+        self.keep(Older::Reading);
         let begun = Source::begin_fill(&mut self.side, stage).await;
         begun.map_err(Broken::Real)
     }
@@ -338,6 +391,14 @@ impl<S: Source + Send> Source for Dying<S> {
     }
 
     async fn fill_end(&mut self) -> Result<Position, Self::Error> {
+        if self.call == Call::BeforeLive && self.mirrored {
+            // The first of these may be in the mirrors. So two come after them, and the end of
+            // the one before the last is before the fill's.
+            let made = self.shared.made.load(Ordering::SeqCst);
+            while self.shared.made.load(Ordering::SeqCst) < made + 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
         let end = Source::fill_end(&mut self.side).await;
         end.map_err(Broken::Real)
     }
@@ -348,6 +409,7 @@ impl<S: Source + Send> Source for Dying<S> {
     }
 
     async fn start(&mut self, after: Position) -> Result<(), Self::Error> {
+        self.keep(Older::CatchingUp);
         self.side.start(after).await.map_err(Broken::Real)
     }
 
@@ -369,12 +431,12 @@ impl<S: Source + Send> Source for Dying<S> {
     }
 
     fn confirm(&mut self, position: Position) {
-        *self.told.lock().unwrap() = Some(position);
+        *self.shared.told.lock().unwrap() = Some(position);
         let call = match self.mirrored {
             true => Call::Confirm,
             false => Call::ConfirmMirrors,
         };
-        if !self.dies_at(call) {
+        if !self.dies_at(call) && self.shared.keeps.is_none() {
             self.side.confirm(position);
         }
     }
@@ -385,11 +447,10 @@ impl<S: Source + Send> Source for Dying<S> {
 }
 
 /// Runs `pipeline` in this process until it dies at `gap`, and gives the error it ends with.
-async fn run_until(gap: Gap, pipeline: Pipeline) -> String {
+async fn run_until(gap: Gap, pipeline: Pipeline, shared: Shared) -> String {
     let SourceKind::Postgres(config) = &pipeline.source.kind;
     let source = PostgresSource::connect(config, &pipeline.models).await;
-    let told = Told::default();
-    let source = Dying::at(gap, source.unwrap(), &told);
+    let source = Dying::at(gap, source.unwrap(), &shared);
     // Every page is a flush of its own, and a save is due with every flush and with every
     // transaction of the mirrors.
     let timings = Timings {
@@ -402,13 +463,13 @@ async fn run_until(gap: Gap, pipeline: Pipeline) -> String {
     let stop = std::future::pending();
     let ended = match &pipeline.destination.kind {
         DestinationKind::Jsonl { path } => {
-            let dest = Dying::at(gap, JsonlFile::lock(path).unwrap(), &told);
+            let dest = Dying::at(gap, JsonlFile::lock(path).unwrap(), &shared);
             run_with(source, dest, &dir, state, timings, stop).await
         }
         DestinationKind::Postgres(config) => {
             let copies: Vec<String> = pipeline.models.iter().map(|m| m.name.clone()).collect();
             let dest = PostgresDest::connect(config, &copies).await.unwrap();
-            let dest = Dying::at(gap, dest, &told);
+            let dest = Dying::at(gap, dest, &shared);
             run_with(source, dest, &dir, state, timings, stop).await
         }
     };
@@ -425,12 +486,14 @@ struct Pipe {
     writer: postgres::Client,
     /// The source's position before and after each transaction that was made.
     made: Vec<(Position, Position)>,
+    /// How many these are, for the run.
+    count: Arc<AtomicUsize>,
 }
 
 impl Pipe {
-    fn new(to: To, gap: Gap) -> Pipe {
+    fn new(to: To, name: &str) -> Pipe {
         let server = PgServer::shared();
-        let name = format!("gap_{to:?}_{gap:?}").to_lowercase();
+        let name = format!("{name}_{to:?}").to_lowercase();
         let mut writer = server.admin();
         for table in [name.clone(), format!("{name}_b")] {
             let make = format!(
@@ -456,6 +519,7 @@ impl Pipe {
             _slot: slot,
             writer,
             made: Vec::new(),
+            count: Arc::default(),
         }
     }
 
@@ -477,13 +541,20 @@ impl Pipe {
             let before = wal_position(&mut self.writer);
             self.writer.batch_execute(&sql).unwrap();
             self.made.push((before, wal_position(&mut self.writer)));
+            self.count.store(self.made.len(), Ordering::SeqCst);
         }
     }
 
-    /// The first run, which dies at `gap` while transactions are made.
-    fn die_at(&mut self, gap: Gap) {
+    /// The first run, which dies at `gap` while transactions are made. It keeps the state file
+    /// as it is at `keeps`.
+    fn die_at(&mut self, gap: Gap, keeps: Option<Older>) {
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let run = runtime.spawn(run_until(gap, self.f.load().unwrap()));
+        let shared = Shared {
+            told: Arc::default(),
+            keeps: keeps.map(|older| (older, self.f.state_path())),
+            made: self.count.clone(),
+        };
+        let run = runtime.spawn(run_until(gap, self.f.load().unwrap(), shared));
         let deadline = Instant::now() + TIMEOUT;
         while !run.is_finished() {
             assert!(Instant::now() < deadline, "the run did not die");
@@ -553,14 +624,14 @@ impl Pipe {
             Gap::FillFlush | Gap::TableEnd | Gap::FillEnd => {
                 assert_eq!(saved.first_copy, FirstCopy::Write, "{left}");
             }
-            Gap::GoLive | Gap::Flush | Gap::Confirm => {}
+            Gap::BeforeLive | Gap::GoLive | Gap::Flush | Gap::Confirm => {}
         }
         let before_the_end = match gap {
             Gap::Open | Gap::ConfirmMirrors => Some((0, 0, [false, false])),
             Gap::FillFlush => Some((0, 1, [false, false])),
             Gap::TableEnd => Some((PAGES, PAGES + 1, [false, false])),
             Gap::FillEnd => Some((2 * PAGES + 2, 2 * PAGES + 3, [true, true])),
-            Gap::GoLive | Gap::Flush | Gap::Confirm => None,
+            Gap::BeforeLive | Gap::GoLive | Gap::Flush | Gap::Confirm => None,
         };
         if let Some((in_state, in_destination, tables)) = before_the_end {
             assert_eq!((saved.flush, flush), (in_state, in_destination), "{left}");
@@ -579,15 +650,88 @@ impl Pipe {
             panic!("{left}");
         };
         let is_there = match gap {
+            Gap::BeforeLive => saved.position < position && position < end,
             Gap::GoLive => saved.position < end && end <= position,
             Gap::Flush => end <= saved.position && saved.position < position,
             _ => at < slot && slot < saved.position && saved.position <= position,
         };
         assert!(is_there, "{left}");
-        // So the copies are live. A change file has only its position to say that.
+        // So the copies are live, or not yet. A change file has only its position to say that.
         if self.to == To::Postgres {
             let progress = progress(self.server, &self.name).unwrap();
-            assert!(progress.live, "the copies are not live: {left}");
+            assert_eq!(progress.live, gap != Gap::BeforeLive, "{left}");
+        }
+    }
+
+    /// Puts the state file back that the first run kept, which has to be `older`.
+    fn put_back(&self, older: Older) {
+        let path = self.f.state_path();
+        fs::copy(kept(&path), &path).unwrap();
+        let state = open_state(&self.f.path("state"));
+        let saved = state.expect("the run kept it").saved().clone();
+        let written: Vec<bool> = saved.written.iter().map(|table| table.done).collect();
+        let is_there = match (older, saved.first_copy) {
+            (Older::Reading, FirstCopy::Read) => saved.read.iter().all(|table| table.rows == 0),
+            (Older::CatchingUp, FirstCopy::CatchUp { .. }) => saved.flush == 0,
+            (Older::Writing, FirstCopy::Write) => saved.flush == 0,
+            (Older::AllWritten, FirstCopy::Write) => written == [true, true],
+            _ => false,
+        };
+        assert!(is_there, "{older:?}: {saved:?}");
+    }
+
+    /// The next start is refused, because the state is older than the copies, with steps that
+    /// work.
+    fn starts_over(&self) {
+        let out = self.f.run_binary(TIMEOUT);
+        assert_no_secrets(&out);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "it was not refused: {stderr}");
+        let at = stderr.find("error: ").unwrap_or_else(|| panic!("{stderr}"));
+        let name = &self.name;
+        let copies = models(name).map(|(model, _)| {
+            let hidden = hidden(name, &model);
+            format!("{name}.{model}, {hidden}")
+        });
+        let drops = format!(
+            "in the destination:\n    DROP TABLE IF EXISTS {}, {name}._slip_stream_progress, {name}._slip_stream_copies, {name}._slip_stream_types;",
+            copies.join(", ")
+        );
+        assert_eq!(
+            stderr[at..],
+            format!(
+                "error: the state in {} is older than the copies in schema {name}, for example after an older state file was put back. Rows that changed since then would go back to what they were. Start over.{}\n",
+                self.f.path("state").display(),
+                self.f.start_over(&drops, name)
+            )
+        );
+        self.wait_free();
+        follow_steps(self.server, "slip_dest", &stderr[at..]);
+    }
+
+    /// The binary goes on, as `resumes` says in its log, and ends right.
+    fn goes_on(&mut self, resumes: &str) {
+        let running = self.f.spawn();
+        let resumes = format!("\ninfo: {resumes}");
+        running.wait_stderr(|stderr| stderr.contains(&resumes), TIMEOUT);
+        self.write(5);
+        if self.to == To::File {
+            self.wait_for_the_copies();
+            // These the copies cannot have, whatever they have of the others.
+            self.write(5);
+        }
+        for (model, sql) in models(&self.name) {
+            let expected = source_rows(self.server, &format!("({sql}) q"), COLUMNS);
+            wait_rows(|| self.rows(&model), &expected, TIMEOUT);
+        }
+        let out = running.stop();
+        assert_no_secrets(&out);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+        assert!(!stderr.contains("error:"), "{stderr}");
+        self.wait_free();
+        if self.to == To::File {
+            self.assert_whole_file();
         }
     }
 
@@ -660,73 +804,96 @@ fn models(name: &str) -> [(String, String); 2] {
     ]
 }
 
-/// What every test does: a run that dies at `gap`, and then the binary, which goes on.
+/// A run that dies at `gap`, and then the binary, which goes on.
 fn dies_and_goes_on(to: To, gap: Gap) {
-    let mut pipe = Pipe::new(to, gap);
+    let mut pipe = Pipe::new(to, &format!("gap_{gap:?}"));
     // The first copy reads what these did, and the slot brings them again.
     pipe.write(20);
-    pipe.die_at(gap);
+    pipe.die_at(gap, None);
     pipe.assert_left(gap);
 
     pipe.write(5);
-    let running = pipe.f.spawn();
-    let resumes = match gap {
+    pipe.goes_on(&match gap {
         Gap::Open => "starting at the source's confirmed position ".to_string(),
         Gap::ConfirmMirrors => "resuming the first copy at ".to_string(),
         Gap::FillFlush => "resuming the first copy after 0 rows written\n".to_string(),
         Gap::TableEnd => format!("resuming the first copy after {ROWS} rows written\n"),
         Gap::FillEnd => format!("resuming the first copy after {} rows written\n", 2 * ROWS),
-        Gap::GoLive | Gap::Flush | Gap::Confirm => "resuming after ".to_string(),
-    };
-    let resumes = format!("\ninfo: {resumes}");
-    running.wait_stderr(|stderr| stderr.contains(&resumes), TIMEOUT);
+        Gap::BeforeLive | Gap::GoLive | Gap::Flush | Gap::Confirm => "resuming after ".to_string(),
+    });
+}
+
+/// A run that dies at `gap`, and then a start with the state file from before, as it was at
+/// `older`. A change file is cut back to where that is. Tables keep what they have, which is
+/// harmless as long as none of their first rows is written again.
+fn an_older_file(to: To, gap: Gap, older: Older) {
+    let mut pipe = Pipe::new(to, &format!("old_{gap:?}_{older:?}"));
+    pipe.write(20);
+    pipe.die_at(gap, Some(older));
+    pipe.assert_left(gap);
+    pipe.put_back(older);
+
     pipe.write(5);
-    if to == To::File {
-        pipe.wait_for_the_copies();
-        // These the copies cannot have, whatever they have of the others.
-        pipe.write(5);
-    }
-    for (model, sql) in models(&pipe.name) {
-        let expected = source_rows(pipe.server, &format!("({sql}) q"), COLUMNS);
-        wait_rows(|| pipe.rows(&model), &expected, TIMEOUT);
-    }
-    let out = running.stop();
-    assert_no_secrets(&out);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
-    assert!(!stderr.contains("error:"), "{stderr}");
-    pipe.wait_free();
-    if to == To::File {
-        pipe.assert_whole_file();
+    let goes_on = match older {
+        Older::Reading => "starting at the source's confirmed position ".to_string(),
+        Older::CatchingUp => "resuming the first copy at ".to_string(),
+        Older::Writing => "resuming the first copy after 0 rows written\n".to_string(),
+        Older::AllWritten => {
+            format!("resuming the first copy after {} rows written\n", 2 * ROWS)
+        }
+    };
+    if to == To::Postgres && older != Older::AllWritten {
+        pipe.starts_over();
+        pipe.goes_on("starting at the source's confirmed position ");
+    } else {
+        pipe.goes_on(&goes_on);
     }
 }
 
-/// A test for each gap and each destination, so that they run side by side.
-macro_rules! gaps {
-    ($($name:ident: $gap:ident,)*) => {
+/// A test for each case and each destination, so that they run side by side.
+macro_rules! for_both {
+    ($run:ident, $($name:ident($($of:expr),*),)*) => {
         mod to_a_file {
+            use super::*;
+
             $(#[test]
             fn $name() {
-                super::dies_and_goes_on(super::To::File, super::Gap::$gap);
+                $run(To::File, $($of),*);
             })*
         }
 
         mod to_postgres {
+            use super::*;
+
             $(#[test]
             fn $name() {
-                super::dies_and_goes_on(super::To::Postgres, super::Gap::$gap);
+                $run(To::Postgres, $($of),*);
             })*
         }
     };
 }
 
-gaps! {
-    after_the_copies_are_made: Open,
-    before_a_confirmation_of_the_mirrors: ConfirmMirrors,
-    after_the_first_flush_of_the_copies: FillFlush,
-    after_a_tables_last_flush: TableEnd,
-    after_the_copies_are_written: FillEnd,
-    after_the_copies_go_live: GoLive,
-    after_a_later_flush: Flush,
-    before_a_confirmation: Confirm,
+for_both! {
+    dies_and_goes_on,
+    after_the_copies_are_made(Gap::Open),
+    before_a_confirmation_of_the_mirrors(Gap::ConfirmMirrors),
+    after_the_first_flush_of_the_copies(Gap::FillFlush),
+    after_a_tables_last_flush(Gap::TableEnd),
+    after_the_copies_are_written(Gap::FillEnd),
+    after_the_copies_go_live(Gap::GoLive),
+    after_a_later_flush(Gap::Flush),
+    before_a_confirmation(Gap::Confirm),
+}
+
+mod an_older_state_file {
+    use super::*;
+
+    for_both! {
+        an_older_file,
+        from_step_1_with_rows_in_the_copies(Gap::FillFlush, Older::Reading),
+        from_step_2_with_rows_in_the_copies(Gap::FillFlush, Older::CatchingUp),
+        from_before_the_copies_with_live_ones(Gap::GoLive, Older::Writing),
+        from_the_end_of_step_3_with_hidden_copies(Gap::BeforeLive, Older::AllWritten),
+        from_the_end_of_step_3_with_live_copies(Gap::GoLive, Older::AllWritten),
+    }
 }

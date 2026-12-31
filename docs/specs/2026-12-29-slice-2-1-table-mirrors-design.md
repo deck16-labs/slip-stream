@@ -389,11 +389,22 @@ The rest stays as slice 1.8 has it. The file's format becomes 2.
   copy: when the mark of a missing value is altered or gone, step 3 writes the NULL that the
   row has in its place. Or a copy lacks rows, when it is noted that they are written.
 - One bit of the header says which of the file's two latest saves counts. If it is wrong, the
-  whole file is as it was before the last save, or redb notices it (T1). An older file does
-  no harm in any step of the first copy, nor in the stream. The start refuses it if the slot
-  was told a later position (S29), if the copies are of a pipeline that the last save began
-  (T5), or if that was the file's first save (T1). Otherwise slip-stream goes on as after a
-  kill before that save.
+  whole file is as it was before the last save, or redb notices it (T1).
+- An older file, from that bit or put back by hand, does no harm. The start refuses it if the
+  slot was told a later position (S29), if the copies are of a pipeline that a later save
+  began (T5), if it is from before the file's first save (T1), or if it is older than what the
+  copies hold (T11). Otherwise slip-stream goes on as after a kill before the save that is
+  missing.
+- A change file is cut back to where an older file is, in every step of the first copy. Tables
+  keep what they have. So T11 is for them alone, where rows would be written that are older
+  than what they have, or where rows would stay that are gone:
+  - The state is in step 1 or 2, and the tables have a flush of the first copy, or a position.
+  - The state is in step 3 with a table that is not all written, and the tables have a
+    position. Without one they still are as they were written, and the same rows come again.
+    With every table written, no row comes again. The changes up to the tables' position go
+    into the mirrors alone, and it does not matter whether the copies are live already.
+- No kill leads to T11: the state is in step 3 before a copy gets its first row, and in step 4,
+  with every table written, before a copy gets a position.
 - That bit can do harm if slip-stream was also killed while it wrote to the file, because a
   save uses the room of the one before the last. As a rule, the start or a read then gives
   T1. But rows from different saves can also come together unnoticed.
@@ -410,6 +421,7 @@ The rest stays as slice 1.8 has it. The file's format becomes 2.
 | T3 | An older state file: the message gives the steps to start over, all three parts. A newer one is refused as today. |
 | T1 | Also for a failed lookup, for a damaged row of a mirror, and for a panic of redb. |
 | T7 | A destination that has no position of its own yet is where the copies were written, no longer where the pipeline began. Before step 4 only the number of its last flush counts. |
+| T11 | New: the state is older than the copies, for example after an older state file was put back. What was written since then cannot be told from what is to be written again. It prints the steps. See "A damaged file". |
 | S28 | Is asked for a new pipeline too, before the destination has its copies. A standby that has crashed can be behind the slot. What is read from it then lacks changes that never come again. So the first start waits for it as any other does. The text says "this pipeline's position" now, because a new one has no copies that could have one. It has no steps there: nothing is made yet. |
 | S20 | Compares the slot with the last position slip-stream confirmed, no longer with where the start found it: step 2 moves the slot, and step 4 opens the stream again. |
 
@@ -498,7 +510,9 @@ Their shape in code is the builder's call.
   primary, with another synchronous standby and with slip-stream as the only one.
 - **A start in every step** goes on there, with both kinds of destination, and is not taken
   for one that lost something. A destination put back to how it was at the end of step 3,
-  while the state has moved on, is refused (T7).
+  while the state has moved on, is refused (T7). An older state file is put back over copies
+  that went on, once from each step: it ends right, or it is refused with steps that work
+  (T11).
 - **No row that never existed reaches a model** in the first copy. The model of this test
   fails on a mix of an old and a new version.
 - **A slow save does not hold up the stream.** With a store whose save does not return, the

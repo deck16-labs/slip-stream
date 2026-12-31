@@ -661,6 +661,7 @@ impl FakeDest {
             checked: Ok(Reached {
                 position: last,
                 flush: None,
+                cuts_back: false,
             }),
             filled: Vec::new(),
             fill_takes: Duration::ZERO,

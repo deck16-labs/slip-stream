@@ -1568,6 +1568,7 @@ impl Destination for WorldDest {
         Ok(Reached {
             position: copies.position,
             flush: Some(copies.flush),
+            cuts_back: false,
         })
     }
 

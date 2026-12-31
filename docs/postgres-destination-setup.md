@@ -395,6 +395,8 @@ If they are this pipeline's, slip-stream has found
 - **a state file that is behind the slot.** It is an older copy, or another
   program has read from the slot. The source no longer has the changes in
   between. Bring the newest state file back, or start over if there is none.
+- **a state file that is older than the copies.** It is an older copy too, from the
+  time of the first copy. Bring the newest one back, or start over if there is none.
 - **a state file or copies of something else:** the state file belongs to other
   copies, or one of the two is of another server, database, or slot. The message
   prints no steps then. "When the message has no steps" below says what to do.

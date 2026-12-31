@@ -44,7 +44,7 @@ pub struct Found<E> {
 }
 
 /// Where the state stands. A destination that is behind it has lost something. What it
-/// has beyond it is written again, or cut.
+/// has beyond it is written again, or cut, or shows that the state is an older one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Standing {
     /// The copies are still to be made.
@@ -80,6 +80,9 @@ pub struct Reached {
     /// the state does not have it: the engine counts on from there. `None` when it can only
     /// tell that it has them all.
     pub flush: Option<u64>,
+    /// Whether it drops all that it has beyond the state while the first copy is not over. One
+    /// that keeps that cannot go on with a state from before it was written.
+    pub cuts_back: bool,
 }
 
 /// Why a destination cannot be opened for its copies.

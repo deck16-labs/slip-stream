@@ -199,7 +199,8 @@ fn standing(saved: &Saved) -> Standing {
     }
 }
 
-/// T7: whether the destination has everything that the state says it has.
+/// T7 and T11: whether the destination has everything that the state says it has, and nothing
+/// that no run with this state can have written.
 fn compare_reached(
     source: &impl Source,
     reached: &Reached,
@@ -216,6 +217,9 @@ fn compare_reached(
             saved: saved.flush,
         });
     }
+    if is_older(saved, reached) {
+        return Err(StartError::OlderThanCopies { place, folder });
+    }
     // Until the copies are written, the saved position is only the mirrors'.
     let FirstCopy::Written { at, .. } = saved.first_copy else {
         return Ok(());
@@ -230,6 +234,24 @@ fn compare_reached(
         });
     }
     Ok(())
+}
+
+/// T11: whether the state is from before the copies got what they hold. The state is saved
+/// before the first of them gets a row, and again after the last row and before any of them
+/// gets a position. So a run that was killed leaves none of this.
+fn is_older(saved: &Saved, reached: &Reached) -> bool {
+    if reached.cuts_back {
+        return false;
+    }
+    let has_position = reached.position.is_some();
+    match saved.first_copy {
+        // The copies would get the rows as they are later, and keep the ones that are gone by then.
+        FirstCopy::Read | FirstCopy::CatchUp { .. } => has_position || reached.flush > Some(0),
+        // Rows would be written as they were before that position. With every table written there
+        // are none left, and the changes up to there go into the mirrors alone.
+        FirstCopy::Write => has_position && saved.written.iter().any(|table| !table.done),
+        FirstCopy::Written { .. } => false,
+    }
 }
 
 /// D22: the destination knows what it lacks for a column, and the plan what the model can
@@ -370,6 +392,8 @@ pub enum StartError {
         flush: u64,
         saved: u64,
     },
+    /// T11
+    OlderThanCopies { place: String, folder: PathBuf },
     /// T8
     OtherStream {
         holder: Holder,
@@ -449,6 +473,11 @@ impl fmt::Display for StartError {
                 "{place} is behind the state in {}: it has flush {flush} of the first copy, and the state flush {saved}, for example after a restore of the destination. Rows are missing from it. Start over.",
                 folder.display()
             ),
+            StartError::OlderThanCopies { place, folder } => write!(
+                f,
+                "the state in {} is older than the copies in {place}, for example after an older state file was put back. Rows that changed since then would go back to what they were. Start over.",
+                folder.display()
+            ),
             StartError::ModelsChanged { place, changed } => write!(
                 f,
                 "the models are not the ones the copies in {place} were made from:{changed}\n  Put the model files back as they were, or start over."
@@ -502,6 +531,7 @@ impl StartsOver for StartError {
             | StartError::CopiesGone { .. }
             | StartError::Behind { .. }
             | StartError::BehindInFill { .. }
+            | StartError::OlderThanCopies { .. }
             | StartError::ModelsChanged { .. }
             | StartError::TableChanged { .. } => true,
             // One of the two may be another pipeline's.
@@ -529,6 +559,8 @@ mod tests {
     const T4: &str = "schema search has copies slip-stream made, but /srv/slip/state has no state for them. If the state folder was moved, point `state_dir` at it. Otherwise start over.";
     const T5: &str = "the state in /srv/slip/state belongs to other copies than the ones in schema search. Correct `state_dir` or the destination's settings. If both are this pipeline's, start over as \"Starting over\" in docs/postgres-destination-setup.md says.";
     const T6: &str = "/srv/slip/state has the state of copies that are not in schema search. If the destination's settings changed, put them back. Otherwise start over.";
+
+    const T11: &str = "the state in /srv/slip/state is older than the copies in schema search, for example after an older state file was put back. Rows that changed since then would go back to what they were. Start over.";
 
     /// The pairing that `state_at` gives its state.
     const PAIRING: [u8; 16] = [7; 16];
@@ -562,6 +594,7 @@ mod tests {
         Ok(Reached {
             position: position.map(at),
             flush,
+            cuts_back: false,
         })
     }
 
@@ -857,6 +890,14 @@ mod tests {
                 true,
             ),
             (
+                StartError::OlderThanCopies {
+                    place: place(),
+                    folder: folder(),
+                },
+                T11,
+                true,
+            ),
+            (
                 StartError::ModelsChanged {
                     place: place(),
                     changed: ModelsChanged {
@@ -1021,22 +1062,25 @@ mod tests {
         }
     }
 
-    /// Where the state is when a start finds it, for T7.
+    /// Where the state is when a start finds it, for T7 and T11.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum In {
         Reading,
         CatchingUp,
         Writing,
+        /// Every table is, and the end of that is not saved.
+        EveryRowWritten,
         /// The copies are written, and nothing is saved since.
         Written,
         /// They were written before the saved position.
         Streaming,
     }
 
-    const EVERY_STEP: [In; 5] = [
+    const EVERY_STEP: [In; 6] = [
         In::Reading,
         In::CatchingUp,
         In::Writing,
+        In::EveryRowWritten,
         In::Written,
         In::Streaming,
     ];
@@ -1059,11 +1103,16 @@ mod tests {
         match step {
             In::Reading | In::Streaming => {}
             In::CatchingUp => state.read_ended(at(0x300)).await.unwrap(),
-            In::Writing => {
+            In::Writing | In::EveryRowWritten => {
                 state.read_ended(at(0x200)).await.unwrap();
                 state.caught_up().await.unwrap();
-                let written = state.saved().written[0].clone();
-                state.rows_written(flush, 0, written).await.unwrap();
+                // Never the last table before.
+                let last = state.saved().written.len() - 1;
+                for place in 0..=last {
+                    let mut written = state.saved().written[place].clone();
+                    written.done = step == In::EveryRowWritten || place < last;
+                    state.rows_written(flush, place, written).await.unwrap();
+                }
             }
             In::Written => write_copies(&mut state, source, flush, 0x180).await,
         }
@@ -1076,7 +1125,7 @@ mod tests {
         let saved = if step == In::Reading { 0x100 } else { 0x200 };
         let standing = match step {
             In::Reading | In::CatchingUp => Standing::Filling { flush: 0 },
-            In::Writing => Standing::Filling { flush },
+            In::Writing | In::EveryRowWritten => Standing::Filling { flush },
             In::Written | In::Streaming => Standing::Filled {
                 flush,
                 fill_end: at(0x180),
@@ -1093,8 +1142,9 @@ mod tests {
                 "schema search is behind the state in /srv/slip/state: it {it}, and the state at at 0x200, for example after a restore of the destination. The changes in between are missing from it. Start over.{STEPS}"
             )
         };
-        for step in EVERY_STEP {
-            let written = [In::Written, In::Streaming].contains(&step);
+        // The others are for T11.
+        for step in [In::EveryRowWritten, In::Written, In::Streaming] {
+            let written = step != In::EveryRowWritten;
             for (position, expected) in [
                 // It has the copies as they were written.
                 (
@@ -1132,7 +1182,8 @@ mod tests {
             )
         };
         for step in EVERY_STEP {
-            // The state has none until rows are written, so none can be missing.
+            // The state has none until rows are written, so none can be missing. That there are
+            // some is T11.
             let has_some = !matches!(step, In::Reading | In::CatchingUp);
             for (flush, expected) in [
                 (Some(0), has_some.then(|| behind(0))),
@@ -1144,6 +1195,9 @@ mod tests {
                 // It has them all, and cannot say their number.
                 (None, None),
             ] {
+                if !has_some && flush > Some(0) {
+                    continue;
+                }
                 let (mut source, mut dest) = sides_at(0x200);
                 let state = state_in(step, &mut source, 2).await;
                 // Only the last step needs more than the copies as they were written.
@@ -1160,6 +1214,61 @@ mod tests {
                         assert_eq!(started.unwrap().reached.flush, flush, "{step:?}");
                         let resumed = CheckResume(saved, position);
                         assert_eq!(calls, [Look, check, resumed, Open(false)]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// What no run leaves: the copies have rows before the state says that they are written, or
+    /// a position before it says that all of them are.
+    #[tokio::test]
+    async fn a_state_from_before_the_copies_is_t11() {
+        let expected = format!("{T11}{STEPS}");
+        for step in EVERY_STEP {
+            let (reads, writes) = (
+                matches!(step, In::Reading | In::CatchingUp),
+                step == In::Writing,
+            );
+            for (position, flush, is_older) in [
+                // as a run leaves them that made them, or that died after a flush of theirs
+                (None, Some(0), false),
+                (None, Some(1), reads),
+                (None, Some(2), reads),
+                (None, Some(3), reads),
+                (Some(0x200), Some(0), reads || writes),
+                (Some(0x200), Some(2), reads || writes),
+                (Some(0x300), Some(3), reads || writes),
+            ] {
+                // The last step's own position is not of interest here.
+                if step == In::Streaming && position.is_none() {
+                    continue;
+                }
+                // The state has 2 flushes, or fewer if the destination has. That is T7.
+                let in_state = flush.unwrap().min(2);
+                for cuts_back in [false, true] {
+                    let (mut source, mut dest) = sides_at(0x200);
+                    source.plan = plan(
+                        &["a", "b"],
+                        &[("a", "select id from a"), ("b", "select id from b")],
+                    );
+                    let state = state_in(step, &mut source, in_state).await;
+                    dest.checked = Ok(Reached {
+                        position: position.map(at),
+                        flush,
+                        cuts_back,
+                    });
+                    let (started, calls) = run((source, dest), Some(state)).await;
+                    let (check, saved) = check_in(step, in_state);
+                    let what = format!("{step:?}, {position:x?}, {flush:?}, {cuts_back}");
+                    // One that is cut back has nothing that the state does not have.
+                    if is_older && !cuts_back {
+                        assert_eq!(refused(started), expected, "{what}");
+                        assert_eq!(calls, [Look, check], "{what}");
+                    } else {
+                        assert!(started.is_ok(), "{what}");
+                        let resumed = CheckResume(saved, position);
+                        assert_eq!(calls, [Look, check, resumed, Open(false)], "{what}");
                     }
                 }
             }
