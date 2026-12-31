@@ -640,7 +640,9 @@ error: the state file /srv/slip/state/state.redb was written by an earlier slip-
 Start over with the models as they are:
 
 1. See that the disk of `state_dir` has room for the rows of your tables ("The state
-   folder" in the source guide).
+   folder" in the source guide), and that the process may take 500 MB of memory ("The
+   config" there). Choose a time that suits your readers. The first copy takes up to twice
+   as long as with the version before, and they have no copies until it is done.
 2. Stop the earlier slip-stream, and start the new one once. It refuses the state file,
    and leaves it and the copies as they are, so readers still have them. **Go on only if
    the message printed the steps, and no other pipeline's config names this slot,** as in

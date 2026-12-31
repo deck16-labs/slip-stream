@@ -19,6 +19,11 @@ use crate::state::{Progress, State};
 /// last rows cannot be saved. The next run reads them again.
 const STOP_WAIT: Duration = Duration::from_secs(2);
 
+/// How much of what was read may wait to be saved, if `Timings::most_waiting` does not say less.
+/// Nothing is read while a save runs, so a larger save takes no time off this step. It only
+/// takes more memory: a save has its rows twice.
+const MOST_WAITING: usize = 32 << 20;
+
 /// Reads each of `tables` until a read finds no more rows, from where the state says on. The
 /// rows are saved together with how far the table is, and with how far the source had shown
 /// itself by then. Then saves where the mirrors are right. False when `stop` came first, with
@@ -96,7 +101,8 @@ pub(super) async fn read<S: Source, D: Destination>(
             progress.rows += rows;
             progress.after = Some(last.to_bytes().into());
             after = Some(last);
-            if saved_at.elapsed() >= timings.fill_flush_every || timings.is_full(state.mirrors()) {
+            let is_full = state.mirrors().waiting() >= timings.most_waiting.min(MOST_WAITING);
+            if saved_at.elapsed() >= timings.fill_flush_every || is_full {
                 let read = progress.clone();
                 if !save(source, state, table.place, read, &mut stop).await? {
                     return Ok(false);
@@ -186,6 +192,8 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use bytes::Bytes;
+
     use super::super::fake::*;
     use super::super::rows::mirrored;
     use super::*;
@@ -193,6 +201,7 @@ mod tests {
     use crate::fill::KeyValue;
     use crate::model::Plan;
     use crate::position::at;
+    use crate::state::mirrors::Mirrors;
     use crate::state::{FirstCopy, Progress};
     use Call::*;
 
@@ -520,6 +529,32 @@ mod tests {
                 SaveRead(4),
                 Read(0, Some(4)),
                 SaveTableRead(4),
+                SaveReadEnd(0x500),
+            ]
+        );
+    }
+
+    /// Long before as much waits as the stream may let wait.
+    #[tokio::test(start_paused = true)]
+    async fn rows_are_saved_once_32_mib_wait() {
+        // What one of the fakes' rows counts for.
+        let (key, row) = (Bytes::from(vec![0; 4 + 8]), Bytes::from(vec![0; 1 + 8]));
+        let last = MOST_WAITING.div_ceil(Mirrors::size_of(&key, Some(&row))) as i64;
+        let all_but_one: Vec<i64> = (1..last).collect();
+        let mut source = source_of(vec![rows(&all_but_one), rows(&[last]), rows(&[last + 1])]);
+        let mut state = state_with(&source, &[], None).await;
+        let (result, _) = run(&mut source, &mut state, 60_000).await;
+        assert!(is_over(result));
+        assert_eq!(
+            source.recorder.made(),
+            [
+                begins(0),
+                Read(0, None),
+                Read(0, Some(last - 1)),
+                SaveRead(last as u64),
+                Read(0, Some(last)),
+                Read(0, Some(last + 1)),
+                SaveTableRead(last as u64 + 1),
                 SaveReadEnd(0x500),
             ]
         );

@@ -847,7 +847,13 @@ Put the two models of the example into `models`, next to this file.
 The folder that `state_dir` names gets a copy of each table that the models read: every
 row, with the key and the columns that they read. Before you start, see that its disk
 has room for three times the size of that, or five times when the rows are as short as
-those of `orders` here ("The state folder" below).
+those of `orders` here. Postgres may show you less than their real size ("The state
+folder" below).
+
+Give the process 500 MB of memory. A first copy of 2 million rows took 160 MB, and
+later, when more changes came than the disk could save at once, it took 400 MB. It does
+not give the memory back. A source transaction that changes millions of rows takes more,
+and so do very large rows ("Known limits" below).
 
 Then:
 
@@ -889,8 +895,9 @@ Each is a slip-stream process with a config file of its own, and in it:
 
 They can share the role and the publication, which must hold the tables of them
 all. Each slot keeps WAL for itself, and Postgres reads the WAL once for each. Each
-state folder holds the rows of its pipeline's tables for itself. Only the copies of
-one pipeline show a source transaction at the same moment.
+state folder holds the rows of its pipeline's tables for itself, and each process needs
+its own 500 MB of memory. Only the copies of one pipeline show a source transaction at
+the same moment.
 
 ### The state folder
 
@@ -915,12 +922,23 @@ What to know about this file:
   model again, and readers have no copies until all of them are current. So put
   `state_dir` on a disk that outlasts the process. In a container, that is a volume:
   the container's own files go when it does.
-- **It needs room on the disk.** Plan for three times the size of the rows, counted
+- **It needs room on the disk.** Plan for a good three times the size of the rows, counted
   in the key and the columns that the models read. The file is about twice as large
   as they are, and larger while it grows. Rows of some 20 bytes, such as those of
   `orders` in the example, take four to five times their size. The file does not
   shrink when rows are deleted, but uses the room again. When the disk is full,
   slip-stream stops with an error. Make room and start it again, and it resumes.
+
+  Count the rows uncompressed, as the file holds them. Postgres compresses large values,
+  such as those of a `jsonb` column, and `pg_table_size` gives their compressed size. That
+  can be a small part of the real one. This query gives the real size for a model that reads
+  these three columns. It reads the whole table, so run it at a quiet time:
+
+  ```sql
+  SELECT pg_size_pretty(sum(octet_length(concat(id, name, email)))) FROM public.customers;
+  ```
+
+  A `bytea` column counts twice in it.
 - **It belongs on a disk of one machine,** not on a network share such as NFS.
   slip-stream locks the file, so that no second process uses it, and relies on
   what it has flushed being on disk. Not every share keeps to both.
@@ -1122,7 +1140,8 @@ type at any time. A model with `*` reads every column.
   then stops at the first change made with it. Start over after any of these.
 - **Very large transactions and rows take memory.** slip-stream keeps the changes of a
   source transaction in memory until it ends, so one that changes millions of rows can
-  take gigabytes. It also reads up to 1024 rows at once, whatever their size.
+  take gigabytes. It also reads up to 1024 rows at once, whatever their size: with rows of
+  1 MB that is 1 GB.
 
 ### Rare cases
 

@@ -326,7 +326,10 @@ hold up the async runtime, and with it the replies that keep the source's connec
   for one, the next save starts at the first flush after it is done, and carries more.
 - **A limit:** when the rows waiting to be saved come to 128 MiB, the stream waits between
   two transactions until they are fewer. A transaction by itself can go past the limit,
-  because it can be saved only once it has ended. Slice 4.4 ends that.
+  because it can be saved only once it has ended. Slice 4.4 ends that. Step 1 begins a save
+  at 32 MiB already. It waits for each one, so a larger one gains nothing there: with 2
+  million rows of 200 bytes, the first copy took no longer, and the process 158 MB of memory
+  instead of 367.
 - A save that fails stops slip-stream, and nothing is confirmed, as today.
 - A clean stop waits for the running save, then flushes and saves the rest.
 - In steps 1 and 2 of the first copy there is nothing at the destination to wait for. The
@@ -574,14 +577,14 @@ Everything below holds on Postgres 14 to 19.
   more for short rows (see "The state file").
 - The mirrors' changes of one source transaction are in memory until it ends. A transaction
   of millions of rows can take gigabytes (slice 4.4).
-- A lookup waits for the disk when the row is not in memory. On a slow disk, a busy table
-  whose updates omit values can lag. `REPLICA IDENTITY FULL` avoids those lookups.
-- A damaged state file is not always noticed at the start. A damaged row is refused when it
 - The marks of rows with missing values are not counted in the 128 MiB, and take about 630
   bytes each. Only a change of most keys of a table with large values, during the first copy,
   makes many of them.
 - One read of the source takes up to 1,024 rows, or 100 when rows are read again, without a
   limit by size. Step 3 reads 1,024 rows of a mirror at once in the same way (slice 4.3).
+- A lookup waits for the disk when the row is not in memory. On a slow disk, a busy table
+  whose updates omit values can lag. `REPLICA IDENTITY FULL` avoids those lookups.
+- A damaged state file is not always noticed at the start. A damaged row is refused when it
   is read, but a row that is missing, or is as it was before an earlier save, is not noticed.
   Nor is all damage in the small tables beside the mirrors, which can put a wrong value into
   a copy.

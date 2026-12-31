@@ -205,8 +205,13 @@ write, go live.
 - `state_dir` needs room for the columns that the models read of every row: about twice
   their size, up to three times while the file grows, and four to five times for rows of
   some 20 bytes.
+- A process takes up to about 400 MB of memory with a full backlog, and does not give it
+  back. A first copy of 2 million rows took 160 MB. Before the mirrors it was 43 MB.
 - The mirrors' changes of one source transaction are in memory until it ends. A
   transaction of millions of rows can take gigabytes (slice 4.4).
+- The marks of rows whose large values are still missing are not counted in the limit of what
+  may wait in memory. A change of most keys of a table with large values during the first copy
+  makes many of them, at about 630 bytes each.
 - One read of the source takes up to 1024 rows, or 100 when rows are read again, without
   a limit by size: 100 rows of 10 MB are 1 GB in memory, and 1024 are 10 GB (slice 4.3).
 - A lookup waits for the disk when the row is not in memory. On a slow disk, a busy table
@@ -222,15 +227,15 @@ write, go live.
 - A delete can still name a row the copy never had, when the model cannot compute the row
   as it was before, in its `WHERE` or in a column. That takes a version that an earlier
   change in the same transaction made.
+- All or nearly all rows of a live copy are deleted, and that is committed. Then another,
+  large transaction writes rows anew. If autovacuum has looked at the copy between the two,
+  Postgres takes it for empty. A batch of deletes can then read all of it, until autovacuum
+  comes again. `ANALYZE` on the copy puts it right at once.
 - A row filter that is added to the publication while slip-stream runs can put an old value
   into the copy, until slice 4.7.
 - Each time the first copy catches up from a standby, it waits until that has replayed what
   it had received: with `recovery_min_apply_delay` for the delay, and while replay is paused
   until it is resumed.
-- All or nearly all rows of a live copy are deleted, and that is committed. Then another,
-  large transaction writes rows anew. If autovacuum has looked at the copy between the two,
-  Postgres takes it for empty. A batch of deletes can then read all of it, until autovacuum
-  comes again. `ANALYZE` on the copy puts it right at once.
 - From a standby without a stream from its primary, because it has just restarted or reads
   from an archive, the first copy can miss a commit whose dropped files take more than 5 s
   to remove.
