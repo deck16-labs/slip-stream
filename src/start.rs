@@ -245,7 +245,7 @@ fn is_older(saved: &Saved, reached: &Reached) -> bool {
     }
     let has_position = reached.position.is_some();
     match saved.first_copy {
-        // The copies would get the rows as they are later, and keep the ones that are gone by then.
+        // Rows that are gone since then would stay: the copies get rows here, and lose none.
         FirstCopy::Read | FirstCopy::CatchUp { .. } => has_position || reached.flush > Some(0),
         // Rows would be written as they were before that position. With every table written there
         // are none left, and the changes up to there go into the mirrors alone.

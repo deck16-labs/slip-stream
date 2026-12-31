@@ -957,7 +957,7 @@ What to know about this file:
   error: the state file /srv/slip/state/state.redb is damaged: redb found it corrupted. Start slip-stream again. If it ends the same way and the file is this pipeline's, move the file aside and start once more: slip-stream then gives the steps to start over.
   ```
 
-  Often slip-stream simply goes on when you start it again. If not, "When the message
+  Start slip-stream again first: it may simply go on. If it does not, "When the message
   has no steps" in `docs/postgres-destination-setup.md` says how to make sure whose the
   file is, and how to move it aside. Do not delete it: if it is another pipeline's, that
   one needs it.
